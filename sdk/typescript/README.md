@@ -50,14 +50,14 @@ const nextTurn = await thread.run("Implement the fix");
 ### Streaming responses
 
 `run()` buffers events until the turn finishes. To react to intermediate progress—tool calls,
-streaming responses, and file change notifications—use `runStreamed()` instead, which returns an
-async generator of structured events.
+streaming responses, and file change notifications—await `runStreamed()` instead. It returns `{ events }`, where
+`events` is an async generator of structured events.
 
-Final text uses the terminal `surfaced_result.canonicalMessage` when present,
-otherwise the terminal `timing.finalAnswer` receipt. A present final-answer receipt
-with no message suppresses visible-item fallback. Older streams fall back to the
-latest uninterrupted final-answer (or phase-less) agent message, then a completed
-`plan` item. A Plan is planning content, not verified implementation. `run()` also
+Final text uses a present terminal `surfaced_result` first, then a present
+`timing.finalAnswer` receipt. If the selected receipt contains no message, the
+result is `""` rather than visible-item fallback. With neither receipt, the SDK
+prefers the latest uninterrupted explicit final-answer message, then eligible
+phase-less text, then a completed `plan` item. A Plan is planning content, not verified implementation. `run()` also
 returns available `timing`, `finalAnswer`, and `surfacedResult` metadata. Usage is
 `null` when no accounting snapshot was received; counters remain cumulative for
 the primary thread. Web-search `id` is the exec item identity; `call_id` preserves
@@ -166,9 +166,9 @@ await thread.run("Implement the fix");
 
 ### Working directory controls
 
-Codex runs in the current working directory by default. To avoid unrecoverable errors, Codex
-requires the working directory to be a Git repository. You can skip the Git repository check by
-passing the `skipGitRepoCheck` option when creating a thread.
+Codex runs in the current working directory by default. That directory must be
+inside a detected Git repository unless you set `skipGitRepoCheck` when creating
+the thread.
 
 ```typescript
 const thread = codex.startThread({

@@ -1,5 +1,6 @@
 use super::AgentStatus;
 use super::Arc;
+use super::ClientResponsePayload;
 use super::ConnectionId;
 use super::ConnectionRequestId;
 use super::Duration;
@@ -23,6 +24,7 @@ use super::ThreadStateManager;
 use super::ThreadStore;
 use super::TurnRequestProcessor;
 use super::TurnStartParams;
+use super::TurnSteerParams;
 use super::V2UserInput;
 use super::internal_error;
 use super::invalid_params;
@@ -74,6 +76,8 @@ struct Queue {
     submissions: Vec<QueuedSubmission>,
     paused: bool,
     pending_start: Option<PendingStart>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_steer: Option<PendingSteer>,
     #[serde(default)]
     accepted: Vec<AcceptedSubmission>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -105,9 +109,19 @@ struct PendingStart {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct PendingSteer {
+    submission_id: String,
+    client_user_message_id: String,
+    turn_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct AcceptedSubmission {
     submission: QueuedSubmission,
     turn_id: String,
+    #[serde(default)]
+    steered: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -147,6 +161,7 @@ impl Default for Queue {
             submissions: Vec::new(),
             paused: false,
             pending_start: None,
+            pending_steer: None,
             accepted: Vec::new(),
             rolled_back: Vec::new(),
             execution_inputs: HashMap::new(),
@@ -798,7 +813,60 @@ impl ThreadQueueRequestProcessor {
         .await;
     }
 
+    // The queue lock is still held. The previous holder either settled its
+    // owned steer or exited; only a durable core steer receipt transfers custody.
+    async fn recover_steer(&self, id: ThreadId, queue: &mut Queue) -> Result<(), JSONRPCErrorError> {
+        let Some(pending) = &queue.pending_steer else {
+            return Ok(());
+        };
+        let accepted = self
+            .db()?
+            .input_receipt(id, "steer", &pending.turn_id, &pending.client_user_message_id)
+            .await
+            .map_err(queue_error)?
+            .is_some();
+        self.settle_steer(id, queue, accepted).await
+    }
+
+    async fn settle_steer(
+        &self,
+        id: ThreadId,
+        queue: &mut Queue,
+        accepted: bool,
+    ) -> Result<(), JSONRPCErrorError> {
+        let Some(pending) = queue.pending_steer.take() else {
+            return Ok(());
+        };
+        if accepted
+            && let Some(index) = queue
+                .submissions
+                .iter()
+                .position(|item| item.id == pending.submission_id)
+        {
+            queue.accepted.push(AcceptedSubmission {
+                submission: queue.submissions.remove(index),
+                turn_id: pending.turn_id,
+                steered: true,
+            });
+            if queue.accepted.len() > MAX_ACCEPTED_SUBMISSIONS {
+                queue.accepted.remove(0);
+            }
+        }
+        self.save(id, queue).await?;
+        if accepted {
+            self.remove_origin(id, &pending.submission_id);
+        }
+        let processor = self.clone();
+        let revision = queue.revision;
+        let publication = self.publication(id);
+        self.background_tasks.spawn(async move {
+            processor.changed(id, revision, publication).await;
+        });
+        Ok(())
+    }
+
     async fn recover(&self, id: ThreadId, queue: &mut Queue) -> Result<(), JSONRPCErrorError> {
+        self.recover_steer(id, queue).await?;
         let Some(pending) = &queue.pending_start else {
             return Ok(());
         };
@@ -868,6 +936,7 @@ impl ThreadQueueRequestProcessor {
                 queue.accepted.push(AcceptedSubmission {
                     submission,
                     turn_id: pending.turn_id,
+                    steered: false,
                 });
                 if queue.accepted.len() > MAX_ACCEPTED_SUBMISSIONS {
                     queue.accepted.remove(0);
@@ -922,16 +991,117 @@ impl ThreadQueueRequestProcessor {
         Ok(result)
     }
 
+    pub(crate) async fn steer(
+        &self,
+        request_id: &ConnectionRequestId,
+        params: TurnSteerParams,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        let (Some(db), Ok(id), Some(client_id)) = (
+            self.state_db.as_ref(),
+            parse_thread_id_for_request(&params.thread_id),
+            params.client_user_message_id.as_deref(),
+        ) else {
+            return self.turn_processor.turn_steer(request_id, params).await;
+        };
+        // The Desktop references the queued submission by its stable client
+        // message ID. Its active-turn projection can carry different context
+        // bytes from the next-turn projection, so text is not the identity.
+        let Some(payload) = db.read_thread_queue(id).await.map_err(queue_error)? else {
+            return self.turn_processor.turn_steer(request_id, params).await;
+        };
+        let snapshot: Queue = serde_json::from_str(&payload).map_err(queue_error)?;
+        let Some(item) = snapshot
+            .submissions
+            .into_iter()
+            .find(|item| item.client_user_message_id.as_deref() == Some(client_id))
+        else {
+            // A response retry after transfer is owned by core's steer receipt.
+            // A queued start, however, already owns the input on that turn.
+            if snapshot.accepted.iter().any(|receipt| {
+                !receipt.steered
+                    && receipt.submission.client_user_message_id.as_deref() == Some(client_id)
+                    && receipt.turn_id == params.expected_turn_id
+            }) {
+                return Err(invalid_request("the queued submission already started on this turn"));
+            }
+            return self.turn_processor.turn_steer(request_id, params).await;
+        };
+        let admission = self.lock(id).await?;
+        let processor = self.clone();
+        let request_id = request_id.clone();
+        self.background_tasks
+            .spawn(async move {
+                processor.steer_owned(&request_id, params, id, item, admission).await
+            })
+            .await
+            .map_err(queue_error)?
+    }
+
+    async fn steer_owned(
+        &self,
+        request_id: &ConnectionRequestId,
+        params: TurnSteerParams,
+        id: ThreadId,
+        item: QueuedSubmission,
+        (_guard, _publication): (File, Arc<Mutex<u64>>),
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        let mut queue = self.load(id).await?;
+        self.recover(id, &mut queue).await?;
+        if queue.accepted.iter().any(|receipt| {
+            receipt.submission.id == item.id
+                && receipt.steered
+                && receipt.turn_id == params.expected_turn_id
+        }) {
+            return self.turn_processor.turn_steer(request_id, params).await;
+        }
+        if !queue.submissions.iter().any(|current| current == &item)
+            || queue.pending_start.as_ref().is_some_and(|pending| pending.submission_id == item.id)
+        {
+            return Err(invalid_request("the queued submission changed or already started; reload the queue"));
+        }
+        let client_id = item.client_user_message_id.ok_or_else(|| {
+            internal_error("queued steer is missing its client message ID")
+        })?;
+        let previous = self
+            .db()?
+            .input_receipt(id, "steer", &params.expected_turn_id, &client_id)
+            .await
+            .map_err(queue_error)?;
+        if let Some(previous) = previous {
+            // Let core check the fingerprint before permitting an existing
+            // receipt to consume this queue entry.
+            let result = self.turn_processor.turn_steer(request_id, params).await?;
+            queue.pending_steer = Some(PendingSteer {
+                submission_id: item.id,
+                client_user_message_id: client_id,
+                turn_id: previous.turn_id,
+            });
+            self.settle_steer(id, &mut queue, true).await?;
+            return Ok(result);
+        }
+        queue.pending_steer = Some(PendingSteer {
+            submission_id: item.id,
+            client_user_message_id: client_id,
+            turn_id: params.expected_turn_id.clone(),
+        });
+        self.save(id, &mut queue).await?;
+        let result = self.turn_processor.turn_steer(request_id, params).await;
+        // Even if transport delivery fails, the independent queue owner must
+        // resolve the claim using the core receipt, not submit the prompt again.
+        self.recover_steer(id, &mut queue).await?;
+        result
+    }
+
     pub(crate) async fn list(
         &self,
         params: ThreadQueueListParams,
     ) -> Result<ThreadQueueListResponse, JSONRPCErrorError> {
         let id = parse_thread_id_for_request(&params.thread_id)?;
-        // A committed snapshot without a pending start is read-only. It need
-        // not wait behind another process's queue writer or open a lock file.
+        // A committed snapshot without a pending transfer is read-only. It
+        // need not wait behind another process's queue writer or open a lock file.
         {
             let queue = self.load(id).await?;
-            if queue.pending_start.is_none() {
+            if queue.pending_start.is_none() && queue.pending_steer.is_none() {
                 return queue.page(&params);
             }
         }
@@ -1169,7 +1339,10 @@ impl ThreadQueueRequestProcessor {
                     .submissions
                     .retain(|item| item.id != params.queued_submission_id);
                 let deleted = before != queue.submissions.len();
-                Ok((deleted, deleted))
+                let already_steered = queue.accepted.iter().any(|receipt| {
+                    receipt.steered && receipt.submission.id == params.queued_submission_id
+                });
+                Ok((deleted || already_steered, deleted))
             })
             .await?;
         if deleted {

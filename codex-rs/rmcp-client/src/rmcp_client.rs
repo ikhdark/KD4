@@ -373,6 +373,8 @@ enum ClientOperationError {
         "MCP server did not answer a liveness ping within {probe:.0?} after an earlier request to it timed out; this tools/call was not sent"
     )]
     Unresponsive { probe: Duration },
+    #[error("MCP liveness ping failed; this tools/call was not sent")]
+    LivenessProbeFailed,
 }
 
 /// Upper bound for the liveness ping that gates a call after a timeout.
@@ -386,16 +388,28 @@ fn mark_liveness_timeout(state: &AtomicU64) {
     });
 }
 
+/// Optional observations owned by the tool-call caller.
+#[derive(Clone, Copy, Default)]
+pub struct ToolCallObservation<'a> {
+    pub wall_timed_out: Option<&'a AtomicBool>,
+    /// Set before handing the request to the transport; not a wire receipt.
+    pub dispatch_started: Option<&'a AtomicBool>,
+}
+
 /// Only an incomplete transport attempt is evidence of a wall timeout.
 struct WallTimeoutGuard<'a> {
     expired: &'a AtomicBool,
+    attempted: &'a AtomicBool,
     liveness_state: &'a AtomicU64,
     pending: bool,
 }
 
 impl Drop for WallTimeoutGuard<'_> {
     fn drop(&mut self) {
-        if self.pending && self.expired.load(Ordering::Relaxed) {
+        if self.pending
+            && self.attempted.load(Ordering::Acquire)
+            && self.expired.load(Ordering::Relaxed)
+        {
             mark_liveness_timeout(self.liveness_state);
         }
     }
@@ -559,6 +573,16 @@ async fn send_tracked_request(
     request: ClientRequest,
     options: rmcp::service::PeerRequestOptions,
 ) -> std::result::Result<ServerResult, rmcp::service::ServiceError> {
+    send_tracked_request_observed(service, tracker, request, options, None).await
+}
+
+async fn send_tracked_request_observed(
+    service: Arc<RunningClientService>,
+    tracker: OperationRequestTracker,
+    request: ClientRequest,
+    options: rmcp::service::PeerRequestOptions,
+    attempted: Option<&AtomicBool>,
+) -> std::result::Result<ServerResult, rmcp::service::ServiceError> {
     let _pause_registration = tracker.pause_registry.register(tracker.pause_state.clone());
     let item_token = options
         .meta
@@ -574,6 +598,10 @@ async fn send_tracked_request(
         Some(_) => Some(routes.registration.lock().await),
         None => None,
     };
+    if let Some(attempted) = attempted {
+        // From here a transport error or future drop does not prove no send.
+        attempted.store(true, Ordering::Release);
+    }
     let handle = service
         .peer()
         .send_request_with_option(request, options)
@@ -1164,8 +1192,15 @@ impl RmcpClient {
         meta: Option<serde_json::Value>,
         timeout: Option<Duration>,
     ) -> Result<CallToolResult> {
-        self.call_tool_with_generation(name, arguments, meta, timeout, None, None)
-            .await
+        self.call_tool_with_generation(
+            name,
+            arguments,
+            meta,
+            timeout,
+            None,
+            ToolCallObservation::default(),
+        )
+        .await
     }
 
     /// Use the same transport generation that supplied the caller's tool contract.
@@ -1193,8 +1228,37 @@ impl RmcpClient {
         generation: u64,
         wall_timed_out: Option<&AtomicBool>,
     ) -> Result<CallToolResult> {
+        self.call_tool_for_generation_observed(
+            name,
+            arguments,
+            meta,
+            timeout,
+            generation,
+            ToolCallObservation {
+                wall_timed_out,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Bind to the negotiated generation and report conservative dispatch admission.
+    pub async fn call_tool_for_generation_observed(
+        &self,
+        name: String,
+        arguments: Option<serde_json::Value>,
+        meta: Option<serde_json::Value>,
+        timeout: Option<Duration>,
+        generation: u64,
+        observation: ToolCallObservation<'_>,
+    ) -> Result<CallToolResult> {
         self.call_tool_with_generation(
-            name, arguments, meta, timeout, Some(generation), wall_timed_out,
+            name,
+            arguments,
+            meta,
+            timeout,
+            Some(generation),
+            observation,
         )
         .await
     }
@@ -1206,7 +1270,7 @@ impl RmcpClient {
         meta: Option<serde_json::Value>,
         timeout: Option<Duration>,
         expected_generation: Option<u64>,
-        wall_timed_out: Option<&AtomicBool>,
+        observation: ToolCallObservation<'_>,
     ) -> Result<CallToolResult> {
         let arguments = match arguments {
             Some(Value::Object(map)) => Some(map),
@@ -1229,8 +1293,8 @@ impl RmcpClient {
         self.confirm_liveness_after_timeout(timeout).await?;
         let mut rmcp_params = CallToolRequestParams::new(name);
         rmcp_params.arguments = arguments;
-        let attempted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let operation_attempted = Arc::clone(&attempted);
+        let attempted = AtomicBool::new(false);
+        let attempted = observation.dispatch_started.unwrap_or(&attempted);
         let liveness_state = &self.liveness_state;
         let result = self
             .run_service_operation_with_timing(
@@ -1240,25 +1304,24 @@ impl RmcpClient {
                 move |service, tracker| {
                     let rmcp_params = rmcp_params.clone();
                     let meta = meta.clone();
-                    let attempted = Arc::clone(&operation_attempted);
                     async move {
                         let mut options = rmcp::service::PeerRequestOptions::no_options();
                         options.meta = meta;
-                        // Once handed to the transport, a send/response error is
-                        // not proof that a possibly effectful call did not run.
-                        attempted.store(true, std::sync::atomic::Ordering::Release);
-                        let mut wall_guard = wall_timed_out.map(|expired| WallTimeoutGuard {
-                            expired,
-                            liveness_state,
-                            pending: true,
-                        });
-                        let result = send_tracked_request(
+                        let mut wall_guard =
+                            observation.wall_timed_out.map(|expired| WallTimeoutGuard {
+                                expired,
+                                attempted,
+                                liveness_state,
+                                pending: true,
+                            });
+                        let result = send_tracked_request_observed(
                             service,
                             tracker,
                             ClientRequest::CallToolRequest(rmcp::model::CallToolRequest::new(
                                 rmcp_params,
                             )),
                             options,
+                            Some(attempted),
                         )
                         .await;
                         if let Some(guard) = &mut wall_guard {
@@ -1287,10 +1350,9 @@ impl RmcpClient {
 
     /// After an earlier request timed out, require a bounded ping answer
     /// before sending another call that would otherwise wait a full timeout
-    /// on a hung peer. Any answer, including a JSON-RPC error, proves the peer
-    /// reads requests; only a probe timeout refuses the call, before it is
-    /// sent. A server still busy past the probe is refused too; the caller
-    /// may retry once it answers.
+    /// on a hung peer. A response, including a JSON-RPC error, proves the
+    /// peer reads requests. A timeout or transport failure refuses the call
+    /// before dispatch and leaves the peer marked suspect.
     async fn confirm_liveness_after_timeout(&self, call_timeout: Option<Duration>) -> Result<()> {
         let probed_state = self.liveness_state.load(Ordering::Acquire);
         if probed_state & LIVENESS_SUSPECT == 0 {
@@ -1319,6 +1381,16 @@ impl RmcpClient {
         match result {
             Err(error) if is_timeout_error(&error) => {
                 Err(ClientOperationError::Unresponsive { probe }.into())
+            }
+            Err(error)
+                if !matches!(
+                    error.downcast_ref::<ClientOperationError>(),
+                    Some(ClientOperationError::Service(
+                        rmcp::service::ServiceError::McpError(_)
+                    ))
+                ) =>
+            {
+                Err(ClientOperationError::LivenessProbeFailed.into())
             }
             _ => {
                 // A later timeout must still gate the next call, even if

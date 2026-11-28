@@ -1,0 +1,21 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "Response for `thread/decrementElicitation`.",
+  "properties": {
+    "count": {
+      "description": "Current active out-of-band elicitation lease count after the idempotent release.",
+      "format": "int64",
+      "type": "integer"
+    },
+    "paused": {
+      "description": "Whether timeout accounting remains paused after releasing the lease.",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "count",
+    "paused"
+  ],
+  "title": "ThreadDecrementElicitationResponse",
+  "type": "object"
+}

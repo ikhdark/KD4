@@ -8,6 +8,16 @@
         "null"
       ]
     },
+    "explainPaths": {
+      "description": "Explain selected dotted key paths instead of returning config values and layers. Only allowlisted scalar settings can expose raw values; environment values and layer filenames are not returned.",
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
     "includeLayers": {
       "type": "boolean"
     }

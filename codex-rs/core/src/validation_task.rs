@@ -14,7 +14,12 @@ struct CompilationEvidenceOutput {
 impl codex_tools::ToolOutput for CompilationEvidenceOutput {
     fn log_preview(&self) -> String { self.receipt.to_string() }
     fn success_for_logging(&self) -> bool { true }
-    fn sampling_request_signal(&self) -> Option<serde_json::Value> { Some(self.receipt.clone()) }
+    fn sampling_request_signal(&self) -> Option<serde_json::Value> {
+        let mut signal = self.receipt.clone();
+        // Reuse delivers history, not a new check that can settle validation debt.
+        signal["outcome"] = serde_json::json!("skipped");
+        Some(signal)
+    }
     fn projection_metadata(&self) -> Option<codex_tools::ToolOutputProjectionMetadata> {
         self.inner.projection_metadata()
     }
@@ -75,22 +80,14 @@ pub(crate) fn policy_refusal(
 pub(crate) fn mode_refusal(
     turn: &TurnContext,
     classification: codex_command_analysis::validation::ValidationPolicyClassification,
-    declared: bool,
 ) -> Option<ValidationPolicyRefusalOutput> {
-    use codex_command_analysis::validation::ValidationPolicyClassification as Class;
-    use codex_protocol::validation::ValidationMode;
-    if classification == Class::ReadOnly { return None; }
-    let recognized = classification.is_validation();
-    if !recognized && !declared { return None; }
-    let reason = match turn.validation_mode {
-        ValidationMode::Off => "Validation is disabled for this turn. No command was launched; report unvalidated rather than retrying.",
-        ValidationMode::Compile if classification != Class::TargetedCompilation =>
-            "COMPILE permits only targeted compile checks, not tests, gates, formatting, non-compilation checks, or full builds. No command was launched.",
-        ValidationMode::FullHalf if matches!(classification, Class::Tests | Class::Checks) =>
-            "Full .5 allows compile checks, permitted non-test KD4 scripts workflows, and other task-authorized operations, but not tests/full test suites or other non-compilation checks in any language. Only the user can select FULL, by starting a new message with `/validation full` on its own first line; it lasts until their next message. No command was launched.",
-        _ => return None,
-    };
-    Some(policy_refusal(turn, reason))
+    if codex_command_analysis::validation::validation_policy_allows(classification) {
+        return None;
+    }
+    Some(policy_refusal(
+        turn,
+        "Full .5 is the only validation policy. It does not permit tests, full test suites, or non-compilation checks outside applicable exceptions. No command was launched.",
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -111,11 +108,12 @@ pub(crate) async fn reserve_policy(
 ) -> Result<Option<codex_command_analysis::command_preflight::FullSuitePermit>, Box<dyn codex_tools::ToolOutput>> {
     use codex_command_analysis::validation::ValidationPolicyClassification as Class;
     if classification == Class::ReadOnly { return Ok(None); }
-    if let Some(refusal) = mode_refusal(turn, classification, declared) { return Err(Box::new(refusal)); }
+    if let Some(refusal) = mode_refusal(turn, classification) { return Err(Box::new(refusal)); }
     if !declared && !classification.is_validation() {
         return Ok(None);
     }
     let sandbox = turn.file_system_sandbox_context(None, cwd);
+    let before_observation = turn.full_suite_budget.compilation_edit_clock();
     let closed = if classification == Class::TargetedCompilation
         && environment_id == codex_exec_server::LOCAL_ENVIRONMENT_ID
     {
@@ -128,8 +126,8 @@ pub(crate) async fn reserve_policy(
         let revision = turn.full_suite_budget.compilation_revision(
             &scope, environment_id, &named, true, fingerprints,
         );
-        codex_command_analysis::command_preflight::FullSuiteBudget::bind_compilation_reuse(
-            &revision, &scope, command,
+        turn.full_suite_budget.bind_compilation_reuse(
+            &revision, &scope, environment_id, command, before_observation,
         ).unwrap_or(revision)
     } else if classification == Class::TargetedCompilation {
         // Cache invalidation is not source-change evidence. Keep it for other
@@ -159,9 +157,12 @@ pub(crate) async fn reserve_policy(
             && let Some(cwd) = native_cwd.as_ref()
         {
             let (selection, command, cwd) = (selection.clone(), command.to_vec(), cwd.to_path_buf());
+            let environment = environment.clone();
             if let Ok(Some((named, current))) = tokio::task::spawn_blocking(move || {
                 let cwd = codex_command_analysis::validation::compilation_cargo_cwd(&command, &cwd)?;
-                let sources = codex_command_analysis::command_preflight::compilation_sources(&selection, &cwd)?;
+                let sources = codex_command_analysis::command_preflight::compilation_sources(
+                    &selection, &cwd, &environment,
+                )?;
                 if sources.target_enumeration_errors != 0 {
                     tracing::debug!(errors = sources.target_enumeration_errors,
                         "Cargo repair input enumeration incomplete; retaining only observed source evidence");
@@ -273,11 +274,7 @@ async fn compilation_reuse_fingerprints(
             && digest.file_bytes <= remaining.min(128 * 1024 * 1024)
         {
             remaining -= digest.file_bytes;
-            use sha2::Digest;
-            // Preserve the opened-object revision too: an edit-and-revert
-            // during compilation must not look like an unchanged input.
-            let identity = serde_json::json!([digest.sha256, digest.revision]).to_string();
-            result.insert(path.clone(), hex::encode(sha2::Sha256::digest(identity.as_bytes())));
+            result.insert(path.clone(), codex_agent_task_store::NativeCommandResult::input_fingerprint(&digest));
         }
     }
     result
@@ -287,8 +284,10 @@ pub(crate) async fn retain_exec_compilation(
     session: &Session, turn: &TurnContext, call_id: &str,
     response: &mut crate::tools::context::ExecCommandToolOutput,
     environment: &crate::session::turn_context::TurnEnvironment,
+    validation_targets: Option<Vec<codex_agent_task_store::AttemptId>>,
 ) {
     if response.exit_code != Some(0) || !response.process_exited || response.error.is_some()
+        || response.process_id.is_some()
         || !response.process_output.as_ref().is_some_and(|output|
             output.output_closed && output.aggregated_output_is_exact)
         || turn.full_suite_budget.compilation_evidence_inputs(
@@ -313,11 +312,58 @@ pub(crate) async fn retain_exec_compilation(
         let current = compilation_reuse_fingerprints(
             environment.environment.get_filesystem().as_ref(), &sandbox, &paths,
         ).await;
-        turn.full_suite_budget.record_compilation_success(&owner, current, serde_json::json!({
-            "call_id": call_id,
-            "exit_code": 0, "output_reference": reference,
+        let receipt = serde_json::json!({
+            "call_id": call_id, "exit_code": 0, "output_reference": reference,
             "incarnation": response.session_capabilities.as_ref().map(|caps| caps.incarnation),
-        }));
+        });
+        turn.full_suite_budget.record_compilation_success(&owner, current.clone(), receipt);
+        let Some(validation_targets) = validation_targets else { return; };
+        let Some(settled) = turn.full_suite_budget.owned_compilation_success(&owner) else { return; };
+        let Some(argv) = settled.get("argv").cloned()
+            .and_then(|value| serde_json::from_value::<Vec<String>>(value).ok()) else { return; };
+        let proof = codex_agent_task_store::NativeCommandResult {
+            kind: "native_command_execution_v1".into(), argv, call_id: call_id.into(),
+            status: codex_agent_task_store::ValidationCallStatus::Succeeded,
+            duration_ms: response.wall_time.as_millis().min(u128::from(u64::MAX)) as u64,
+            input_fingerprints: current,
+        };
+        let canonical = codex_tools::CanonicalToolResult::json(serde_json::json!(proof));
+        let artifact = crate::tools::command_output_artifact::create_durable_receipt_artifact(
+            turn.config.codex_home.as_path(), &session.thread_id().to_string(), &canonical,
+        ).await;
+        if artifact.complete {
+            response.validation_receipt_id = artifact.artifact_id();
+            if !validation_targets.is_empty()
+                && let Some(store) = session.services.agent_control.task_coordinator().store()
+            {
+                let mut references = Vec::new();
+                let root = session.thread_id().to_string();
+                for attempt_id in validation_targets {
+                    match store.record_native_validation_evidence(&root, attempt_id, proof.clone()).await {
+                        Ok(Some(reference)) => references.push(reference),
+                        Ok(None) | Err(codex_agent_task_store::StoreError::AttemptNotActive(_)) => {},
+                        Err(error) => tracing::warn!(%error, "parent validation proof was not retained for the assigned attempt"),
+                    }
+                }
+                if references.len() == 1 {
+                    response.criterion_evidence = references.pop();
+                }
+            }
+        }
+    }
+}
+
+pub(crate) async fn native_validation_targets(session: &Session) -> Vec<codex_agent_task_store::AttemptId> {
+    let root = session.thread_id().to_string();
+    let coordinator = session.services.agent_control.task_coordinator();
+    if coordinator.root_session_id().as_deref() != Some(&root) { return Vec::new(); }
+    let Some(store) = coordinator.store() else { return Vec::new(); };
+    match store.native_validation_targets(&root).await {
+        Ok(targets) => targets,
+        Err(error) => {
+            tracing::warn!(%error, "cannot bind parent workload to active attempts");
+            Vec::new()
+        }
     }
 }
 

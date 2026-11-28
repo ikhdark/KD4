@@ -1456,13 +1456,16 @@ LIMIT 1
     }
 
     async fn record_validation_call_impl(&self, call: ValidationCall) -> StoreResult<()> {
+        if native_command_result(&call).is_some_and(|result| !result.input_fingerprints.is_empty()) {
+            return Err(StoreError::InvalidAssignment("native syntax proof must come from the settled exec owner".into()));
+        }
         self.record_validation_call_transaction(call, false).await
     }
 
     async fn record_validation_call_transaction(
         &self,
         mut call: ValidationCall,
-        completed_inspection: bool,
+        completed_native_observation: bool,
     ) -> StoreResult<()> {
         if call.call_id.trim().is_empty() {
             return Err(StoreError::InvalidAssignment(
@@ -1502,7 +1505,7 @@ LIMIT 1
                     call.call_id
                 )));
             }
-            if completed_inspection {
+            if completed_native_observation {
                 call.recorded_at = existing.recorded_at;
                 call.evidence.start_epoch = existing.evidence.start_epoch;
                 call.evidence.end_epoch = existing.evidence.end_epoch;
@@ -1547,12 +1550,12 @@ LIMIT 1
             if !attempt_is_active {
                 return Err(StoreError::AttemptNotActive(call.attempt_id));
             }
-            if call.status != crate::ValidationCallStatus::Running && !completed_inspection {
+            if call.status != crate::ValidationCallStatus::Running && !completed_native_observation {
                 return Err(StoreError::ValidationCallImmutable(call.call_id));
             }
             let assignment = load_assignment_tx(&mut transaction, attempt.assignment_id).await?;
-            // Native read proof is a completed acquisition, not authorization to run commands.
-            if !completed_inspection
+            // Publishing an already observed native receipt grants no execution authority.
+            if !completed_native_observation
                 && !matches!(
                     assignment.role,
                     AgentRole::Worker | AgentRole::Verifier | AgentRole::Integrator
@@ -1574,8 +1577,8 @@ LIMIT 1
                 )));
             }
             call.evidence.start_epoch = 0;
-            call.evidence.end_epoch = completed_inspection.then_some(0);
-            call.evidence.lease_expires_at = (!completed_inspection).then(||
+            call.evidence.end_epoch = completed_native_observation.then_some(0);
+            call.evidence.lease_expires_at = (!completed_native_observation).then(||
                 comparison_now() + chrono::Duration::seconds(crate::MAX_VALIDATION_LEASE_SECONDS),
             );
             sqlx::query("INSERT INTO validation_calls (call_id, attempt_id, body_json, status, recorded_at) VALUES (?, ?, ?, ?, ?)")
@@ -3749,6 +3752,58 @@ impl LocalAgentTaskStore {
         })
     }
 
+    /// Snapshot launched attempts in this root before the parent starts the workload.
+    pub async fn native_validation_targets(
+        &self, root_session_id: &str,
+    ) -> StoreResult<Vec<AttemptId>> {
+        let rows = sqlx::query_scalar::<_, String>(
+            "SELECT b.attempt_id
+               FROM agent_task_bindings b JOIN attempts t ON t.attempt_id = b.attempt_id
+              WHERE b.root_session_id = ? AND b.thread_id IS NOT NULL AND t.state = ?",
+        )
+        .bind(root_session_id)
+        .bind(encode(&AttemptState::Active)?)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(|id| AttemptId::parse(&id)
+            .map_err(|_| StoreError::CorruptData(format!("invalid native evidence attempt ID {id}"))))
+            .collect()
+    }
+
+    /// Attach an already settled, input-bound parent command observation.
+    pub async fn record_native_validation_evidence(
+        &self, root_session_id: &str, attempt_id: AttemptId, mut evidence: crate::NativeCommandResult,
+    ) -> StoreResult<Option<crate::CriterionEvidenceRef>> {
+        let context = validation_context(&self.pool, attempt_id).await?;
+        if context.assignment.root_session_id != root_session_id { return Ok(None); }
+        let Some(requirement) = context.assignment.required_evidence.iter().find(|requirement|
+            crate::required_command_argv(requirement).as_ref() == Some(&evidence.argv))
+        else { return Ok(None); };
+        if evidence.verify_current(&evidence.argv, &context.repo_root, None).await.is_err() {
+            return Ok(None);
+        }
+        let call_id = format!("native-validation:{attempt_id}:{}", evidence.call_id);
+        evidence.call_id.clone_from(&call_id);
+        self.record_validation_call_transaction(ValidationCall {
+            call_id: call_id.clone(),
+            attempt_id,
+            command_summary: requirement.clone(),
+            evidence: crate::ValidationEvidence {
+                validation_result: Some(serde_json::to_value(evidence)?),
+                ..Default::default()
+            },
+            status: ValidationCallStatus::Succeeded,
+            recorded_at: Utc::now(),
+        }, true).await?;
+        self.notify_wake_waiters();
+        Ok(Some(crate::CriterionEvidenceRef {
+            call_id,
+            workspace_id: context.assignment.workspace_id,
+            evidence_epoch: 0,
+            kind: crate::CriterionEvidenceKind::ValidationExecution,
+        }))
+    }
+
     pub fn get_validation_call(
         &self,
         call_id: String,
@@ -4261,19 +4316,6 @@ enum StoredValidationTerminalStatus {
     Failed,
 }
 
-/// A native execution observation has no caller-authored coverage requirement.
-/// It can establish historical execution, never current input binding or scope.
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StoredNativeCommandResult {
-    kind: String,
-    argv: Vec<String>,
-    call_id: String,
-    status: StoredValidationTerminalStatus,
-    #[serde(rename = "durationMs")]
-    _duration_ms: u64,
-}
-
 pub(crate) fn verified_evidence_kind(
     call: &ValidationCall,
 ) -> Option<crate::CriterionEvidenceKind> {
@@ -4298,20 +4340,9 @@ pub(crate) fn verified_evidence_kind(
                 .all(|byte| byte.is_ascii_hexdigit()))
         .then_some(crate::CriterionEvidenceKind::SourceInspection);
     }
-    if let Some(result) =
-        call.evidence.validation_result.as_ref().and_then(|value| {
-            serde_json::from_value::<StoredNativeCommandResult>(value.clone()).ok()
-        })
-    {
-        return (result.kind == "native_command_execution_v1"
-            && result.call_id == call.call_id
-            && !result.call_id.trim().is_empty()
-            && result.status == StoredValidationTerminalStatus::Succeeded
-            && result
-                .argv
-                .first()
-                .is_some_and(|value| !value.trim().is_empty()))
-        .then_some(crate::CriterionEvidenceKind::ValidationExecution);
+    if let Some(result) = native_command_result(call) {
+        return result.is_success(&call.call_id)
+            .then_some(crate::CriterionEvidenceKind::ValidationExecution);
     }
     let result = call
         .evidence
@@ -4328,6 +4359,10 @@ pub(crate) fn verified_evidence_kind(
         && !result.covered_paths.is_empty()
         && stored_covered_paths_are_normalized(&result.covered_paths))
     .then_some(crate::CriterionEvidenceKind::ValidationExecution)
+}
+
+fn native_command_result(call: &ValidationCall) -> Option<crate::NativeCommandResult> {
+    serde_json::from_value(call.evidence.validation_result.as_ref()?.clone()).ok()
 }
 
 fn stored_covered_paths_are_normalized(covered_paths: &[String]) -> bool {

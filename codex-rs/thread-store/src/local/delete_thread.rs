@@ -567,30 +567,36 @@ impl StagedThreadDelete<'_> {
         }
     }
 
-    pub async fn commit(self) {
+    /// Finish an authoritative database deletion, or establish the batch's
+    /// filesystem commit before retiring any auxiliary storage.
+    pub async fn commit(self, database_committed: bool) -> ThreadStoreResult<()> {
         let home = self.store.config.codex_home.clone();
         let ids = self.thread_ids.clone();
         let mut custody = self.files;
-        if let Some(files) = &mut custody.files {
+        if database_committed && let Some(files) = &mut custody.files {
+            // Even a queued worker must not restore after a database commit.
             files.committed = true;
             files.retirement_pending = true;
         }
-        // Once the database commit has succeeded, even a queued job must not
-        // restore the rollout if its observer disappears.
-        let mut committed = tokio::task::spawn_blocking(move || {
+        let mut committed = match tokio::task::spawn_blocking(move || {
             let Some(mut files) = custody.files.take() else {
-                return custody;
+                return Err(delete_recovery_error("missing staged deletion custody"));
             };
             let staging = files.staging_dir.as_ref().map(|directory| directory.path().to_path_buf());
-            // The primary transaction witnesses all SQLite-backed threads,
-            // including absent rows. Only a filesystem-owned batch needs a rename.
-            if let Some(directory) = staging.as_ref() {
-                let pending = directory.join(SQLITE_LESS_STAGING);
-                if pending.exists()
-                    && let Err(err) = std::fs::rename(&pending, directory.join(COMMITTED_STAGING))
-                {
-                    tracing::warn!(%err, "failed to mark SQLite-less staged deletion committed");
-                }
+            if !database_committed && !ids.is_empty() {
+                let directory = staging.as_ref().ok_or_else(|| {
+                    delete_recovery_error("missing filesystem deletion stage")
+                })?;
+                // Recovery recognizes the renamed directory as the commit
+                // witness for the whole batch. On failure, drop restores the
+                // still-uncommitted files before the worker returns.
+                std::fs::rename(
+                    directory.join(SQLITE_LESS_STAGING),
+                    directory.join(COMMITTED_STAGING),
+                )
+                .map_err(delete_recovery_error)?;
+                files.committed = true;
+                files.retirement_pending = true;
             }
             let mut incomplete = false;
             for id in ids {
@@ -615,10 +621,18 @@ impl StagedThreadDelete<'_> {
             }
             files.retirement_pending = incomplete;
             custody.files = Some(files);
-            custody
-        }).await.map_err(|error| {
-            tracing::warn!(%error, "auxiliary retirement worker incomplete; recovery queue retained");
-        });
+            Ok(custody)
+        })
+        .await
+        {
+            Ok(Ok(custody)) => Some(custody),
+            Ok(Err(error)) => return Err(error),
+            Err(error) if database_committed => {
+                tracing::warn!(%error, "auxiliary retirement worker incomplete; recovery queue retained");
+                None
+            }
+            Err(error) => return Err(delete_recovery_error(error)),
+        };
         if let Err(err) = remove_threads_name_entries(
             self.store.config.codex_home.as_path(),
             &self.thread_ids,
@@ -643,7 +657,7 @@ impl StagedThreadDelete<'_> {
                 projections.remove(thread_id);
             }
         }
-        if let Ok(staging) = &mut committed
+        if let Some(staging) = &mut committed
             && let Some(worker) = staging.release()
             && let Err(error) = worker.await
         {
@@ -651,6 +665,7 @@ impl StagedThreadDelete<'_> {
         }
         // Payload blob collection is deferred by design, so deletion does not scan
         // `rollout-payloads`; the compression worker reclaims abandoned stages.
+        Ok(())
     }
 }
 
@@ -843,8 +858,8 @@ async fn commit_thread_delete(
             message: format!("failed to delete state for thread {thread_id}: {err}"),
         });
     }
-    staged.commit().await;
-    Ok(())
+    let database_committed = staged.store.state_db.is_some();
+    staged.commit(database_committed).await
 }
 
 pub(super) async fn stage_thread_deletes<'a>(
@@ -978,7 +993,9 @@ async fn stage_thread_deletes_inner<'a>(
         } else {
             false
         };
-        if !paths.is_empty() || indexed {
+        // A filesystem-only batch needs a recoverable commit witness even
+        // for a requested ID whose primary rollout is already absent.
+        if !paths.is_empty() || indexed || staging_kind == SQLITE_LESS_STAGING {
             auxiliary_threads.push(*thread_id);
         }
         candidates.extend(paths.into_iter().map(|path| (*thread_id, path)));
@@ -1183,7 +1200,7 @@ pub(super) async fn expire_archives(store: &LocalThreadStore, cutoff: i64) -> Th
                 codex_rollout::plain_rollout_path(&file.original_path).file_name() == indexed_name.file_name()));
         if !only_archived { staged.rollback().await; continue }
         match db.delete_expired_archive(id, cutoff, &indexed.rollout_path).await {
-            Ok(_) => staged.commit().await,
+            Ok(_) => staged.commit(/*database_committed*/ true).await?,
             Err(err) => { staged.rollback().await; tracing::warn!(%id, %err, "archive expiry deferred"); }
         }
     }

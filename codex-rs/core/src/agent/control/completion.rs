@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 pub(crate) enum CompletionMode {
     #[default]
     Any,
+    Ready,
     All,
 }
 
@@ -158,8 +159,10 @@ impl AgentControl {
                         return Ok::<(), StoreError>(());
                     }
                 }
+                // Ready drains this scan without waiting for a second wake.
+                // Any already returned at the first terminal attempt.
                 if result.pending.is_empty()
-                    || matches!(mode, CompletionMode::Any) && !result.outcomes.is_empty()
+                    || matches!(mode, CompletionMode::Ready) && !result.outcomes.is_empty()
                 {
                     return Ok::<(), StoreError>(());
                 }

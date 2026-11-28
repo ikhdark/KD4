@@ -1,4 +1,4 @@
-(() => {
+((savesEvidenceTokens, buildEvidenceLayout) => {
   "use strict";
   const sha256 = s => typeof s === "string" && /^[0-9a-f]{64}$/.test(s);
   const nativeText = r => r?.file_complete === true && r.results?.length === 1 &&
@@ -331,6 +331,80 @@
     return {...page, rows};
   }
 
+  // Opt-in for application JSON, never an automatic rewrite of native receipts.
+  // Preflight bounds the traversal and avoids serializing getters, sparse arrays,
+  // cycles, or values without faithful ordinary JSON display semantics.
+  function evidenceJson(value) {
+    let budget = 32768;
+    function admissible(item, depth) {
+      if (--budget < 0 || depth > 16) return false;
+      if (typeof item === "string") return (budget -= item.length) >= 0;
+      if (typeof item === "number") return Number.isFinite(item) && !Object.is(item, -0);
+      if (typeof item === "bigint")
+        return item >= -9223372036854775808n && item <= 18446744073709551615n;
+      if (item === null || typeof item === "boolean") return true;
+      if (typeof item !== "object") return false;
+      const array = Array.isArray(item), proto = Object.getPrototypeOf(item);
+      if (array ? proto !== Array.prototype || item.length > 8192 :
+          proto !== Object.prototype && proto !== null) return false;
+      if ("toJSON" in item || JSON.isRawJSON(item)) return false;
+      const keys = Object.keys(item);
+      if (array && keys.length !== item.length) return false;
+      return keys.every((key, i) => {
+        const field = Object.getOwnPropertyDescriptor(item, key);
+        return (!array || key === String(i)) && "value" in field &&
+          (budget -= key.length) >= 0 && admissible(field.value, depth + 1);
+      });
+    }
+    if (!admissible(value, 0)) return null;
+    // Match Code Mode text() display, including the exact wide-integer marker.
+    return JSON.stringify(value, (_key, item) =>
+      typeof item === "bigint" ? {$bigint: item.toString()} : item);
+  }
+
+  const isEvidenceId = value => Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0);
+  function packEvidenceSequence(values) {
+    if (!Array.isArray(values) || values.length < 4 || values.length > 8192) return values;
+    const plain = evidenceJson(values);
+    if (plain === null) return values;
+    const layout = buildEvidenceLayout(plain);
+    if (typeof layout !== "string") return values;
+    const {ranges, columns} = JSON.parse(layout);
+    const packet = ranges ? {ranges} : pack_context_rows(values, columns);
+    if (packet === values) return values;
+
+    const compact = evidenceJson(packet);
+    return compact !== null && savesEvidenceTokens(plain, compact) ? packet : values;
+  }
+
+  function unpackEvidenceSequence(packet) {
+    if (Array.isArray(packet)) return packet;
+    if (packet === null || typeof packet !== "object")
+      throw new TypeError("Invalid packed evidence sequence");
+    if (Object.keys(packet).length === 1 && Array.isArray(packet.ranges) &&
+        packet.ranges.length > 0 && packet.ranges.length <= 8192) {
+      const values = [];
+      for (const pair of packet.ranges) {
+        if (!Array.isArray(pair) || pair.length !== 2 ||
+            !isEvidenceId(pair[0]) || !isEvidenceId(pair[1]) ||
+            pair[0] > pair[1] || (values.length && pair[0] <= values.at(-1)) ||
+            pair[1] - pair[0] >= 8192 - values.length)
+          throw new TypeError("Invalid packed evidence range");
+        for (let offset = 0; offset <= pair[1] - pair[0]; offset++) values.push(pair[0] + offset);
+      }
+      return values;
+    }
+    const {columns, rows} = packet;
+    if (Object.keys(packet).length === 2 && Array.isArray(columns) && Array.isArray(rows) &&
+        columns.length >= 2 && columns.length <= 32 && new Set(columns).size === columns.length &&
+        [...columns].every(key => typeof key === "string") && rows.length <= 512 &&
+        [...rows].every(row => Array.isArray(row) && row.length === columns.length &&
+          Object.keys(row).length === row.length && [...row].every(cell => cell !== undefined))) {
+      return rows.map(row => Object.fromEntries(columns.map((key, i) => [key, row[i]])));
+    }
+    throw new TypeError("Invalid packed evidence sequence");
+  }
+
   // Narrow policy for workflows that define all stderr or a nonzero exit as
   // unexpected. Never infer success from the quiet display string.
   function expectedCommand(receipt) {
@@ -346,5 +420,6 @@
   }
 
   return Object.freeze({readSymbols, refreshFile, refreshJsonFile, groupDiagnostics, cargoEdges, cargoEdgesForPackages, repeatRuns,
-    factorContracts, processDelta, packStructuredRows, packSparseStructuredRows, unpackStructuredRows, expectedCommand});
-})()
+    factorContracts, processDelta, packStructuredRows, packSparseStructuredRows, unpackStructuredRows,
+    packEvidenceSequence, unpackEvidenceSequence, expectedCommand});
+})

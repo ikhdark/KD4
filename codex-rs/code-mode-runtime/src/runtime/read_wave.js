@@ -58,11 +58,43 @@
     },
   });
 
+  // The compact V1 payload is a worker claim, never an acceptance result.
+  // Do not parse non-completed or blocked receipts as successful handoffs.
+  function structuredHandoff(receipt) {
+    if (receipt.status !== "completed" || !Array.isArray(receipt.blockers) || receipt.blockers.length)
+      return { state: "unavailable", reason: "receipt_not_completed_and_unblocked" };
+
+    const invalid = { state: "invalid", reason: "invalid_compact_v1_handoff" };
+    let payload;
+    try {
+      payload = JSON.parse(receipt.summary);
+    } catch {
+      return invalid;
+    }
+    const nonemptyString = value => typeof value === "string" && value.trim().length > 0;
+    const findingIds = new Set();
+    if (payload?.v !== 1 || !Array.isArray(payload.findings) ||
+        !Array.isArray(payload.unresolved_ids) ||
+        !payload.unresolved_ids.every(nonemptyString) ||
+        new Set(payload.unresolved_ids).size !== payload.unresolved_ids.length)
+      return invalid;
+    for (const finding of payload.findings) {
+      if (!nonemptyString(finding?.id) || findingIds.has(finding.id) ||
+          !nonemptyString(finding.disposition) || !nonemptyString(finding.claim) ||
+          !Array.isArray(finding.evidence) || !finding.evidence.every(nonemptyString))
+        return invalid;
+      findingIds.add(finding.id);
+    }
+    return { state: "ready", findings: payload.findings, unresolved_ids: payload.unresolved_ids };
+  }
+
   Object.defineProperty(globalThis, "collect_read_wave", {
-    value: async function collect_read_wave({ rows, admitted, unresolved }, { timeout_ms, completion_mode } = {}) {
+    value: async function collect_read_wave({ rows, admitted, unresolved }, { timeout_ms, completion_mode, structured = true } = {}) {
+      if (typeof structured !== "boolean")
+        throw new TypeError("collect_read_wave structured must be a boolean");
       const mode = completion_mode ?? "all";
-      if (mode !== "all" && mode !== "any")
-        throw new TypeError('collect_read_wave completion_mode must be "all" or "any"');
+      if (mode !== "all" && mode !== "any" && mode !== "ready")
+        throw new TypeError('collect_read_wave completion_mode must be "all", "any", or "ready"');
       const reports = [], unavailable = [], indices = new Map();
       let pending = [], reason = null, attempts = new Map();
       if (admitted.length) {
@@ -71,7 +103,9 @@
           ...(timeout_ms === undefined ? {} : { timeout_ms }),
         });
         reason = completion.reason;
-        pending = completion.pending;
+        // Before attempt pinning, only the admitted target and assignment are known.
+        pending = completion.pending ?? admitted.filter(a => completion.unresolved_targets?.includes(a.target))
+          .map(a => ({ agent_path: a.target, assignment_id: a.assignment_id }));
         attempts = new Map(completion.outcomes.map(o => [o.assignment_id, o.attempt_id]));
         const ready = admitted.filter(a => attempts.get(a.assignment_id));
         if (ready.length) {
@@ -83,7 +117,10 @@
             const receipt = read.status === "fulfilled" ? read.value?.receipt : null;
             if (receipt?.assignment_id === assignment_id && receipt.attempt_id === attempt_id) {
               indices.set(producer, reports.length);
-              reports.push({ producer, assignment_id, attempt_id, status: receipt.status, summary: receipt.summary });
+              reports.push({
+                producer, assignment_id, attempt_id, status: receipt.status, summary: receipt.summary,
+                ...(structured ? { handoff: structuredHandoff(receipt) } : {}),
+              });
             } else {
               unavailable.push({ producer, assignment_id, attempt_id, outcome: read.status === "rejected"
                 ? String(read.reason) : "Exact terminal receipt unavailable" });
@@ -95,7 +132,7 @@
         results: rows.map(({ id, producer }) => ({ id, producer, report_index: indices.get(producer) ?? null })),
         reports, unresolved, unavailable, pending, reason,
       };
-      if (mode === "any") {
+      if (mode !== "all") {
         // Admitted producers with no returned outcome yet, as a wave for the next collection.
         const left = admitted.filter(a => !attempts.get(a.assignment_id));
         const names = new Set(left.map(a => a.producer));

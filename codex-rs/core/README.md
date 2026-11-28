@@ -40,18 +40,22 @@ process boundaries, start with the [workspace map](../README.md).
   secret. The result is marked `timed_out`, not recorded as user consent or
   authorization to change plan scope. Approval prompts are unaffected.
 - Send `exec_command.yield_time_ms` as an integer. The [command decoder](src/tools/handlers/unified_exec.rs) also repairs a canonical decimal string in that one observation field and reports the conversion before applying the usual bounds. It does not infer other arguments, repair shell syntax, or retry a command.
-- A yielded noninteractive command that exits before the generation's last
-  tool result is delivered reaches the next request without a model poll: the
-  [turn drain](src/session/turn.rs) appends one `background_completion`
-  contextual receipt carrying the result the ordinary empty poll returned
-  (bounded output, exit code, artifact reference). The
-  [process owner](src/unified_exec/process_manager.rs) produces it through that
-  poll path, so a later poll of a drained session returns only its completion
-  status and output reference. Running, interactive, mid-launch, shutting-down
-  and currently polled processes are left for the model's own poll.
+- On clean final tool-result collection, the [turn drain](src/session/turn.rs)
+  can attach up to four eligible, exited noninteractive commands as
+  `background_completion` receipts for the next request. These carry the
+  results of ordinary empty polls (bounded output, exit codes, and artifact
+  references). If `output_drained` is false, poll only for the remainder. Small batches use one contextual fragment. If
+  escaping would cut a batch, separate fragments keep terminal receipts intact
+  in the same inference request. The
+  [process owner](src/unified_exec/process_manager.rs) produces each result
+  through the poll path, so a later poll of a drained session returns only its
+  completion status and output reference. Running, interactive, mid-launch,
+  shutting-down, and currently polled processes are left for the model's own
+  poll.
 
 - Resolve known completion blockers before drafting a final. Use the
-  [current plan and its native receipts](../tools/src/builtin_specs/plan_progress.md);
+  [plan-progress guidance](../tools/src/builtin_specs/plan_progress.md) and the
+  [native receipt contract](../tools/src/builtin_specs/plan_spec.rs);
   an open requirement is not authority to invent work or skip a real blocker.
 - Start dependent work from an exact ready result when the remaining producer is
   independent. Keep its live handle and consume the required tail before
@@ -68,6 +72,11 @@ process boundaries, start with the [workspace map](../README.md).
   release; that does not establish hosted billing or cancellation support.
 
 ### Explicit inference boundaries
+
+Steering already admitted during turn startup is recorded in order before the
+first sampling request is prepared. Later steering still uses the request's
+existing intent fence. Durable follow-ups in the [thread queue](../app-server/THREAD_QUEUE.md)
+remain separate unless the user explicitly steers the active turn.
 
 Use `run_graph.frontier(steps, decisions)` to execute the local prefix and
 return a single bundle of independently ready decision inputs. Declare each
@@ -150,19 +159,19 @@ not establish that an external effect did not happen.
 | Model-visible tool-output selection, authenticated recovery and bounded rendering | [tools/registry/output_projection.rs](src/tools/registry/output_projection.rs); registry retains dispatch and hook ordering |
 | Agent lifecycle and coordination | [agent/control.rs](src/agent/control.rs), its [domain modules](src/agent/control/), [multi-agent handlers](src/tools/handlers/multi_agents_v2/), [read-only wave recipe](agent-read-wave.md), [scoped coordination workflows](agent-coordination.md) |
 | Typed spawn capacity refusal | [Reservation before assignment admission](src/tools/handlers/multi_agents_v2/spawn.rs) reports `not_admitted` when capacity refuses the reservation. This allows a fresh admission check after capacity changes without implying that residency housekeeping had no effects or permitting an automatic retry. |
-| Typed completion refused for unresolved requirements | [Receipt admission](src/tools/handlers/multi_agents_v2/task.rs) reports the plan revision and unsettled IDs. Return fulfilled IDs through [plan reconciliation](../tools/src/builtin_specs/plan_progress.md) only after their mapped work is complete; genuine blockers stay open. |
+| Typed completion refused for unresolved requirements | [Receipt admission](src/tools/handlers/multi_agents_v2/task.rs) reports the plan revision and unsettled IDs. Resolve fulfilled original requirements and pins through [plan reconciliation](../tools/src/builtin_specs/plan_progress.md) only after their mapped work is complete; use `update_plan.inventory.dispositions` for inventory IDs. Genuine blockers stay open. |
 | Ordinary completion with unresolved requirements | [Turn stop gate](src/session/turn_execution.rs) defers a final at most twice per instruction epoch. It can defer once more when a held exact user read has current native proof, retires a previously unresolved requirement and leaves a strictly smaller set of outstanding IDs. It neither dispatches work nor grants tool authority. |
 | Inter-agent mailbox admission and recovery | [Queue and turn transfer](src/session/input_queue.rs), [durable receiver envelopes](src/session/mailbox_storage.rs), [hard deletion](../thread-store/src/local/delete_thread.rs) |
-| History reconstruction and compaction | [session/rollout_reconstruction.rs](src/session/rollout_reconstruction.rs), [compact.rs](src/compact.rs), [compact_provenance.rs](src/compact_provenance.rs). When inline omission receipts overflow, the recovery sidecar points to the archived `/omissions` metadata; matching receipts select exact bodies without reading all of `/items`. |
+| History reconstruction and compaction | [session/rollout_reconstruction.rs](src/session/rollout_reconstruction.rs), [compact.rs](src/compact.rs), [compact_provenance.rs](src/compact_provenance.rs). Local and remote replacements retain exact task input and source recovery locators independently of the generated checkpoint. Remote compaction archives consumed assistant/tool observations from untrimmed history. An oversized native plan checkpoint exposes counts plus the complete record at `/items/0`. When inline omission receipts overflow, the recovery sidecar points to the archived `/omissions` metadata; matching receipts select exact bodies without reading all of `/items`. |
 | Tool-output retirement under context pressure | [Context-limit continuation](src/session/turn.rs) may prefer a shorter rewritten request tail in the soft, post-response lane when the reviewed candidate has sufficient calibrated reclaim. Hard and projected pressure preserve the existing oldest-first decision and compaction fallback. [History and exact pin custody](../conversation/src/context_manager/history.rs), [eligible older outputs](../conversation/src/tool_history.rs). |
 | Bounded completion attribution | [Existing-test outline attribution](src/session/turn.rs) retains one shared analysis deadline and reports paths by gap (budget, parser recovery, or unavailable outline/worker). Parser recovery is not a compiler result; incomplete analysis does not prove an edit or that tests were unchanged. |
 | Live recovery evidence | [session/resume_inventory.rs](src/session/resume_inventory.rs), [unified_exec/process_inventory.rs](src/unified_exec/process_inventory.rs) |
-| Speculative PowerShell launch (Windows) | [unified_exec/speculative_shell.rs](src/unified_exec/speculative_shell.rs) pre-starts pwsh 7 hosts for local, non-interactive `-Command` launches after an eligible launch or an announced `exec`/`exec_command` call (process-wide pool of two, up to two per key; `CODEX_THREAD_ID` is bound at handoff). Hosts run below normal priority until handoff and then restore the class Windows assigned at creation, so commands keep the priority an ordinary launch gets. The [bootstrap](src/unified_exec/speculative_shell_bootstrap.ps1) receives the exact launch script and runs it with `-Command` exit semantics, or declines before running anything (parse error, `param`/`begin`/`process` blocks, top-level `return`, `break`/`continue` outside a loop/switch/trap, or a non-empty profile for a login launch, after which no login hosts are prepared in that process). The script is written only to a pipe client whose process id is the host's, and an accepted host is recorded as the consuming call's requested root (creation and hand-off times). A key mismatch, decline, dead host or timeout falls back to the ordinary launch; unused hosts expire after 45 s. Disabled by default: ordinary cold launch avoids the measured termination overhead. Opt in with `KD4_SPECULATIVE_SHELL=1`; set `0` or leave it unset to use cold launch. |
+| Speculative PowerShell launch (Windows) | [unified_exec/speculative_shell.rs](src/unified_exec/speculative_shell.rs) pre-starts pwsh 7 hosts for local, non-interactive `-Command` launches after an eligible launch or an announced `exec`/`exec_command` call (process-wide pool of two, up to two per key; `CODEX_THREAD_ID` is bound at handoff). Hosts run below normal priority until handoff and then restore the class Windows assigned at creation, so commands keep the priority an ordinary launch gets. The [bootstrap](src/unified_exec/speculative_shell_bootstrap.ps1) receives the exact launch script and runs it with `-Command` exit semantics, or declines before running anything (parse error, `param`/`begin`/`process` blocks, top-level `return`, `break`/`continue` outside a loop/switch/trap, or a non-empty profile for a login launch, after which no login hosts are prepared in that process). The script is written only to a pipe client whose process id is the host's, and an accepted host is recorded as the consuming call's requested root (creation and hand-off times). A key mismatch, decline, dead host or timeout falls back to the ordinary launch; unused hosts expire after 45 s. Automatic for eligible launches. |
 | Responses retry, reconnect and fallback | [responses_retry.rs](src/responses_retry.rs) owns the decisions. After a close that invites a reconnect, a sampling request dials its replacement WebSocket during the unchanged backoff ([`prewarm_websocket_during_backoff`](../model-client/src/client.rs)); dispatch adopts it only if already connected, otherwise connects as before. Deadlines, retry budgets and fallback are unchanged. |
 | Approval and full-access execution | [tools/orchestrator.rs](src/tools/orchestrator.rs), [tools/sandboxing.rs](src/tools/sandboxing.rs) (legacy compatibility names), [exec_policy.rs](src/exec_policy.rs) |
-| MCP session integration | [mcp.rs](src/mcp.rs), [mcp_tool_call.rs](src/mcp_tool_call.rs), [session/mcp.rs](src/session/mcp.rs) (start, refresh, publication), [session/mcp_runtime.rs](src/session/mcp_runtime.rs) (snapshots and lifecycle). Spawned agents cannot call MCP tools (`DynamicExternal`), so their sessions [defer](../codex-mcp/src/connection_manager.rs) optional local stdio servers whose identical catalog is already known in this process: the catalog and resource capability are advertised at once and the server starts on its first operation, such as a resource read. Root sessions and required servers start eagerly as before. |
-| MCP hung-server probe | After any request to an MCP server times out, [`RmcpClient`](../rmcp-client/src/rmcp_client.rs) gates that server's next tool call on a `ping` answered within min(tool timeout / 4, 10 s). No answer refuses the call before it is sent (safe to retry); any answer, including a JSON-RPC error, clears the gate. A server still busy past the probe is refused too. |
-| Automatic retry wait budget | [responses_retry.rs](src/responses_retry.rs) bounds automatic recovery after a model request's first failure at 120 s for every session source, including `codex exec`. Provider `Retry-After` beyond the remaining budget stops the request with `interactive_retry_budget_exhausted` instead of waiting; account-switch and network-loss waits remain interactive-only. |
+| MCP session integration | [mcp.rs](src/mcp.rs), [mcp_tool_call.rs](src/mcp_tool_call.rs), [session/mcp.rs](src/session/mcp.rs) (start, refresh, publication), [session/mcp_runtime.rs](src/session/mcp_runtime.rs) (snapshots and lifecycle). Spawned agents cannot call MCP tools or MCP resource operations (`DynamicExternal`). Their sessions still [defer](../codex-mcp/src/connection_manager.rs) optional local stdio servers whose identical catalog is already known in this process; root sessions and required servers start eagerly as before. |
+| MCP hung-server probe | After any request to an MCP server times out, [`RmcpClient`](../rmcp-client/src/rmcp_client.rs) gates that server's next tool call on a `ping` answered within min(tool timeout / 4, 10 s). A timeout or transport failure refuses the call before it is sent; a response, including a JSON-RPC error, clears only the timeout generation that was probed. Apps uploads retain rollback ownership until the tool request can have reached the transport; an uncertain outcome after that boundary does not delete potentially consumed files. |
+| Automatic retry wait budget | [responses_retry.rs](src/responses_retry.rs) bounds automatic recovery after a model request's first failure at 120 s for every session source, including `codex exec`. Provider `Retry-After` beyond the remaining budget stops the request with `interactive_retry_budget_exhausted` instead of waiting; account-switch and network-loss waits remain interactive-only. First-turn and reconnect [WebSocket preconnects](../model-client/src/client.rs) preserve unexpired provider advice when the failed endpoint and auth still match. The ordinary retry owner handles the wait, cancellation and transport choice; preconnect itself sends no generation. |
 
 ## Focused modules behind the orchestration
 

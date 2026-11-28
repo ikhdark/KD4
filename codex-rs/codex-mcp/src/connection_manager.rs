@@ -67,6 +67,8 @@ use codex_protocol::protocol::McpStartupUpdateEvent;
 use codex_rmcp_client::ElicitationResponse;
 use codex_rmcp_client::McpAuthState;
 use codex_rmcp_client::McpLoginRequirement;
+use codex_rmcp_client::ToolCallObservation;
+use futures::FutureExt;
 use rmcp::model::ElicitationCapability;
 use rmcp::model::ListResourceTemplatesResult;
 use rmcp::model::ListResourcesResult;
@@ -1258,10 +1260,20 @@ impl McpConnectionManager {
             return false;
         };
 
-        match tokio::time::timeout(timeout, async_managed_client.client_for_operation()).await {
-            Ok(Ok(client)) => client.client.is_healthy().await && client.current_catalog().is_some(),
-            Ok(Err(_)) | Err(_) => false,
+        let readiness = async {
+            let Ok(client) = async_managed_client.client_for_operation().await else {
+                return false;
+            };
+            client.client.is_healthy().await && client.current_catalog().is_some()
+        };
+        // Connector discovery also uses this as a non-waiting probe. A ready
+        // client is not enough if its live health check is still pending.
+        if timeout.is_zero() {
+            return readiness.now_or_never().unwrap_or(false);
         }
+        let deadline = tokio::time::sleep(timeout).deadline();
+        matches!(tokio::time::timeout_at(deadline, readiness).await, Ok(true))
+            && tokio::time::Instant::now() < deadline
     }
 
     /// Returns an immutable aggregate tool snapshot for the current catalog revision.
@@ -1915,7 +1927,37 @@ impl McpConnectionManager {
         arguments: Option<serde_json::Value>,
         meta: Option<serde_json::Value>,
     ) -> Result<CallToolResult> {
-        self.call_tool_inner(server, tool, arguments, meta, None).await
+        self.call_tool_inner(
+            server,
+            tool,
+            arguments,
+            meta,
+            ToolCallObservation::default(),
+        )
+        .await
+    }
+
+    /// Report when a transport attempt becomes possible for pre-dispatch
+    /// compensation. A set flag is not a wire receipt.
+    pub async fn call_tool_observing_dispatch(
+        &self,
+        server: &str,
+        tool: &str,
+        arguments: Option<serde_json::Value>,
+        meta: Option<serde_json::Value>,
+        dispatch_started: &AtomicBool,
+    ) -> Result<CallToolResult> {
+        self.call_tool_inner(
+            server,
+            tool,
+            arguments,
+            meta,
+            ToolCallObservation {
+                dispatch_started: Some(dispatch_started),
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     /// Bound a hook's call without losing transport custody at the wall cutoff.
@@ -1931,7 +1973,16 @@ impl McpConnectionManager {
             return Err(anyhow!("MCP hook timed out; remote effects may be unknown"));
         }
         let wall_timed_out = AtomicBool::new(false);
-        let operation = self.call_tool_inner(server, tool, arguments, meta, Some(&wall_timed_out));
+        let operation = self.call_tool_inner(
+            server,
+            tool,
+            arguments,
+            meta,
+            ToolCallObservation {
+                wall_timed_out: Some(&wall_timed_out),
+                ..Default::default()
+            },
+        );
         tokio::pin!(operation);
         tokio::select! {
             biased;
@@ -1951,7 +2002,7 @@ impl McpConnectionManager {
         tool: &str,
         arguments: Option<serde_json::Value>,
         meta: Option<serde_json::Value>,
-        wall_timed_out: Option<&AtomicBool>,
+        observation: ToolCallObservation<'_>,
     ) -> Result<CallToolResult> {
         let client = self.client_by_name(server).await?;
         if !client.tool_filter.allows(tool) {
@@ -1975,13 +2026,13 @@ impl McpConnectionManager {
             .transpose()?;
         let result: rmcp::model::CallToolResult = client
             .client
-            .call_tool_for_generation_with_wall_timeout(
+            .call_tool_for_generation_observed(
                 tool.to_string(),
                 arguments,
                 meta,
                 Some(client.tool_timeout),
                 generation,
-                wall_timed_out,
+                observation,
             )
             .await
             .with_context(|| format!("tool call failed for `{server}/{tool}`"))?;

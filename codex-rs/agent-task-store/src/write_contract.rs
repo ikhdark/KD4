@@ -70,17 +70,21 @@ pub fn require_write_contract(assignment: &Assignment, amendment: Option<&Attemp
     for criterion in criteria {
         criterion.validate_evidence_binding(&assignment.required_evidence)?;
     }
-    // Reported worker runs complement owned source acquisition, never replace it.
-    if criteria.is_empty() || assignment.required_evidence.is_empty()
+    use crate::CriterionEvidenceRequirement as Kind;
+    // Current native syntax proof complements owned source acquisition; it
+    // cannot authorize a write on its own. Other runs remain report-only.
+    let source_policy = |policy: &crate::CriterionEvidencePolicy| policy.kind == Kind::SourceInspection;
+    let syntax_policy = |policy: &crate::CriterionEvidencePolicy|
+        policy.kind == Kind::ValidationExecution && policy.freshness == crate::EvidenceFreshness::Current;
+    if !criteria.iter().any(|criterion| criterion.evidence_policy.as_ref().is_some_and(source_policy))
         || criteria.iter().any(|criterion| criterion.evidence_policy.as_ref().is_none_or(|policy|
-            !matches!(policy.kind, crate::CriterionEvidenceRequirement::SourceInspection
-                | crate::CriterionEvidenceRequirement::ReportOnly)))
+            !(source_policy(policy) || syntax_policy(policy) || policy.kind == Kind::ReportOnly)))
         || assignment.required_evidence.iter().any(|required| !criteria.iter().any(|criterion|
             criterion.evidence_policy.as_ref().is_some_and(|policy|
-                policy.kind == crate::CriterionEvidenceRequirement::SourceInspection
+                (source_policy(policy) || syntax_policy(policy))
                     && policy.required_evidence.as_ref() == Some(required))))
     {
-        return Err(invalid("every required_evidence entry needs an explicit owned source-inspection policy; additional worker-reported verification or benchmark criteria must use report_only"));
+        return Err(invalid("writable assignments require owned source inspection; bind each required_evidence entry to source_inspection or additional current native syntax evidence. Other worker verification uses report_only"));
     }
     Ok(())
 }

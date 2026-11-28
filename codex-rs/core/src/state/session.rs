@@ -192,7 +192,8 @@ pub(crate) struct SessionState {
     /// Latest compaction request usage; see `published_token_info`.
     latest_compaction_receipt: Option<CompactionReceipt>,
     /// Usage and rate limits carried by the last published `TokenCount`.
-    last_published_token_count: Option<(Option<TokenUsageInfo>, Option<RateLimitSnapshot>)>,
+    last_published_token_info: Option<TokenUsageInfo>,
+    last_published_rate_limits: Option<RateLimitSnapshot>,
     pub(crate) prompt_token_calibration: PromptTokenCalibration,
     /// Rent already paid for each selected output in the current sampling prefix.
     pub(crate) proactive_retirement_rent_by_call: HashMap<String, u64>,
@@ -236,7 +237,8 @@ impl SessionState {
             active_rate_limit_id: None,
             rate_limit_account: None,
             latest_compaction_receipt: None,
-            last_published_token_count: None,
+            last_published_token_info: None,
+            last_published_rate_limits: None,
             prompt_token_calibration: PromptTokenCalibration::default(),
             proactive_retirement_rent_by_call: HashMap::new(),
             mcp_dependency_prompted: HashSet::new(),
@@ -475,6 +477,7 @@ impl SessionState {
         }
         self.rate_limits.clear();
         self.active_rate_limit_id = None;
+        self.last_published_rate_limits = None;
         self.rate_limit_account = account;
         true
     }
@@ -502,25 +505,28 @@ impl SessionState {
         self.active_rate_limit_id = Some(limit_id);
     }
 
-    /// The snapshot a `TokenCount` publishes; see `published_token_info`.
-    pub(crate) fn token_info_and_rate_limits(
-        &self,
-    ) -> (Option<TokenUsageInfo>, Option<RateLimitSnapshot>) {
-        (self.published_token_info(), self.active_rate_limit_id.as_ref()
-            .and_then(|id| self.rate_limits.get(id)).cloned())
+    pub(crate) fn active_rate_limits(&self) -> Option<&RateLimitSnapshot> {
+        self.rate_limits.get(self.active_rate_limit_id.as_ref()?)
     }
 
-    /// Whether `event` exactly repeats the last published `TokenCount`.
+    /// Quota events do not advance the published usage snapshot. Keep quota
+    /// refreshes across usage updates for the app server's per-listener fanout.
     pub(crate) fn repeats_published_token_count(&self, event: &TokenCountEvent) -> bool {
-        self.last_published_token_count
+        event
+            .info
             .as_ref()
-            .is_some_and(|(info, rate_limits)| {
-                *info == event.info && *rate_limits == event.rate_limits
-            })
+            .is_none_or(|info| self.last_published_token_info.as_ref() == Some(info))
+            && event
+                .rate_limits
+                .as_ref()
+                .is_none_or(|limits| self.last_published_rate_limits.as_ref() == Some(limits))
     }
 
-    pub(crate) fn record_published_token_count(&mut self, event: &TokenCountEvent) {
-        self.last_published_token_count = Some((event.info.clone(), event.rate_limits.clone()));
+    pub(crate) fn record_published_token_count(&mut self, event: TokenCountEvent) {
+        if let Some(info) = event.info {
+            self.last_published_token_info = Some(info);
+        }
+        self.last_published_rate_limits = event.rate_limits;
     }
 
     pub(crate) fn set_token_usage_full(&mut self, context_window: i64) {

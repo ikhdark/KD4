@@ -36,15 +36,12 @@ use crate::TcpNodelay;
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 
 /// Pre-established transport streams (TCP, any proxy CONNECT and destination TLS) that await a
-/// WebSocket upgrade. No HTTP byte has been written to them: every upgrade still sends its own
+/// WebSocket upgrade. No upgrade bytes have been written to them: each upgrade sends its own
 /// request, so thread identity and attestation headers stay per connection and only transport
 /// setup is shared. A stream is used at most once, kept briefly and checked for a peer close.
 const WARM_STREAM_MAX_AGE: Duration = Duration::from_secs(10);
 /// Refill is speculative and detached from the foreground dial's budget.
 const WARM_STREAM_REFILL_TIMEOUT: Duration = Duration::from_secs(10);
-const WARM_STREAMS_PER_KEY: usize = 1;
-/// `0` disables the pool; any other value or no value keeps it enabled.
-const WARM_STREAM_POOL_ENV: &str = "CODEX_WEBSOCKET_TRANSPORT_POOL";
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct WarmStreamKey {
@@ -61,16 +58,14 @@ struct WarmStream {
     _tls_config: Arc<ClientConfig>,
 }
 
-#[derive(Default)]
-struct WarmSlot {
-    streams: Vec<WarmStream>,
-    refilling: bool,
-}
+// None reserves the key for a refill; Some is its single ready stream. The
+// stored Arc also identifies the refill that owns the slot's lifetime.
+type WarmStreamPool = HashMap<Arc<WarmStreamKey>, Option<WarmStream>>;
 
-static WARM_STREAMS: LazyLock<StdMutex<HashMap<WarmStreamKey, WarmSlot>>> =
+static WARM_STREAMS: LazyLock<StdMutex<WarmStreamPool>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
 
-fn warm_streams() -> std::sync::MutexGuard<'static, HashMap<WarmStreamKey, WarmSlot>> {
+fn warm_streams() -> std::sync::MutexGuard<'static, WarmStreamPool> {
     WARM_STREAMS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
@@ -80,9 +75,6 @@ fn warm_stream_key(
     route: &OutboundProxyRoute,
     tcp_nodelay: TcpNodelay,
 ) -> Option<WarmStreamKey> {
-    if std::env::var_os(WARM_STREAM_POOL_ENV).is_some_and(|value| value == "0") {
-        return None;
-    }
     if !matches!(route, OutboundProxyRoute::Direct | OutboundProxyRoute::Proxy { .. }) {
         return None;
     }
@@ -100,7 +92,10 @@ fn take_warm_stream(key: &WarmStreamKey) -> Option<Box<dyn AsyncIo>> {
     // so polling and stream destruction don't hold up unrelated keys.
     let mut warm = {
         let mut pool = warm_streams();
-        pool.get_mut(key)?.streams.pop()?
+        if pool.get(key)?.is_none() {
+            return None;
+        }
+        pool.remove(key).flatten()?
     };
     (warm.ready_at.elapsed() <= WARM_STREAM_MAX_AGE && warm_stream_is_quiet(&mut warm.stream))
         .then_some(warm.stream)
@@ -120,31 +115,47 @@ fn warm_stream_is_quiet(stream: &mut Box<dyn AsyncIo>) -> bool {
 }
 
 struct WarmRefill {
-    key: WarmStreamKey,
-    active: bool,
+    key: Arc<WarmStreamKey>,
 }
 
 impl WarmRefill {
-    fn publish(mut self, warm: WarmStream) -> bool {
+    fn reserve(key: WarmStreamKey) -> Option<Self> {
         let mut pool = warm_streams();
-        let Some(slot) = pool.get_mut(&self.key) else {
+        if pool.contains_key(&key) {
+            return None;
+        }
+        let key = Arc::new(key);
+        pool.insert(Arc::clone(&key), None);
+        Some(Self { key })
+    }
+
+    fn publish(&self, warm: WarmStream) -> bool {
+        let mut pool = warm_streams();
+        // Only this refill can replace its pending reservation with a stream.
+        let Some(slot @ None) = pool.get_mut(self.key.as_ref()) else {
             return false;
         };
-        slot.refilling = false;
-        self.active = false;
-        if slot.streams.len() >= WARM_STREAMS_PER_KEY {
-            return false;
-        }
-        slot.streams.push(warm);
+        *slot = Some(warm);
         true
     }
 }
 
 impl Drop for WarmRefill {
     fn drop(&mut self) {
-        if self.active && let Some(slot) = warm_streams().get_mut(&self.key) {
-            slot.refilling = false;
-        }
+        let removed = {
+            let mut pool = warm_streams();
+            // A taken stream releases the slot immediately. Its old timer
+            // must not remove a newer reservation or stream for the same key.
+            if pool
+                .get_key_value(self.key.as_ref())
+                .is_some_and(|(owner, _)| Arc::ptr_eq(owner, &self.key))
+            {
+                pool.remove(self.key.as_ref())
+            } else {
+                None
+            }
+        };
+        drop(removed);
     }
 }
 
@@ -163,17 +174,11 @@ fn schedule_warm_refill(
     let Ok(target) = Request::builder().uri(request.uri().clone()).body(()) else {
         return;
     };
-    {
-        let mut pool = warm_streams();
-        let slot = pool.entry(key.clone()).or_default();
-        if slot.refilling || slot.streams.len() >= WARM_STREAMS_PER_KEY {
-            return;
-        }
-        slot.refilling = true;
-    }
-    // Move the reservation into the task before its first poll so even
-    // runtime shutdown releases the slot for a later successful dial.
-    let refill = WarmRefill { key: key.clone(), active: true };
+    // Move the reservation into the task before its first poll so shutdown
+    // releases the slot whether it is pending or has a ready stream.
+    let Some(refill) = WarmRefill::reserve(key) else {
+        return;
+    };
     let tls_config = Arc::clone(tls_config);
     runtime.spawn(async move {
         let Ok(Ok(stream)) = tokio::time::timeout(
@@ -191,20 +196,8 @@ fn schedule_warm_refill(
         }) {
             return;
         }
-        // Do not hold an unused socket past its age limit.
+        // The owner drops the unused socket on expiry or runtime shutdown.
         tokio::time::sleep(WARM_STREAM_MAX_AGE).await;
-        let expired = {
-            let mut pool = warm_streams();
-            let Some(slot) = pool.get_mut(&key) else {
-                return;
-            };
-            let (kept, expired): (Vec<_>, Vec<_>) = std::mem::take(&mut slot.streams)
-                .into_iter()
-                .partition(|warm| warm.ready_at.elapsed() < WARM_STREAM_MAX_AGE);
-            slot.streams = kept;
-            expired
-        };
-        drop(expired);
     });
 }
 

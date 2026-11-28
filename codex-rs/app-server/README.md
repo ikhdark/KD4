@@ -42,10 +42,19 @@ peers. Connection retirement and terminal output continue under the existing
 shared shutdown deadline. A previously queued server request is not proof
 that a peer received it; unsent requests settle as delivery failures.
 
-The experimental `thread/search` endpoint matches persisted user and assistant
+The `thread/search` endpoint matches persisted user and assistant
 message text and returns excerpts. It does not return matches from tool calls,
 command output, or diagnostic records. Use `thread/list.searchTerm` to filter
-thread summary metadata instead.
+thread titles and cached previews instead.
+
+The [request registry](../app-server-protocol-types/src/protocol/common/client_requests.rs)
+is the authority for experimental opt-ins. `project/*`, paginated thread
+history (`thread/turns/list`, `thread/items/list`), thread search, thread settings,
+elicitation and background-terminal requests, `collaborationMode/list`,
+`environment/info`, fuzzy file-search sessions, remote-control requests, and the
+connection-owned `process/*` requests have no method-level experimental gate.
+Process output and exit receipts follow the owning connection. Other
+notification and field negotiation remains separate.
 
 When full history reopens a legacy collaboration result, `agentsStates` may
 include a `completion` object containing the original gate status, reasons,
@@ -87,17 +96,42 @@ duplicate inference for the seed; it does not share a provider response ID
 between siblings or guarantee provider prompt-cache hits. Start independent
 roots when the histories or authority differ.
 
-When the caller has authorized creating an exact command working directory,
-prefer `fs/createDirectory` (use `recursive: true` only when authorized to create
-its parents) over a shell preflight. Use an absolute path and require successful
-creation before launching in that directory. An existing directory is accepted;
-an obstructing file is an error, not permission to overwrite it, substitute a
+When authorized to create a command working directory, prefer
+`fs/createDirectory` over a shell preflight. Use an absolute path and require
+success before launching there. Omitted or `null` `recursive` defaults to `true`;
+pass `recursive: false` when only the leaf may be created. Recursive creation
+accepts an existing directory; nonrecursive creation can report `AlreadyExists`.
+An obstructing file is an error, not permission to overwrite it, substitute a
 different working directory, or restart an unrelated process.
+
+## Configuration provenance
+
+Use `config/read` with `explainPaths` to explain up to 16 dotted configuration
+keys, for example `{"explainPaths":["model_context_window","sqlite_home"]}`.
+It uses the same layer selection and merge rules as an ordinary read. Pass
+`cwd` when explaining a particular project's layers.
+
+In provenance mode, only the `provenance` map carries setting data: `config`
+has no configured values, `origins` is empty, and `layers` is omitted even if
+requested. Each path has a `resolution` and low-to-high precedence `steps`.
+Layer ordinals distinguish sources of the same kind without returning their
+paths, names, reasons, or versions. A step can be `won`, `overridden`,
+`disabled`, or `removed` by structural replacement. A container has candidates
+rather than a single winner; request a leaf to explain a specific value.
+
+Only `model_context_window`, `model_auto_compact_token_limit`, and
+`analytics.enabled` may expose correctly typed scalar values.
+Other explicit values and runtime fallback values are redacted. The runtime
+fallback sources currently explained are `CODEX_SQLITE_HOME` or the Codex home
+for `sqlite_home`, and the Codex home log directory for `log_dir`. For other
+keys, the trace describes the layer stack, not downstream runtime defaults or
+policy constraints. Explain requests reject an empty path list and omit
+configuration contents from load and validation errors. `config/read` without
+`explainPaths` omits `provenance`.
 
 ## Reasoning effort in explicit client workflows
 
-A client that already knows its phase can opt into a per-phase effort schedule
-without changing the thread's model. Pass a supported `effort` in
+A client can vary effort by phase without changing the thread's model. Pass a supported `effort` in
 [`turn/start`](../app-server-protocol-types/src/protocol/v2/turn.rs): use low for
 routine, bounded work; medium for implementation; and high for diagnosis,
 architecture, or a repair phase triggered by an observed verification failure.
@@ -146,10 +180,10 @@ by `mcpServer/oauthLogin/completed`. Match attempts by this ID rather than serve
 name or arrival order; overlapping attempts can finish out of order. Older peers
 and automatic plugin logins may omit it. Existing server/thread fields remain.
 
-## Opt-in hooks listing diagnostics
+## Hooks listing diagnostics
 
 In the bounded runtime journal, stdio and remote-control `hooks/list` ingress
-and the catalog owner phases share one operation ID. Use the typed request
+and the catalog owner phases share one operation ID. Use the typed wire request-ID
 hash on ingress to match the client call. Other transports keep catalog phases
 without claiming an ingress join. This does not record cwd strings, change
 hook discovery or imply client consumption.
@@ -164,8 +198,9 @@ limiting scope; unwatch releases capacity. Live fuzzy-search sessions (32 per
 connection, 256 per server) and `process/spawn` sessions (128 per connection,
 1024 per server) are bounded the same way: `-32003` with `data.reason`
 `fuzzyFileSearchSessionCapacity` or `processSpawnCapacity`, `data.scope`
-`connection` or `server`, and `retryable: false`; stopping a session, process
-exit or kill, or closing the connection releases capacity. File reads still require an absolute
+`connection` or `server`, and `retryable: false`. Stopping a fuzzy-search
+session releases its capacity. Process capacity is released after terminal
+cleanup or connection close, not on the kill reply. File reads still require an absolute
 path in the selected host environment, not a phone-side display label. A
 filtered `thread/list` page may be empty with a continuation: keep reading
 until `nextCursor` is null.
@@ -173,9 +208,10 @@ until `nextCursor` is null.
 ## Opt-in mobile folder/Git discovery diagnostics
 
 After separately publishing the backend, enable the existing runtime journal in
-the backend's launch environment with `CODEX_RUNTIME_OBSERVATIONS=1` and
-`CODEX_RUNTIME_OBSERVATIONS_DIR` pointing to an existing absolute private capture
-directory (normally under `KDR/captures/`). Publishing alone does not enable it.
+the backend's launch environment with `CODEX_RUNTIME_OBSERVATIONS_DIR`
+pointing to an existing absolute private capture
+directory (normally under `KDR/captures/`). Leave `CODEX_RUNTIME_OBSERVATIONS`
+unset or set it to `1`; other values disable capture. Publishing alone does not enable it.
 These launch-time settings require a new backend process; do not interrupt a
 running app or chat without authorization. No phone-app replacement is needed.
 The [native admission receipt](../turn-timing/README.md#mobile-backend-admission)

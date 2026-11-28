@@ -602,8 +602,11 @@ fn hosted_model_tool_specs(
     planned_tools: &PlannedTools,
 ) -> Vec<ToolSpec> {
     let turn_context = context.step_context.turn.as_ref();
-    // Responses Lite accepts schemas for client-executed tools, not hosted Responses tools.
-    if turn_context.model_info.use_responses_lite {
+    // Hosted tools run at the provider and do not pass worker dispatch authorization.
+    // Responses Lite also accepts only client-executed tool schemas.
+    if matches!(turn_context.session_source, SessionSource::SubAgent(_))
+        || turn_context.model_info.use_responses_lite
+    {
         return Vec::new();
     }
 
@@ -691,12 +694,8 @@ pub(crate) fn active_collaboration_namespace(
 
 fn agent_jobs_tools_enabled(context: &CoreToolPlanContext<'_>) -> bool {
     let turn_context = context.step_context.turn.as_ref();
-    turn_context
-        .config
-        .features
-        .get()
-        .enabled(Feature::SpawnCsv)
-        && !turn_context.config.ephemeral
+    !turn_context.config.ephemeral
+        && turn_context.config.features.enabled(Feature::SpawnCsv)
         && turn_context.multi_agent_version != MultiAgentVersion::Disabled
         && (collab_tools_enabled(turn_context)
             || matches!(&turn_context.session_source, SessionSource::SubAgent(SubAgentSource::Other(label)) if label.starts_with("agent_job:")))
@@ -797,6 +796,7 @@ fn warm_tool_contract_hashes(executors: &[RegisteredTool]) {
 fn build_code_mode_executors(
     turn_context: &TurnContext,
     explicit_environment_addressing: bool,
+    scoped_read_only_assignment: bool,
     executors: &[RegisteredTool],
 ) -> Result<Vec<Arc<dyn CoreToolRuntime>>, String> {
     let tool_mode = effective_tool_mode(turn_context);
@@ -807,8 +807,7 @@ fn build_code_mode_executors(
     let mut code_mode_nested_tool_specs = Vec::new();
     let mut deferred_code_mode_nested_tool_specs = Vec::new();
     let mut eager_nested_tool_definitions = Vec::new();
-    let read_task_eager_only =
-        tool_mode == ToolMode::CodeModeOnly && turn_context.config.code_mode.read_task_eager_only;
+    let read_task_eager_only = tool_mode == ToolMode::CodeModeOnly && scoped_read_only_assignment;
     let mut direct_only_tool_names = Vec::new();
     let mut has_deferred_tools = false;
     let mut has_nested_apply_patch = false;
@@ -1073,7 +1072,7 @@ fn build_code_mode_executors(
     if matches!(turn_context.session_source, SessionSource::SubAgent(_))
         && let ToolSpec::Freeform(tool) = &mut code_mode_tool
     {
-        tool.description.insert_str(0, "Worker capabilities: use native read/search and permitted commands to independently confirm findings. exec_command/shell_command run with the parent's full filesystem and network access and no worker-only restrictions; normal approval and managed-policy checks still apply. Commands are not OS-confined to assignment write scopes: respect task scopes and read-only assignments. write_stdin and process waits retain ownership checks. Scoped apply_patch still requires a typed writable assignment. External tool and root-owned integration/delegation/acceptance restrictions remain in force. If permitted tools cannot finish the assignment, preserve useful results and report the exact blocked/unverified remainder; a blocked operation is not completion.\n\n");
+        tool.description.insert_str(0, "Worker capabilities: use native read/search to independently confirm findings. Worker commands and owned process tools follow inherited permissions and validation policy. Commands are not confined to the assignment's write scope, and read-only assignments must stay read-only. External tools remain unavailable. Scoped apply_patch requires a typed writable assignment. Root-owned integration/delegation/acceptance restrictions remain in force. If permitted tools cannot finish the assignment, preserve useful results and report the exact blocked/unverified remainder; a blocked operation is not completion.\n\n");
     }
     phases.mark("exec_description");
     let mut result: Vec<Arc<dyn CoreToolRuntime>> = vec![Arc::new(CodeModeExecuteHandler::new_with_input_schemas(
@@ -1345,13 +1344,7 @@ pub(crate) fn requires_windows_shell_guidance(step_context: &StepContext) -> boo
 }
 
 fn standalone_web_search_enabled(turn_context: &TurnContext) -> bool {
-    namespace_tools_enabled(turn_context)
-        && (turn_context.model_info.use_responses_lite
-            || turn_context
-                .config
-                .features
-                .get()
-                .enabled(Feature::StandaloneWebSearch))
+    namespace_tools_enabled(turn_context) && turn_context.model_info.use_responses_lite
 }
 
 fn tool_environment_mode(step_context: &StepContext) -> ToolEnvironmentMode {
@@ -1506,17 +1499,17 @@ fn add_mcp_resource_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
         planned_tools.add_with_exposure_and_authorization_class(
             ListMcpResourcesHandler,
             exposure,
-            TypedToolClass::ReadSearch,
+            TypedToolClass::DynamicExternal,
         );
         planned_tools.add_with_exposure_and_authorization_class(
             ListMcpResourceTemplatesHandler,
             ToolExposure::Compatibility,
-            TypedToolClass::ReadSearch,
+            TypedToolClass::DynamicExternal,
         );
         planned_tools.add_with_exposure_and_authorization_class(
             ReadMcpResourceHandler,
             exposure,
-            TypedToolClass::ReadSearch,
+            TypedToolClass::DynamicExternal,
         );
     }
 }
@@ -2114,6 +2107,7 @@ fn prepend_code_mode_executors(
     let code_mode_executors = build_code_mode_executors(
         turn_context,
         explicit_environment_addressing,
+        context.exposure_identity.scoped_read_only_assignment,
         planned_tools.runtimes(),
     )?;
     planned_tools.runtimes.splice(

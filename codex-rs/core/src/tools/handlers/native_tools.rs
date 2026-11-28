@@ -82,7 +82,7 @@ const GROUPS: &[Group] = &[
     (
         "mcp_resources",
         "List authorized MCP resources or URI templates and read a known resource.",
-        TypedToolClass::ReadSearch,
+        TypedToolClass::DynamicExternal,
         &[
             ("list", "list_mcp_resources"),
             ("read", "read_mcp_resource"),

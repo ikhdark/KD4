@@ -1172,17 +1172,12 @@ try {
     }
     Update-CargoLaneLastUsed -TargetDir $targetDir
     try {
-        if ($env:CODEX_CARGO_LANE_MAINTENANCE_SYNC -eq "1") {
-            Invoke-CargoLanePrune -RepoRoot $repoRoot -LanesRoot $cargoLanesRoot -ActiveNames $activeLaneNames -ExcludedNames @($resolvedLane)
-        }
-        else {
-            $stamp = Join-Path $cargoLanesRoot ".gc-stamp"
-            $retry = Join-Path $cargoLanesRoot ".gc-retry"
-            $interval = Get-EnvIntValue -Name "CODEX_CARGO_LANE_GC_INTERVAL_HOURS" -DefaultValue 1 -MinimumValue 0
-            $due = -not (Test-Path -LiteralPath $stamp) -or ((Get-Date) - (Get-Item -LiteralPath $stamp).LastWriteTime).TotalHours -ge $interval
-            $retryReady = -not (Test-Path -LiteralPath $retry) -or ((Get-Date) - (Get-Item -LiteralPath $retry).LastWriteTime).TotalSeconds -ge 60
-            Start-CargoLaneTrashCleanup -LanesRoot $cargoLanesRoot -Prune:($due -and $retryReady)
-        }
+        $stamp = Join-Path $cargoLanesRoot ".gc-stamp"
+        $retry = Join-Path $cargoLanesRoot ".gc-retry"
+        $interval = Get-EnvIntValue -Name "CODEX_CARGO_LANE_GC_INTERVAL_HOURS" -DefaultValue 1 -MinimumValue 0
+        $due = -not (Test-Path -LiteralPath $stamp) -or ((Get-Date) - (Get-Item -LiteralPath $stamp).LastWriteTime).TotalHours -ge $interval
+        $retryReady = -not (Test-Path -LiteralPath $retry) -or ((Get-Date) - (Get-Item -LiteralPath $retry).LastWriteTime).TotalSeconds -ge 60
+        Start-CargoLaneTrashCleanup -LanesRoot $cargoLanesRoot -Prune:($due -and $retryReady)
     }
     catch {
         Write-Warning "Cargo lane pruning failed unexpectedly ($($_.Exception.Message)); continuing without pruning."

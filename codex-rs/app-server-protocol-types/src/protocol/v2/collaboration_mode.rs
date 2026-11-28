@@ -6,13 +6,13 @@ use serde::Deserialize;
 use serde::Serialize;
 use ts_rs::TS;
 
-/// EXPERIMENTAL - list collaboration mode presets.
+/// List collaboration mode presets.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct CollaborationModeListParams {}
 
-/// EXPERIMENTAL - collaboration mode preset metadata for clients.
+/// Collaboration mode preset metadata for clients.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
@@ -43,7 +43,7 @@ impl From<CoreCollaborationModeMask> for CollaborationModeMask {
     }
 }
 
-/// EXPERIMENTAL - collaboration mode presets response.
+/// Collaboration mode presets response.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]

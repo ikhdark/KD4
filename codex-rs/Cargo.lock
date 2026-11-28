@@ -1534,8 +1534,11 @@ name = "codex-agent-task-store"
 version = "0.0.0"
 dependencies = [
  "chrono",
+ "codex-exec-server",
  "codex-file-system",
  "codex-state",
+ "codex-utils-absolute-path",
+ "codex-utils-path-uri",
  "hex",
  "serde",
  "serde_json",
@@ -2187,6 +2190,7 @@ version = "0.0.0"
 dependencies = [
  "codex-code-mode-protocol",
  "codex-protocol",
+ "codex-utils-output-truncation",
  "deno_core_icudata",
  "fs2",
  "futures",
@@ -2973,6 +2977,7 @@ dependencies = [
  "codex-analytics",
  "codex-api",
  "codex-client",
+ "codex-code-mode-protocol",
  "codex-conversation",
  "codex-feedback",
  "codex-git-utils",

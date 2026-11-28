@@ -73,6 +73,7 @@ pub(crate) struct ToolExposureIdentity {
     /// False narrows only the advertisement of apply_patch for an unbound or
     /// read-only (empty write scope) worker; authorization is unchanged.
     pub(crate) worker_patch_exposed: bool,
+    pub(crate) scoped_read_only_assignment: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -89,6 +90,7 @@ pub(crate) struct DynamicToolExposureIdentity {
     pub(crate) shell_approval_surface: (bool, bool),
     pub(crate) native_environment_contract: NativeEnvironmentContract,
     pub(crate) worker_patch_exposed: bool,
+    pub(crate) scoped_read_only_assignment: bool,
 }
 
 impl ToolExposureIdentity {
@@ -106,6 +108,7 @@ impl ToolExposureIdentity {
             shell_approval_surface: self.shell_approval_surface,
             native_environment_contract: self.native_environment_contract,
             worker_patch_exposed: self.worker_patch_exposed,
+            scoped_read_only_assignment: self.scoped_read_only_assignment,
         }
     }
 }
@@ -129,6 +132,7 @@ impl Default for ToolExposureIdentity {
             shell_approval_surface: (false, false),
             native_environment_contract: NativeEnvironmentContract::default(),
             worker_patch_exposed: true,
+            scoped_read_only_assignment: false,
         }
     }
 }

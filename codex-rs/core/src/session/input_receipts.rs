@@ -53,6 +53,10 @@ impl UserInputIdentity {
         }
     }
 
+    pub(super) fn is_receipted_steering(&self) -> bool {
+        self.accepted_receipt().is_some_and(|receipt| receipt.key.kind == "steer")
+    }
+
     pub(super) fn accepted_receipt(&self) -> Option<&AcceptedInputReceipt> {
         match self {
             Self::Unreceipted(_) => None,

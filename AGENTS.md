@@ -22,7 +22,7 @@ set of required reading.
 | KDA development, builds and scan-and-fix workflow | [KDA overview](../KDA/README.md), [development](../KDA/docs/development.md#development), [scan contract](../KDA/src/scan.md) |
 | KD4 runtime, source navigation and development | [KD4 overview](../KD4/README.md) |
 | KDR behavioral verification | [Verification workflow](../KDR/docs/operations/VERIFICATION.md) |
-| Binary reuse, isolated builds and execution safeguards | [Managed builds](../KDR/scripts/build/README.md) |
+| Build execution safeguards | [Managed builds](../KDR/scripts/build/README.md) |
 | Audit cases, findings and closure | [KD4/KDR closure commands](../KDR/audits/README.md#check-close-and-inspect-status); [KDA checklist](../KDA/audits/README.md#closure-checklist) |
 | Benchmark evidence and reusable infrastructure | [KDR benchmark library](../KDR/benchmarks/README.md), [KDA benchmark library](../KDA/benchmarks/README.md) |
 | Implementation intent, changes, method and verification | [Implementation library](../KDR/implementation/README.md) |
@@ -34,9 +34,10 @@ Expand into archives, generated workspaces, or sibling repositories only when
 necessary for the requested scope, a dependency, or an evidence gap. Check
 referenced dependencies early.
 
-KD4 owns the backend. The editable Desktop frontend is in sibling
-`Codex-Fork`; follow [its instructions](../Codex-Fork/AGENTS.md) for frontend
-work. Leave the Windows Store installation untouched.
+KD4 owns the backend. For frontend work in the sibling `Codex-Fork`
+checkout, start with the [frontend checkout guide](../Codex-Fork/README.md)
+and follow its applicable instructions, including `AGENTS.md` where present.
+Leave the Windows Store installation untouched.
 
 For concurrent KDA Rust work, edit and compile in separate
 [KDR session workspaces](../KDR/scripts/build/README.md#session-workspaces)
@@ -75,13 +76,13 @@ unjustified changes.
   useful; in audits, put them in case notes, not finding or closure rows.
   Discovery and speculation do not expand scope or justify historical campaigns.
 - Use a plan or existing case for multiple requirements, findings or acceptance
-  criteria when useful. Keep items open until satisfied or explicitly superseded;
-  reconcile the request, corrections and owner contracts before handoff. A
-  justified rejection satisfies a proposal-only item. Status questions, blockers
-  and compaction cancel nothing. Only the user may reduce their request. An owner
-  contract may explicitly supersede only requirements it governs; record its
-  authority and follow case closure rules. Group verified updates when useful,
-  sequence dependencies and check receipts without delaying ready work.
+  criteria when useful. Keep case entries open until satisfied or explicitly
+  superseded; reconcile the request, corrections and owner contracts before
+  handoff. A justified rejection satisfies a proposal-only item. Only the user
+  may reduce their request. An owner contract may explicitly supersede only
+  requirements it governs; record its authority and follow case closure rules.
+  Group verified updates when useful, sequence dependencies and check receipts
+  without delaying ready work.
 - Diagnose, fix and verify each required failure mode, or show no defect or
   non-applicability. Classification, advice, documentation, labels, handoffs and
   checking only the easiest or latest path are not substitutes. Reconcile old
@@ -94,8 +95,8 @@ unjustified changes.
   dependencies and consumers from the request and owner contracts. Use the
   existing plan or live findings. Distinguish examined, excluded and unexamined
   surfaces and track discovery, repair and behavioral verification separately.
-  Reconcile partial reads and worker evidence; complete every unassigned or
-  incomplete slice. Agreement and completion labels are not proof.
+  Reconcile partial reads and worker evidence. Agreement and completion labels
+  are not proof.
 - Preserve user and concurrent-agent work, interfaces, defaults, dependencies
   and formatting. Extend working fixes unless incremental repair is insufficient;
   explain lost and retained benefits. Merge complementary edits, preserving
@@ -108,10 +109,9 @@ unjustified changes.
   refresh the affected source immediately before editing. Where supported, use a
   conditional hash check for the refresh and fetch new content only for changed
   files. On mismatch, reread and reconcile the affected changes before retrying
-  against the new identity. Reuse still-applicable verification and repeat only
-  checks whose evidence was invalidated by the change; separately required fresh
-  checks still apply. Without a guard, reread immediately before a context-checked
-  edit and inspect the diff; this is not atomic.
+  against the new identity. Reuse still-applicable verification; separately
+  required fresh checks still apply. Without a guard, reread immediately before
+  a context-checked edit and inspect the diff; this is not atomic.
 - Repair in-scope workflow blockers in their owner, then resume. Extend and run
   existing verification when needed for a repair or explicitly requested path.
   For proposals, adapt the existing workload or record missing capability; do not
@@ -126,9 +126,7 @@ unjustified changes.
   Keep missing coverage unverified and continue other work. Correct or revert
   only your regressing edits; retaining a material regression requires explicit
   user acceptance.
-- Give each item a disposition at handoff: verified, evidence-backed no-defect
-  or not-applicable, justified proposal decision, user withdrawal, exhausted
-  historical recovery or genuine blocker. Implement and verify adopted changes.
+- Implement and verify adopted changes.
   Attempt bounded historical recovery with existing resources; do not build
   infrastructure, substitute weaker proof or reopen unrelated work for it. Record
   what was missing and tried, unrun or inconclusive checks, unverified repairs
@@ -167,16 +165,16 @@ silently invalidate historical comparisons.
 - For executable-obligation changes, exercise the real stopping decision; see
   the [workload guidance](../KDR/benchmarks/README.md#executable-obligation-comparisons).
 - **Execution efficiency:** Use the lowest-cost valid path to satisfy each
-  required outcome. Extract relevant evidence first, reconcile existing fixes,
-  and reuse compatible evidence and binaries. Confirm verification prerequisites
-  before running the workload, using the runner's own setup checks where
-  available. Before expensive execution,
-  resolve required artifacts, interpreter, runner compatibility, baseline,
-  storage and isolation requirements. Build only necessary targets; select
+  required outcome. Reconcile existing fixes and reuse compatible evidence.
+  Confirm verification prerequisites before running the workload, using the
+  runner's own setup checks where available.
+  Before expensive execution, resolve baseline and isolation requirements and
+  any prerequisites the selected workflow does not enforce. Build only necessary
+  targets; select
   compatible lanes by expected completion time, including queue and cold-build
   costs. Prefer focused, decisive verification over broader execution. Recheck
-  transient dependencies before reconstructing alternatives. Do not retry
-  unchanged blockers or continue optional verification without concrete value.
+  transient dependencies before reconstructing alternatives. Do not continue
+  optional verification without concrete value.
   Preserve required coverage, correctness, safeguards and concurrent execution.
   Integrate these decisions into existing workflows rather than adding mandatory
   stages or bookkeeping.
@@ -187,15 +185,15 @@ silently invalidate historical comparisons.
   when different spellings may name the same object.
 - When investigating prior work, start with the most directly relevant retained
   observation (such as the specific replay output) before broadening the search.
-- Reuse source-matched analysis and hashes. For reused verification cite a
-  direct retained observation per criterion and match source or binary, inputs,
-  settings and path. Similar requests and summaries are not proof. Distinguish
-  reused from fresh runs; finish uncovered criteria unless blocked. Reuse never
-  replaces a requested fresh run.
+- Reuse source-matched analysis and hashes. Cite a direct retained observation
+  per reused criterion. Confirm applicability to the current request where
+  native receipt checks or the fix ledger have not established it. Similar
+  requests and summaries are not proof. Distinguish reused from fresh runs;
+  finish uncovered criteria unless blocked. Reuse never replaces a requested
+  fresh run.
 - Use KDR for behavioral verification when an applicable workload covers the
-  changed behavior. A session scan or receipt-file hash check is not behavioral
-  verification. Follow the [verification workflow](../KDR/docs/operations/VERIFICATION.md): identify coverage,
-  inspect actual observations, and report behavior, final source/binary identity,
+  changed behavior. Follow the [verification workflow](../KDR/docs/operations/VERIFICATION.md):
+  identify coverage, inspect actual observations, and report behavior, final source/binary identity,
   preserved valid behavior, evidence and gaps. If no suitable workload exists,
   use permitted direct verification or extend the existing owner; never imply a
   pass from unsupported coverage. Assess maintenance value before adding machinery.
@@ -204,22 +202,18 @@ silently invalidate historical comparisons.
   material lifecycle boundaries.
   Exercise repeated rollover, restart, native recovery or interruption when
   required. Use the binary or analyzer containing the final edits, not stale
-  builds or frozen snapshots. Before closure recheck proof against final source,
-  binary, configuration, dependencies and path; rerun only invalidated checks.
+  builds or frozen snapshots.
   Reopen a decision against adoption only on request or concrete contrary
   evidence, not merely for a new revision or session.
 - Inspect actual exercised and consumed evidence, including worker and tool
-  claims. Mocks do not prove real services; archive equality does not prove
-  native retrieval or consumption; partial reads do not prove full recovery;
-  metadata does not prove enforcement. Builds, syntax checks, summaries, runner
-  or component success and offline evidence prove no unexercised behavior.
-  Limit claims to observed passes; correct unsupported conclusions.
-- Check metrics against owning semantics, identities, event ordering,
-  denominators and sample populations, and reconcile totals. Correlation,
-  adjacency and matching text are not causation; match events by recorded
-  identity, not log proximity. Separate observations, inference, hypothetical
-  savings and verified improvement; fewer tokens, a faster run or a passing
-  benchmark is not an improvement unless correctness, recovery and coverage hold.
+  claims. Archive equality does not prove native retrieval or consumption;
+  partial reads do not prove full recovery. Limit claims to observed passes;
+  correct unsupported conclusions.
+- Correlation, adjacency and matching text are not causation; match events by
+  recorded identity, not log proximity. Separate observations, inference,
+  hypothetical savings and verified improvement; fewer tokens, a faster run or a
+  passing benchmark is not an improvement unless correctness, recovery and
+  coverage hold.
 - Once source inspection identifies a plausible defect, prioritize the smallest
   reproduction that can confirm or disprove it. Avoid broader historical
   investigation and architectural redesign unless the evidence warrants them.
@@ -236,18 +230,17 @@ silently invalidate historical comparisons.
 - Use independent review for high-consequence changes or evidence that cannot
   adequately challenge the author's assumptions, subject to delegation
   authorization. Strong matched evidence may suffice for lower-consequence fixes.
-- Follow the active validation mode and permissions. Inspect selected runners
-  and delegated workloads; names and documented commands grant no exception.
-  KD4 and KDR are test-free: never create or restore tests, and run tests
-  only where the active validation mode explicitly authorizes existing ones.
+- Inspect selected runners and delegated workloads; names and documented
+  commands grant no exception. Follow permissions. KD4 and KDR are test-free:
+  do not create or restore tests, or run them through paths not covered by
+  native command admission.
   KDA follows its [test-free development workflow](../KDA/docs/development.md#authorized-development-checks).
-  Source alone proves documentation or source claims, not runtime behavior.
   Use permitted alternatives for restricted checks. After bounded historical
   recovery is exhausted, record checks as unperformed or inconclusive, not passed.
 - Use necessary representative live work, including app and paid provider/model
-  calls, when offline evidence is insufficient. Bound runs and aggregate work,
-  with retries and stopping conditions; track cumulative time, calls and spend
-  within permissions and user limits. Per-run bounds do not reset those limits.
+  calls, when offline evidence is insufficient. Bound runs and aggregate work
+  within permissions and user limits, with retries and stopping conditions.
+  Per-run bounds do not reset those limits.
   Do not invent approval ceilings or ask again for authorized runs; an opt-in
   flag alone does not require permission. This does not authorize publishing,
   provisioning, machine-wide setup, destructive operations, background monitoring
@@ -285,14 +278,10 @@ full coverage. Distinguish delivered context, observed reads and reported
 consideration. Missing records remain unknown. Do not require proposal patches,
 per-fix reports, routine registry checks or unrelated benchmarks.
 
-For registered findings follow the [fix ledger](../KDR/docs/operations/FIX_LEDGER.md):
-select unresolved work, preserve verified fixes unless relevant evidence
-invalidates their proof, and close only with KDR or referenced equivalent direct
-behavioral evidence for the declared contract. Overlap warnings never lock
-sessions, refuse edits or restrict normal writes.
+Use the [fix ledger](../KDR/docs/operations/FIX_LEDGER.md) to select unresolved
+work. Preserve verified fixes unless relevant evidence invalidates their proof.
 For a ledger-backed `verified_closed` claim, cite the fix ID and the
-source-bound condition proofs accepted by the ledger. Equivalent evidence
-outside the ledger does not substitute for its status.
+source-bound condition proofs accepted by the ledger.
 
 ## Frontend verification
 
@@ -303,8 +292,7 @@ For frontend reproduction or verification, follow the required [clone and captur
 KD4/KDR use KDR’s audits and benchmarks. KDA follows the same lifecycle in its
 [audit](../KDA/audits/README.md) and [benchmark](../KDA/benchmarks/README.md) libraries.
 
-- Give every original finding a justified disposition. Follow the shared
-  [comparison method](../KDR/benchmarks/README.md#comparison-method) for fixed
+- Follow the shared [comparison method](../KDR/benchmarks/README.md#comparison-method) for fixed
   A/B lists. Mark unrun, inconclusive, unsupported and unresolved items as such.
   A workflow audit neither finishes nor waits for a separate product scan.
   Missing optional checks are not missing repairs. Do not add closure criteria
@@ -320,12 +308,8 @@ KD4/KDR use KDR’s audits and benchmarks. KDA follows the same lifecycle in its
   and receipts. Fix move blockers without reopening completed findings. Missing
   history, optional checks or external capability alone do not keep a case active.
   Close with explicit dispositions for unresolved defects, unverified repairs and
-  unrun checks. Receipts, labels and moves prove neither repair nor verification.
+  unrun checks.
   Read-only reviews do not close other open or blocked work.
-- Reuse the same case for follow-ups, corrections and related adjustments across
-  sessions, regardless of date, title, wording or implementation details. Start
-  a separate record only for an independent objective or explicit user request
-  for separation.
 - Benchmark runs are evidence without status: one `KDR/benchmarks/<task>/`
   folder per run or task, referenced from the audit case it serves. Do not
   create status indexes, parallel case roots, aliases, duplicate evidence
@@ -338,10 +322,10 @@ KD4/KDR use KDR’s audits and benchmarks. KDA follows the same lifecycle in its
   Link evidence rather than duplicating it. Notes do
   not replace behavioral proof.
 - Keep library containers free of loose generated reports; preserve
-  established tool-owned infrastructure. Frozen reports, receipts, source
-  snapshots and evidence bytes stay unchanged; update live locators when moving
-  records, not historical contents. A task folder name identifies its case or
-  run wherever it moved.
+  established tool-owned infrastructure. Outside KDR’s no-overwrite
+  publication paths, preserve frozen reports, receipts, source snapshots and
+  other evidence byte-for-byte. When moving records, update only live locators.
+  A task folder name identifies its case or run wherever it moved.
 - `wins` and `defers` classify candidates, not case status. Cite evidence for
   each win and label it `proposed`, `implemented-unverified` or `verified`;
   never present proposed or unverified wins as results. Record measured non-improvements with

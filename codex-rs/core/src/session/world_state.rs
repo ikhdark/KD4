@@ -111,7 +111,7 @@ impl Session {
         };
         if turn_context.model_info.include_apps_usage_instructions || tracked("apps_instructions") {
             let apps_available =
-                if turn_context.config.include_apps_instructions && turn_context.apps_enabled() {
+                if turn_context.apps_enabled() {
                     if step_context.mcp_tool_snapshot().await.temporarily_unavailable {
                         // A timed-out capture advertises no tools by construction; it
                         // is no evidence that Apps disappeared, so keep the delivered state.

@@ -15,7 +15,7 @@ Provide current, cited OpenAI product/API guidance and scoped model or prompt up
 | Other OpenAI documentation | Search `mcp__openaiDeveloperDocs__search_openai_docs` with 2–6 essential terms, then fetch the relevant page/section with `mcp__openaiDeveloperDocs__fetch_openai_doc`. Narrow noisy searches; try a known plausible official URL with fetch before relying on web content. Use `list_openai_docs` only for discovery without a clear query. |
 | API schemas, parameters, or required fields | Also verify with `mcp__openaiDeveloperDocs__get_openapi_spec` when available. |
 | Model selection, latest/current/default model | Fetch [latest-model.md](https://developers.openai.com/api/docs/guides/latest-model.md); use [bundled latest-model](references/latest-model.md) only if unavailable. |
-| Model or prompt upgrade | Preserve a named target. For unspecified/latest/current/default upgrades, run `node scripts/resolve-latest-model-info.js`, then fetch its migration and prompting guide URLs. Prefer explicit links from the latest-model page over guessed URLs. |
+| Model or prompt upgrade | Preserve a named target. For unspecified/latest/current/default upgrades, run `node <skill-dir>/scripts/resolve-latest-model-info.js`, then fetch its migration and prompting guide URLs. Prefer explicit links from the latest-model page over guessed URLs. |
 
 For non-Codex lookups, use official-domain web search only after Docs MCP is unavailable or unhelpful. For failed direct upgrade-guide fetches, use MCP/search to recover the same guide, then bundled references if necessary. Restrict fallback browsing to `developers.openai.com` and `platform.openai.com`. Disclose fallback use, cite actual sources, and keep quotations within policy limits.
 

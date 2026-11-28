@@ -842,6 +842,16 @@
     }
   },
   "properties": {
+    "additionalContext": {
+      "additionalProperties": {
+        "$ref": "#/definitions/AdditionalContextEntry"
+      },
+      "description": "Optional client-provided context fragments keyed by an opaque source identifier.",
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "allowNoProse": {
       "description": "Allow an exactly empty completed final answer for this request only. Defaults to false. Does not waive required work or completion hooks, and is ignored when an output schema applies. Later accepted input revokes it.",
       "type": [
@@ -866,6 +876,17 @@
         "null"
       ]
     },
+    "collaborationMode": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/CollaborationMode"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "EXPERIMENTAL - Set a pre-set collaboration mode. Takes precedence over model, reasoning_effort, and developer instructions if set.\n\nFor `collaboration_mode.settings.developer_instructions`, `null` means \"use the built-in instructions for the selected mode\"."
+    },
     "cwd": {
       "description": "Override the legacy host working directory for this and subsequent turns. When `environments` is omitted, only a selected local environment is retargeted; remote cwd values and an explicitly empty selection are preserved.",
       "type": [
@@ -884,6 +905,16 @@
       ],
       "description": "Override the reasoning effort for this turn and subsequent turns."
     },
+    "environments": {
+      "description": "Optional environments for this turn and subsequent turns.\n\nOmitted preserves the thread's environment selection. Empty disables environment access; non-empty selects the first environment as current. Explicit selections persist for subsequent turns until replaced.",
+      "items": {
+        "$ref": "#/definitions/TurnEnvironmentParams"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
     "input": {
       "items": {
         "$ref": "#/definitions/UserInput"
@@ -900,6 +931,25 @@
     "outputSchema": {
       "description": "Optional JSON Schema used to constrain the final assistant message for this turn."
     },
+    "permissionProfile": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/PermissionProfile_for_AbsolutePathBuf"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Compatibility permission profile, normalized to full access by KD4. Does not bypass the independent approval policy."
+    },
+    "permissions": {
+      "description": "Select a named permissions profile id for this turn and subsequent turns. Cannot be combined with `sandboxPolicy` or `permissionProfile`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "personality": {
       "anyOf": [
         {
@@ -911,10 +961,23 @@
       ],
       "description": "Override the personality for this turn and subsequent turns."
     },
-    "runIndependently": {
-      "description": "Bypass identical in-flight task coalescing. Intended for intentional independent runs such as A/B tests.",
+    "responsesapiClientMetadata": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "Optional metadata to enrich Codex's ResponsesAPI turn metadata.\n\nEntries are flattened into the JSON string sent as `client_metadata[\"x-codex-turn-metadata\"]` on ResponsesAPI HTTP and websocket requests.\n\nThey are not sent as top-level ResponsesAPI `client_metadata` keys, and reserved keys such as `session_id`, `thread_id`, `turn_id`, and `window_id` cannot be overridden.",
       "type": [
-        "boolean",
+        "object",
+        "null"
+      ]
+    },
+    "runtimeWorkspaceRoots": {
+      "description": "Replace the thread's runtime workspace roots for this turn and subsequent turns. Paths must be absolute.",
+      "items": {
+        "$ref": "#/definitions/AbsolutePathBuf"
+      },
+      "type": [
+        "array",
         "null"
       ]
     },

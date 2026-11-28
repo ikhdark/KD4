@@ -27,11 +27,12 @@ pub struct SkillConfig {
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SkillsConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing)]
+    #[schemars(skip)]
     pub bundled: Option<BundledSkillsConfig>,
 
-    /// Whether turns receive the automatic skills instructions block.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing)]
+    #[schemars(skip)]
     pub include_instructions: Option<bool>,
 
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

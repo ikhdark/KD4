@@ -361,6 +361,132 @@
     });
   }
 
+  // Follow only the original line window. Its owner can switch an oversized
+  // remainder to exact bytes; both paths share one budget and receipt chain.
+  async function recoverCommandLine(
+    evidence, window, pageBytes, read, reject, maxCalls = 64, maxBytes = 8 * 1024 * 1024,
+  ) {
+    const { initial, pages } = evidence;
+    const chunkSize = 128 * 1024; // Room for escaping and native receipt metadata.
+    const isSize = (n) => Number.isSafeInteger(n) && n >= 0;
+    const chunks = [];
+    let utf8 = true;
+    let decoder;
+    let retained = 0;
+    let offset;
+    let byteEnd;
+    let selector = { kind: "lines", ...window };
+    let page = initial;
+    const byteLimitReached = (start) => {
+      if (start < byteEnd) evidence.recovery = { tool: "read_tool_output", arguments: {
+        artifact_id: initial.artifact_id,
+        ...(initial.source_thread_id === undefined ? {} : { source_thread_id: initial.source_thread_id }),
+        selectors: [{ kind: "bytes", start, end: byteEnd }], max_bytes: chunkSize,
+      } };
+      reject("command-log byte continuation exceeds the recovery limits");
+    };
+
+    for (;;) {
+      const kind = selector.kind;
+      const part = page?.results?.[0], range = part?.canonical_range;
+      const hasText = typeof part?.text === "string", hasBase64 = typeof part?.data_base64 === "string";
+      if (page?.artifact_id !== initial.artifact_id || page.source_thread_id !== initial.source_thread_id ||
+          page.canonical_sha256 !== initial.canonical_sha256 || page.canonical_bytes !== initial.canonical_bytes ||
+          page.historical_authenticity !== "unverified" || page.retained_artifact_complete !== true ||
+          page.unavailable_ranges?.length || page.continuation_stop || page.results?.length !== 1 ||
+          part?.selector?.kind !== kind || part.selector.start !== selector.start || part.selector.end !== selector.end ||
+          !isSize(range?.start) || !isSize(range.end) || range.end < range.start ||
+          range.end > initial.canonical_bytes || (offset !== undefined && offset !== range.start) ||
+          part.exact_bytes !== range.end - range.start)
+        reject(`command-log ${kind === "lines" ? "line" : "byte"} continuation changed identity or range`);
+
+      const next = part.continuation;
+      const complete = part.status === "ok" && part.complete === true &&
+        page.delivered_selection_complete === true && !next;
+      if (kind === "bytes" && (!complete || range.end !== selector.end))
+        reject("command-log byte continuation did not deliver the exact range");
+      if (hasText === hasBase64)
+        reject("command-log continuation lacks an exact byte representation");
+
+      let data;
+      if (hasBase64) {
+        try {
+          data = Uint8Array.fromBase64(part.data_base64, { lastChunkHandling: "strict" });
+        } catch (cause) {
+          evidence.cause = cause;
+          reject("command-log continuation has invalid encoded bytes");
+        }
+      }
+      if ((hasText ? bytes(part.text) : data.length) !== part.exact_bytes)
+        reject("command-log continuation has a mismatched byte count");
+
+      retained += bytes(nativeStringify(page));
+      if (retained > maxBytes) {
+        if (kind === "bytes") byteLimitReached(range.end);
+        reject("command-log line continuation exceeds the recovery limits");
+      }
+
+      offset = range.end;
+      if (kind === "bytes") {
+        if (utf8) {
+          try {
+            decoder ??= new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+            arrayPush(chunks, decoder.decode(data ?? new TextEncoder().encode(part.text),
+              { stream: offset !== byteEnd }));
+          } catch { utf8 = false; } // Keep exact native pages for a non-UTF-8 log.
+        }
+        if (offset === byteEnd) break;
+      } else {
+        if (hasText && utf8) arrayPush(chunks, part.text);
+        else utf8 = false;
+        if (complete) break;
+        if (part.complete !== false || page.delivered_selection_complete !== false)
+          reject("command-log line continuation did not return a partial selection");
+
+        if (part.status === "selector_too_large" && part.text === "" && part.exact_bytes === 0 &&
+            next?.kind === "bytes" && next.start === offset &&
+            isSize(next.end) && next.end > next.start && next.end <= initial.canonical_bytes) {
+          byteEnd = next.end;
+          if (Math.ceil((byteEnd - offset) / chunkSize) > maxCalls - pages.length ||
+              byteEnd - offset > maxBytes - retained)
+            byteLimitReached(offset);
+        } else {
+          if (part.status !== "ok" || part.exact_bytes === 0 ||
+              !isLineWindow(next?.kind, next?.start, next?.end) ||
+              next.start <= selector.start || next.end !== window.end)
+            reject("command-log line continuation did not advance within the requested window");
+          selector = { kind: "lines", start: next.start, end: window.end };
+        }
+      }
+
+      const budget = maxBytes - retained;
+      let max_bytes;
+      if (byteEnd !== undefined) {
+        const end = Math.min(offset + chunkSize, byteEnd);
+        max_bytes = end - offset;
+        if (max_bytes > budget) byteLimitReached(offset);
+        selector = { kind: "bytes", start: offset, end };
+      } else {
+        if (pages.length >= maxCalls || budget === 0)
+          reject("command-log line continuation exceeds the recovery limits");
+        max_bytes = Math.min(pageBytes ?? budget, budget);
+      }
+      try {
+        page = await read({
+          artifact_id: initial.artifact_id, source_thread_id: initial.source_thread_id,
+          selectors: [selector], max_bytes,
+        });
+      } catch (cause) {
+        evidence.cause = cause;
+        reject(`command-log ${selector.kind === "lines" ? "line" : "byte"} continuation failed; inspect its owner receipt`);
+      }
+      arrayPush(pages, page);
+    }
+    if (utf8) evidence.command_log_text = chunks.join("");
+    evidence.selection_complete = true;
+    return evidence;
+  }
+
   // Route one explicit native selection before yielding to the caller. Keep
   // raw read_tool_output and the checkpoint-based helper unchanged.
   Object.defineProperty(globalThis, "select_output", {
@@ -399,7 +525,11 @@
         }
       }
 
-      const initial = await capability("read_tool_output")({
+      const requestedLine = requested.length === 1 &&
+        isLineWindow(requested[0]?.kind, requested[0]?.start, requested[0]?.end)
+        ? { start: requested[0].start, end: requested[0].end } : null;
+      const read = capability("read_tool_output");
+      const initial = await read({
         artifact_id, source_thread_id, selectors: requested, max_bytes: initial_max_bytes,
       });
       const evidence = { initial, pages: [], selection_complete: false };
@@ -429,6 +559,14 @@
         return evidence;
       }
       if (preserve_line_windows) reject("line windows need a complete native selection");
+
+      if (!stop && authenticity === "unverified" && initial.delivered_selection_complete === false &&
+          requestedLine && initial.results.length === 1) {
+        // Only follow native cursors within the window already requested.
+        const follow = initial.results[0].continuation;
+        if (follow?.kind === "lines" || follow?.kind === "bytes")
+          return recoverCommandLine(evidence, requestedLine, initial_max_bytes, read, reject, max_calls, max_bytes);
+      }
       if (initial.delivered_selection_complete !== false || authenticity !== "authenticated" ||
           stop?.resumable !== true || !["budget", "page_limit"].includes(stop.reason) ||
           !nativeIsArray(stop.remaining_selectors) || !stop.remaining_selectors.length ||
@@ -805,7 +943,7 @@
   // The caller chooses all statuses and resolutions; native CAS and scope
   // checks remain authoritative. Never derive a completion from a tool result.
   Object.defineProperty(globalThis, "set_plan_status", {
-    value: async function set_plan_status(prior, updates, resolve = [], { compact = false } = {}) {
+    value: async function set_plan_status(prior, updates, resolve = [], { compact = true } = {}) {
       if (typeof prior?.revision !== "string" || !/^[a-f0-9]{64}$/.test(prior.revision) ||
           !Array.isArray(updates) || !updates.length || !Array.isArray(resolve))
         throw new TypeError("expected a prior plan receipt, status pairs and optional resolution IDs");
@@ -825,7 +963,7 @@
   Object.defineProperty(globalThis, "advance_plan_step", {
     value: async function advance_plan_step(prior, completed, next) {
       if (completed === next) throw new TypeError("expected distinct outgoing and incoming step indexes");
-      return globalThis.set_plan_status(prior, [[completed, "completed"], [next, "in_progress"]], [], {compact: true});
+      return globalThis.set_plan_status(prior, [[completed, "completed"], [next, "in_progress"]]);
     },
   });
 

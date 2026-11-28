@@ -13,15 +13,17 @@ background descendants.
 - `spawn_from_driver(ProcessDriver)` → `SpawnedProcess` for integrations with their own process
   transport
 - `SpawnedProcess` bundles `session`, split `stdout_rx`/`stderr_rx`, and `exit_rx` (oneshot exit
-  code). The split receivers deliver every byte of each stream in order; a PTY merges both
-  streams into `stdout_rx`.
+  code). Native split receivers preserve per-stream order; a PTY merges both
+  streams into `stdout_rx`. Exact driver output requires `Lossless` input and
+  complete capture.
 - `combine_output_receivers(stdout_rx, stderr_rx)` → lossy `broadcast::Receiver<Vec<u8>>`. Slow
   consumers can lag and lose chunks, so use the split receivers for exact output.
 - `ProcessHandle` exposes:
   - `writer_sender()` → byte-budgeted `StdinSender`; `close_stdin()` requests pipe closure and drops the owner's sender
   - `close_stdin_ordered().await` idempotently acknowledges physical pipe closure after queued input.
     Later writes fail. PTYs return Unsupported without injecting Ctrl-D/VEOF. Native pipe sender
-    clones cannot keep stdin open; driver-backed callers must release their sender clones.
+    clones cannot keep stdin open. A driver needs a backend-provided close receipt to prove
+    physical EOF; release the driver's sender clones before awaiting that receipt.
   - `resize(TerminalSize)` and `signal(ProcessSignal)`
   - `has_exited()` and `exit_code()`
   - `request_terminate()` cancels the Windows Job or Unix initial process group and leaves readers draining.
@@ -48,9 +50,10 @@ background descendants.
 Output can arrive after the exit notification, so drain the split receivers until they close.
 Pipe output closes once every holder of the child's pipe handles exits. ConPTY keeps its output
 pipe open until the pseudoconsole is released, so the PTY waiter releases it when the root exits;
-the reader then delivers the final frame and closes. `finish()` aborts pipe readers because
-descendants can hold inherited handles indefinitely, but lets native PTY readers drain for up to
-two seconds. `output_capture()` records native EOF separately from forced reader shutdown;
+the reader then delivers the final frame and closes. `finish()` aborts pipe readers
+unless the native process tree is known empty: descendants can otherwise hold inherited
+handles indefinitely. When the tree is known empty, pipe readers can drain to EOF under
+the same two-second cutoff as native PTY readers. `output_capture()` records native EOF separately from forced reader shutdown;
 receiver closure alone does not certify complete capture.
 
 Failed cancellation also keeps diagnostic readers and control handles through `finish()`.

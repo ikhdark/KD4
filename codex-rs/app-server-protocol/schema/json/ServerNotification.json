@@ -759,6 +759,17 @@
     },
     "CollabAgentState": {
       "properties": {
+        "completion": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HistoricalTaskCompletionGate"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Recorded v1 gate result, independent of the execution lifecycle status."
+        },
         "lastAgentMessage": {
           "type": [
             "string",
@@ -1977,6 +1988,39 @@
       ],
       "type": "string"
     },
+    "HistoricalTaskCompletionGate": {
+      "description": "Historical diagnostics, not a live acceptance decision.",
+      "properties": {
+        "evidencePath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reasons": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "status": {
+          "$ref": "#/definitions/HistoricalTaskCompletionStatus"
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "type": "object"
+    },
+    "HistoricalTaskCompletionStatus": {
+      "description": "Disposition of the retired v1 task completion gate.",
+      "enum": [
+        "passed",
+        "partial",
+        "blocked"
+      ],
+      "type": "string"
+    },
     "HookCompletedNotification": {
       "properties": {
         "run": {
@@ -3015,6 +3059,79 @@
       ],
       "type": "string"
     },
+    "ProcessExitedNotification": {
+      "description": "Final process exit notification for `process/spawn`.",
+      "properties": {
+        "exitCode": {
+          "description": "Process exit code.",
+          "format": "int32",
+          "type": "integer"
+        },
+        "processHandle": {
+          "description": "Client-supplied, connection-scoped `processHandle` from `process/spawn`.",
+          "type": "string"
+        },
+        "stderr": {
+          "description": "Buffered stderr capture.\n\nEmpty when stderr was streamed via `process/outputDelta`.",
+          "type": "string"
+        },
+        "stderrBase64": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stderrCapReached": {
+          "description": "Whether stderr reached `outputBytesCap`.\n\nIn streaming mode, stderr is empty and cap state is also reported on the final stderr `process/outputDelta` notification.",
+          "type": "boolean"
+        },
+        "stderrCapture": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ProcessOutputCaptureState"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "stdout": {
+          "description": "Buffered stdout capture.\n\nEmpty when stdout was streamed via `process/outputDelta`.",
+          "type": "string"
+        },
+        "stdoutBase64": {
+          "description": "Exact undelivered stdout suffix, appended after streamed raw deltas. When present use these bytes, not the lossy legacy text projection.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stdoutCapReached": {
+          "description": "Whether stdout reached `outputBytesCap`.\n\nIn streaming mode, stdout is empty and cap state is also reported on the final stdout `process/outputDelta` notification.",
+          "type": "boolean"
+        },
+        "stdoutCapture": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ProcessOutputCaptureState"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Root exit does not establish output EOF; post-exit drain is bounded independently of the execution timeout and byte cap."
+        }
+      },
+      "required": [
+        "exitCode",
+        "processHandle",
+        "stderr",
+        "stderrCapReached",
+        "stdout",
+        "stdoutCapReached"
+      ],
+      "type": "object"
+    },
     "ProcessOutputCaptureState": {
       "description": "Per-stream capture facts, independent of the root process exit status. Complete capture requires `reachedEof` and neither limit flag. A closed producer without EOF can indicate read failure or forced reader shutdown.",
       "properties": {
@@ -3032,6 +3149,38 @@
         "capReached",
         "drainTimedOut",
         "reachedEof"
+      ],
+      "type": "object"
+    },
+    "ProcessOutputDeltaNotification": {
+      "description": "Base64-encoded output chunk emitted for a streaming `process/spawn` request.",
+      "properties": {
+        "capReached": {
+          "description": "True on the final streamed chunk for this stream when output was truncated by `outputBytesCap`.",
+          "type": "boolean"
+        },
+        "deltaBase64": {
+          "description": "Base64-encoded output bytes.",
+          "type": "string"
+        },
+        "processHandle": {
+          "description": "Client-supplied, connection-scoped `processHandle` from `process/spawn`.",
+          "type": "string"
+        },
+        "stream": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ProcessOutputStream"
+            }
+          ],
+          "description": "Output stream this chunk belongs to."
+        }
+      },
+      "required": [
+        "capReached",
+        "deltaBase64",
+        "processHandle",
+        "stream"
       ],
       "type": "object"
     },
@@ -10238,6 +10387,48 @@
         "params"
       ],
       "title": "Command/exec/outputDeltaNotification",
+      "type": "object"
+    },
+    {
+      "description": "Stream base64-encoded stdout/stderr chunks for a running `process/spawn` session.",
+      "properties": {
+        "method": {
+          "enum": [
+            "process/outputDelta"
+          ],
+          "title": "Process/outputDeltaNotificationMethod",
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ProcessOutputDeltaNotification"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "Process/outputDeltaNotification",
+      "type": "object"
+    },
+    {
+      "description": "Final exit notification for a `process/spawn` session.",
+      "properties": {
+        "method": {
+          "enum": [
+            "process/exited"
+          ],
+          "title": "Process/exitedNotificationMethod",
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ProcessExitedNotification"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "Process/exitedNotification",
       "type": "object"
     },
     {

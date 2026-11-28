@@ -143,10 +143,20 @@ impl ThreadRequestProcessor {
                     "failed to delete app-server state for {thread_id}: {err}"
                 )));
             }
-            // Primary commit is irreversible; preserve the in-process retirement
-            // fence even if the originating RPC disappears during live cleanup.
-            removal_guard.commit(delete_order.as_slice());
-            staged_delete.commit().await;
+            let database_committed = self.state_db.is_some();
+            if database_committed {
+                // The primary transaction is already irreversible.
+                removal_guard.commit(delete_order.as_slice());
+            }
+            staged_delete
+                .commit(database_committed)
+                .await
+                .map_err(thread_store_delete_error)?;
+            if !database_committed {
+                // A failed filesystem commit restored the staged rollouts and
+                // must not retire their in-process ownership.
+                removal_guard.commit(delete_order.as_slice());
+            }
             for thread_id_to_delete in delete_order {
                 self.prepare_thread_for_delete(thread_id_to_delete).await;
                 deleted_thread_ids.push(thread_id_to_delete.to_string());

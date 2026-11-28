@@ -432,6 +432,19 @@ pub(crate) async fn handle_message_string_tool(
     if cancellation_token.is_cancelled() {
         return Err(FunctionCallError::RespondToModel("agent message cancelled before admission".into()));
     }
+    let coverage_id = if mode == MessageDeliveryMode::TriggerTurn {
+        session
+            .retain_delegation_coverage(&turn, &call_id, /*standalone_batch*/ false, /*completed_batch*/ None)
+            .await
+            .map_err(|error| {
+                FunctionCallError::RespondToModel(format!(
+                    "followup_task: parent coverage could not be retained; no worker was woken: {error}"
+                ))
+            })?
+    } else {
+        None
+    };
+
     // Once queued, settle acknowledgement and ownership even if the observer
     // is cancelled. The runtime commit barrier joins this exact handoff.
     let result = session
@@ -453,9 +466,13 @@ pub(crate) async fn handle_message_string_tool(
     )
     .await;
 
-    Ok(FunctionToolOutput::from_text(serde_json::json!({
+    let mut output = serde_json::json!({
         "message_id": message_id.unwrap_or(identity),
         "accepted": true,
         "acknowledgment": "queue admission, including an already accepted identity or superseded progress revision; not consumption or task completion",
-    }).to_string(), Some(true)))
+    });
+    if let Some(coverage_id) = coverage_id {
+        output["coverage_id"] = serde_json::Value::String(coverage_id);
+    }
+    Ok(FunctionToolOutput::from_text(output.to_string(), Some(true)))
 }

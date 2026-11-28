@@ -1778,11 +1778,6 @@ impl MessageProcessor {
                     ClientRequest::CollaborationModeList { params, .. } => {
                         self.catalog_processor.collaboration_mode_list(params).await
                     }
-                    ClientRequest::MockExperimentalMethod { params, .. } => {
-                        self.catalog_processor
-                            .mock_experimental_method(params)
-                            .await
-                    }
                     ClientRequest::TurnStart { params, .. } => {
                         self.turn_processor
                             .turn_start(
@@ -1802,7 +1797,7 @@ impl MessageProcessor {
                         .await
                         .map(|response| Some(response.into())),
                     ClientRequest::TurnSteer { params, .. } => {
-                        self.turn_processor.turn_steer(&request_id, params).await
+                        self.thread_queue_processor.steer(&request_id, params).await
                     }
                     ClientRequest::TurnInterrupt { params, .. } => self
                         .turn_processor

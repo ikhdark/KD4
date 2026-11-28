@@ -50,6 +50,7 @@ use super::thread_response_sandbox_policy;
 use super::thread_settings_from_config_snapshot;
 use super::warn;
 use super::watch;
+use crate::thread_state::ResumeSubscriptionFence;
 use crate::thread_status::ThreadStatusSubscription;
 use codex_protocol::error::CodexErr;
 use tokio::sync::mpsc;
@@ -211,36 +212,47 @@ impl PendingThreadUnloads {
         clippy::await_holding_invalid_type,
         reason = "Retain the listener generation guard through connection admission and response enqueue"
     )]
-    async fn admit_resume_connection<'a>(
+    async fn prepare_resume_connection<'a>(
         &self,
-        thread_state_manager: &ThreadStateManager,
+        thread_state_manager: &'a ThreadStateManager,
         thread_id: ThreadId,
         connection_id: ConnectionId,
         thread_state: &'a Mutex<ThreadState>,
         listener_generation: u64,
     ) -> Result<
-        ThreadConnectionAdmission<tokio::sync::MutexGuard<'a, ThreadState>>,
+        ThreadConnectionAdmission<
+            impl FnOnce() -> (
+                tokio::sync::OwnedSemaphorePermit,
+                tokio::sync::MutexGuard<'a, ThreadState>,
+                ResumeSubscriptionFence,
+            ) + 'a,
+        >,
         JSONRPCErrorError,
     > {
         let gate = self.admission_gate(thread_id);
-        let Ok(_admission_permit) = gate.acquire().await else {
+        let Ok(admission_permit) = gate.acquire_owned().await else {
             return Ok(ThreadConnectionAdmission::ThreadClosing);
         };
         if self.state.lock().await.unloading.contains(&thread_id) {
             return Ok(ThreadConnectionAdmission::ThreadClosing);
         }
-        // Match listener admission's gate -> thread-state lock order. Keep the
-        // generation guard through response enqueue, after releasing this gate.
+        // Match listener admission's gate -> thread-state lock order. Retain both
+        // until publication so neither unload nor a listener swap can intervene.
         let state = thread_state.lock().await;
         if state.listener_generation != listener_generation || state.listener_command_tx().is_none()
         {
             return Err(resume_listener_changed_error(thread_id));
         }
-        let added = thread_state_manager
-            .try_add_connection_to_thread(thread_id, connection_id)
-            .await;
-        if added {
-            Ok(ThreadConnectionAdmission::Admitted(state))
+        if let Some(publish) = thread_state_manager
+            .prepare_connection_subscription(thread_id, connection_id, thread_state)
+            .await
+            .map_err(|()| resume_listener_changed_error(thread_id))?
+        {
+            // Returning this closure does not subscribe. A deadline or disconnect
+            // can still discard it without modifying either side of the index.
+            Ok(ThreadConnectionAdmission::Admitted(move || {
+                (admission_permit, state, publish())
+            }))
         } else {
             Ok(ThreadConnectionAdmission::ConnectionClosed)
         }
@@ -1474,40 +1486,37 @@ pub(super) async fn handle_pending_thread_resume_request(
         initial_turns_page: initial_turns_page.map(super::thread_processor::omit_initial_turn_timing),
     };
     let committed = outgoing
-        .send_resume_response_with_commit(request_id, response, originator, async {
-            match pending_thread_unloads
-                .admit_resume_connection(
-                    thread_state_manager,
-                    conversation_id,
-                    connection_id,
-                    thread_state,
-                    pending.listener_generation,
-                )
-                .await?
-            {
-                ThreadConnectionAdmission::Admitted(guard) => {
-                    // The listener-generation fence remains held through the
-                    // live-connection claim and synchronous response enqueue.
-                    if pending.dynamic_tool_executor
-                        && !outgoing.register_dynamic_tool_owner(conversation_id, connection_id).await
-                    {
-                        return Ok(None);
+        .send_resume_response_with_commit(
+            request_id,
+            response,
+            originator,
+            pending.dynamic_tool_executor.then_some(conversation_id),
+            async {
+                match pending_thread_unloads
+                    .prepare_resume_connection(
+                        thread_state_manager,
+                        conversation_id,
+                        connection_id,
+                        thread_state,
+                        pending.listener_generation,
+                    )
+                    .await?
+                {
+                    ThreadConnectionAdmission::Admitted(publish) => Ok(Some(publish)),
+                    ThreadConnectionAdmission::ThreadClosing => Err(invalid_request(format!(
+                        "thread {conversation_id} is closing; retry thread/resume after the thread is closed"
+                    ))),
+                    ThreadConnectionAdmission::ConnectionClosed => {
+                        tracing::debug!(
+                            thread_id = %conversation_id,
+                            connection_id = ?connection_id,
+                            "skipping running thread resume for closed connection"
+                        );
+                        Ok(None)
                     }
-                    Ok(Some(guard))
                 }
-                ThreadConnectionAdmission::ThreadClosing => Err(invalid_request(format!(
-                    "thread {conversation_id} is closing; retry thread/resume after the thread is closed"
-                ))),
-                ThreadConnectionAdmission::ConnectionClosed => {
-                    tracing::debug!(
-                        thread_id = %conversation_id,
-                        connection_id = ?connection_id,
-                        "skipping running thread resume for closed connection"
-                    );
-                    Ok(None)
-                }
-            }
-        })
+            },
+        )
         .await;
     if !committed {
         return;

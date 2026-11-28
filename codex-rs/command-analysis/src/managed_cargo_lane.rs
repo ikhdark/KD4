@@ -769,7 +769,11 @@ pub struct CargoCompilationSources {
 
 /// Targeted source ownership, using the same manifest/path resolver as Cargo
 /// admission. Follow declared local dependencies, not every workspace file.
-pub fn compilation_sources(selection: &str, cwd: &Path) -> Option<CargoCompilationSources> {
+pub fn compilation_sources(
+    selection: &str,
+    cwd: &Path,
+    environment: &HashMap<String, String>,
+) -> Option<CargoCompilationSources> {
     use std::collections::{BTreeSet, VecDeque};
     let commands = serde_json::from_str::<Vec<Vec<String>>>(selection).ok()?;
     let [command] = commands.as_slice() else { return None; };
@@ -778,14 +782,20 @@ pub fn compilation_sources(selection: &str, cwd: &Path) -> Option<CargoCompilati
     let mut cwd = cwd.to_path_buf();
     let mut manifest = None;
     let mut packages = Vec::new();
+    let mut config_overrides = Vec::new();
     let mut index = 0;
     while let Some(arg) = args.get(index) {
         let (key, inline) = arg.split_once('=').map_or((arg.as_str(), None), |(key, value)| (key, Some(value)));
-        if matches!(key, "--manifest-path" | "-p" | "--package" | "-C") {
+        if matches!(key, "--manifest-path" | "-p" | "--package" | "-C" | "--config") {
             let value = inline.or_else(|| { index += 1; args.get(index).map(String::as_str) })?;
             match key {
                 "--manifest-path" => manifest = Some(value.to_owned()),
                 "-C" => cwd = cwd.join(value),
+                "--config" => {
+                    if !value.contains('=') {
+                        config_overrides.push(value);
+                    }
+                }
                 _ => packages.push(value.to_owned()),
             }
         } else if let Some(value) = arg.strip_prefix("-p").filter(|value| !value.is_empty()) {
@@ -924,14 +934,27 @@ pub fn compilation_sources(selection: &str, cwd: &Path) -> Option<CargoCompilati
             }
         }
     }
-    for directory in cwd.ancestors() {
+    // Include missing candidates so creating a configuration or toolchain
+    // file qualifies as changed input, as does deleting one.
+    let home = cargo_home(&cwd, environment);
+    for directory in cwd.ancestors().map(|path| path.join(".cargo")).chain(home) {
         for name in ["config", "config.toml"] {
-            let config = directory.join(".cargo").join(name);
-            if config.is_file() {
-                charge(&config)?;
-                manifests.insert(config);
-            }
+            let config = directory.join(name);
+            charge(&config)?;
+            manifests.insert(config);
         }
+    }
+    for directory in cwd.ancestors() {
+        for name in ["rust-toolchain", "rust-toolchain.toml"] {
+            let toolchain = directory.join(name);
+            charge(&toolchain)?;
+            manifests.insert(toolchain);
+        }
+    }
+    for path in config_overrides {
+        let config = cwd.join(path);
+        charge(&config)?;
+        manifests.insert(config);
     }
     Some(CargoCompilationSources {
         manifests: manifests.into_iter().collect(),

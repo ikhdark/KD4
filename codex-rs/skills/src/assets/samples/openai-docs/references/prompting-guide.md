@@ -2,7 +2,7 @@ GPT-5.5 works best when prompts define the outcome and leave room for the model 
 
 Avoid carrying over every instruction from an older prompt stack. Legacy prompts often over-specify the process because earlier models needed more help staying on track. With GPT-5.5, that can add noise, narrow the model's search space, or lead to overly mechanical answers.
 
-For more detail on GPT-5.5 behavior changes, start with the [Using GPT-5.5 guide](https://developers.openai.com/api/docs/guides/latest-model). This guide focuses on prompt changes that follow from those behavior changes.
+For more detail on GPT-5.5 behavior changes, start with the [Using GPT-5.5 guide](https://developers.openai.com/api/docs/guides/latest-model/gpt-5.5). This guide focuses on prompt changes that follow from those behavior changes.
 
 The patterns here are starting points. Adapt them to your product surface, tools, evals, and user experience goals.
 

@@ -11,8 +11,11 @@ doctest = false
 
 [dependencies]
 chrono = { workspace = true, features = ["serde"] }
+codex-exec-server = { workspace = true }
 codex-file-system = { workspace = true }
 codex-state = { workspace = true }
+codex-utils-absolute-path = { workspace = true }
+codex-utils-path-uri = { workspace = true }
 hex = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

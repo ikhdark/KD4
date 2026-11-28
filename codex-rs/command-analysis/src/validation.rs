@@ -641,9 +641,27 @@ pub async fn analyze_validation_policy_with_shell(
     let cwd = cwd.map(std::path::Path::to_path_buf);
     crate::run_blocking_command_analysis(move || {
         let runners = cwd.as_deref().map(repository_runners).unwrap_or_default();
+        if let CommandInvocation::Script(script) = &invocation
+            && shell_type == Some(codex_shell_command::shell_detect::ShellType::Cmd)
+        {
+            // CMD quoting and separators are not POSIX shell syntax. Route
+            // selected-shell scripts through the same policy as literal cmd argv.
+            return codex_shell_command::validation::analyze_validation_policy_argv_with_runners(
+                "cmd",
+                &["/c".to_owned(), script.clone()],
+                &runners,
+            );
+        }
         analyze_policy_with_runners(&invocation, &runners)
     })
     .await
+}
+
+/// Full .5 command admission. An admitted classification is not permission
+/// to run an uninspected workload.
+pub fn validation_policy_allows(classification: ValidationPolicyClassification) -> bool {
+    use ValidationPolicyClassification as Class;
+    !matches!(classification, Class::Tests | Class::Checks)
 }
 
 pub fn classify_validation_policy(

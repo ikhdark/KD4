@@ -21,13 +21,15 @@ pub(crate) struct RemovedAppsMcpPathOverrideConfigToml {
 #[serde(deny_unknown_fields)]
 pub struct CodeModeConfigToml {
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
     pub enabled: Option<bool>,
     /// Exact tool namespaces to omit from the code-mode nested tool surface.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub excluded_tool_namespaces: Option<Vec<String>>,
-    /// Keep only file-read and retained-output contracts eager in Code Mode Only. Other nested tools remain callable through resolve_tool.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub read_task_eager_only: Option<bool>,
+    // Parse saved configurations without giving the retired override any effect.
+    #[serde(rename = "read_task_eager_only", skip_serializing)]
+    #[schemars(skip)]
+    _retired_read_task_eager_only: Option<bool>,
     /// Exact tool namespaces to expose only as direct model tools.
     /// These tools bypass deferral, remain top-level in code-mode-only sessions, and are omitted
     /// from the nested code-mode tool surface.
@@ -49,6 +51,7 @@ impl FeatureConfig for CodeModeConfigToml {
 #[serde(deny_unknown_fields)]
 pub struct MultiAgentV2ConfigToml {
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
     pub enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "multi_agent_v2_concurrency_schema")]

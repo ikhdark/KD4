@@ -1106,11 +1106,22 @@ fn tool_timeout_ms(
             }) {
                 return 0;
             }
-            let tool = state.enabled_tools.get(tool_index);
-            if tool.is_some_and(|tool| {
-                tool.tool_name.namespace.is_none() && tool.tool_name.name == "shell_command"
-            }) && let Some(timeout_ms) = input.and_then(|input| input["timeout_ms"].as_u64())
-            {
+            // Tool-owned deadlines get host headroom. An explicit nested
+            // timeout below still takes precedence.
+            let requested_timeout_ms = input.and_then(|input| {
+                let tool = state.enabled_tools.get(tool_index)?;
+                if tool.tool_name.namespace.is_some() {
+                    return None;
+                }
+                match tool.tool_name.name.as_str() {
+                    "shell_command" | "wait_processes" => input["timeout_ms"].as_u64(),
+                    "manage_process" if input["operation"] == "wait" => {
+                        input["arguments"]["timeout_ms"].as_u64()
+                    }
+                    _ => None,
+                }
+            });
+            if let Some(timeout_ms) = requested_timeout_ms {
                 return codex_code_mode_protocol::tool_owned_timeout_with_grace(timeout_ms);
             }
             let timeout = state

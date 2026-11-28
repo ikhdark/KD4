@@ -36,7 +36,8 @@ Use the emitted root explicitly for status/pruning of a relocated lane; legacy
 roots and their warm artifacts are left untouched.
 Sealed snapshots (no `.git`) built with `rust_build_status.py run-lane --repo-root
 SNAPSHOT` reuse an exact frozen bundle, or build in the nearest free warm slot
-through a content-synced source mirror, and freeze their executables with
+through a content-synced source mirror when eligible, otherwise in place, and
+freeze their executables with
 `build-receipt.json` (`--freeze-bundle NEW_DIR`, else the local bundle store).
 `find-bundle` answers without building; `--include-legacy` covers older bundles.
 Frozen reuse binds the effective inherited build environment because Rust,
@@ -97,12 +98,12 @@ silently serializing otherwise admissible cold work.
 
 Refused requests are admitted in arrival order: each keeps a ticket under
 `.builds/resources/waiters/`, refreshed on every admission pass, and a later
-request that fits waits (`earlier_waiter`) while an older waiter would also fit;
-the older request's projected reservation is kept for it. An older request still
+request uses the capacity left after reserving for eligible older waiters,
+possibly with fewer jobs. It waits (`earlier_waiter`) if it no longer fits. An older request still
 refused by a cap or headroom never holds back a later one that fits, and a ticket
 not refreshed for 1 s (dead, cancelled or lane-blocked owner) stops counting.
 A busy PowerShell exit withdraws its ticket. Runner copies without this change
-join the pool unordered. `CODEX_CARGO_BUILD_FIFO=off` restores unordered admission.
+join the pool unordered.
 
 Use process-scoped environment overrides, not machine-wide settings:
 
@@ -189,10 +190,11 @@ invocation-scoped compiler-cache receipt, that cache's outcome remains unobserve
 (shared counters cannot attribute a build). Frozen reuse runs neither Cargo nor
 the compiler cache; absent compiler identity cannot establish an exact bundle hit.
 
-For actual invocation freshness, use `run-lane --timing-json FILE --observe-units
--- cargo build ...` (or `cargo check`). This opt-in executes Cargo even if a
-frozen bundle is available, recording per-artifact freshness, features, manifest
-and outputs. Cargo reports the freshness decision, not its cause.
+When `run-lane --timing-json FILE` executes a Cargo build or check and captures
+its artifact messages, the report includes per-unit freshness, features,
+manifests and outputs. Cargo reports the freshness decision, not its cause.
+An exact frozen-bundle hit does not run Cargo; use the existing `--rebuild`
+if you require a fresh invocation instead of a matching bundle.
 
 For a snapshot, set `$KD4` and `$SNAPSHOT` to their absolute repository roots,
 run from `$SNAPSHOT\codex-rs`, and supply the exact original Cargo command
@@ -224,7 +226,7 @@ than authoring a whitespace patch.
 When syntax determines the scope of a rewrite:
 
 - [Python AST preview](maintenance/python_ast_patch.py):
-  `python python_ast_patch.py PATH SOURCE_SHA256 EDITS_JSON`. Supported keys
+  `python scripts/maintenance/python_ast_patch.py PATH SOURCE_SHA256 EDITS_JSON`. Supported keys
   are `import.MODULE` (replace a one-module top-level import), `assignment.NAME`
   (replace a top-level literal), and `function.FUNCTION.assignment.NAME`
   (replace the literal right operand of a binary expression in a direct named
@@ -238,7 +240,7 @@ When syntax determines the scope of a rewrite:
   bytes, and publish through a native guarded patch. Do not use regex to
   substitute matching spellings in comments, strings or different receivers.
 - [TypeScript language-service preview](maintenance/typescript_patch.cjs):
-  `node typescript_patch.cjs SPEC_JSON [trusted-TypeScript-module]`. From the
+  `node "<KD4_ROOT>/scripts/maintenance/typescript_patch.cjs" SPEC_JSON [trusted-TypeScript-module]`. From the
   project directory provide `files:[[relativePath,sourceSha256],...]` for a
   complete, explicitly enumerated standalone TypeScript project (1–64 UTF-8
   `.ts` files; no config/dependency discovery). Plans contain `op` and `file`:

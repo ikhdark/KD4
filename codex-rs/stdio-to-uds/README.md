@@ -35,6 +35,7 @@ does not wait for a blocked OS read or write. Stdin EOF half-closes socket write
 and continues reading responses. Socket read EOF ends the session after stdout
 is physically flushed, even if stdin remains open.
 
-An input failure is retained while responses drain for at most five seconds;
-each native stdout write/flush also has a five-second stall limit. Expiry or a
-failed sink returns an explicit incomplete-delivery error, never flushed success.
+An input failure is retained while responses drain for at most five seconds.
+The adapter waits at most five seconds for each stdout write-and-flush receipt;
+this does not limit the native operation itself. A timeout or sink failure returns
+an error, not flushed success.

@@ -16,17 +16,21 @@ Approval policy, validation restrictions and project/hook trust remain separate.
 | --- | --- |
 | Repository instructions and evidence policy | [AGENTS.md](AGENTS.md) |
 | Build lanes, frozen bundles and formatting | [Repository scripts](scripts/README.md) |
+| Optional local inference presets | [llama.cpp presets](scripts/inference/README.md) |
 | Windows installation, local publishing and PGO | [Install scripts](scripts/install/README.md) |
+| Non-interactive CLI | [`codex exec` guide](codex-rs/exec/README.md) |
 | CLI npm wrapper and package staging | [Wrapper](codex-cli/README.npm.md), [packaging scripts](codex-cli/scripts/README.md) |
 | Python SDK | [Overview](sdk/python/README.md), [getting started](sdk/python/docs/getting-started.md), [API reference](sdk/python/docs/api-reference.md), [FAQ](sdk/python/docs/faq.md) |
 | TypeScript SDK | [SDK guide](sdk/typescript/README.md) |
 | Python CLI runtime package | [Runtime packaging](sdk/python-runtime/README.md) |
-| Configuration | [Layer loader](codex-rs/config/src/loader/README.md), [schema generation](codex-rs/runtime-config/src/config/schema.md) |
+| Configuration | [Layer loader](codex-rs/config/src/loader/README.md), [schema generation](codex-rs/runtime-config/src/config/schema.md), [configuration provenance](codex-rs/app-server/README.md#configuration-provenance) |
 | Harness instructions and tool delivery | [Instruction architecture](codex-rs/core/instruction-architecture.md) |
 | Rust workspace owners and process boundaries | [Rust navigation](codex-rs/README.md) |
 | Core runtime ownership and request flow | [Core navigation](codex-rs/core/README.md) |
-| App-server protocol types, projections and schemas | [Protocol navigation](codex-rs/app-server-protocol/README.md) |
+| App-server service and client API | [App-server guide](codex-rs/app-server/README.md), [protocol navigation](codex-rs/app-server-protocol/README.md) |
+| Code Mode ownership and input projection | [Client, host, runtime and contract](codex-rs/README.md#code-mode-client-host-runtime-contract), [input projection recipes](codex-rs/code-mode-protocol/input-projection.md) |
 | Turn timing | [Critical-path timing](codex-rs/core/critical-path-timing.md), [response-start timing](codex-rs/core/response-start-timing.md), [wall-clock profile](codex-rs/turn-timing/WALL_CLOCK_PROFILE.md) |
+| Runtime metrics and exporter requirements | [Runtime metrics and provider diagnostics](codex-rs/runtime-config/src/config/schema.md#runtime-metrics) |
 | App-server queue | [Thread queue](codex-rs/app-server/THREAD_QUEUE.md) |
 | Execution service | [Exec server](codex-rs/exec-server/README.md) |
 | Session persistence | [Rollout storage](codex-rs/rollout/README.md), [SQLite state and recovery](codex-rs/state/README.md) |
@@ -85,7 +89,7 @@ externally; external writers do not participate in KD4's credential transaction.
 [AGENTS.md](AGENTS.md) owns repository policy and links the shared KDR evidence,
 acceptance and benchmark workflows. A documented command or registered runner
 does not grant permission to execute it. Inspect delegated workloads and follow
-the active validation mode, including restrictions on test execution and creation.
+Full .5, the fixed validation policy, including its prohibition on test execution and creation.
 
 Local publishing is a separate, explicitly authorized operation: it can replace
 the installed bundle, change Desktop routing, and restart processes. Ordinary
@@ -94,13 +98,16 @@ builds and documentation updates do not publish.
 For the [external package lane](scripts/install/README.md#local-publishing)
 (`-SkipBuild -SourceBundleManifest`), an inventory-listed `build-receipt.json`
 beside the package entrypoint travels unchanged with a replaced local bundle
-when its managed build records match both executable names, sizes, and hashes.
-An unlisted sidecar is not trusted, and an old receipt is not carried into a
-changed bundle. An already-current bundle is still a no-op. Dry runs validate
-the input without staging or activation. The local Cargo lane still uses its
+when it is at most 4 MiB and records a successful managed build with matching
+executable names, sizes, and hashes. An unlisted sidecar is not trusted, and an
+old receipt is not carried into a changed bundle. If the installed binaries are
+already current, neither they nor their receipt are replaced; frontend and
+Desktop operations are separate. Dry runs validate the input without staging or
+activation. The local Cargo lane still uses its
 content-bound stamp; that stamp is not a managed build receipt or a record of
 the instructions selected by a running session.
 
-Saved-session analysis belongs in the sibling KDR project. Historical reports,
-source snapshots, receipts, and third-party licenses are retained records, not
-current task instructions or material to rewrite during a documentation refresh.
+Saved-session analysis belongs in [KDR’s documentation and scanner workflow](../KDR/docs/README.md).
+Historical reports, source snapshots, receipts, and third-party licenses are
+retained records, not current task instructions or material to rewrite during a
+documentation refresh.

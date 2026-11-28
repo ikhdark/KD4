@@ -67,7 +67,7 @@ python examples/01_quickstart_constructor/async.py
 - `01_quickstart_constructor/`
   - first run / sanity check
 - `02_turn_run/`
-  - inspect full turn output fields
+  - inspect selected turn response fields and the collected item count
 - `03_turn_stream_events/`
   - stream a turn with a small curated event view
 - `04_models_and_metadata/`
@@ -89,8 +89,8 @@ python examples/01_quickstart_constructor/async.py
 - `12_turn_params_kitchen_sink/`
   - structured output with a curated advanced `turn(...)` configuration
 - `13_model_select_and_turn_params/`
-  - list models, pick highest model + highest supported reasoning effort, run turns, print message
-    and usage
+  - list models, select a model and reasoning effort with a local heuristic,
+    and print response text and item counts
 - `14_turn_controls/`
   - separate `steer()` and `interrupt()` demos with concise summaries
 - `15_login_and_account/`

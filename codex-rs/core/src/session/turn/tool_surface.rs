@@ -26,6 +26,7 @@ use crate::tools::router::extension_tool_surface_snapshot;
 use crate::tools::spec_plan::search_tool_enabled;
 use crate::tools::spec_plan::tool_suggest_enabled;
 use crate::turn_timing::TurnLocalPhase;
+use codex_agent_task_store::AssignmentAdmissionOrigin;
 use codex_analytics::SkillInvocation;
 use codex_async_utils::OrCancelExt;
 use codex_core_plugins::PluginLoadOutcome;
@@ -100,6 +101,8 @@ async fn current_dynamic_tool_exposure_identity(
     step_context: &StepContext,
 ) -> DynamicToolExposureIdentity {
     let mcp_tool_snapshot = step_context.mcp_tool_snapshot().await;
+    let (worker_patch_exposed, scoped_read_only_assignment) =
+        worker_tool_exposure(sess, step_context).await;
     DynamicToolExposureIdentity {
         agent_surface_stage: agent_surface_stage(sess, step_context.turn.as_ref()),
         extension_tool_surface_revision: extension_tool_surface_revision(sess),
@@ -120,35 +123,40 @@ async fn current_dynamic_tool_exposure_identity(
         shell_approval_surface: crate::tools::spec_plan::shell_approval_surface(
             step_context.turn.as_ref(),
         ),
-        worker_patch_exposed: worker_patch_exposed(sess, step_context).await,
+        worker_patch_exposed,
+        scoped_read_only_assignment,
     }
 }
 
-/// Whether apply_patch is advertised to this turn. A subagent that authorization
-/// would always refuse for apply_patch (unbound, or a bound assignment with an
-/// empty write scope) does not advertise it. Authority is unchanged: the runtime
-/// stays registered, so a stale call still reaches the same typed refusal. A store
-/// error fails open to the historical surface.
-async fn worker_patch_exposed(sess: &Session, step_context: &StepContext) -> bool {
+/// Resolve worker tool advertisement from the existing assignment lookup.
+/// Unbound or read-only workers do not advertise apply_patch, but the runtime
+/// still reaches typed authorization. Missing metadata never opts into a smaller catalog.
+async fn worker_tool_exposure(sess: &Session, step_context: &StepContext) -> (bool, bool) {
     let turn = step_context.turn.as_ref();
     if !matches!(
         turn.session_source,
         codex_protocol::protocol::SessionSource::SubAgent(_)
     ) {
-        return true;
+        return (true, false);
     }
     let coordinator = sess.services.agent_control.task_coordinator();
     // Uncached lookup: this advertisement probe must not populate the turn's binding
     // cache that call-time authorization reads.
     let Some(binding) = coordinator.binding_for_source(&turn.session_source) else {
-        return false;
+        return (false, false);
     };
     match coordinator
         .get_agent_task_authorization(binding.assignment_id)
         .await
     {
-        Ok(authorization) => !authorization.assignment.write_scope.is_empty(),
-        Err(_) => true,
+        Ok(authorization) => {
+            let patch_exposed = !authorization.assignment.write_scope.is_empty();
+            let scoped_read_only_assignment = !patch_exposed
+                && authorization.admission_origin == AssignmentAdmissionOrigin::Typed
+                && !authorization.assignment.read_scope.is_empty();
+            (patch_exposed, scoped_read_only_assignment)
+        }
+        Err(_) => (true, false),
     }
 }
 
@@ -336,7 +344,7 @@ pub(crate) async fn built_tools(
     for diagnostic in &selected_skill_mcp_exposure.diagnostics {
         warn!("{diagnostic}");
     }
-    let patch_exposed = worker_patch_exposed(sess, step_context).await;
+    let worker_exposure = worker_tool_exposure(sess, step_context).await;
     let exposure_identity = derive_tool_exposure_identity(
         sess,
         step_context,
@@ -345,7 +353,7 @@ pub(crate) async fn built_tools(
         mcp_tool_snapshot.resources_available,
         &extension_tool_executors,
         extension_snapshot.revision,
-        patch_exposed,
+        worker_exposure,
     );
     let connector_snapshot = step_context.mcp.config().connector_snapshot.clone();
 
@@ -423,7 +431,7 @@ fn derive_tool_exposure_identity(
         dyn codex_extension_api::ToolExecutor<codex_extension_api::ToolCall>,
     >],
     extension_tool_surface_revision: u64,
-    worker_patch_exposed: bool,
+    (worker_patch_exposed, scoped_read_only_assignment): (bool, bool),
 ) -> ToolExposureIdentity {
     let turn_context = step_context.turn.as_ref();
     let agent_surface_stage = agent_surface_stage(sess, turn_context);
@@ -454,6 +462,7 @@ fn derive_tool_exposure_identity(
         ),
         shell_approval_surface: crate::tools::spec_plan::shell_approval_surface(turn_context),
         worker_patch_exposed,
+        scoped_read_only_assignment,
     }
 }
 

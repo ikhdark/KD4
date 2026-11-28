@@ -35,9 +35,9 @@ mixed-purpose validation-runner registrations remain. SDK check recipes perform
 lint/type checks, not tests; the Python recipe also synchronizes dependencies.
 See [the script workflow](../scripts/README.md#other-workflows) and
 [AGENTS.md](../AGENTS.md) for guidance.
-Runner registration is not execution permission: the active validation mode
-still applies. Inspect a retained workload before running it; one that creates
-or runs tests remains forbidden under Full .5.
+Runner registration is not execution permission: Full .5 is the fixed validation
+policy. Inspect a retained workload before running it; one that creates or runs
+tests remains forbidden.
 
 ## Retained history
 

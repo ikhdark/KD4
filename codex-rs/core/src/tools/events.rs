@@ -7,6 +7,8 @@ use crate::tools::context::ToolCallSource;
 use crate::tools::sandboxing::ToolError;
 use crate::tools::tool_dispatch_trace::active_tool_dispatch_timing;
 use codex_apply_patch::AppliedPatchDelta;
+use codex_command_analysis::command_mutation::CommandMutation;
+use codex_command_analysis::command_mutation::command_mutation;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::error::SandboxErr;
@@ -831,13 +833,17 @@ async fn emit_exec_end(
     exec_result: ExecCommandResult,
 ) -> CodexResult<()> {
     // Command outputs are not a file-change inventory. Keep caches conservative
-    // without parsing commands, taking workspace baselines, or changing patch diffs.
+    // independently of the argv classification used only for request reporting.
     if exec_result.status != ExecCommandStatus::Declined {
         if let Some(tracker) = ctx.turn_diff_tracker {
+            let classified_mutation = matches!(
+                command_mutation(exec_input.command, None),
+                CommandMutation::KnownMutation { .. }
+            );
             let (revision, may_have_mutated) = {
                 let mut tracker = tracker.lock().await;
                 let before = tracker.unproven_command_revision();
-                tracker.record_command_execution(ctx.call_id);
+                tracker.record_command_execution(ctx.call_id, classified_mutation);
                 (tracker.current_mutation_revision(), tracker.unproven_command_revision() != before)
             };
             if may_have_mutated {

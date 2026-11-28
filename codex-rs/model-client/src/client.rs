@@ -65,7 +65,6 @@ use codex_api::SharedAuthProvider;
 use codex_api::SseCleanupOutcome;
 use codex_api::SsePollPhase;
 use codex_api::SseTelemetry;
-use codex_api::StreamOptions;
 use codex_api::TextControls;
 use codex_api::TransportError;
 use codex_api::WebsocketTelemetry;
@@ -1837,9 +1836,7 @@ struct ModelClientState {
     originator: String,
     model_verbosity: Option<VerbosityConfig>,
     enable_request_compression: bool,
-    include_timing_metrics: bool,
     beta_features_header: Option<String>,
-    concurrent_reasoning_summaries_enabled: bool,
     include_attestation: bool,
     attestation_provider: Option<Arc<dyn AttestationProvider>>,
     agent_identity_session_fallback: AgentIdentitySessionFallback,
@@ -2031,8 +2028,8 @@ impl RequestSchemaSerializationCache {
 struct CurrentClientSetup {
     auth: Option<CodexAuth>,
     api_provider: ApiProvider,
-    api_auth: SharedAuthProvider,
     auth_policy_epoch: Option<u64>,
+    api_auth: SharedAuthProvider,
     agent_identity_telemetry: Option<AgentIdentityTelemetry>,
 }
 
@@ -2367,6 +2364,18 @@ struct WebsocketSession {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WebsocketSetupFingerprint([u8; 32]);
 
+/// Preserve the original failure and the setup it belongs to through startup handoff.
+pub struct StartupWebsocketPreconnectFailure {
+    error: CodexErr,
+    setup: Option<WebsocketSetupFingerprint>,
+}
+
+impl From<CodexErr> for StartupWebsocketPreconnectFailure {
+    fn from(error: CodexErr) -> Self {
+        Self { error, setup: None }
+    }
+}
+
 struct PreparedStartupWebsocketAttempt {
     client_setup: CurrentClientSetup,
     transport_readiness_guard: Option<TurnTimingGuard>,
@@ -2398,7 +2407,6 @@ fn responses_request_reuse_properties(
         reasoning,
         store,
         stream,
-        stream_options: _,
         include,
         service_tier: _,
         prompt_cache_key,
@@ -2664,9 +2672,7 @@ impl ModelClient {
         originator: String,
         model_verbosity: Option<VerbosityConfig>,
         enable_request_compression: bool,
-        include_timing_metrics: bool,
-        beta_features_header: Option<String>,
-        concurrent_reasoning_summaries_enabled: bool,
+            beta_features_header: Option<String>,
         attestation_provider: Option<Arc<dyn AttestationProvider>>,
         http_client_factory: HttpClientFactory,
     ) -> Self {
@@ -2702,9 +2708,7 @@ impl ModelClient {
                 originator,
                 model_verbosity,
                 enable_request_compression,
-                include_timing_metrics,
                 beta_features_header,
-                concurrent_reasoning_summaries_enabled,
                 include_attestation,
                 attestation_provider,
                 agent_identity_session_fallback: AgentIdentitySessionFallback::default(),
@@ -3282,10 +3286,6 @@ impl ModelClient {
         } else {
             (prompt.base_instructions.text.clone(), Some(tools))
         };
-        let stream_options = (self.state.concurrent_reasoning_summaries_enabled && is_openai)
-            .then_some(StreamOptions {
-                reasoning_summary_delivery: codex_api::ReasoningSummaryDelivery::SequentialCutoff,
-            });
         let reasoning = Self::build_reasoning(model_info, effort, summary);
         let mut include = if reasoning.is_some() {
             vec!["reasoning.encrypted_content".to_string()]
@@ -3315,7 +3315,6 @@ impl ModelClient {
             reasoning,
             store: provider.is_azure_responses_endpoint(),
             stream: true,
-            stream_options,
             include,
             service_tier,
             prompt_cache_key,
@@ -3334,10 +3333,7 @@ impl ModelClient {
         model_info: &ModelInfo,
         request: &mut ResponsesApiRequest,
     ) -> Option<CacheComparisonCompletion> {
-        if !self.state.include_timing_metrics
-            || !self.state.provider.info().is_openai()
-            || model_info.use_responses_lite
-        {
+        if !self.state.provider.info().is_openai() || model_info.use_responses_lite {
             return None;
         }
         let version = model_info.slug.strip_prefix("gpt-")?.split('-').next()?;
@@ -3570,7 +3566,7 @@ impl ModelClient {
             OPENAI_BETA_HEADER,
             HeaderValue::from_static(RESPONSES_WEBSOCKETS_V2_BETA_HEADER_VALUE),
         );
-        if self.state.include_timing_metrics {
+        if self.state.provider.info().is_openai() {
             headers.insert(
                 X_RESPONSESAPI_INCLUDE_TIMING_METRICS_HEADER,
                 HeaderValue::from_static("true"),
@@ -4297,10 +4293,13 @@ impl ModelClientSession {
                     &responses_metadata,
                 )
                 .await;
-            if result.as_ref().err().is_some_and(|error| match error {
-                CodexErr::ConnectionFailed(_) | CodexErr::RequestTimeout => true,
-                CodexErr::UnexpectedStatus(error) => error.status.is_server_error(),
-                _ => false,
+            if result.as_ref().err().is_some_and(|error| {
+                Self::has_pending_websocket_retry_advice(error)
+                    || match error {
+                        CodexErr::ConnectionFailed(_) | CodexErr::RequestTimeout => true,
+                        CodexErr::UnexpectedStatus(error) => error.status.is_server_error(),
+                        _ => false,
+                    }
             }) {
                 *failure_setup
                     .lock()
@@ -4314,13 +4313,29 @@ impl ModelClientSession {
         }
     }
 
-    /// Adopts the session's startup dial as this turn's preconnect, so the first dispatch waits
-    /// only for what remains of it instead of starting over. A dial that failed, or is still
-    /// unfinished after `STARTUP_DIAL_HEDGE`, gets a fresh dial of the turn's own, and the
-    /// first to connect serves the dispatch. A healthy transport wins over both.
+    fn has_pending_websocket_retry_advice(error: &CodexErr) -> bool {
+        error.is_retryable()
+            && error.retry_after().is_some_and(|advice| !advice.remaining_delay().is_zero())
+    }
+
+    pub fn startup_websocket_preconnect_failure(
+        &self,
+        error: CodexErr,
+    ) -> StartupWebsocketPreconnectFailure {
+        StartupWebsocketPreconnectFailure {
+            error,
+            setup: self.failed_websocket_setup,
+        }
+    }
+
+    /// Adopts the session's startup dial so the first dispatch waits only for what remains.
+    /// A failed or stalled dial normally gets a fresh dial. An upgrade rejection with
+    /// unexpired Retry-After advice goes to turn recovery if the endpoint/auth still match.
     pub async fn adopt_startup_preconnect(
         &mut self,
-        mut startup_dial: AbortOnDropHandle<Result<ModelClientSession>>,
+        mut startup_dial: AbortOnDropHandle<
+            std::result::Result<ModelClientSession, StartupWebsocketPreconnectFailure>,
+        >,
         model_info: &ModelInfo,
         service_tier: Option<String>,
         session_telemetry: &SessionTelemetry,
@@ -4341,6 +4356,7 @@ impl ModelClientSession {
             session_telemetry,
             responses_metadata,
         );
+        let failure_setup = self.preconnect_failure_setup.clone();
         let turn_timing = self.turn_timing.clone();
         self.pending_websocket_preconnect_opportunistic = false;
         self.pending_websocket_preconnect = Some(AbortOnDropHandle::new(tokio::spawn(
@@ -4381,9 +4397,19 @@ impl ModelClientSession {
                         }
                         Ok(Some(adopted.into_transport_only()))
                     }
-                    Ok(Err(error)) => {
+                    Ok(Err(StartupWebsocketPreconnectFailure { error, setup })) => {
                         if let Some(timing) = &turn_timing {
                             timing.record_startup_dial_outcome("startup_failed", hedged);
+                        }
+                        if let (Some(failure_setup), Some(setup)) = (failure_setup, setup)
+                            && Self::has_pending_websocket_retry_advice(&error)
+                        {
+                            // Dispatch compares this fingerprint with its current setup
+                            // before the ordinary retry owner consumes the rejection.
+                            *failure_setup
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(setup);
+                            return Err(error);
                         }
                         warn!(target: "codex_core::client", "startup websocket preconnect failed; dialing again: {error:#}");
                         fresh_dial.await
@@ -4423,9 +4449,10 @@ impl ModelClientSession {
             Ok(Ok(Some(transport))) if self.client.responses_websocket_enabled() => {
                 self.websocket_session = transport;
             }
-            Ok(Err(error)) if opportunistic => {
-                // The prewarm is speculative: its failure must not become a pre-dispatch
-                // failure (which could switch transports). Dispatch dials as usual.
+            Ok(Err(error)) if opportunistic && !Self::has_pending_websocket_retry_advice(&error) => {
+                // An ordinary speculative failure must not switch transports.
+                // With live provider advice, let dispatch check the failed setup
+                // and hand the rejection to the existing retry owner instead.
                 self.preconnect_failure_setup.take();
                 warn!(target: "codex_core::client", "backoff websocket prewarm failed; connecting at dispatch: {error:#}");
             }
@@ -4806,8 +4833,11 @@ impl ModelClientSession {
                         service_tier.clone(),
                         responses_metadata,
                     )?;
-                    let cache_comparison =
-                        self.client.attach_cache_comparison(&client_setup, model_info, &mut request);
+                    let cache_comparison = self.client.attach_cache_comparison(
+                        &client_setup,
+                        model_info,
+                        &mut request,
+                    );
                     self.client
                         .prepare_response_items_for_request(&mut request.input);
                     // Same routing hint as the WebSocket handshake, so an HTTP request routes
@@ -5226,7 +5256,9 @@ impl ModelClientSession {
                     }
                 };
             let mut request = request;
-            let cache_comparison = if warmup { None } else {
+            let cache_comparison = if warmup {
+                None
+            } else {
                 self.client.attach_cache_comparison(&client_setup, model_info, &mut request)
             };
             if let Some(clock) = attempt_clock.as_ref() {

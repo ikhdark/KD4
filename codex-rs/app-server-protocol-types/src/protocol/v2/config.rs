@@ -224,7 +224,7 @@ impl ForcedChatgptWorkspaceIds {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS, ExperimentalApi)]
+#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq, JsonSchema, TS, ExperimentalApi)]
 #[serde(rename_all = "snake_case")]
 #[ts(export_to = "v2/")]
 pub struct Config {
@@ -337,6 +337,12 @@ pub struct ConfigReadParams {
     /// project layers between `cwd` and the project/repo root).
     #[ts(optional = nullable)]
     pub cwd: Option<String>,
+    /// Explain selected dotted key paths instead of returning config values and layers.
+    /// Only allowlisted scalar settings can expose raw values; environment values
+    /// and layer filenames are not returned.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub explain_paths: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS, ExperimentalApi)]
@@ -349,6 +355,10 @@ pub struct ConfigReadResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub layers: Option<Vec<ConfigLayer>>,
+    /// Present only for an explainPaths request. Keys are the requested paths.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub provenance: Option<BTreeMap<String, JsonValue>>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS, ExperimentalApi)]

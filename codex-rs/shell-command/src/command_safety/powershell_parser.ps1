@@ -94,7 +94,7 @@ function Invoke-ParseRequest {
         $ast.UsingStatements.Count -gt 0 -or
         $ast.EndBlock.Traps.Count -gt 0
     ) {
-        return @{ id = $RequestId; status = 'unsupported' }
+        return (New-UnsupportedResponse $RequestId $ast)
     }
 
     # PowerShell's stop-parsing marker hands the remaining source text to native
@@ -102,7 +102,7 @@ function Invoke-ParseRequest {
     # flatten below. Keep that form out of the argv-like lowering path entirely.
     foreach ($token in $tokens) {
         if ($token.Text -eq '--%') {
-            return @{ id = $RequestId; status = 'unsupported' }
+            return (New-UnsupportedResponse $RequestId $ast)
         }
     }
 
@@ -118,7 +118,7 @@ function Invoke-ParseRequest {
             $write.Variable
         } else { $write.Left }
         if (-not (Test-OrdinaryLocalBinding $target)) {
-            return @{ id = $RequestId; status = 'unsupported' }
+            return (New-UnsupportedResponse $RequestId $ast)
         }
     }
     # Anything more dynamic than that becomes "unsupported" instead of being guessed at.
@@ -142,7 +142,7 @@ function Invoke-ParseRequest {
         }
         if ($statement -is [System.Management.Automation.Language.AssignmentStatementAst]) {
             if ($statement.Operator -ne [System.Management.Automation.Language.TokenKind]::Equals) {
-                return @{ id = $RequestId; status = 'unsupported' }
+                return (New-UnsupportedResponse $RequestId $ast)
             }
             if (Add-LocalScalarConstant $statement $localConstants) {
                 $name = $statement.Left.VariablePath.UserPath.ToLowerInvariant()
@@ -213,7 +213,21 @@ function Invoke-ParseRequest {
     }
 
     if ($commands -eq $null) {
-        return @{ id = $RequestId; status = 'unsupported' }
+        $response = New-UnsupportedResponse $RequestId $ast
+        # Only this late fallback passed the script-wide structural checks.
+        # Literal PowerShell call-operator invocations of an absolute .exe
+        # can prove a single validation workload without enabling argv rewrite.
+        $standaloneCall = Get-StandaloneCommand $ast $true
+        if ($null -ne $standaloneCall -and
+            $standaloneCall.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Ampersand -and
+            $PSVersionTable.PSVersion.Major -eq 7 -and
+            $PSNativeCommandArgumentPassing -in @('Standard', 'Windows')) {
+            $argv = Get-DirectArgvCandidate $standaloneCall $true
+            if ($null -ne $argv -and $argv[0] -match '^(?:[a-z]:[\\/]|\\\\).+\.exe$') {
+                $response['validation_argv'] = $argv
+            }
+        }
+        return $response
     }
 
     $standaloneCommand = Get-StandaloneCommand $ast
@@ -260,6 +274,30 @@ function Invoke-ParseRequest {
         powershell_version = $powershellVersion
         resolved_application = $resolvedApplication
     }
+}
+
+# For validation admission only. No values are evaluated, and a dynamic
+# argument ends the literal prefix rather than being dropped or substituted.
+function New-UnsupportedResponse {
+    param($requestId, $ast)
+
+    $commands = [System.Collections.Generic.List[object]]::new()
+    foreach ($command in $ast.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.CommandAst]
+    }, $true)) {
+        $name = $command.GetCommandName()
+        if ([string]::IsNullOrEmpty($name)) { continue }
+        $words = [System.Collections.Generic.List[string]]::new()
+        $words.Add($name)
+        foreach ($element in ($command.CommandElements | Select-Object -Skip 1)) {
+            $converted = @(Convert-CommandElement $element @{})
+            if ($converted.Count -eq 0 -or $null -eq $converted[0]) { break }
+            foreach ($word in $converted) { $words.Add([string]$word) }
+        }
+        $commands.Add($words.ToArray())
+    }
+    return @{ id = $requestId; status = 'unsupported'; commands = $commands.ToArray() }
 }
 
 function Test-NativeExitGuard {
@@ -700,7 +738,7 @@ function Convert-DirectCommandElement {
 }
 
 function Get-StandaloneCommand {
-    param($ast)
+    param($ast, [bool]$AllowCallOperator = $false)
 
     if ($ast.EndBlock.Statements.Count -ne 1) {
         return $null
@@ -727,7 +765,9 @@ function Get-StandaloneCommand {
     }
     if (
         $command.InvocationOperator -ne $null -and
-        $command.InvocationOperator -ne [System.Management.Automation.Language.TokenKind]::Unknown
+        $command.InvocationOperator -ne [System.Management.Automation.Language.TokenKind]::Unknown -and
+        (-not $AllowCallOperator -or
+            $command.InvocationOperator -ne [System.Management.Automation.Language.TokenKind]::Ampersand)
     ) {
         return $null
     }

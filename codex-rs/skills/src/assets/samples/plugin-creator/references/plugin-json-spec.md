@@ -103,7 +103,7 @@ Or as an object directly in `plugin.json`:
 - `privacyPolicyURL` (`string`): Privacy policy URL.
 - `termsOfServiceURL` (`string`): Terms of service URL.
 - `defaultPrompt` (`array` of `string`, or a legacy single `string`): Starter prompts shown in composer/UX context. Use this camelCase field; `default_prompt` is not read by the native loader.
-  - Include at most 3 strings for the bundled validator. The native loader keeps the first 3 valid prompts, skipping invalid entries.
+  - The bundled validator requires one to three nonempty strings or one legacy string. The native loader keeps the first three valid prompts, skipping invalid entries.
   - Each string is capped at 128 characters after whitespace normalization. Longer entries are ignored by the loader and rejected by the validator.
   - Prefer short starter prompts around 50 characters so they scan well in the UI.
 - `brandColor` (`string`): Theme color for the plugin card.
@@ -207,7 +207,9 @@ personal marketplace unless the caller explicitly requests a repo-local destinat
 - The bundled validator defines the scaffold's accepted manifest fields. Do not
   assume that every field accepted by the native local loader passes this validator.
 - Plugin manifests must include real values for `name`, `version`, `description`,
-  `author.name`, and the required `interface` fields.
+  `author.name`, and `interface.displayName`, `shortDescription`,
+  `longDescription`, `developerName`, `category`, `defaultPrompt`, and
+  `capabilities`.
 - `version` must use strict semver.
 - `websiteURL`, `privacyPolicyURL`, and `termsOfServiceURL` must be absolute `https://` URLs when
   present.
@@ -218,5 +220,6 @@ personal marketplace unless the caller explicitly requests a repo-local destinat
   `plugin.json`.
 - Validation rejects unsupported manifest fields such as `hooks`, so the scaffold keeps them out of
   generated manifests.
-- Run `scripts/validate_plugin.py <plugin-path>` before handing back a generated plugin. It adds one
-  intentional preflight check that rejects leftover `[TODO: ...]` placeholders.
+- When authorized, run `python scripts/validate_plugin.py <plugin-path>` before
+  handing back a generated plugin. Plugins containing skills require PyYAML for
+  validation. The validator rejects leftover `[TODO: ...]` placeholders.

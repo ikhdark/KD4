@@ -571,7 +571,6 @@ client_request_definitions! {
         serialization: thread_id(params.thread_id),
         response: v2::ThreadUnsubscribeResponse,
     },
-    #[experimental("thread/incrementElicitation")]
     /// Acquire a connection-owned out-of-band elicitation lease for the thread.
     ///
     /// This is used by external helpers to pause timeout accounting while a user
@@ -583,7 +582,6 @@ client_request_definitions! {
         serialization: thread_id(params.thread_id),
         response: v2::ThreadIncrementElicitationResponse,
     },
-    #[experimental("thread/decrementElicitation")]
     /// Idempotently release a connection-owned out-of-band elicitation lease.
     ///
     /// The caller must provide the server-issued lease token. When the count reaches zero,
@@ -605,7 +603,6 @@ client_request_definitions! {
         serialization: thread_id(params.thread_id),
         response: v2::ThreadMetadataUpdateResponse,
     },
-    #[experimental("thread/settings/update")]
     ThreadSettingsUpdate => "thread/settings/update" {
         params: v2::ThreadSettingsUpdateParams,
         inspect_params: true,
@@ -627,19 +624,16 @@ client_request_definitions! {
         serialization: thread_id(params.thread_id),
         response: v2::ThreadShellCommandResponse,
     },
-    #[experimental("thread/backgroundTerminals/clean")]
     ThreadBackgroundTerminalsClean => "thread/backgroundTerminals/clean" {
         params: v2::ThreadBackgroundTerminalsCleanParams,
         serialization: thread_id(params.thread_id),
         response: v2::ThreadBackgroundTerminalsCleanResponse,
     },
-    #[experimental("thread/backgroundTerminals/list")]
     ThreadBackgroundTerminalsList => "thread/backgroundTerminals/list" {
         params: v2::ThreadBackgroundTerminalsListParams,
         serialization: thread_id(params.thread_id),
         response: v2::ThreadBackgroundTerminalsListResponse,
     },
-    #[experimental("thread/backgroundTerminals/terminate")]
     ThreadBackgroundTerminalsTerminate => "thread/backgroundTerminals/terminate" {
         params: v2::ThreadBackgroundTerminalsTerminateParams,
         serialization: thread_id(params.thread_id),
@@ -686,49 +680,41 @@ client_request_definitions! {
         serialization: None,
         response: v2::ThreadListResponse,
     },
-    #[experimental("project/list")]
     ProjectList => "project/list" {
         params: v2::ProjectListParams,
         serialization: global_shared_read("projects"),
         response: v2::ProjectListResponse,
     },
-    #[experimental("project/read")]
     ProjectRead => "project/read" {
         params: v2::ProjectReadParams,
         serialization: global_shared_read("projects"),
         response: v2::ProjectReadResponse,
     },
-    #[experimental("project/create")]
     ProjectCreate => "project/create" {
         params: v2::ProjectCreateParams,
         serialization: global("projects"),
         response: v2::ProjectCreateResponse,
     },
-    #[experimental("project/import")]
     ProjectImport => "project/import" {
         params: v2::ProjectImportParams,
         serialization: global("projects"),
         response: v2::ProjectImportResponse,
     },
-    #[experimental("project/update")]
     ProjectUpdate => "project/update" {
         params: v2::ProjectUpdateParams,
         serialization: global("projects"),
         response: v2::ProjectUpdateResponse,
     },
-    #[experimental("project/move")]
     ProjectMove => "project/move" {
         params: v2::ProjectMoveParams,
         serialization: global("projects"),
         response: v2::ProjectMoveResponse,
     },
-    #[experimental("project/delete")]
     ProjectDelete => "project/delete" {
         params: v2::ProjectDeleteParams,
         serialization: global("projects"),
         response: v2::ProjectDeleteResponse,
     },
-    #[experimental("thread/search")]
     ThreadSearch => "thread/search" {
         params: v2::ThreadSearchParams,
         serialization: None,
@@ -744,14 +730,12 @@ client_request_definitions! {
         serialization: thread_id(params.thread_id),
         response: v2::ThreadReadResponse,
     },
-    #[experimental("thread/turns/list")]
     ThreadTurnsList => "thread/turns/list" {
         params: v2::ThreadTurnsListParams,
         // Explicitly concurrent: this primarily reads append-only rollout storage.
         serialization: None,
         response: v2::ThreadTurnsListResponse,
     },
-    #[experimental("thread/items/list")]
     ThreadItemsList => "thread/items/list" {
         params: v2::ThreadItemsListParams,
         // Explicitly concurrent: this primarily reads append-only rollout storage.
@@ -977,63 +961,47 @@ client_request_definitions! {
         serialization: global("config"),
         response: v2::ExperimentalFeatureEnablementSetResponse,
     },
-    #[experimental("remoteControl/enable")]
     RemoteControlEnable => "remoteControl/enable" {
         params: #[ts(optional = nullable)] #[serde(skip_serializing_if = "Option::is_none")] v2::NullableRemoteControlEnableParams,
         serialization: global("remote-control"),
         response: v2::RemoteControlEnableResponse,
     },
-    #[experimental("remoteControl/disable")]
     RemoteControlDisable => "remoteControl/disable" {
         params: #[ts(optional = nullable)] #[serde(skip_serializing_if = "Option::is_none")] v2::NullableRemoteControlDisableParams,
         serialization: global("remote-control"),
         response: v2::RemoteControlDisableResponse,
     },
-    #[experimental("remoteControl/status/read")]
     RemoteControlStatusRead => "remoteControl/status/read" {
         params: #[ts(optional, type = "null | Record<string, never>")] #[schemars(default, schema_with = "crate::schema_support::no_params_schema")] #[serde(skip_serializing_if = "Option::is_none")] Option<()>,
         serialization: global_shared_read("remote-control"),
         response: v2::RemoteControlStatusReadResponse,
     },
-    #[experimental("remoteControl/pairing/start")]
     RemoteControlPairingStart => "remoteControl/pairing/start" {
         params: v2::RemoteControlPairingStartParams,
         serialization: global("remote-control-pairing"),
         response: v2::RemoteControlPairingStartResponse,
     },
-    #[experimental("remoteControl/pairing/status")]
     RemoteControlPairingStatus => "remoteControl/pairing/status" {
         params: v2::RemoteControlPairingStatusParams,
         serialization: global_shared_read("remote-control-pairing"),
         response: v2::RemoteControlPairingStatusResponse,
     },
-    #[experimental("remoteControl/client/list")]
     RemoteControlClientsList => "remoteControl/client/list" {
         params: v2::RemoteControlClientsListParams,
         serialization: global_shared_read("remote-control-clients"),
         response: v2::RemoteControlClientsListResponse,
     },
-    #[experimental("remoteControl/client/revoke")]
     RemoteControlClientsRevoke => "remoteControl/client/revoke" {
         params: v2::RemoteControlClientsRevokeParams,
         serialization: global("remote-control-clients"),
         response: v2::RemoteControlClientsRevokeResponse,
     },
-    #[experimental("collaborationMode/list")]
     /// Lists collaboration mode presets.
     CollaborationModeList => "collaborationMode/list" {
         params: v2::CollaborationModeListParams,
         serialization: None,
         response: v2::CollaborationModeListResponse,
     },
-    #[experimental("mock/experimentalMethod")]
-    /// Test-only method used to validate experimental gating.
-    MockExperimentalMethod => "mock/experimentalMethod" {
-        params: v2::MockExperimentalMethodParams,
-        serialization: None,
-        response: v2::MockExperimentalMethodResponse,
-    },
-    #[experimental("environment/info")]
     /// Reads information from a configured execution environment.
     EnvironmentInfo => "environment/info" {
         params: v2::EnvironmentInfoParams,
@@ -1167,28 +1135,24 @@ client_request_definitions! {
         serialization: command_process_id(params.process_id),
         response: v2::CommandExecResizeResponse,
     },
-    #[experimental("process/spawn")]
     /// Spawn a standalone process (argv vector) without a Codex sandbox.
     ProcessSpawn => "process/spawn" {
         params: v2::ProcessSpawnParams,
         serialization: process_handle(params.process_handle),
         response: v2::ProcessSpawnResponse,
     },
-    #[experimental("process/writeStdin")]
     /// Write stdin bytes to a running `process/spawn` session or close stdin.
     ProcessWriteStdin => "process/writeStdin" {
         params: v2::ProcessWriteStdinParams,
         serialization: process_handle(params.process_handle),
         response: v2::ProcessWriteStdinResponse,
     },
-    #[experimental("process/kill")]
     /// Terminate a running `process/spawn` session by client-supplied `processHandle`.
     ProcessKill => "process/kill" {
         params: v2::ProcessKillParams,
         serialization: process_handle(params.process_handle),
         response: v2::ProcessKillResponse,
     },
-    #[experimental("process/resizePty")]
     /// Resize a running PTY-backed `process/spawn` session by client-supplied `processHandle`.
     ProcessResizePty => "process/resizePty" {
         params: v2::ProcessResizePtyParams,
@@ -1265,19 +1229,16 @@ client_request_definitions! {
         serialization: None,
         response: FuzzyFileSearchResponse,
     },
-    #[experimental("fuzzyFileSearch/sessionStart")]
     FuzzyFileSearchSessionStart => "fuzzyFileSearch/sessionStart" {
         params: FuzzyFileSearchSessionStartParams,
         serialization: fuzzy_session_id(params.session_id),
         response: FuzzyFileSearchSessionStartResponse,
     },
-    #[experimental("fuzzyFileSearch/sessionUpdate")]
     FuzzyFileSearchSessionUpdate => "fuzzyFileSearch/sessionUpdate" {
         params: FuzzyFileSearchSessionUpdateParams,
         serialization: fuzzy_session_id(params.session_id),
         response: FuzzyFileSearchSessionUpdateResponse,
     },
-    #[experimental("fuzzyFileSearch/sessionStop")]
     FuzzyFileSearchSessionStop => "fuzzyFileSearch/sessionStop" {
         params: FuzzyFileSearchSessionStopParams,
         serialization: fuzzy_session_id(params.session_id),

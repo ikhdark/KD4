@@ -69,9 +69,7 @@ pub(crate) fn flat_tool_name(tool_name: &ToolName) -> Cow<'_, str> {
 
 pub(crate) fn requested_tool_mode(turn_context: &TurnContext) -> ToolMode {
     turn_context.model_info.tool_mode.unwrap_or_else(|| {
-        if turn_context.config.features.enabled(Feature::CodeModeOnly) {
-            ToolMode::CodeModeOnly
-        } else if turn_context.config.features.enabled(Feature::CodeMode) {
+        if turn_context.config.features.enabled(Feature::CodeMode) {
             ToolMode::CodeMode
         } else {
             ToolMode::Direct

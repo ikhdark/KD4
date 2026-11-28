@@ -7,18 +7,9 @@ stdout. Older readers that do not know the alias still have the aggregate. Nativ
 can resolve it without another file. Live events and distinct stream views
 are unchanged.
 
-Control intermediate activity records in the fork configuration:
-
-```toml
-[features]
-rollout_activity = true
-```
-
-The current [feature registry](../features/src/lib.rs) enables `rollout_activity`
-by default; set it to `false` to disable capture. This is a runtime configuration
-flag, not a Cargo build feature. Older binaries without the implementation cannot
-enable it. It affects new events in sessions using that configuration, including
-resumed sessions; it cannot recover events omitted by older runs.
+Intermediate activity is recorded by default. `features.rollout_activity=false`
+prevents retention of new intermediate events, including in resumed sessions.
+It does not remove earlier records or affect canonical completed history.
 
 Captured events use the existing JSONL `event_msg` representation:
 
@@ -129,11 +120,12 @@ watermark after the previous claim is released or expires. A periodic slice
 can let an individual long rollout finish so it cannot permanently block
 coverage.
 
-## Opt-in append writer-open timing
+## Append writer-open timing during diagnostic capture
 
-For a diagnostic backend launch, set `CODEX_ROLLOUT_WRITER_OPEN_TIMING=1`
-and `CODEX_RUNTIME_OBSERVATIONS=1`, with
-`CODEX_RUNTIME_OBSERVATIONS_DIR` pointing to an existing absolute directory.
+For a diagnostic backend launch, `CODEX_RUNTIME_OBSERVATIONS_DIR` selects an
+existing absolute capture directory.
+Leave `CODEX_RUNTIME_OBSERVATIONS` unset or set it to `1`; other values
+disable capture.
 The [runtime observations journal](../protocol/src/timing/observations.rs)
 admits one `rollout_writer_open_summary` per returned append writer-open
 attempt while the bounded lane is available, not one row per record. Queue
@@ -143,10 +135,10 @@ tail when the writer can report it; writer failure or process exit can also leav
 an unconfirmed tail. Rows identify the rollout by its normalized path hash, not
 its path or contents.
 
-`CODEX_RUNTIME_OBSERVATIONS=1` also captures the exact index record stream
-observed during reconstruction, without requiring writer-open timing. The
-`reload_rollout_observed` row uses the same bounded admission and confirms
-neither an atomic snapshot nor durable storage. An absent row is not evidence
+The `reload_rollout_observed` row records a hash and counts for the normalized
+index stream observed during reconstruction, not the stream bytes or hydrated
+payloads. It uses the same bounded admission and confirms neither an atomic
+snapshot nor durable storage. An absent row is not evidence
 that no reconstruction occurred.
 
 The summary reports elapsed nanoseconds for the owner, lock acquisition,

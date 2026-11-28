@@ -235,7 +235,6 @@ fn normalized_task_fingerprint(
     let mut request = serde_json::to_value(params).unwrap_or(Value::Null);
     if let Value::Object(request) = &mut request {
         request.remove("clientUserMessageId");
-        request.remove("runIndependently");
     }
     canonicalize_task_fingerprint_json(&mut request);
     let identity = task_fingerprint_envelope(request, workspace_identity, settings_identity);
@@ -266,13 +265,12 @@ fn identical_task_in_flight_error(
     existing: &crate::thread_state::InFlightTaskReference,
 ) -> JSONRPCErrorError {
     let mut error = invalid_request(
-        "an identical task is already running; attach to the existing task or set runIndependently to true",
+        "an identical task is already running; attach to the existing task or wait for it to finish",
     );
     error.data = Some(serde_json::json!({
         "reason": "identicalTaskInFlight",
         "threadId": existing.thread_id.to_string(),
         "turnId": existing.turn_id,
-        "runIndependentlyOverride": "runIndependently",
     }));
     error
 }
@@ -1159,11 +1157,8 @@ impl TurnRequestProcessor {
                 ),
             );
         }
-        let task_fingerprint = if params.run_independently.unwrap_or(false) {
-            None
-        } else {
-            Self::turn_task_fingerprint(&params, thread.as_ref(), &additional_context).await
-        };
+        let task_fingerprint =
+            Self::turn_task_fingerprint(&params, thread.as_ref(), &additional_context).await;
         let environment_selections =
             resolve_turn_environment_selections(self.thread_manager.as_ref(), params.environments)?;
 
@@ -2046,12 +2041,7 @@ async fn classify_bug_report(
             .config
             .features
             .enabled(Feature::EnableRequestCompression),
-        context.config.features.enabled(Feature::RuntimeMetrics),
         None,
-        context
-            .config
-            .features
-            .enabled(Feature::ConcurrentReasoningSummaries),
         None,
         context.config.http_client_factory(),
     );

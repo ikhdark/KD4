@@ -102,8 +102,6 @@ use codex_app_server_protocol_types::McpServerStatus;
 use codex_app_server_protocol_types::McpServerStatusDetail;
 use codex_app_server_protocol_types::McpServerToolCallParams;
 use codex_app_server_protocol_types::McpServerToolCallResponse;
-use codex_app_server_protocol_types::MockExperimentalMethodParams;
-use codex_app_server_protocol_types::MockExperimentalMethodResponse;
 use codex_app_server_protocol_types::ModelListParams;
 use codex_app_server_protocol_types::ModelListResponse;
 use codex_app_server_protocol_types::PermissionProfileListParams;

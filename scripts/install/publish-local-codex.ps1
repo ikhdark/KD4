@@ -4,7 +4,6 @@ param(
     # The just recipe opts into compact status; -Verbose restores all proof output.
     [switch]$Concise,
     [switch]$SkipBuild,
-    [switch]$AutoSkipBuild,
     [switch]$NoSccache,
     [switch]$BuildOnly,
 
@@ -20,7 +19,6 @@ param(
     [string]$InstallDir = $env:CODEX_LOCAL_PUBLISH_DIR,
     [string]$BackupDir,
 
-    [switch]$FastProof,
 
     [switch]$FailOnStaleSourceBuild,
 
@@ -554,12 +552,12 @@ function Get-LocalPublishCommand {
     $publisherPath = Join-Path $PSScriptRoot "publish-local-codex.ps1"
     $frontendArgs = if ($PublishForkFrontend) { " -PublishForkFrontend -ForkRoot `"$ForkRoot`"" } else { "" }
     if ($Profile -eq "pgo" -and -not [string]::IsNullOrWhiteSpace($PgoGenerateDirectory)) {
-        return "powershell -NoProfile -ExecutionPolicy Bypass -File `"$publisherPath`" -Concise -AutoSkipBuild -NoSccache -BuildOnly -Profile $Profile -PgoGenerateDirectory `"$PgoGenerateDirectory`""
+        return "powershell -NoProfile -ExecutionPolicy Bypass -File `"$publisherPath`" -Concise -NoSccache -BuildOnly -Profile $Profile -PgoGenerateDirectory `"$PgoGenerateDirectory`""
     }
     if ($Profile -eq "pgo") {
         return "powershell -NoProfile -ExecutionPolicy Bypass -File `"$publisherPath`" -Concise -SkipBuild -NoSccache -Profile $Profile -PgoProfileData `"$PgoProfileData`" -ConfigureDesktopLocalCli -RestartDesktopIfNeeded$frontendArgs"
     }
-    return "powershell -NoProfile -ExecutionPolicy Bypass -File `"$publisherPath`" -Concise -AutoSkipBuild -Profile $Profile -ConfigureDesktopLocalCli -RestartDesktopIfNeeded$frontendArgs"
+    return "powershell -NoProfile -ExecutionPolicy Bypass -File `"$publisherPath`" -Concise -Profile $Profile -ConfigureDesktopLocalCli -RestartDesktopIfNeeded$frontendArgs"
 }
 
 function Get-LocalPublishBuildTarget {
@@ -1803,19 +1801,8 @@ function Invoke-ForkFrontendPublish {
 }
 
 function Write-DesktopProof {
-    param(
-        [bool]$BinaryChanged,
-        [switch]$FastProof
-    )
-
-    if ($FastProof -and -not $BinaryChanged) {
-        Write-ProofLine "desktopAppPackage" "<skipped: fast proof no-op>"
-        Write-ProofLine "desktopAppExecutable" "<skipped: fast proof no-op>"
-    }
-    else {
-        Write-ProofLine "desktopAppPackage" (Get-CodexDesktopPackageProof)
-        Write-ProofLine "desktopAppExecutable" (Get-CodexDesktopExecutableProof)
-    }
+    Write-ProofLine "desktopAppPackage" (Get-CodexDesktopPackageProof)
+    Write-ProofLine "desktopAppExecutable" (Get-CodexDesktopExecutableProof)
     Write-ProofLine "desktopAppLaunchCommand" (Get-CodexDesktopLaunchCommand)
 }
 
@@ -4178,7 +4165,7 @@ if ($SkipBuild -and $null -eq $sourceBundle) {
     $sourceBuildStampMustRemainValid = $true
     $buildInputSnapshotBefore = $rawSkipDecision.SourceSnapshot
 }
-if ($AutoSkipBuild -and -not $SkipBuild) {
+if (-not $SkipBuild -and -not $BuildOnly) {
     $autoSkipBuildDecision = Get-AutoSkipBuildDecision `
         -RepoRoot $repoRoot `
         -StampPath $buildStampPath `
@@ -4470,7 +4457,7 @@ if (
     }
     throw "Cannot safely publish because running-target process detection was indeterminate: $probeFailure. Rerun after fixing process access, or explicitly use -AllowRunningTarget."
 }
-Write-DesktopProof -BinaryChanged $binaryChanged -FastProof:$FastProof
+Write-DesktopProof
 if ($sourceBuildStale) {
     Write-ProofLine "publishReadiness" "blocked: source build stale"
 }

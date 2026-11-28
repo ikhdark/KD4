@@ -33,9 +33,12 @@ Current KD4 native packages do not require or build sandbox helpers.
 
 When intentionally reusing GitHub artifacts instead, replace `--vendor-src` with
 an explicit `--workflow-url`, or supply `--workflow-name` and, where needed,
-`--github-repo`. There is no implicit workflow name and no fallback to an upstream
-workflow. Native staging without a vendor source or workflow selector fails before
-GitHub repository discovery. Local vendor input cannot be combined with workflow artifact options.
+`--github-repo`. The corresponding environment settings are
+`CODEX_STAGE_WORKFLOW_NAME` and `CODEX_STAGE_GITHUB_REPO`. There is no implicit
+workflow name and no fallback to an upstream workflow. Native staging without
+vendor input or a workflow selector fails before GitHub repository discovery.
+`--vendor-src` cannot be combined with `--workflow-url` or `--workflow-name`,
+including a workflow name selected through the environment.
 That route downloads artifacts and requires the configured GitHub tooling/access.
 
 `codex-cli/scripts/build_npm_package.py` remains the package-specific entry point.
@@ -43,7 +46,8 @@ It accepts `--package`, `--version` (or `--release-version`), `--staging-dir`, a
 `--pack-output`; native packages additionally require `--vendor-src` pointing at
 a prehydrated canonical vendor tree. Use the root staging helper for a matching
 set of CLI, native, and SDK tarballs, or pass both `--cli-tarball` and
-`--native-tarball` when packing an SDK against an already staged local set.
+`--native-tarball` with `--package codex-sdk --pack-output` when packing the SDK
+against an already staged local set.
 An SDK pack with no local pair still resolves its dependencies normally.
 `--pack-output` runs the smoke install before returning the tarball. For a
 no-install diagnostic of the launcher or a prehydrated native package, stage

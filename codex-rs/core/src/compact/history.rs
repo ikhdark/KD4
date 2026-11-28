@@ -217,10 +217,13 @@ fn is_compaction_text_bookkeeping_item(item: &ResponseItem) -> bool {
             matches!(part, ContentItem::InputText { text } if text.starts_with('{')
             && serde_json::from_str::<serde_json::Value>(text).is_ok_and(|value| {
                 value["kind"] == COMPACT_TEXT_OMISSION_MARKER
-                    || (value["kind"] == "local_compaction_text_recovery"
-                        && value["artifact_id"].is_string())
+                    || is_source_recovery_sidecar(&value)
             }))
         })
+}
+
+fn is_source_recovery_sidecar(value: &serde_json::Value) -> bool {
+    value["kind"] == "local_compaction_text_recovery" && value["artifact_id"].is_string()
 }
 
 /// Bind this compaction's omission receipts to the artifact that holds their
@@ -531,7 +534,46 @@ pub(crate) fn task_compaction_items(items: &[ResponseItem]) -> Vec<ResponseItem>
         true
     });
     retained.reverse();
-    retained
+    // Older local checkpoints embedded their source locators in summary
+    // messages. Keep those locators when a replacement drops the old summary.
+    let mut history = Vec::with_capacity(retained.len());
+    for mut item in retained {
+        let mut sidecars = Vec::new();
+        if is_compaction_summary_item(&item)
+            && let ResponseItem::Message {
+                id: Some(summary_id),
+                content,
+                ..
+            } = &mut item
+        {
+            content.retain(|part| {
+                if let ContentItem::InputText { text } = part
+                    && text.starts_with('{')
+                    && serde_json::from_str(text)
+                        .is_ok_and(|value| is_source_recovery_sidecar(&value))
+                {
+                    let mut sidecar = compaction_context_message(text.clone());
+                    if let ResponseItem::Message { id, .. } = &mut sidecar {
+                        // The source selector is rebuilt independently for archival.
+                        // Give the same legacy locator the same ID in both copies.
+                        *id = Some(ResponseItemId::with_suffix(
+                            "msg_sctx",
+                            format_args!(
+                                "legacy_compaction_recovery_{summary_id}_{}",
+                                sidecars.len()
+                            ),
+                        ));
+                    }
+                    sidecars.push(sidecar);
+                    return false;
+                }
+                true
+            });
+        }
+        history.push(item);
+        history.extend(sidecars);
+    }
+    history
 }
 
 /// Earlier pin sidecars are superseded: each compaction rebuilds one current pin set from

@@ -1,0 +1,20 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "Parameters for `thread/incrementElicitation`.",
+  "properties": {
+    "holdDispatch": {
+      "default": false,
+      "description": "Also hold new tool handler admissions until this lease is released.",
+      "type": "boolean"
+    },
+    "threadId": {
+      "description": "Thread on which a connection-owned out-of-band elicitation lease should be acquired.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "threadId"
+  ],
+  "title": "ThreadIncrementElicitationParams",
+  "type": "object"
+}

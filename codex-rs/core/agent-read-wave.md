@@ -26,16 +26,22 @@ Each request maps to a `report_index` in the returned `reports` array. Aliases
 share the same index. Check receipt status and evidence before accepting;
 a null index is unfinished or unavailable. The helper does not retry any
 admission, even if it failed before dispatch. Review unresolved producers
-and their native failures separately. You can collect again on the same
-wave once pending work settles; do not reassign or follow up on its producers
-as part of collection.
+and their native failures separately. After an `all` timeout, collect the same
+admissions again. For `any` or `ready`, continue with the returned `remaining`
+wave. Do not reassign or follow up on producers to recover a result.
 
 When early reports have useful independent work (for example, inspecting cited
 evidence) and other workers may run much longer, pass `{completion_mode:"any"}`.
 The helper then returns at the first terminal worker with a `remaining` wave;
 store `remaining` and collect it in a later cell. Its rows map only the
-producers that were still uncollected. The default (`"all"`) still returns once
-every admitted worker settles.
+producers without a returned terminal outcome. If multiple reports may already be ready,
+use `{completion_mode:"ready"}` instead. It returns terminal attempts found
+in the first productive scan and a `remaining` wave, without waiting for the
+others or scanning again to catch later arrivals. Use `"any"` when getting one
+report as early as possible matters. The default (`"all"`) waits for every
+admitted worker, subject to the wait deadline. If the wait ends before attempts
+are pinned, pending rows name only the admitted target and assignment; they do
+not carry an attempt ID.
 
 Make the source version, scope, and evidence requirements explicit in the
 message when they differ. For independent verification or separate owners,
@@ -50,6 +56,36 @@ read-only assignment with both question IDs when one inspection can answer
 both and neither answer requires independent verification. Ask the worker
 to return each answer and its evidence separately. This is a dispatch
 choice, not automatic matching of different messages by the helper.
+
+### Apply structured results as they arrive
+
+For workers that agreed to the [compact V1 handoff](agent-coordination.md#return-compact-structured-handoffs),
+collect with `{completion_mode:"ready"}`. Use `"any"`
+if you want to process one terminal attempt at a time. By default, retrieved
+reports include `report.handoff`: `state:"ready"` carries `findings` and
+`unresolved_ids`; `"invalid"` means the summary did not match the compact
+shape; `"unavailable"` means the receipt was not completed and unblocked.
+Use the exact receipt IDs for recovery. A ready handoff is a worker claim,
+not a verdict or proof that the assigned scope is complete. The wave helper
+omits `coverage_id` from admitted rows; reconcile any tracked dispatch in the
+[parent coverage inventory](agent-coordination.md#parent-coverage).
+
+Keep the initial assignment-to-finding-ID map. In each cell, consume only
+the new reports, using `results[].report_index` to recover their request
+IDs. Check the finding IDs and disposition vocabulary against those
+assignments before updating the keyed inventory. Write only the touched
+finding entries and keep the exact assignment/attempt IDs with each
+claim. Aliases share a report and must not count as a second occurrence.
+Do not overwrite a conflicting claim or drop IDs listed in
+`unresolved_ids`, omitted from the report, or assigned to failed or
+uncollected producers.
+
+Store the inventory updates and `batch.remaining` in the same successful
+cell. Also retain any `unresolved` admissions, `unavailable` reads and
+invalid or blocked handoffs with their recovery IDs; these are not part
+of `remaining` and still need separate reconciliation. After the cell
+commits, continue using `remaining`, not the original wave. This keeps
+prior dispositions without rereading or reprinting earlier reports.
 
 ## Older builds: manual equivalent
 

@@ -108,8 +108,9 @@ pub struct TurnDiffTracker {
     mutation_revision: u64,
     attributed_mutation_revision: u64,
     /// Command executions without admission proof that they were read-only.
-    /// Generation purpose labels use it; caches still use `mutation_revision`.
     unproven_command_revision: u64,
+    /// Commands classified as mutating from argv, for reporting only.
+    command_mutation_intent_revision: u64,
     read_only_command_calls: HashSet<String>,
     /// Exact patch effects since each validation baseline, in validation
     /// revisions. Unknown effects invalidate the proof without discarding the
@@ -151,6 +152,7 @@ impl Default for TurnDiffTracker {
             mutation_revision: 0,
             attributed_mutation_revision: 0,
             unproven_command_revision: 0,
+            command_mutation_intent_revision: 0,
             read_only_command_calls: HashSet::new(),
             rendered_diffs: BTreeMap::new(),
             unavailable_paths: BTreeSet::new(),
@@ -387,11 +389,15 @@ impl TurnDiffTracker {
     }
 
     /// Commands invalidate cached observations, not the apply-patch-only diff.
-    pub(crate) fn record_command_execution(&mut self, call_id: &str) {
+    pub(crate) fn record_command_execution(&mut self, call_id: &str, classified_mutation: bool) {
         self.mutation_revision = self.mutation_revision.saturating_add(1);
         if !self.read_only_command_calls.contains(call_id) {
             codex_apply_patch::invalidate_change_ownership_hints();
             self.unproven_command_revision = self.unproven_command_revision.saturating_add(1);
+            if classified_mutation {
+                self.command_mutation_intent_revision =
+                    self.command_mutation_intent_revision.saturating_add(1);
+            }
         }
     }
 
@@ -486,6 +492,10 @@ impl TurnDiffTracker {
 
     pub(crate) fn attributed_mutation_revision(&self) -> u64 {
         self.attributed_mutation_revision
+    }
+
+    pub(crate) fn command_mutation_intent_revision(&self) -> u64 {
+        self.command_mutation_intent_revision
     }
 
     pub(crate) fn unproven_command_revision(&self) -> u64 {

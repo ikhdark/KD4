@@ -40,6 +40,10 @@ impl PlanToolOutput {
         if let Some(fields) = response.as_object_mut() {
             // This is a display projection, not a full replay authority.
             fields.insert("pinned_requirements".into(), serde_json::json!(self.lineage.pinned_requirements()));
+            let inventory = self.lineage.inventory();
+            if !inventory.is_empty() {
+                fields.insert("inventory".into(), serde_json::json!(inventory));
+            }
             let remaining = self.lineage.remaining_requirements(&self.current_plan);
             if !remaining.is_empty() {
                 fields.insert("remaining_requirements".into(), serde_json::json!(remaining));
@@ -216,10 +220,13 @@ impl PlanHandler {
                 ))
             })?;
         requested_args.sampling_revision = step_context.plan_sampling_revision.clone();
+        requested_args.anchor_work_input =
+            turn.config.features.enabled(codex_features::Feature::Kd4Runtime);
         if usize::from(requested_args.plan.is_some()) + usize::from(requested_args.set.is_some())
-            + usize::from(!requested_args.pin.is_empty()) != 1 {
+            + usize::from(!requested_args.pin.is_empty())
+            + usize::from(requested_args.inventory.is_some()) != 1 {
             return Err(no_effects(
-                "provide exactly one of plan, set or a nonempty pin".to_string(),
+                "provide exactly one of plan, set, a nonempty pin or inventory".to_string(),
             ));
         }
         let active = requested_args
@@ -273,16 +280,18 @@ impl PlanHandler {
                     "update_plan cannot publish after this turn sealed its receipt; no changes were made".into(),
                 ));
             }
-            // Anchor the first checklist to accepted input. Later status-only
-            // updates still avoid history scans and keep that original anchor.
-            let scope_guard = if (requested_args.plan.is_some()
+            // Anchor new work to accepted input, not to its checklist summary.
+            // Incremental status updates keep the existing input anchors.
+            let scope_guard = if (requested_args.plan.is_some() || requested_args.inventory.is_some()
                 || !requested_args.pin.is_empty() || !requested_args.superseded.is_empty()
                 || !requested_args.scope_change_instructions.is_empty()
                 || !requested_args.scope_change_refs.is_empty()) && requested_args.needs_scope_inputs(
                 session.services.plan_store.snapshot().await.as_ref(),
             ) {
                 let (guard, inputs) = tokio::select! {
-                    result = session.plan_scope_inputs() => result.map_err(|error|
+                    result = session.plan_scope_inputs_for_turn(
+                        requested_args.anchor_work_input.then_some(turn.sub_id.as_str()),
+                    ) => result.map_err(|error|
                         no_effects(format!("scope authorization unavailable: {error}; no changes were made")))?,
                     _ = cancellation_token.cancelled() => return Err(no_effects(
                         "update_plan was cancelled before scope authorization; no changes were made".into(),
@@ -293,6 +302,28 @@ impl PlanHandler {
             } else {
                 None
             };
+            if let Some(inventory) = &requested_args.inventory {
+                for (index, call_id) in inventory.validation_receipts().enumerate() {
+                    if index == 8 {
+                        return Err(no_effects("cite at most eight native validation receipts per inventory update".into()));
+                    }
+                    let Some(proof) = crate::tools::command_output_artifact::load_durable_receipt(
+                        turn.config.codex_home.as_path(), &session.thread_id().to_string(), call_id,
+                    ).await.and_then(|value| serde_json::from_value::<codex_agent_task_store::NativeCommandResult>(value).ok()) else {
+                        continue;
+                    };
+                    let result = if let Some(environment) = turn.environments.primary()
+                        && environment.environment_id == codex_exec_server::LOCAL_ENVIRONMENT_ID
+                    {
+                        let sandbox = turn.file_system_sandbox_context(None, environment.cwd());
+                        proof.verify_current(&proof.argv, turn.config.cwd.as_path(), Some(&sandbox))
+                            .await.map(|()| proof.argv).map_err(str::to_owned)
+                    } else {
+                        Err("local execution environment unavailable".into())
+                    };
+                    requested_args.validated_receipts.insert(call_id.to_string(), result);
+                }
+            }
             let mutation_revision = tracker.lock().await.current_mutation_revision();
             let staged = session
                 .services

@@ -595,6 +595,10 @@
     }
   },
   "properties": {
+    "allowProviderModelFallback": {
+      "description": "Allow a provider with an authoritative static model catalog to replace an unavailable requested model with its default. Requested `gpt-5.6-sol` models remain pinned to Sol.",
+      "type": "boolean"
+    },
     "approvalPolicy": {
       "anyOf": [
         {
@@ -630,11 +634,36 @@
         "null"
       ]
     },
+    "environments": {
+      "description": "Optional sticky environments for this thread.\n\nOmitted selects the default environment when environment access is enabled. Empty disables environment access for turns that do not provide a turn override. Non-empty selects the first environment as the current turn environment.",
+      "items": {
+        "$ref": "#/definitions/TurnEnvironmentParams"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
     "ephemeral": {
       "type": [
         "boolean",
         "null"
       ]
+    },
+    "experimentalRawEvents": {
+      "description": "If true, opt into emitting raw Responses API items on the event stream. This is for internal use only (e.g. Codex Cloud).",
+      "type": "boolean"
+    },
+    "historyMode": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ThreadHistoryMode"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Preferred persisted thread history contract for this new thread. Local rollout-backed servers fall back to `legacy` for `paginated` requests. The returned thread's `historyMode` reports the selected contract."
     },
     "model": {
       "type": [
@@ -643,6 +672,25 @@
       ]
     },
     "modelProvider": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "permissionProfile": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/PermissionProfile_for_AbsolutePathBuf"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Exact permission profile for this thread. When both this and the legacy `sandbox` projection are present, this field is authoritative."
+    },
+    "permissions": {
+      "description": "Named profile id for this thread. Cannot be combined with `sandbox` or `permissionProfile`.",
       "type": [
         "string",
         "null"
@@ -658,6 +706,23 @@
         }
       ]
     },
+    "projectId": {
+      "description": "Optional project identity for this new thread. Durable threads persist the assignment; ephemeral threads expose it only in live responses.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "runtimeWorkspaceRoots": {
+      "description": "Replace the thread's runtime workspace roots. Paths must be absolute.",
+      "items": {
+        "$ref": "#/definitions/AbsolutePathBuf"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
     "sandbox": {
       "anyOf": [
         {
@@ -666,6 +731,16 @@
         {
           "type": "null"
         }
+      ]
+    },
+    "selectedCapabilityRoots": {
+      "description": "Capability roots selected for this thread by the hosting platform.",
+      "items": {
+        "$ref": "#/definitions/SelectedCapabilityRoot"
+      },
+      "type": [
+        "array",
+        "null"
       ]
     },
     "serviceName": {

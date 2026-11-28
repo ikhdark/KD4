@@ -62,7 +62,9 @@ pub fn validate_config_lock_replay(
 
     let expected_lock = config_lock_for_comparison(expected_lock, options);
     let actual_lock = config_lock_for_comparison(actual_lock, options);
-    if expected_lock != actual_lock {
+    if toml_value(&expected_lock, "expected config lock")?
+        != toml_value(&actual_lock, "resolved config lock")?
+    {
         let diff = compact_diff("config", &expected_lock, &actual_lock)
             .unwrap_or_else(|err| format!("failed to build config lock diff: {err}"));
         return Err(config_lock_error(format!(
@@ -125,6 +127,16 @@ fn config_lock_for_comparison(
 ) -> ConfigLockfileToml {
     let mut lockfile = lockfile.clone();
     clear_config_lock_debug_controls(&mut lockfile.config);
+    lockfile.config.include_apps_instructions = None;
+    lockfile.config.completed_tool_history_projection = None;
+    lockfile.config.pressure_reasoning_retirement = None;
+    if let Some(skills) = lockfile.config.skills.as_mut() {
+        skills.bundled = None;
+        skills.include_instructions = None;
+        if skills.config.is_empty() {
+            lockfile.config.skills = None;
+        }
+    }
     if let Some(features) = lockfile.config.features.as_mut() {
         features.clear_removed_compatibility_entries();
     }

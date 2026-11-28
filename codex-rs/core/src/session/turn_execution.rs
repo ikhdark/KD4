@@ -125,7 +125,7 @@ impl GenerationRequestDisposition {
 pub(crate) struct SamplingRequestBaselines {
     mutation_revision: u64,
     attributed_mutation_revision: u64,
-    unproven_command_revision: u64,
+    command_mutation_intent_revision: u64,
     plan_revision: u64,
     plan_progress_revision: Option<String>,
     input_revision: u64,
@@ -139,8 +139,8 @@ impl SamplingRequestBaselines {
         self.attributed_mutation_revision = revision;
     }
 
-    pub(crate) fn set_unproven_command_revision(&mut self, revision: u64) {
-        self.unproven_command_revision = revision;
+    pub(crate) fn set_command_mutation_intent_revision(&mut self, revision: u64) {
+        self.command_mutation_intent_revision = revision;
     }
 
     fn revision_key(&self) -> String {
@@ -170,7 +170,7 @@ impl SamplingRequestBaselines {
 pub(crate) struct SamplingRequestSettledState {
     pub(crate) mutation_revision: u64,
     pub(crate) attributed_mutation_revision: u64,
-    pub(crate) unproven_command_revision: u64,
+    pub(crate) command_mutation_intent_revision: u64,
     pub(crate) tool_exposure_revision: u64,
 }
 
@@ -1855,11 +1855,13 @@ impl SamplingRequestSignalCollector {
         // initial/compaction cases are selected by the caller before this
         // post-tool classifier runs. Commands proven read-only at admission
         // still advance `mutation_revision` for invalidation, not this label.
+        // Unknown shell effects also invalidate caches without labeling the
+        // following request as implementation or repair.
         if has_pending_input {
             Some(TurnTimingGenerationPurpose::InitialReasoning)
         } else if state.saw_mutation
             || settled.attributed_mutation_revision > baselines.attributed_mutation_revision
-            || settled.unproven_command_revision > baselines.unproven_command_revision
+            || settled.command_mutation_intent_revision > baselines.command_mutation_intent_revision
         {
             Some(if observed_failure {
                 TurnTimingGenerationPurpose::Repair
@@ -3789,7 +3791,7 @@ impl TurnExecutionControl {
         SamplingRequestBaselines {
             mutation_revision,
             attributed_mutation_revision: mutation_revision,
-            unproven_command_revision: 0,
+            command_mutation_intent_revision: 0,
             plan_revision: self.plan_revision,
             plan_progress_revision: self.plan.as_ref().map(|plan| plan.progress_revision.clone()),
             input_revision: self.input_revision,

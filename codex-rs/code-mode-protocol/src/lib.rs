@@ -34,6 +34,7 @@ pub use output_projection::model_visible_error_text;
 pub use output_projection::model_visible_tool_result;
 pub use output_projection::omit_first_failure_history;
 pub use output_projection::printed_tool_result;
+pub use output_projection::pack_evidence_sequence;
 
 /// Marks the locally constructed MCP envelope. Its structuredContent schema is
 /// an independent schema resource supplied by the server, including local refs.

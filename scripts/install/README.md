@@ -62,9 +62,11 @@ does not install or restart Desktop.
 
 The publisher builds the CLI and Code Mode host,
 including freshness checks, rollback, Desktop configuration, and restart
-safety. Desktop uses the fork home (`C:\Users\kuh\Desktop\LOCAL-KD`), not the
-upstream home. Publishing can restart Desktop; `-BuildOnly` only prepares the
-bundle. Existing protections may defer activation when invoked inside Codex.
+safety. When routing Desktop to KD4, the publisher defaults to the fork home
+(`%USERPROFILE%\Desktop\LOCAL-KD`), not the upstream home. Override it with
+`-LocalCodexHome` or `CODEX_LOCAL_CODEX_HOME`. Publishing can restart Desktop;
+`-BuildOnly` only prepares the bundle. Existing protections may defer activation
+when invoked inside Codex.
 `just publish-local-codex-final` also passes `-PublishForkFrontend`: it publishes
 the editable sibling `Codex-Fork` frontend and resolves Desktop restart to that
 fork's executable, never the Store app. Override its location with `-ForkRoot`.
@@ -82,9 +84,12 @@ behavior. Frontend installation precedes backend activation, using separate
 transactions: a later backend failure leaves the verified frontend installed and
 its matched rollback bundle available. No profile or user-data migration occurs.
 
-Build freshness includes the bytes of the automatically selected Cargo Rusty V8
-cache archive, not just explicit archive overrides. A cached archive change
-invalidates auto-skip even if file timestamps are preserved.
+Ordinary publishes reuse a current content-bound build by default. `-BuildOnly`
+bypasses publisher-level build reuse and invokes Cargo unless `-DryRun` was
+selected; Cargo can still reuse fresh compilation units. Build freshness includes
+the bytes of the automatically selected Cargo Rusty V8 cache archive, not just
+explicit overrides. A cached archive change invalidates reuse even if timestamps
+are preserved.
 
 External `-SkipBuild -SourceBundleManifest` bundles use their verified target,
 version, inventory identity, and file digests rather than scanning the unrelated
@@ -99,8 +104,9 @@ by size and SHA-256; the freshness stamp separately binds its digest so
 auto-skip can reuse the original evidence, not recreate it from the new shell.
 An authenticated receipt travels with both executables when the runtime bundle
 is replaced. A legacy stamp without a receipt does not authenticate any adjacent
-sidecar. An already-current installed pair is still a no-op. The receipt is
-not a trace of every compiler/linker subprocess, a reusable managed frozen
+sidecar. An already-current installed executable pair is not replaced and its
+receipt is not refreshed. Frontend installation, Desktop routing and a requested
+restart are separate from backend replacement. The receipt is not a trace of every compiler/linker subprocess, a reusable managed frozen
 bundle, or a record of dynamically selected session instructions.
 
 The local publisher does not download a missing Rusty V8 archive by default.
@@ -196,8 +202,8 @@ Rust flags and Cargo profile/incremental overrides are rejected.
 Source/toolchain/settings drift, changed training bundles/profiles, failed or
 still-running training, and mismatched optimized artifacts block the next stage.
 Changed source requires Prepare and Train again. Merged profiles use SHA-256-named
-files, and the publisher also hashes their contents, so auto-skip cannot silently
-reuse another profile. No stages run concurrently in the same `-WorkDir`.
+files. Publish revalidates the selected profile and optimized bundle without
+rebuilding. No stages run concurrently in the same `-WorkDir`.
 
 State, raw profiles, and immutable training bundles are retained under
 `codex-rs/target/pgo` by default. Use the same optional `-WorkDir` for every stage;

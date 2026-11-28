@@ -1,5 +1,4 @@
 approval_policy = "never"
-validation_mode = "benchmark"
 developer_instructions = "Use repository runners for authorized validation."
 
 
@@ -8,7 +7,3 @@ allow_login_shell = false
 background_terminal_max_timeout = 300000
 
 model_reasoning_summary = "none"
-
-[features]
-enable_fanout = false
-runtime_metrics = true

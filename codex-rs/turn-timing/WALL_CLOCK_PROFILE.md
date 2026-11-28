@@ -1,7 +1,8 @@
 # Wall-clock profile
 
-Terminal `TurnTiming` records carry `performanceObservations.wallClockProfile`
-(`schemaVersion: 1`). The [owner](src/turn_timing/wall_clock.rs) derives it at
+Terminal `TurnTiming` records can carry `performanceObservations.wallClockProfile`
+(`schemaVersion: 1`) when the timeline tail is known and
+`performanceObservations` exists as an object. The [owner](src/turn_timing/wall_clock.rs) derives it at
 the terminal boundary, after the accepted-final tail is attached, from evidence
 already in the same record: the activity timeline, blocking waits, the native
 [dependency graph](../core/critical-path-timing.md), request/tool rows,
@@ -61,7 +62,7 @@ Shared definitions:
 | `parallelismOpportunityRatio` | Time with exactly one leaf execution while a ready wait was pending / time with exactly one. A ready operation cannot depend on unfinished work; resource and policy safety stay unverified. |
 | `avoidableSerializationTime` | Ready waits while another execution was active. An upper bound that includes policy-required serialization. |
 | `recoveryLatencyAmplification` | Union of failed model attempts/tool calls and their recovery (retry events, retried attempts, failure-diagnosis/repair generations); `amplificationFactor` divides by failure time; `criticalPathNs` counts recovery-owned critical-path nodes. Cancelled attempts are not failures. An observed envelope, not counterfactual added time. |
-| `delegationBreakEvenLatency` | Per joined child: spawn tool envelope plus parent blocked wait (`breakEvenLatencyNs`), delegated span and parent concurrent time. Delegation saves elapsed time only if the child's own work exceeds the break-even; synthesis is excluded and child work needs the child capture. |
+| `delegationBreakEvenLatency` | Per joined child: spawn tool envelope plus parent blocked wait (`breakEvenLatencyNs`), delegated span and parent concurrent time. A missing spawn envelope or missing/non-containing join envelope leaves the affected values and their totals null, not zero. Delegation saves elapsed time only if the child's own work exceeds the break-even; synthesis is excluded and child work needs the child capture. |
 | `endToEndSpeedupEfficiency` | `requires_matched_comparison`: end-to-end saving / local component saving. |
 
 KDR's `tools diagnose wall-clock-profile` projects these per turn and computes

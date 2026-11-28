@@ -1867,16 +1867,19 @@ impl OutgoingMessageSender {
             .await;
     }
 
-    /// Prepare a resume response before acquiring its listener-generation fence.
-    /// The commit guard is retained through synchronous enqueue, so neither
-    /// metadata contention nor transport backpressure pins the thread state.
-    pub async fn send_resume_response_with_commit<G>(
+    /// Reserve response capacity, then prepare (without publishing) the
+    /// subscription and routing changes. One delivery deadline owns both waits.
+    pub async fn send_resume_response_with_commit<F, G>(
         &self,
         request_id: ConnectionRequestId,
         response: codex_app_server_protocol_types::ThreadResumeResponse,
         thread_originator: String,
-        commit: impl std::future::Future<Output = std::result::Result<Option<G>, JSONRPCErrorError>>,
-    ) -> bool {
+        dynamic_tool_thread_id: Option<ThreadId>,
+        prepare: impl std::future::Future<Output = std::result::Result<Option<F>, JSONRPCErrorError>>,
+    ) -> bool
+    where
+        F: FnOnce() -> G,
+    {
         let response = ClientResponsePayload::from(response);
         let serialization_start = Self::resume_serialization_start(true);
         let serialized = response.into_jsonrpc_parts_and_payload(request_id.request_id.clone());
@@ -1907,82 +1910,123 @@ impl OutgoingMessageSender {
         let request_context = self.request_context(&request_id).await;
         Self::record_resume_serialization(request_context.as_ref(), serialization_timing);
         let response_observation = Self::observe_local_resume_response(request_context.as_ref());
-        let reserve = async {
-            tokio::select! {
-                biased;
-                _ = self.delivery_shutdown.cancelled() => None,
-                result = tokio::time::timeout(RESOURCE_DELIVERY_TIMEOUT, self.sender.reserve()) => {
-                    match result {
-                        Ok(Ok(permit)) => Some(permit),
-                        Ok(Err(error)) => {
-                            warn!("failed to reserve resume response capacity: {error:?}");
-                            None
-                        }
-                        Err(_) => {
-                            warn!(connection_id = ?request_id.connection_id,
-                                "timed out enqueueing resume response");
-                            None
-                        }
-                    }
-                }
-            }
-        };
-        let permit = if let Some(context) = request_context.as_ref() {
-            reserve.instrument(context.span()).await
-        } else {
-            reserve.await
-        };
-        let Some(permit) = permit else {
-            self.fail_connection_delivery(request_id.connection_id)
-                .await;
+        let route = self
+            .active_connections
+            .lock()
+            .await
+            .get(&request_id.connection_id)
+            .map(|route| (Arc::clone(&route.initialized), route.delivery_failure.clone()));
+        let Some((initialized, route_closed)) = route else {
             self.finish_request_context(request_context.as_ref()).await;
             return false;
         };
-        let commit_result = tokio::select! {
-            biased;
-            _ = self.delivery_shutdown.cancelled() => {
-                self.finish_request_context(request_context.as_ref()).await;
-                return false;
-            },
-            result = commit => result,
+        let deadline = tokio::time::Instant::now() + RESOURCE_DELIVERY_TIMEOUT;
+        #[expect(
+            clippy::await_holding_invalid_type,
+            reason = "Retain staged subscription and active-route fences until the enqueue"
+        )]
+        let prepare_admission = async {
+            let permit = self.sender.reserve().await?;
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+            let subscription = prepare.await;
+            // Retain the active -> dynamic owners order used by disconnect
+            // and fresh calls, but do not mutate either owner during preparation.
+            let active = self.active_connections.lock().await;
+            if !active.get(&request_id.connection_id).is_some_and(|route| {
+                Arc::ptr_eq(&route.initialized, &initialized)
+                    && route.initialized.load(Ordering::Acquire)
+                    && !route.delivery_failure.is_cancelled()
+            }) {
+                return Ok(None);
+            }
+            let owners = if matches!(&subscription, Ok(Some(_))) && dynamic_tool_thread_id.is_some() {
+                Some(self.dynamic_tool_owners.lock().await)
+            } else {
+                None
+            };
+            Ok::<_, mpsc::error::SendError<()>>(Some((permit, subscription, active, owners)))
         };
-        let (message, guard) = match commit_result {
-            Ok(Some(guard)) => {
-                if let Some(response) = analytics_response {
-                    self.analytics_events_client
-                        .track_response_with_thread_originator(
-                            request_id.connection_id.0,
-                            request_id.request_id,
-                            response,
-                            thread_originator,
+        let admit = async {
+            tokio::select! {
+                biased;
+                _ = self.delivery_shutdown.cancelled() => None,
+                _ = route_closed.cancelled() => None,
+                result = tokio::time::timeout_at(deadline, prepare_admission) => Some(result),
+            }
+        };
+        let prepared = if let Some(context) = request_context.as_ref() {
+            admit.instrument(context.span()).await
+        } else {
+            admit.await
+        };
+        let committed = match prepared {
+            Some(Ok(Ok(Some((permit, subscription, active, mut owners)))))
+                if tokio::time::Instant::now() < deadline
+                    && initialized.load(Ordering::Acquire)
+                    && !self.delivery_shutdown.is_cancelled()
+                    && !route_closed.is_cancelled() =>
+            {
+                let (message, commit_guard) = match subscription {
+                    Ok(Some(publish_subscription)) => {
+                        if let (Some(thread_id), Some(owners)) =
+                            (dynamic_tool_thread_id, owners.as_mut())
+                        {
+                            owners.insert(thread_id, request_id.connection_id);
+                        }
+                        (
+                            Some(OutgoingMessage::Response(outgoing_response)),
+                            Some(publish_subscription()),
+                        )
+                    }
+                    Ok(None) => (None, None),
+                    Err(error) => (
+                        Some(OutgoingMessage::Error(OutgoingError { id: outgoing_response.id, error })),
+                        None,
+                    ),
+                };
+                let committed = commit_guard.is_some();
+                if let Some(message) = message {
+                    permit.send(OutgoingEnvelope::ToConnection {
+                        connection_id: request_id.connection_id,
+                        message,
+                        write_complete_tx: None,
+                    });
+                    drop((commit_guard, owners, active));
+                    if let Some(observation) = response_observation {
+                        observation.finish(
+                            if committed { "enqueued" } else { "error_enqueued" },
+                            serde_json::Value::Null,
                         );
+                    }
                 }
-                (
-                    OutgoingMessage::Response(outgoing_response),
-                    Some(guard),
-                )
+                committed
             }
-            Ok(None) => {
-                self.finish_request_context(request_context.as_ref()).await;
-                return false;
+            outcome => {
+                // Release any prepared guards and ingress capacity before
+                // failing the exact route. No subscription was published.
+                drop(outcome);
+                if !self.delivery_shutdown.is_cancelled() && !route_closed.is_cancelled() {
+                    let timed_out = tokio::time::Instant::now() >= deadline;
+                    if timed_out || self.sender.is_closed() {
+                        warn!(connection_id = ?request_id.connection_id, timed_out,
+                            "failed to enqueue resume response");
+                        initialized.store(false, Ordering::Release);
+                        route_closed.cancel();
+                    }
+                }
+                false
             }
-            Err(error) => (
-                OutgoingMessage::Error(OutgoingError { id: outgoing_response.id, error }),
-                None,
-            ),
         };
-        let committed = guard.is_some();
-        permit.send(OutgoingEnvelope::ToConnection {
-            connection_id: request_id.connection_id,
-            message,
-            write_complete_tx: None,
-        });
-        drop(guard);
-        if let Some(observation) = response_observation {
-            observation.finish(
-                if committed { "enqueued" } else { "error_enqueued" },
-                serde_json::Value::Null,
-            );
+        if committed && let Some(response) = analytics_response {
+            self.analytics_events_client
+                .track_response_with_thread_originator(
+                    request_id.connection_id.0,
+                    request_id.request_id,
+                    response,
+                    thread_originator,
+                );
         }
         self.finish_request_context(request_context.as_ref()).await;
         committed

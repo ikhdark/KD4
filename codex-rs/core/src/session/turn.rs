@@ -626,12 +626,17 @@ pub(crate) fn run_turn<'a>(
                     )
                     .await;
             }
+            // Steering admitted during startup belongs in the first request. Use
+            // the ordinary ordered recorder rather than building an obsolete
+            // sampling attempt just to have the steering fence discard it.
+            let drain_pending_input = can_drain_pending_input
+                || (initial_mailbox_pending && sess.input_queue.has_pending_user_intent());
             let collect_mailbox =
-                !can_drain_pending_input && std::mem::take(&mut initial_mailbox_pending);
+                !drain_pending_input && std::mem::take(&mut initial_mailbox_pending);
             let recorded_input = if logical_generation_budget.has_regular_generation_capacity()
-                && (can_drain_pending_input || collect_mailbox)
+                && (drain_pending_input || collect_mailbox)
             {
-                if can_drain_pending_input {
+                if drain_pending_input {
                     initial_mailbox_pending = false;
                 }
                 drain_and_record_pending_inputs(&sess, &turn_context, collect_mailbox, &input)
@@ -654,6 +659,9 @@ pub(crate) fn run_turn<'a>(
                 provider_overflow_recovery_attempted = false;
                 turn_execution.accepted_context_input(recorded_input.instructions_changed);
                 output_state = TurnOutputState::default();
+                if kd4_runtime && turn_context.collaboration_mode.mode != ModeKind::Plan {
+                    turn_execution.refresh_plan(sess.services.plan_store.execution_snapshot().await);
+                }
             }
             if recorded_input.renews_generation_budget {
                 logical_generation_budget.accepted_user_input();
@@ -693,7 +701,9 @@ pub(crate) fn run_turn<'a>(
                     turn_context.deferred_tool_activation_revision(),
                 );
                 baselines.set_attributed_mutation_revision(tracker.attributed_mutation_revision());
-                baselines.set_unproven_command_revision(tracker.unproven_command_revision());
+                baselines.set_command_mutation_intent_revision(
+                    tracker.command_mutation_intent_revision(),
+                );
                 baselines
             };
             let request_signals = if kd4_runtime {
@@ -2159,16 +2169,8 @@ pub(crate) fn run_turn<'a>(
 /// Refresh the default policy for normal sampling and compaction alike. Explicit
 /// overrides and authored catalog policies retain their replacement semantics.
 pub(crate) async fn validation_mode_base_instructions(turn: &TurnContext) -> Arc<BaseInstructions> {
-    let directive = match turn.validation_mode {
-        codex_protocol::validation::ValidationMode::Off =>
-            "OFF: No validation or validation-only continuation.",
-        codex_protocol::validation::ValidationMode::Compile =>
-            "COMPILE: Only task-authorized targeted compilation; no tests, formatting, or other validation.",
-        codex_protocol::validation::ValidationMode::FullHalf =>
-            "Full .5: Compile checks and other task-authorized operations are allowed; tests, full test suites, and test creation remain forbidden in every language. Non-test KD4 scripts/ workflows, including their non-compilation checks and just publish-local-codex-final, are explicitly permitted after inspecting their current options and delegated workload. Other non-compilation checks remain prohibited. Builds, formatting/editing, benchmarks, and KDA/KDR operations remain allowed unless they execute a prohibited workload. Preserve permissions and built-in safeguards. The base instructions define authorization and restrictions.",
-        codex_protocol::validation::ValidationMode::Full =>
-            "FULL: Only task-authorized validation using existing tests; do not create tests of any type.",
-    };
+    let directive =
+        "Full .5 is the only validation policy: Compile checks and other task-authorized operations are allowed; tests, full test suites, and test creation remain forbidden in every language. Non-test KD4 scripts/ workflows, including their non-compilation checks and just publish-local-codex-final, are explicitly permitted after inspecting their current options and delegated workload. Other non-compilation checks remain prohibited. Builds, formatting/editing, benchmarks, and KDA/KDR operations remain allowed unless they execute a prohibited workload. Preserve permissions and built-in safeguards. The base instructions define authorization and restrictions.";
     let mut instructions = (*turn.base_instructions).clone();
     if turn.model_info.uses_default_base_instructions {
         match tokio::task::spawn_blocking(codex_protocol::models::default_base_instructions).await {
@@ -3034,7 +3036,7 @@ async fn inspect_and_record_owned_input(
         }
         // Accepted appends keep their existing ordered commit owner. Never
         // restore a committed prefix when only its sampling waiter is dropped.
-        if let Err(error) = record_pending_input(owner, turn, item.clone(), Vec::new()).await {
+        if let Err(error) = record_pending_input(owner, turn, item.clone(), Vec::new(), true).await {
             if state.is_none() {
                 owner
                     .input_queue
@@ -3087,7 +3089,7 @@ async fn record_inspected_inputs(
     input: &[TurnInput],
 ) -> CodexResult<()> {
     for item in input {
-        record_pending_input(sess, turn_context, item.clone(), Vec::new()).await?;
+        record_pending_input(sess, turn_context, item.clone(), Vec::new(), false).await?;
         if let Some(state) = sess
             .input_queue
             .turn_state_for_sub_id(&sess.active_turn, &turn_context.sub_id)
@@ -6265,21 +6267,37 @@ impl UnsettledSamplingRequestResult {
 }
 
 
-/// Total model-visible output budget shared by one completion receipt. The
-/// untrusted contextual envelope caps its body at 4,000 bytes, so receipts
-/// stay below it; omitted bytes remain recoverable from each artifact.
+/// Shared preview token budget for one background completion batch. The
+/// contextual envelope separately limits bytes after escaping.
 const BACKGROUND_COMPLETION_OUTPUT_TOKENS: usize = 700;
 const BACKGROUND_COMPLETION_LIMIT: usize = 4;
 
-/// Render exited background commands as one contextual receipt. Each entry is
-/// the result the ordinary empty poll returned; `session_id` stays the handle
-/// the model already holds, and `output_drained: false` means that handle
-/// still has output to collect.
-fn background_completion_receipt(
+/// Render the results of ordinary empty polls. A short batch uses one
+/// fragment; oversized batches keep each terminal receipt intact rather than
+/// letting the envelope splice together fields from different commands.
+fn background_completion_receipts(
     receipts: &[(u32, crate::tools::context::ExecCommandToolOutput)],
-) -> Option<ResponseItem> {
+) -> Vec<ResponseItem> {
+    use crate::context::AdditionalContextUserFragment;
+    use crate::context::ContextualUserFragment;
+
+    fn encode(entries: &[serde_json::Value]) -> String {
+        serde_json::json!({
+            "background_completion": entries,
+            "note": "Commands started earlier with a short yield exited before this result was returned. Each entry is the terminal result an empty poll returned, so no poll is needed to learn it; a later poll of a drained session returns only its completion status and output reference. When output_drained is false, poll that session_id only for the remainder. Recover omitted output with read_tool_output and raw_output_artifact_id; do not rerun the command.",
+        })
+        .to_string()
+    }
+
+    fn fragment(value: String) -> ResponseItem {
+        ContextualUserFragment::into(AdditionalContextUserFragment::new(
+            "background_completion".to_string(),
+            value,
+        ))
+    }
+
     if receipts.is_empty() {
-        return None;
+        return Vec::new();
     }
     let per_receipt_tokens = (BACKGROUND_COMPLETION_OUTPUT_TOKENS / receipts.len()).max(120);
     let entries = receipts
@@ -6303,16 +6321,36 @@ fn background_completion_receipt(
             })
         })
         .collect::<Vec<_>>();
-    let value = serde_json::json!({
-        "background_completion": entries,
-        "note": "Commands started earlier with a short yield exited before this result was returned. Each entry is the terminal result an empty poll returned, so no poll is needed to learn it; a later poll of a drained session returns only its completion status and output reference. When output_drained is false, poll that session_id only for the remainder. Recover omitted output with read_tool_output and raw_output_artifact_id; do not rerun the command.",
-    });
-    Some(crate::context::ContextualUserFragment::into(
-        crate::context::AdditionalContextUserFragment::new(
-            "background_completion".to_string(),
-            value.to_string(),
-        ),
-    ))
+    let batch = encode(&entries);
+    if !AdditionalContextUserFragment::value_requires_recovery(&batch) {
+        return vec![fragment(batch)];
+    }
+
+    entries
+        .into_iter()
+        .zip(receipts)
+        .map(|(mut entry, (_, output))| {
+            let mut value = encode(std::slice::from_ref(&entry));
+            if AdditionalContextUserFragment::value_requires_recovery(&value) {
+                // Command, error and output are display text; never truncate
+                // the handle, completion state or artifact identity.
+                for key in ["command", "error"] {
+                    if let Some(text) = entry[key].as_str()
+                        && let Some((end, _)) = text.char_indices().nth(64)
+                    {
+                        entry[key] = format!("{}…", &text[..end]).into();
+                    }
+                }
+                entry["output"] = output.truncated_output(64).into();
+                value = encode(std::slice::from_ref(&entry));
+                if AdditionalContextUserFragment::value_requires_recovery(&value) {
+                    entry["output"] = "Output preview omitted.".into();
+                    value = encode(std::slice::from_ref(&entry));
+                }
+            }
+            fragment(value)
+        })
+        .collect()
 }
 
 #[instrument(level = "trace", skip_all)]
@@ -6436,7 +6474,7 @@ async fn drain_in_flight_with_buffer(
                             &mut receipts,
                         ) => {}
                     }
-                    response_items.extend(background_completion_receipt(&receipts));
+                    response_items.extend(background_completion_receipts(&receipts));
                     sess.record_tool_completion_ordered(
                         &turn_context, &call_id, &response_items, pending_continuation_ack,
                     )
@@ -7327,11 +7365,6 @@ fn try_run_sampling_request<'a>(
             features = sess.features.enabled_features(),
         );
         let sampling_timing_guard = turn_context.turn_timing_state.begin_sampling();
-        let uses_sequential_cutoff_reasoning_summaries = turn_context
-            .config
-            .features
-            .enabled(Feature::ConcurrentReasoningSummaries)
-            && turn_context.provider.info().is_openai();
         client_session.set_turn_timing(Arc::clone(&turn_context.turn_timing_state));
         client_session.set_startup_timing(Arc::clone(&sess.startup_timing));
         if let Some(startup_prewarm) = sess.take_session_startup_prewarm().await {
@@ -7958,7 +7991,9 @@ fn try_run_sampling_request<'a>(
                 }
                 ResponseEvent::OutputItemAdded(mut item) => {
                     assign_missing_streamed_response_item_id(&mut item, /*active_item*/ None);
-                    if crate::unified_exec::speculative_shell::announces_shell_work(&item) {
+                    if !matches!(turn_context.session_source, SessionSource::SubAgent(_))
+                        && crate::unified_exec::speculative_shell::announces_shell_work(&item)
+                    {
                         sess.services.unified_exec_manager.prime_speculative_shell();
                     }
                     if let Some((call_id, tool_name)) = tool_argument_diff_target(&item) {
@@ -8240,9 +8275,6 @@ fn try_run_sampling_request<'a>(
                     delta,
                     summary_index,
                 } => {
-                    if uses_sequential_cutoff_reasoning_summaries {
-                        continue;
-                    }
                     if let Some(active) = active_item.as_mut() {
                         if !active_item_is_streaming_to_client {
                             continue;
@@ -8268,9 +8300,6 @@ fn try_run_sampling_request<'a>(
                     }
                 }
                 ResponseEvent::ReasoningSummaryPartAdded { summary_index } => {
-                    if uses_sequential_cutoff_reasoning_summaries {
-                        continue;
-                    }
                     if let Some(active) = active_item.as_ref() {
                         if !active_item_is_streaming_to_client {
                             continue;
@@ -8285,47 +8314,7 @@ fn try_run_sampling_request<'a>(
                         error_or_panic("ReasoningSummaryPartAdded without active item".to_string());
                     }
                 }
-                ResponseEvent::ReasoningSummaryDone {
-                    item_id,
-                    text,
-                    summary_index,
-                } => {
-                    if !uses_sequential_cutoff_reasoning_summaries {
-                        continue;
-                    }
-                    let Some(active) = active_item.as_mut() else {
-                        continue;
-                    };
-                    if !active_item_is_streaming_to_client || active.id() != item_id {
-                        continue;
-                    }
-                    if summary_index > 0 {
-                        sess.send_event(
-                            &turn_context,
-                            EventMsg::AgentReasoningSectionBreak(AgentReasoningSectionBreakEvent {
-                                item_id: item_id.clone(),
-                                summary_index,
-                            }),
-                        )
-                        .await;
-                    }
-                    if let TurnItem::Reasoning(reasoning) = active {
-                        append_partial_reasoning_text(
-                            &mut reasoning.summary_text,
-                            summary_index,
-                            &text,
-                        );
-                    }
-                    let event = ReasoningContentDeltaEvent {
-                        thread_id: sess.thread_id.to_string(),
-                        turn_id: turn_context.sub_id.clone(),
-                        item_id,
-                        delta: text,
-                        summary_index,
-                    };
-                    sess.send_event(&turn_context, EventMsg::ReasoningContentDelta(event))
-                        .await;
-                }
+                ResponseEvent::ReasoningSummaryDone { .. } => {}
                 ResponseEvent::ReasoningContentDelta {
                     delta,
                     content_index,
@@ -8478,7 +8467,7 @@ fn try_run_sampling_request<'a>(
             SamplingRequestSettledState {
                 mutation_revision: tracker.current_mutation_revision(),
                 attributed_mutation_revision: tracker.attributed_mutation_revision(),
-                unproven_command_revision: tracker.unproven_command_revision(),
+                command_mutation_intent_revision: tracker.command_mutation_intent_revision(),
                 tool_exposure_revision: turn_context.deferred_tool_activation_revision(),
             }
         };

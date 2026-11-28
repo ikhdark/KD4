@@ -42,7 +42,6 @@ pub struct ThreadListParams {
     pub archived: Option<bool>,
     /// Omit to include every project, set to null for unassigned threads,
     /// or provide a project ID to return only threads in that project.
-    #[experimental("thread/list.projectId")]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -63,17 +62,15 @@ pub struct ThreadListParams {
     pub use_state_db_only: Option<bool>,
     /// Optional substring filter for thread summary metadata used by listing
     /// (the title and, when available, cached preview text). For persisted
-    /// conversation messages and matching excerpts, use the experimental
+    /// conversation messages and matching excerpts, use the
     /// `thread/search` method.
     #[ts(optional = nullable)]
     pub search_term: Option<String>,
     /// Optional direct parent thread filter. Mutually exclusive with `ancestorThreadId`.
-    #[experimental("thread/list.parentThreadId")]
     #[ts(optional = nullable)]
     pub parent_thread_id: Option<String>,
     /// Optional ancestor thread filter. Returns spawned descendants at any depth, excluding the
     /// ancestor itself. Mutually exclusive with `parentThreadId`.
-    #[experimental("thread/list.ancestorThreadId")]
     #[ts(optional = nullable)]
     pub ancestor_thread_id: Option<String>,
 }

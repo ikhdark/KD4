@@ -248,7 +248,8 @@ Notes:
 ## CLI notes
 - Supported sizes depend on the model. `gpt-image-2` supports flexible constrained sizes; older GPT Image models support `1024x1024`, `1536x1024`, `1024x1536`, or `auto`.
 - True transparent CLI outputs require `output_format` to be `png` or `webp` and are not supported by `gpt-image-2`.
-- `--prompt-file`, `--output-compression`, `--moderation`, `--force`, and `--no-augment` are shared options. `--max-attempts` (default `3`, range `1–10`) and `--fail-fast` apply only to `generate-batch`; `--concurrency` is also batch-only (default `5`, range `1–25`).
+- Use `--prompt-file` with `generate` or `edit`. For `generate-batch`, supply each job's prompt in JSONL through `--input`.
+- `--output-compression`, `--moderation`, `--force`, and `--no-augment` are shared options. `--max-attempts` (default `3`, range `1–10`) and `--fail-fast` apply only to `generate-batch`; `--concurrency` is also batch-only (default `5`, range `1–25`).
 - This CLI is intended for GPT Image models. Do not assume older non-GPT image-model behavior applies here.
 
 ## See also

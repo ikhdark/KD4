@@ -8,7 +8,7 @@ use crate::DEFAULT_SPAWN_AGENT_REASONING_EFFORT;
 
 fn spawn_agents_on_csv_description() -> String {
     format!(
-        "Root-agent-only: process a CSV by spawning one worker sub-agent per data record, including explicit empty records. Requires exactly one host-native local environment and unrestricted filesystem read/write permissions; scoped and remote CSV IO are unsupported. Workers are read-only: use native read/search and result reporting, never commands, external/opaque I/O, source edits or delegation. Root owns execution and integration. Nested CSV jobs are unsupported because a waiting subagent can hold the capacity its batch needs. A header-only CSV exports zero outcomes. Workers use `{DEFAULT_SPAWN_AGENT_MODEL}` with `{DEFAULT_SPAWN_AGENT_REASONING_EFFORT}` reasoning by default. The instruction string is a template where `{{column}}` placeholders are replaced with row values. Each worker must call `report_agent_job_result` with a JSON object (matching `output_schema` when provided); missing reports are treated as failures. This call blocks until all rows finish and automatically exports results to `output_csv_path` (or a default path)."
+        "Root-agent-only: process a CSV by spawning one worker sub-agent per data record, including explicit empty records. Requires exactly one host-native local environment and unrestricted filesystem read/write permissions; scoped and remote CSV IO are unsupported. Workers are read-only: use native read/search and result reporting, never commands, external/opaque I/O, source edits or delegation. Root owns execution and integration. Nested CSV jobs are unsupported because a waiting subagent can hold the capacity its batch needs. A header-only CSV exports zero outcomes. Workers use `{DEFAULT_SPAWN_AGENT_MODEL}` with `{DEFAULT_SPAWN_AGENT_REASONING_EFFORT}` reasoning by default. The instruction string is a template where `{{column}}` placeholders are replaced with row values. Each worker must call `report_agent_job_result` with a JSON object (matching `output_schema` when provided); missing reports are treated as failures. This call blocks until all rows finish and automatically exports results to `output_csv_path` (or a default path). A tracked result may include coverage_id for the parent plan inventory."
     )
 }
 
@@ -72,7 +72,7 @@ pub fn create_spawn_agents_on_csv_tool() -> ToolSpec {
         (
             "deliver".to_string(),
             JsonSchema::boolean(Some(
-                "Opt in only when this top-level call completes the entire request. Deliver the final successful export receipt directly; pending input, sibling failures, schema mismatch, or incomplete work prevent delivery.".to_string(),
+                "Opt in only when this top-level call completes the entire request. Deliver the final successful export receipt directly; pending input, sibling failures, schema mismatch, or incomplete work prevent delivery. Qualifying standalone delivery settles only its own coverage row and omits coverage_id from the export receipt.".to_string(),
             )),
         ),
     ]);

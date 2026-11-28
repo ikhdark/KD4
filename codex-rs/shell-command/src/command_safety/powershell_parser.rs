@@ -508,9 +508,18 @@ pub(crate) fn try_parse_powershell_ast_commands(
 ) -> Option<Vec<Vec<String>>> {
     match parse_with_powershell_ast(executable, script) {
         PowershellParseOutcome::Analysis(analysis) => Some(analysis.commands),
-        PowershellParseOutcome::Unsupported
+        PowershellParseOutcome::Unsupported { .. }
         | PowershellParseOutcome::Failed
         | PowershellParseOutcome::SyntaxError(_) => None,
+    }
+}
+
+/// Literal command prefixes from valid source that could not be lowered.
+/// Never use these candidates for safety, direct execution or receipt proof.
+pub(crate) fn possible_powershell_ast_commands(executable: &str, script: &str) -> (Vec<Vec<String>>, Option<Vec<String>>) {
+    match parse_with_powershell_ast(executable, script) {
+        PowershellParseOutcome::Unsupported { commands, validation_argv } => (commands, validation_argv),
+        _ => (Vec::new(), None),
     }
 }
 
@@ -536,7 +545,7 @@ pub(crate) fn try_parse_powershell_ast_analysis(
 ) -> Option<PowershellParseAnalysis> {
     match parse_with_powershell_ast(executable, script) {
         PowershellParseOutcome::Analysis(analysis) => Some(analysis),
-        PowershellParseOutcome::Unsupported
+        PowershellParseOutcome::Unsupported { .. }
         | PowershellParseOutcome::Failed
         | PowershellParseOutcome::SyntaxError(_) => None,
     }
@@ -549,7 +558,7 @@ pub(crate) fn try_parse_powershell_ast_analysis_with_resolution(
 ) -> Option<PowershellParseAnalysis> {
     match parse_with_powershell_ast_request(executable, script, Some(resolution)) {
         PowershellParseOutcome::Analysis(analysis) => Some(analysis),
-        PowershellParseOutcome::Unsupported
+        PowershellParseOutcome::Unsupported { .. }
         | PowershellParseOutcome::Failed
         | PowershellParseOutcome::SyntaxError(_) => None,
     }
@@ -569,7 +578,10 @@ pub(crate) fn trusted_powershell_host_path(executable: &str) -> Option<PathBuf> 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum PowershellParseOutcome {
     Analysis(PowershellParseAnalysis),
-    Unsupported,
+    Unsupported {
+        commands: Vec<Vec<String>>,
+        validation_argv: Option<Vec<String>>,
+    },
     SyntaxError(String),
     Failed,
 }
@@ -772,7 +784,7 @@ impl PowershellParserProcess {
                 && (resolution.is_none()
                     || matches!(
                         outcome,
-                        PowershellParseOutcome::Unsupported
+                        PowershellParseOutcome::Unsupported { .. }
                             | PowershellParseOutcome::SyntaxError(_)
                             | PowershellParseOutcome::Analysis(PowershellParseAnalysis {
                                 direct_argv: None,
@@ -1093,6 +1105,7 @@ struct PowershellParserResponse {
     direct_argv: Option<Vec<String>>,
     #[serde(default)]
     inspection_argv: Option<Vec<String>>,
+    validation_argv: Option<Vec<String>>,
     native_argument_mode: Option<String>,
     powershell_version: Option<String>,
     resolved_application: Option<String>,
@@ -1147,8 +1160,13 @@ impl PowershellParserResponse {
                         resolved_application: self.resolved_application,
                     })
                 })
-                .unwrap_or(PowershellParseOutcome::Unsupported),
-            "unsupported" => PowershellParseOutcome::Unsupported,
+                .unwrap_or_else(|| PowershellParseOutcome::Unsupported {
+                    commands: Vec::new(), validation_argv: None,
+                }),
+            "unsupported" => PowershellParseOutcome::Unsupported {
+                commands: self.commands.unwrap_or_default(),
+                validation_argv: self.validation_argv,
+            },
             "parse_errors" => {
                 PowershellParseOutcome::SyntaxError(self.syntax_error.unwrap_or_default())
             }

@@ -1168,7 +1168,14 @@ fn delegation(ops: &Operations<'_>, timing: &TurnTiming) -> Value {
             _ => {}
         }
     }
-    let mut totals = [0u64; 4];
+    let mut totals = [Some(0u64); 4];
+    let add = |total: &mut Option<u64>, value: Option<u64>| {
+        *total = total.zip(value).map(|(total, value)| total.saturating_add(value));
+    };
+    let mut gaps = BTreeSet::new();
+    if agents["complete"] != true {
+        gaps.insert("incomplete_causal_agent_inventory");
+    }
     let mut joined = 0usize;
     let mut rows = Vec::new();
     for (child, (spawn_execution, spawn_at)) in &spawns {
@@ -1183,12 +1190,15 @@ fn delegation(ops: &Operations<'_>, timing: &TurnTiming) -> Value {
         joined += 1;
         let delegated = join_at - spawn_at;
         let blocked = envelope(join_execution)
-            .map(|(start, _)| length(&intersect(&[(start, *join_at)], &[(*spawn_at, *join_at)])))
-            .unwrap_or(0);
-        let concurrent = delegated.saturating_sub(blocked);
-        let break_even = overhead.unwrap_or(0).saturating_add(blocked);
-        for (total, value) in totals.iter_mut().zip([overhead.unwrap_or(0), blocked, concurrent, break_even]) {
-            *total = total.saturating_add(value);
+            .filter(|(start, end)| start <= join_at && join_at <= end)
+            .map(|(start, _)| join_at - start.max(*spawn_at));
+        let concurrent = blocked.map(|blocked| delegated - blocked);
+        let break_even = overhead.zip(blocked).map(|(overhead, blocked)| overhead.saturating_add(blocked));
+        if break_even.is_none() {
+            gaps.insert("delegation_tool_endpoint_missing_or_invalid");
+        }
+        for (total, value) in totals.iter_mut().zip([overhead, blocked, concurrent, break_even]) {
+            add(total, value);
         }
         rows.push(json!({"childSession": child, "spawnAtNs": spawn_at, "joinAtNs": join_at,
             "joined": true, "spawnOverheadNs": overhead, "delegatedSpanNs": delegated,
@@ -1198,7 +1208,8 @@ fn delegation(ops: &Operations<'_>, timing: &TurnTiming) -> Value {
     let omitted = rows.len().saturating_sub(MAX_DELEGATION_ROWS);
     rows.truncate(MAX_DELEGATION_ROWS);
     json!({
-        "status": if agents["complete"] == true { "available" } else { "partial" },
+        "status": status(&gaps),
+        "gaps": reasons(&gaps),
         "children": spawns.len(),
         "joined": joined,
         "totalsNs": {"spawnOverhead": totals[0], "parentBlocked": totals[1],

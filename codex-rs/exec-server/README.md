@@ -35,9 +35,9 @@ retain environment-proxy defaults when no application configuration is supplied.
 
 ## Delivery deadlines
 
-WebSocket and stdio writers allow one JSON-RPC frame 60 seconds plus its length
-at 64 KiB/s (`WEBSOCKET_MESSAGE_TIMEOUT` is the value for the largest frame). When
-a stdio peer stops reading and the deadline expires, the connection disconnects and
+Stdio allows 60 seconds plus the serialized JSON-RPC frame length at 64 KiB/s.
+WebSocket uses the fixed `WEBSOCKET_MESSAGE_TIMEOUT` calculated for the largest
+frame. When a stdio peer stops reading and the deadline expires, the connection disconnects and
 the replies queued behind the frame are released; a partial frame is never resumed.
 The peak held while the peer stalls is unchanged: queued replies are bounded by
 count, not bytes, until the deadline fires.

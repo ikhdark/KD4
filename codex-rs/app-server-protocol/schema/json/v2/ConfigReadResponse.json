@@ -828,6 +828,14 @@
         "$ref": "#/definitions/ConfigLayerMetadata"
       },
       "type": "object"
+    },
+    "provenance": {
+      "additionalProperties": true,
+      "description": "Present only for an explainPaths request. Keys are the requested paths.",
+      "type": [
+        "object",
+        "null"
+      ]
     }
   },
   "required": [

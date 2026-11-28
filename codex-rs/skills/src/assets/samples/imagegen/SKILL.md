@@ -22,7 +22,7 @@ Use the bundled CLI rather than one-off SDK runners. Do not modify `scripts/imag
 
 ## Workflow
 
-1. Distinguish generation from editing. Images supplied only for style/composition are references. If an edit target is missing, locate it or request the attachment; do not turn an edit into new generation.
+1. Distinguish generation from editing. Images supplied only for style or composition are references, not edit targets. Supply them through the tool's reference selectors; with image inputs the built-in tool uses the edit endpoint even for a new composition. If an edit target is missing, locate it or request the attachment; do not turn an edit into new generation.
 2. Gather exact text, constraints, input images, and intended use. Label each image's role and index. Inspect unseen local targets with `view_image`, then follow the live tool's reference-image contract. Preserve edit invariants.
 3. Shape the prompt as scene, subject, relevant details, and constraints. Normalize detailed requests without inventing creative requirements. For generic requests add only useful framing, polish, layout, or scene detail; do not invent objects, brands, slogans, palettes, narrative beats, or arbitrary placement. Ask only for a critical missing detail.
 4. Use concise labeled fields when helpful: use-case slug, asset type, primary request, input roles, scene, subject, style, framing, lighting, palette/materials, exact quoted text, and keep/avoid constraints. These are prompt scaffolding, not tool arguments. Follow the exact use-case slugs and task-specific guidance in [prompting.md](references/prompting.md); use [sample-prompts.md](references/sample-prompts.md) only for relevant recipes.
@@ -32,7 +32,7 @@ Use the bundled CLI rather than one-off SDK runners. Do not modify `scripts/imag
 
 ## Save and integrate
 
-Built-in outputs normally live under `$CODEX_HOME/generated_images/...`, not OS temp. Generate first, then copy the selected result; do not rely on a destination-path argument.
+Built-in outputs normally live under `$CODEX_HOME/generated_images/...` on the Codex host, not OS temp. A returned path may not be reachable from the primary execution environment. Generate first, then copy the selected result; do not rely on a destination-path argument.
 
 - Honor the user's destination; otherwise copy project assets into the workspace and update consuming code/references.
 - Persist every requested final asset in a multi-asset task unless explicitly preview-only; discarded variants need not be retained.

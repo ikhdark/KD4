@@ -1,10 +1,9 @@
-//! Native accepted-tool lifecycle and opt-in model-stream receive evidence.
+//! Native accepted-tool lifecycle and model-stream receive evidence.
 //! Neither captures frontend delivery, OS execution or RPC terminal emission.
 use super::*;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::num::NonZeroU64;
-use std::sync::OnceLock;
 
 const MAX_EVENTS: usize = 8192;
 const MAX_TEXT_EVENTS: usize = 512;
@@ -254,12 +253,6 @@ impl Capture {
 
 impl TurnTimingState {
     pub fn begin_text_delivery_stream(&self) -> bool {
-        static ENABLED: OnceLock<bool> = OnceLock::new();
-        if !*ENABLED
-            .get_or_init(|| std::env::var_os("CODEX_KDR_TEXT_DELIVERY").is_some_and(|v| v == "1"))
-        {
-            return false;
-        }
         let mut state = self.state();
         let capture = &mut state.measurements.app_server;
         if !capture.started || capture.closed.is_some() || capture.clock.is_none() {

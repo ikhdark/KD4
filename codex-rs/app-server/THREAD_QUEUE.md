@@ -26,9 +26,16 @@ unknown or expired evidence, not proof of rejection or permission to resubmit.
 
 ## Execution and persistence
 
-- Queuing never steers or interrupts the active turn. Normal completion starts
-  the next entry through the existing turn-start admission path, using current
-  thread settings and the submitting connection's capabilities.
+- Queuing by itself never steers or interrupts the active turn. Normal completion
+  starts the next entry through the existing turn-start admission path, using
+  current thread settings and the submitting connection's capabilities.
+- Send now on an active Desktop turn passes the queued entry's
+  `clientUserMessageId` to `turn/steer` to match the queued entry. The active
+  turn receives the request's input. The queue lock and durable steer receipt
+  prevent automatic follow-up from starting that entry again. The Desktop's
+  subsequent delete acknowledges the completed steer; it does not affect other
+  queued entries. A refused steer does not
+  consume the pending entry.
 - Interrupted or failed turns pause the queue. An explicit queue start resumes
   it. Rejected starts retain their input. Automatic starts require the submitting
   connection to remain subscribed.
@@ -56,8 +63,8 @@ unknown or expired evidence, not proof of rejection or permission to resubmit.
   can expire earlier under the storage limit. They are not accepted receipts
   and are not included in the list snapshot.
 - Local images are decoded and snapshotted before durable acceptance. Public
-  queued input retains the original typed paths, but execution uses the sealed
-  content rather than rereading mutable files. Legacy queued images without a
+  queued input retains the original typed paths, but queue starts use the
+  sealed content rather than rereading mutable files. Legacy queued images without a
   snapshot must be updated before they can start.
 - Each thread is limited to 100 entries and a 16 MiB persisted queue payload.
   Existing turn-input validation also applies.

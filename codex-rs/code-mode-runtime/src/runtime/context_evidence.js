@@ -20,6 +20,14 @@
   const key = query => JSON.stringify([
     query.path, query.detail, query.environment_id ?? null, query.selectors ?? null,
   ]);
+  // A successful recheck can seed the next recheck without retaining or
+  // serializing the original body. This is not a new acquisition receipt.
+  const freshness = new WeakMap();
+  const rememberUnchanged = (result, queryKey, prior) => {
+    const { canonical_uri, environment_id, source_sha256 } = prior;
+    freshness.set(result, { queryKey, prior: { canonical_uri, environment_id, source_sha256 } });
+    return result;
+  };
 
   Object.defineProperty(globalThis, "read_context", {
     value: async function read_context(path, {
@@ -47,33 +55,42 @@
       }
 
       const query = { path, detail, environment_id, selectors };
-      const prior = previous?.initial;
-      const reuse = detail !== "defer" && previous?.query && key(query) === key(previous.query) &&
-        previous.selection_complete === true && prior?.unchanged !== true &&
-        hash(prior?.source_sha256) && hasOwner(prior) &&
-        (detail === "full" ? previous.file_complete === true : complete(prior));
+      const queryKey = key(query);
+      const refreshed = freshness.get(previous);
+      const acquired = previous?.initial;
+      const prior = detail === "defer" ? undefined :
+        refreshed?.queryKey === queryKey ? refreshed.prior :
+        previous?.query && key(previous.query) === queryKey &&
+        previous.selection_complete === true && acquired?.unchanged !== true &&
+        hash(acquired?.source_sha256) && hasOwner(acquired) &&
+        (detail === "full" ? previous.file_complete === true : complete(acquired))
+          ? acquired : undefined;
       if (detail === "full") {
         const [row] = await read_files([path], {
           full: true, environment_id,
-          ...(reuse && { refresh_hashes: Object.fromEntries([[path, prior.source_sha256]]) }),
+          ...(prior && { refresh_hashes: Object.fromEntries([[path, prior.source_sha256]]) }),
         });
         if (row.status !== "fulfilled") throw row.reason;
         const result = row.value;
-        if (result.unchanged && (!reuse || !sameOwner(prior, result.initial)))
+        const receipt = { ...result, query, selection_complete: result.file_complete === true };
+        if (!result.unchanged) return receipt;
+        if (!sameOwner(prior, result.initial))
           fail("freshness receipt did not identify the previous owner", result);
-        return { ...result, query, selection_complete: result.file_complete === true };
+        return rememberUnchanged(receipt, queryKey, prior);
       }
 
       const initial = await tool("read_file")({
         path, environment_id, selectors: detail === "defer" ? [{ kind: "bytes", start: 0, end: 1 }] : selectors,
-        ...(reuse && { if_source_hash: prior.source_sha256 }),
+        ...(prior && { if_source_hash: prior.source_sha256 }),
       });
       if (initial?.unchanged === true) {
-        if (!reuse || initial.source_sha256 !== prior.source_sha256 || !sameOwner(prior, initial) ||
+        if (!sameOwner(prior, initial) || initial.source_sha256 !== prior.source_sha256 ||
             initial.complete !== false || initial.retained_bytes !== 0 ||
             initial.artifact_id || !Array.isArray(initial.results) || initial.results.length !== 0)
           fail("inconsistent freshness receipt", initial);
-        return { query, initial, pages: [], selection_complete: false, unchanged: true };
+        return rememberUnchanged(
+          { query, initial, pages: [], selection_complete: false, unchanged: true }, queryKey, prior,
+        );
       }
 
       if (detail === "defer") {

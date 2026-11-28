@@ -235,11 +235,9 @@ server_notification_definitions! {
     CommandExecOutputDelta => "command/exec/outputDelta" (v2::CommandExecOutputDeltaNotification),
     #[delivery(required)]
     /// Stream base64-encoded stdout/stderr chunks for a running `process/spawn` session.
-    #[experimental("process/outputDelta")]
     ProcessOutputDelta => "process/outputDelta" (v2::ProcessOutputDeltaNotification),
     #[delivery(required)]
     /// Final exit notification for a `process/spawn` session.
-    #[experimental("process/exited")]
     ProcessExited => "process/exited" (v2::ProcessExitedNotification),
     CommandExecutionOutputDelta => "item/commandExecution/outputDelta" (v2::CommandExecutionOutputDeltaNotification),
     TerminalInteraction => "item/commandExecution/terminalInteraction" (v2::TerminalInteractionNotification),

@@ -455,7 +455,7 @@ impl CodeModeService {
         };
         (!self.unavailable_warning_emitted.swap(true, Ordering::Relaxed)).then(|| {
             format!(
-                "Code Mode is unavailable because {error}. {behavior}; enable `features.code_mode_host` and install `codex-code-mode-host`."
+                "Code Mode is unavailable because {error}. {behavior}; check that the matching `codex-code-mode-host` is installed and Code Mode is permitted."
             )
         })
     }
@@ -1696,6 +1696,12 @@ fn refresh_ready_command_states(exec: &ExecContext, packet: &mut CodeModePacketR
         for key in ["call_id", "tool", "polled_session_id", "pending_deferred_completions"] {
             if let Some(value) = state.get(key) { refreshed[key] = value.clone(); }
         }
+        // Ready-only settlement has no handler preflight context of its own.
+        if refreshed.get("repair").is_none()
+            && let Some(repair) = state.get("repair")
+        {
+            refreshed["repair"] = repair.clone();
+        }
         packet.post_tool_use_feedback.push(FunctionCallOutputContentItem::InputText {
             text: serde_json::json!({"nested_command_settlement": {
                 "call_id": state["call_id"], "result": result,
@@ -2151,6 +2157,19 @@ fn command_control_receipts(
                 });
             }
         }
+        // A failed stage can have owner advice even when a later shell stage
+        // made the script exit zero. Preserve it without reclassifying the exit.
+        if let Some(repair) = state["repair"].as_str().filter(|repair| {
+            !visible_json_contains(visible, |value| value["repair"].as_str() == Some(*repair))
+        }) {
+            items.push(FunctionCallOutputContentItem::InputText {
+                text: serde_json::json!({
+                    "nested_command_diagnostic": true,
+                    "call_id": state["call_id"],
+                    "repair": repair,
+                }).to_string(),
+            });
+        }
         // Printing only result.output must not discard the recovery route for
         // bytes omitted by the nested command, even if the outer packet fits.
         if state["output_reduced"] == true
@@ -2184,6 +2203,9 @@ fn command_control_receipts(
             // discovery round trip or a reread of already delivered bytes.
             if let Some(recovery) = state.get("recovery") {
                 receipt["recovery"] = recovery.clone();
+            }
+            if let Some(scope) = state.get("recovery_scope") {
+                receipt["recovery_scope"] = scope.clone();
             }
             if state["raw_output_artifact_retention_limit_hit"] == true {
                 receipt["raw_output_artifact_retention_limit_hit"] = JsonValue::Bool(true);
@@ -3382,29 +3404,37 @@ fn shows_session_handle(visible: &str, state: &JsonValue) -> bool {
 }
 
 fn shows_command_recovery(visible: &str, state: &JsonValue) -> bool {
-    // A locator mentioned in source text is not an executable recovery route.
-    // Batched whole results may nest the envelope. Traverse JSON containers,
-    // never strings (which can contain quoted source or historical output).
+    visible_json_contains(visible, |value| {
+        if state.get("recovery_scope").is_some()
+            && value.get("recovery_scope") != state.get("recovery_scope")
+        {
+            return false;
+        }
+        if let Some(recovery) = state.get("recovery") {
+            value.get("recovery") == Some(recovery)
+                || (value.get("raw_output_artifact_id") == state.get("raw_output_artifact_id")
+                    && recovery.pointer("/arguments/selectors").and_then(JsonValue::as_array)
+                        .is_some_and(|selectors| {
+                            matches!(selectors.as_slice(), [selector]
+                                if value.get("recovery_selector") == Some(selector))
+                        }))
+        } else {
+            state["raw_output_artifact_id"].is_string()
+                && (value.get("artifact_id") == state.get("raw_output_artifact_id")
+                    || value.get("raw_output_artifact_id") == state.get("raw_output_artifact_id"))
+        }
+    })
+}
+
+fn visible_json_contains(visible: &str, mut matches: impl FnMut(&JsonValue) -> bool) -> bool {
+    // Batched envelopes can be nested, but quoted source and logs are data.
     visible
         .lines()
         .filter_map(|line| serde_json::from_str::<JsonValue>(line).ok())
         .any(|value| {
             let mut pending = vec![&value];
             while let Some(value) = pending.pop() {
-                let found = if let Some(recovery) = state.get("recovery") {
-                    value.get("recovery") == Some(recovery)
-                        || (value.get("raw_output_artifact_id")
-                            == state.get("raw_output_artifact_id")
-                            && value.get("recovery_selector").is_some()
-                            && value.get("recovery_selector")
-                                == recovery.pointer("/arguments/selectors/0"))
-                } else {
-                    state["raw_output_artifact_id"].is_string()
-                        && (value.get("artifact_id") == state.get("raw_output_artifact_id")
-                            || value.get("raw_output_artifact_id")
-                                == state.get("raw_output_artifact_id"))
-                };
-                if found {
+                if matches(value) {
                     return true;
                 }
                 match value {
@@ -4683,6 +4713,7 @@ pub(crate) fn command_result_state(result: &JsonValue) -> Option<JsonValue> {
         "output_complete",
         "output_reduced",
         "streams_complete",
+        "recovery_scope",
         "raw_output_artifact_id",
         "raw_output_artifact_bytes",
         "raw_output_artifact_error",
@@ -4692,6 +4723,9 @@ pub(crate) fn command_result_state(result: &JsonValue) -> Option<JsonValue> {
         if let Some(value) = result.get(key) {
             state[key] = value.clone();
         }
+    }
+    if let Some(repair) = result["repair"].as_str().filter(|repair| !repair.is_empty()) {
+        state["repair"] = codex_utils_string::truncate_middle_chars(repair, 2_048).into();
     }
     // A ceiling-limited log is only a prefix: keep the owner's omitted-byte
     // statement with the limit flag wherever just this state survives.

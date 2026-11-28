@@ -298,9 +298,11 @@ fn combine_policy_classifications(
         for prohibited in [Policy::Tests, Policy::Checks] {
             if left == prohibited || right == prohibited { return prohibited; }
         }
-        // Benchmark/tooling permission must not cover an unclassified sibling workload.
-        if (matches!(left, Policy::Benchmark | Policy::Tooling) && matches!(right, Policy::Opaque | Policy::Unrelated))
-            || (matches!(right, Policy::Benchmark | Policy::Tooling) && matches!(left, Policy::Opaque | Policy::Unrelated))
+        // A mixed launch is not compile-only, nor does it inherit a
+        // benchmark/tooling classification from just one visible child.
+        let eligible = |policy| matches!(policy, Policy::TargetedCompilation | Policy::Benchmark | Policy::Tooling);
+        let unclassified = |policy| matches!(policy, Policy::Opaque | Policy::Unrelated);
+        if (eligible(left) && unclassified(right)) || (eligible(right) && unclassified(left))
         {
             return Policy::Restricted;
         }
@@ -845,7 +847,7 @@ fn classify_argv_at_depth(
         };
         return classify_argv_at_depth(&args[index], &args[index + 1..], depth + 1, runners);
     }
-    if matches!(binary.as_str(), "bash" | "sh") {
+    if matches!(binary.as_str(), "bash" | "sh" | "zsh") {
         let Some(script) = executing_posix_shell_script(args) else {
             return ValidationClassification::Opaque;
         };
@@ -1978,7 +1980,7 @@ pub fn validation_resource_cwd_is_unambiguous(program: &str, args: &[String]) ->
                 ExecutionWrapper::Opaque => false,
             };
         }
-        if matches!(binary.as_str(), "bash" | "sh") {
+        if matches!(binary.as_str(), "bash" | "sh" | "zsh") {
             return executing_posix_shell_script(args)
                 .is_some_and(|body| script(body, false, depth + 1));
         }
@@ -2072,7 +2074,14 @@ fn policy_script(
                 crate::PowershellAnalysisScope::selected_executable(), "-Command".to_owned(), script.to_owned(),
             ];
             let Some(commands) = crate::powershell::parse_powershell_command_into_plain_commands(&command) else {
-                return Policy::Opaque;
+                let (possible, exact) =
+                    crate::command_safety::possible_powershell_ast_commands(&command[0], script);
+                if let Some(argv) = exact
+                    && let Some((program, args)) = argv.split_first()
+                {
+                    return policy_argv(program, args, &[], depth + 1, leaves);
+                }
+                return policy_possible_commands(possible, depth, leaves);
             };
             commands
         }
@@ -2088,7 +2097,7 @@ fn policy_script(
             {
                 return policy_script(body, runners, false, depth + 1, leaves);
             }
-            return Policy::Opaque;
+            return policy_possible_commands(crate::bash::possible_command_argvs(script), depth, leaves);
         };
         commands
     };
@@ -2096,6 +2105,23 @@ fn policy_script(
         let (program, args) = argv.split_first()?;
         Some(policy_argv(program, args, runners, depth + 1, leaves))
     }))
+}
+
+// Partial shell analysis can recover bans, not grant compile-only or
+// repository-runner eligibility. The unresolved script remains part of the launch.
+fn policy_possible_commands(
+    commands: Vec<Vec<String>>,
+    depth: usize,
+    leaves: &mut Vec<Vec<String>>,
+) -> ValidationPolicyClassification {
+    combine_policy_classifications(
+        std::iter::once(ValidationPolicyClassification::Opaque).chain(
+            commands.iter().filter_map(|argv| {
+                let (program, args) = argv.split_first()?;
+                Some(policy_argv(program, args, &[], depth + 1, leaves))
+            }),
+        ),
+    )
 }
 
 fn policy_argv(
@@ -2134,7 +2160,7 @@ fn policy_argv_inner(
             ExecutionWrapper::Opaque => Policy::Opaque,
         };
     }
-    if matches!(binary.as_str(), "bash" | "sh") {
+    if matches!(binary.as_str(), "bash" | "sh" | "zsh") {
         return executing_posix_shell_script(args).map_or(Policy::Opaque, |script| {
             policy_script(script, runners, false, depth + 1, leaves)
         });
@@ -2315,8 +2341,10 @@ fn policy_language_tool(binary: &str, args: &[String]) -> Option<ValidationPolic
     let named = matches!(binary, "tsc" | "vue-tsc" | "javac" | "eslint" | "jsonlint" | "ajv" | "deno" | "bun"
         | "shellcheck" | "pylint" | "mypy" | "pyright" | "prettier" | "ruff" | "ctest" | "mocha" | "ava" | "tap");
     if named && has(&["--help", "-h", "--version"]) { return Some(Policy::ReadOnly); }
+    if binary == "node" {
+        return Some(policy_node(args));
+    }
     if matches!(binary, "tsc" | "vue-tsc" | "javac")
-        || binary == "node" && has(&["--check", "-c"])
         || binary == "deno" && args.first().is_some_and(|arg| arg == "check")
     { return Some(Policy::TargetedCompilation); }
     if matches!(binary, "deno" | "bun") && args.first().is_some_and(|arg| arg == "test") {
@@ -2351,7 +2379,6 @@ fn policy_language_tool(binary: &str, args: &[String]) -> Option<ValidationPolic
         };
     }
     if matches!(binary, "ctest" | "mocha" | "ava" | "tap")
-        || binary == "node" && has(&["--test"])
         || binary == "dotnet" && args.first().is_some_and(|arg| arg == "vstest")
         || binary == "java" && args.iter().any(|arg| {
                 matches!(arg.as_str(), "org.junit.runner.JUnitCore" | "org.junit.platform.console.ConsoleLauncher" | "org.testng.TestNG" | "junit.textui.TestRunner")
@@ -2380,6 +2407,47 @@ fn policy_language_tool(binary: &str, args: &[String]) -> Option<ValidationPolic
     }
     if binary == "go" && args.first().is_some_and(|arg| arg == "vet") { return Some(Policy::Checks); }
     None
+}
+
+fn policy_node(args: &[String]) -> ValidationPolicyClassification {
+    use ValidationPolicyClassification as Policy;
+    let mut options = args.iter();
+    let mut check = false;
+    let mut other_work = false;
+    while let Some(arg) = options.next() {
+        match arg.as_str() {
+            "--test" => return Policy::Tests,
+            "--check" | "-c" => check = true,
+            "--" | "-" => break,
+            // A script or eval/print expression owns the remaining arguments,
+            // not the Node CLI. Preloads and package scripts are not syntax checks.
+            "-e" | "--eval" | "-p" | "--print" | "--run" => {
+                other_work = true;
+                break;
+            }
+            "--require" | "-r" | "--import" | "--loader" | "--experimental-loader"
+            | "--env-file" | "--env-file-if-exists" | "--input-type" | "--conditions" | "-C"
+            | "--test-name-pattern" | "--test-skip-pattern" | "--test-reporter"
+            | "--test-reporter-destination" | "--test-concurrency" | "--test-shard" => {
+                other_work = true;
+                let _ = options.next();
+            }
+            flag if flag.starts_with("--eval=") || flag.starts_with("--print=")
+                || flag.starts_with("--run=")
+                || flag.starts_with("-e") && !flag.starts_with("--")
+                || flag.starts_with("-p") && !flag.starts_with("--") => {
+                other_work = true;
+                break;
+            }
+            flag if flag.starts_with('-') => other_work = true,
+            _ => break,
+        }
+    }
+    if check {
+        if other_work { Policy::Restricted } else { Policy::TargetedCompilation }
+    } else {
+        Policy::Unrelated
+    }
 }
 
 fn benchmark_only(classification: &ValidationClassification) -> bool {
@@ -2525,7 +2593,7 @@ fn policy_kda(mut args: &[String]) -> ValidationPolicyClassification {
         return Policy::ReadOnly;
     }
     if args.first().is_some_and(|arg| arg == "op") {
-        if is_kda_static_project_gate(&args[1..]) {
+        if is_kda_static_gate(&args[1..]) {
             return Policy::Tooling;
         }
         let json = args.windows(2).find(|pair| pair[0] == "--json").map(|pair| pair[1].as_str())
@@ -2541,9 +2609,9 @@ fn policy_kda(mut args: &[String]) -> ValidationPolicyClassification {
     Policy::Tooling
 }
 
-/// Admit only a single, inspectable KDA JS/TS or Python project gate as
-/// Full .5 tooling. Other gates keep their check classification.
-fn is_kda_static_project_gate(args: &[String]) -> bool {
+/// Admit only a single, inspectable KDA source analysis gate as tooling.
+/// Other gates keep their check classification.
+fn is_kda_static_gate(args: &[String]) -> bool {
     let mut pairs = args.chunks_exact(2);
     if !pairs.remainder().is_empty() {
         return false;
@@ -2571,11 +2639,21 @@ fn is_kda_static_project_gate(args: &[String]) -> bool {
         return false;
     };
     if request.get("op").and_then(serde_json::Value::as_str) != Some("gate")
-        || !request.keys().all(|key| matches!(key.as_str(),
-            "op" | "project" | "root" | "expected_contract" | "execute_workspace"
-                | "all_profiles" | "profile" | "rules"))
-        || !["execute_workspace", "all_profiles"].into_iter()
-            .all(|key| request.get(key).is_none_or(|value| value.as_bool() == Some(false)))
+        || !request.get("execute_workspace").is_none_or(|value| value.as_bool() == Some(false))
+    {
+        return false;
+    }
+    if !request.contains_key("project") {
+        // KDA's Rust op gate disables workspace execution by default and
+        // forces every selected profile to Safe, even for all_profiles.
+        return request.keys().all(|key| matches!(key.as_str(),
+            "op" | "execute_workspace" | "all_profiles" | "profile"))
+            && request.get("all_profiles").is_none_or(serde_json::Value::is_boolean);
+    }
+    if !request.keys().all(|key| matches!(key.as_str(),
+        "op" | "project" | "root" | "expected_contract" | "execute_workspace"
+            | "all_profiles" | "profile" | "rules"))
+        || !request.get("all_profiles").is_none_or(|value| value.as_bool() == Some(false))
     {
         return false;
     }

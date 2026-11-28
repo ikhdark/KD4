@@ -7971,6 +7971,34 @@ impl ToolOutputSnapshot {
     }
 }
 
+/// Load a small immutable receipt via the existing thread-confined artifact
+/// owner. Ordinary output snapshots never acquire receipt authority.
+pub async fn load_durable_receipt(
+    codex_home: &Path,
+    thread_id: &str,
+    artifact_id: &str,
+) -> Option<serde_json::Value> {
+    const MAX_RECEIPT_BYTES: usize = 64 * 1024;
+    let id = artifact_id.parse::<ToolOutputArtifactId>().ok()?;
+    if id.to_string() != artifact_id { return None; }
+    let path = codex_home.join("tool-output").join(thread_id).join(format!("{id}.log"));
+    let marker = ArtifactProtection::DurableReceipt.path(&path);
+    if tokio::fs::metadata(&marker).await.ok()?.len() != DURABLE_RECEIPT_PROTECTION_MARKER_BYTES.len() as u64
+        || tokio::fs::read(marker).await.ok()? != DURABLE_RECEIPT_PROTECTION_MARKER_BYTES
+        || tokio::fs::metadata(&path).await.ok()?.len() > MAX_RECEIPT_BYTES as u64
+    {
+        return None;
+    }
+    let snapshot = load_tool_output_snapshot(codex_home, thread_id, artifact_id).await.ok()?;
+    if snapshot.historical_authenticity() != "authenticated"
+        || !snapshot.metadata.capture_complete
+        || snapshot.bytes.len() > MAX_RECEIPT_BYTES
+    {
+        return None;
+    }
+    serde_json::from_slice(&snapshot.bytes).ok()
+}
+
 pub async fn load_tool_output_snapshot(
     codex_home: &Path,
     thread_id: &str,

@@ -46,6 +46,13 @@
     }
   },
   "properties": {
+    "ancestorThreadId": {
+      "description": "Optional ancestor thread filter. Returns spawned descendants at any depth, excluding the ancestor itself. Mutually exclusive with `parentThreadId`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "archived": {
       "description": "Optional archived filter; when set to true, only archived threads are returned. If false or null, only non-archived threads are returned.",
       "type": [
@@ -90,8 +97,22 @@
         "null"
       ]
     },
+    "parentThreadId": {
+      "description": "Optional direct parent thread filter. Mutually exclusive with `ancestorThreadId`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "projectId": {
+      "description": "Omit to include every project, set to null for unassigned threads, or provide a project ID to return only threads in that project.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "searchTerm": {
-      "description": "Optional substring filter for thread summary metadata used by listing (the title and, when available, cached preview text). This does not scan arbitrary rollout content or return match snippets; use the experimental `thread/search` method for that capability.",
+      "description": "Optional substring filter for thread summary metadata used by listing (the title and, when available, cached preview text). For persisted conversation messages and matching excerpts, use the `thread/search` method.",
       "type": [
         "string",
         "null"

@@ -1157,7 +1157,6 @@ impl ThreadRequestProcessor {
             developer_instructions,
             dynamic_tools,
             selected_capability_roots,
-            mock_experimental_field: _mock_experimental_field,
             experimental_raw_events,
             personality,
             ephemeral,

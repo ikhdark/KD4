@@ -43,6 +43,7 @@ pub use rmcp_client::SendElicitation;
 pub use rmcp_client::SendProgress;
 pub use rmcp_client::SendResourceChanged;
 pub use rmcp_client::SendToolListChanged;
+pub use rmcp_client::ToolCallObservation;
 pub use rmcp_client::ToolWithConnectorId;
 pub use rmcp_client::is_timeout_error;
 pub use startup_error::is_authentication_required_error;

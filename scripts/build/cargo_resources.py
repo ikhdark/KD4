@@ -62,11 +62,6 @@ def policy(env):
     }
 
 
-def arrival_order_enabled(env):
-    """`CODEX_CARGO_BUILD_FIFO=off` restores unordered admission (no ticket, no yielding)."""
-    return env.get(PREFIX + "FIFO", "on").strip().casefold() not in ("off", "0", "false", "no")
-
-
 class ResourceCoordinationTimeout(TimeoutError):
     """Another process kept coordination.lock past one 10s acquisition grace."""
 
@@ -441,7 +436,6 @@ class BuildLease:
         self.finished = False
         self.receipt_path = self.root / "receipts" / (self.token + ".json")
         self.record["receiptPath"] = str(self.receipt_path)
-        self.ordered = arrival_order_enabled(env)
         self.waiter_path = None  # Named at the first coordinated pass; a pruned ticket keeps its place.
         self.waiter_cold = None  # The registered ticket's cold value; None while no ticket exists.
 
@@ -479,23 +473,22 @@ class BuildLease:
                     future += max(0, row["reservedBytes"] - used)
                 reason, jobs, base, available = _admission(self.policy, self.cold, rows, memory, future)
                 ahead = []
-                if self.ordered:
-                    if self.waiter_path is None:
-                        self.waiter_path = self.root / "waiters" / f"{time.time_ns():020d}-{self.token}.json"
-                    reserved = 0
-                    for waiter in _waiters(self.root, self.waiter_path.name):
-                        verdict, granted, start, _ = _admission(
-                            waiter["policy"], waiter["cold"], rows + ahead, memory, future + reserved)
-                        if verdict is None:
-                            ahead.append(waiter)
-                            reserved += start + granted * waiter["policy"]["memoryPerJobBytes"]
-                    if ahead and reason is None:
-                        queued, granted, _, _ = _admission(
-                            self.policy, self.cold, rows + ahead, memory, future + reserved)
-                        if queued is None:
-                            jobs = granted  # Leave the admissible older waiters their reservations.
-                        else:
-                            reason = "earlier_waiter"
+                if self.waiter_path is None:
+                    self.waiter_path = self.root / "waiters" / f"{time.time_ns():020d}-{self.token}.json"
+                reserved = 0
+                for waiter in _waiters(self.root, self.waiter_path.name):
+                    verdict, granted, start, _ = _admission(
+                        waiter["policy"], waiter["cold"], rows + ahead, memory, future + reserved)
+                    if verdict is None:
+                        ahead.append(waiter)
+                        reserved += start + granted * waiter["policy"]["memoryPerJobBytes"]
+                if ahead and reason is None:
+                    queued, granted, _, _ = _admission(
+                        self.policy, self.cold, rows + ahead, memory, future + reserved)
+                    if queued is None:
+                        jobs = granted  # Leave the admissible older waiters their reservations.
+                    else:
+                        reason = "earlier_waiter"
                 if reason is None:
                     self.command, jobs = budget_command(self.record["command"], jobs, self.env)
                     self.row = {"schemaVersion": 1, "jobName": self.job_name, "pid": os.getpid(),
@@ -512,8 +505,7 @@ class BuildLease:
                         resourceWaitMs=(time.perf_counter() - started) * 1000,
                         waitReasons=sorted(reasons), activeAtAdmission=len(rows) + 1)
                     return True
-                if self.ordered:
-                    self._enqueue()
+                self._enqueue()
                 now = time.perf_counter()
                 if reason not in reasons:
                     print(f"waiting for global Cargo resources: {reason}", file=sys.stderr)

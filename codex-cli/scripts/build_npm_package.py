@@ -169,9 +169,9 @@ def main() -> int:
         if package == "codex":
             print(
                 f"Staged version {version} for release in {staging_dir_str}\n\n"
-                "Verify the CLI:\n"
-                f"    node {staging_dir_str}/bin/codex.js --version\n"
-                f"    node {staging_dir_str}/bin/codex.js --help\n\n"
+                "Verify the CLI after installing the matching wrapper and native packages (see codex-cli/README.npm.md):\n"
+                "    codex --version\n"
+                "    codex --help\n\n"
             )
         elif package in CODEX_PLATFORM_PACKAGES:
             print(
@@ -184,7 +184,8 @@ def main() -> int:
                 f"Staged version {version} for release in {staging_dir_str}\n\n"
                 "Verify the SDK contents:\n"
                 f"    ls {staging_dir_str}/dist\n"
-                "    node -e \"import('./dist/index.js').then(() => console.log('ok'))\"\n\n"
+                "From a project with the staged SDK and its dependencies already installed:\n"
+                "    node -e \"import('@openai/codex-sdk').then(() => console.log('ok'))\"\n\n"
             )
     else:
         print(f"Staged package in {staging_dir}")

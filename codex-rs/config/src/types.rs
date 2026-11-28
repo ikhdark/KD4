@@ -803,8 +803,10 @@ pub struct ShellEnvironmentPolicyToml {
     /// Case-insensitive wildcard patterns for environment variable names, using `*` and `?`.
     pub include_only: Option<Vec<String>>,
 
-    /// Deprecated and ignored. Login-shell behavior is controlled by `allow_login_shell` and the command's `login` option.
-    pub experimental_use_profile: Option<bool>,
+    // Accept saved settings without exposing a switch that cannot affect login shells.
+    #[serde(rename = "experimental_use_profile", skip_serializing)]
+    #[schemars(skip)]
+    _retired_experimental_use_profile: Option<bool>,
 }
 
 impl From<ShellEnvironmentPolicyToml> for ShellEnvironmentPolicy {

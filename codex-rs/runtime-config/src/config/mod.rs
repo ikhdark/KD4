@@ -217,6 +217,11 @@ const LOCAL_DEV_BUILD_VERSION: &str = "0.0.0";
 pub use codex_config::CONFIG_TOML_FILE;
 const CONFIG_PROFILE_V2_SUFFIX: &str = ".config.toml";
 
+/// Whether the runtime SQLite home fallback has a usable environment value.
+pub fn sqlite_home_environment_applies(resolved_cwd: &Path) -> bool {
+    resolve_sqlite_home_env(resolved_cwd).is_some()
+}
+
 fn resolve_sqlite_home_env(resolved_cwd: &Path) -> Option<PathBuf> {
     resolve_sqlite_home_env_value(
         std::env::var_os(codex_state::SQLITE_HOME_ENV)?,
@@ -586,9 +591,6 @@ pub struct Config {
     /// Whether to inject the `<permissions instructions>` developer block.
     pub include_permissions_instructions: bool,
 
-    /// Whether to inject the `<apps_instructions>` developer block.
-    pub include_apps_instructions: bool,
-
     /// Whether to inject the `<collaboration_mode>` developer block.
     pub include_collaboration_mode_instructions: bool,
 
@@ -927,7 +929,6 @@ pub struct Config {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct CodeModeConfig {
-    pub read_task_eager_only: bool,
     pub excluded_tool_namespaces: Vec<String>,
     pub direct_only_tool_namespaces: Vec<String>,
 }
@@ -1236,10 +1237,14 @@ impl Config {
     }
 
     pub fn validate_multi_agent_v2_config(&self) -> std::io::Result<()> {
-        if self.features.enabled(Feature::MultiAgentV2) && self.agent_max_threads.is_some() {
+        if self.features.enabled(Feature::MultiAgentV2)
+            && self.agent_max_threads.is_some()
+            && self.multi_agent_v2.max_concurrent_threads_per_session
+                != codex_features::MULTI_AGENT_V2_DEFAULT_MAX_CONCURRENT_THREADS_PER_SESSION
+        {
             Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "agents.max_threads cannot be set when features.multi_agent_v2 is enabled",
+                "agents.max_threads cannot be combined with a nondefault features.multi_agent_v2.max_concurrent_threads_per_session",
             ))
         } else {
             Ok(())
@@ -2186,9 +2191,6 @@ fn resolve_orchestrator_feature_enabled(
 fn resolve_code_mode_config(config_toml: &ConfigToml) -> CodeModeConfig {
     let base = code_mode_toml_config(config_toml.features.as_ref());
     CodeModeConfig {
-        read_task_eager_only: base
-            .and_then(|config| config.read_task_eager_only)
-            .unwrap_or_default(),
         excluded_tool_namespaces: base
             .and_then(|config| config.excluded_tool_namespaces.as_ref())
             .cloned()
@@ -2948,11 +2950,6 @@ impl Config {
             ));
         }
 
-        if cfg.shell_environment_policy.experimental_use_profile.is_some() {
-            startup_warnings.push(
-                "shell_environment_policy.experimental_use_profile is deprecated and ignored. Remove it; login-shell behavior is unchanged.".to_string(),
-            );
-        }
         let shell_environment_policy = cfg.shell_environment_policy.into();
         let allow_login_shell = cfg.allow_login_shell.unwrap_or(true);
 
@@ -3099,14 +3096,8 @@ impl Config {
         };
         let developer_instructions = developer_instructions.or(cfg.developer_instructions);
         let include_permissions_instructions = cfg.include_permissions_instructions.unwrap_or(true);
-        let include_apps_instructions = cfg.include_apps_instructions.unwrap_or(true);
         let include_collaboration_mode_instructions =
             cfg.include_collaboration_mode_instructions.unwrap_or(true);
-        let include_skill_instructions = cfg
-            .skills
-            .as_ref()
-            .and_then(|skills| skills.include_instructions)
-            .unwrap_or(true);
         let include_environment_context = cfg.include_environment_context.unwrap_or(true);
         let personality = personality
             .or(cfg.personality)
@@ -3178,7 +3169,7 @@ impl Config {
             model_auto_compact_token_limit: cfg.model_auto_compact_token_limit,
             model_auto_compact_token_limit_scope: cfg
                 .model_auto_compact_token_limit_scope
-                .unwrap_or_default(),
+                .unwrap_or(AutoCompactTokenLimitScope::BodyAfterPrefix),
             model_provider_id,
             model_provider,
             cwd: resolved_cwd,
@@ -3204,9 +3195,8 @@ impl Config {
             developer_instructions,
             compact_prompt,
             include_permissions_instructions,
-            include_apps_instructions,
             include_collaboration_mode_instructions,
-            include_skill_instructions,
+            include_skill_instructions: true,
             orchestrator_skills_enabled,
             orchestrator_mcp_enabled,
             include_environment_context,
@@ -3242,10 +3232,8 @@ impl Config {
                 .collect(),
             tool_output_token_limit: cfg.tool_output_token_limit,
             validation_mode: cfg.validation_mode.unwrap_or_default(),
-            completed_tool_history_projection: cfg
-                .completed_tool_history_projection
-                .unwrap_or(true),
-            pressure_reasoning_retirement: cfg.pressure_reasoning_retirement.unwrap_or(true),
+            completed_tool_history_projection: true,
+            pressure_reasoning_retirement: true,
             agent_max_threads,
             agent_max_depth,
             agent_roles,

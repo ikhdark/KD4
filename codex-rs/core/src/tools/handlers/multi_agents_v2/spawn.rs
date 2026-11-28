@@ -452,6 +452,15 @@ async fn handle_spawn_agent(
         )
     })?;
 
+    let coverage_id = session
+        .retain_delegation_coverage(&turn, &call_id, /*standalone_batch*/ false, /*completed_batch*/ None)
+        .await
+        .map_err(|error| {
+            FunctionCallError::RespondToModel(format!(
+                "spawn_agent: parent coverage could not be retained; no worker was started: {error}"
+            ))
+        })?;
+
     // Typed spawns reserve execution, registry identity, and V2 residency before any
     // durable assignment preparation. The token holds only logical RAII
     // reservations; all synchronization guards used to create it have already been released.
@@ -935,6 +944,7 @@ async fn handle_spawn_agent(
             assignment_id,
             integration_plan,
             overlap_warnings,
+            coverage_id,
         })
     } else {
         Ok(SpawnAgentResult::WithNickname {
@@ -944,6 +954,7 @@ async fn handle_spawn_agent(
             assignment_id,
             integration_plan,
             overlap_warnings,
+            coverage_id,
         })
     }
 }
@@ -1499,7 +1510,7 @@ async fn normalize_relevant_handles(
 
 const TYPED_RECEIPT_LIFECYCLE: &str = "This is an explicit typed assignment. Before acting on a follow-up, use get_agent_task with your own assignment_id to recover the current attempt and effective contract; the immutable bootstrap may describe an earlier attempt. Otherwise use get_agent_task only when contract details or captured validation call IDs are missing from the current context. Before your final response, call submit_agent_receipt with the actual outcome and available evidence; report missing validation honestly. A final response alone does not seal this typed assignment. Your read_scope names primary inputs and overlap identity, not a read restriction: read and search any other relevant, permitted file; write_scope and prohibited_changes limit changes.";
 const TYPED_DEPENDENCY_RECEIPTS: &str = "\n\nUse dependency_receipt_pins to fetch the admitted prerequisite receipts by assignment_id and attempt_id. If the pins are absent or you are resuming, use get_agent_task with your own assignment_id and read task.dependency_admissions; do not substitute a prerequisite's latest attempt. These pins are historical, not current authorization.";
-const TYPED_WRITABLE_VALIDATION: &str = "\n\nRun assigned, permitted builds, benchmarks and verification yourself under inherited validation and approval policy. Keep artifacts in assigned locations or approved isolated output lanes; opaque commands are not confined to write_scope. For report_only criteria, put the actual outcome, exact command, input identity and raw result or locator in criterion_results.evidence. Report failures and unperformed work honestly. Reports do not replace native source evidence or root acceptance.";
+const TYPED_WRITABLE_VALIDATION: &str = "\n\nUse permitted native tools to verify your work. The parent owns any required commands, including builds and benchmarks; report the exact remaining verification and inputs. For report_only criteria, put the actual outcome, input identity and raw result or locator in criterion_results.evidence. Report failures and unperformed work honestly. Reports do not replace native source evidence or root acceptance.";
 
 fn typed_assignment_message(
     assignment: &Assignment,
@@ -1675,6 +1686,8 @@ pub(crate) enum SpawnAgentResult {
         assignment_id: String,
         integration_plan: IntegrationPlan,
         overlap_warnings: Vec<codex_agent_task_store::TaskOverlapWarning>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        coverage_id: Option<String>,
     },
     HiddenMetadata {
         effective_capabilities: JsonValue,
@@ -1682,6 +1695,8 @@ pub(crate) enum SpawnAgentResult {
         assignment_id: String,
         integration_plan: IntegrationPlan,
         overlap_warnings: Vec<codex_agent_task_store::TaskOverlapWarning>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        coverage_id: Option<String>,
     },
 }
 

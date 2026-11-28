@@ -112,11 +112,11 @@ with Codex(config) as codex:
     print(result.final_response)
 ```
 
-To resume a stored thread later:
+To resume a stored thread later, pass the `thread.id` saved from that thread:
 
 ```python
 with Codex(config) as codex:
-    thread = codex.thread_resume("thr_123")
+    thread = codex.thread_resume(saved_thread_id)
     print(thread.run("Continue where we left off.").final_response)
 ```
 

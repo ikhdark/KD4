@@ -29,6 +29,7 @@ struct IncludedContent<'a> {
     sources: HashMap<String, Vec<(usize, IncludedBody)>>,
     artifact_sources: HashMap<(String, String), String>,
     plan_calls: std::collections::HashSet<&'a str>,
+    exec_calls: std::collections::HashSet<&'a str>,
     plan_labels: HashMap<String, Value>,
 }
 
@@ -45,6 +46,13 @@ pub(super) fn deduplicate(source: &Arc<[ResponseItem]>) -> Arc<[ResponseItem]> {
     let mut result = Arc::clone(source);
     for (item_index, item) in source.iter().enumerate() {
         let (call_id, output) = match item {
+            ResponseItem::CustomToolCall { name, namespace, call_id, .. }
+                if name == codex_code_mode_protocol::PUBLIC_TOOL_NAME
+                    && namespace.as_deref().is_none_or(str::is_empty) =>
+            {
+                included.exec_calls.insert(call_id);
+                continue;
+            }
             ResponseItem::FunctionCall { name, namespace, call_id, .. }
                 if name == "update_plan" && namespace.as_deref().is_none_or(str::is_empty) =>
             {
@@ -87,9 +95,16 @@ pub(super) fn deduplicate(source: &Arc<[ResponseItem]>) -> Arc<[ResponseItem]> {
             && matches!(item, ResponseItem::FunctionCallOutput { .. })
             && output.success == Some(true)
             && matches!(&output.body, FunctionCallOutputBody::Text(_));
+        let is_exec_evidence = included.exec_calls.remove(call_id.as_str())
+            && output.success == Some(true)
+            && matches!(item, ResponseItem::CustomToolCallOutput { .. })
+            && matches!(&output.body, FunctionCallOutputBody::Text(_));
         for (content_index, text) in texts {
             let location = json!({"call_id":call_id,"content_index":content_index});
-            let Some(replacement) = included.project_text(text, &location, is_direct_plan) else {
+            // Do not register the raw bytes as an included reference owner
+            // when this request sends a different representation instead.
+            let Some(replacement) = is_exec_evidence.then(|| packed_evidence_display(text)).flatten()
+                .or_else(|| included.project_text(text, &location, is_direct_plan)) else {
                 continue;
             };
             let output = match &mut Arc::make_mut(&mut result)[item_index] {
@@ -110,6 +125,36 @@ pub(super) fn deduplicate(source: &Arc<[ResponseItem]>) -> Arc<[ResponseItem]> {
         }
     }
     result
+}
+
+fn packed_evidence_display(text: &str) -> Option<String> {
+    // Only one losslessly parseable JSON array qualifies. Never recognize a
+    // preformatted packet, substring, diagnostic, or incomplete output.
+    if text.len() > 32 * 1024 || !text.starts_with('[') {
+        return None;
+    }
+    let value = serde_json::from_str::<Value>(text).ok()?;
+    if serde_json::to_string(&value).ok()? != text {
+        return None;
+    }
+    let rows = value.as_array()?;
+    let packet = codex_code_mode_protocol::pack_evidence_sequence(rows)?;
+    let instruction = if packet.get("ranges").is_some() {
+        "Packed JSON array: expand each inclusive [first,last] in order; do not fill gaps between ranges."
+    } else {
+        // The display also preserves the original field order. A table using
+        // different orders would recover equal maps but not the original text.
+        let first = rows.first()?.as_object()?;
+        if !rows.iter().all(|row| row.as_object().is_some_and(|row| row.keys().eq(first.keys()))) {
+            return None;
+        }
+        "Packed JSON array: each row maps its cells to columns by position; preserve row order and JSON value types."
+    };
+    let display = format!("{instruction}\n{packet}");
+    use codex_utils_output_truncation::model_token_count;
+    (display.len() <= 32 * 1024
+        && model_token_count(&display).saturating_add(8) <= model_token_count(text))
+        .then_some(display)
 }
 
 impl IncludedContent<'_> {

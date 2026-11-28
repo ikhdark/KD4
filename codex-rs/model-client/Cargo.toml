@@ -12,6 +12,7 @@ bytes = { workspace = true }
 codex-analytics = { workspace = true }
 codex-api = { workspace = true }
 codex-client = { workspace = true }
+codex-code-mode-protocol = { workspace = true }
 codex-conversation = { workspace = true }
 codex-feedback = { workspace = true }
 codex-git-utils = { workspace = true }

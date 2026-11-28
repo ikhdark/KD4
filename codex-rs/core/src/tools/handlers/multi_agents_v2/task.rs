@@ -310,7 +310,7 @@ async fn handle_submit_agent_receipt(
                 ),
             );
             failure.safe_next_actions = vec![
-                "Continue any unmet work. For a fulfilled requirement, complete its mapped steps and pass that exact requirement ID in update_plan resolve with the current expected_revision. For an unmapped fulfilled pin, submit the unchanged plan plus resolve. Resubmit completed only after the unresolved requirements are cleared. If genuinely blocked, keep the outstanding requirements open and submit a truthful blocked receipt.".into(),
+                "Continue any unmet work. For a fulfilled original requirement or pin, complete all mapped steps and pass that exact requirement ID in update_plan resolve with the current expected_revision. For an unmapped fulfilled pin, submit the unchanged plan plus resolve. For an inventory ID, use update_plan inventory.dispositions instead of resolve. Resubmit completed only after the unresolved requirements are cleared. If genuinely blocked, keep the outstanding requirements open and submit a truthful blocked receipt.".into(),
             ];
             return Err(FunctionCallError::structured(failure));
         }
@@ -889,18 +889,22 @@ impl SubmitAgentReceiptArgs {
                 if result.status != CriterionStatus::Passed {
                     continue;
                 }
-                let Some(requirement) = criteria.iter()
+                let Some(policy) = criteria.iter()
                     .find(|criterion| criterion.id == result.criterion_id)
                     .and_then(|criterion| criterion.evidence_policy.as_ref())
-                    .filter(|policy| policy.kind == CriterionEvidenceRequirement::SourceInspection)
-                    .and_then(|policy| policy.required_evidence.as_deref())
-                else {
-                    continue;
+                else { continue; };
+                let kind = match policy.kind {
+                    CriterionEvidenceRequirement::SourceInspection => CriterionEvidenceKind::SourceInspection,
+                    CriterionEvidenceRequirement::ValidationExecution
+                        if policy.freshness == codex_agent_task_store::EvidenceFreshness::Current =>
+                        CriterionEvidenceKind::ValidationExecution,
+                    _ => continue,
                 };
+                let Some(requirement) = policy.required_evidence.as_deref() else { continue; };
                 let mut acquisitions = task.validation_calls.iter().filter(|call| {
                     call.attempt_id == attempt.attempt_id
                         && call.command_summary == requirement
-                        && call.verified_evidence_kind() == Some(CriterionEvidenceKind::SourceInspection)
+                        && call.verified_evidence_kind() == Some(kind)
                 });
                 if let (Some(call), None) = (acquisitions.next(), acquisitions.next())
                     && let Some(evidence_epoch) = call.evidence.end_epoch
@@ -909,7 +913,7 @@ impl SubmitAgentReceiptArgs {
                         call_id: call.call_id.clone(),
                         workspace_id: task.assignment.workspace_id.clone(),
                         evidence_epoch,
-                        kind: CriterionEvidenceKind::SourceInspection,
+                        kind,
                     });
                 }
             }
@@ -1485,7 +1489,7 @@ fn task_projection(result: &GetAgentTaskResult) -> JsonValue {
             "acceptance_criteria": unresolved_criteria,
         },
         "criterion_assessments": {
-            "scope": "Explicit evidence policies only; source-acquisition or historical exact-command execution applicability, not semantic correctness or current execution freshness.",
+            "scope": "Explicit evidence policies only: source acquisition, exact historical execution, or source- and binary-bound native syntax. Not general semantic correctness.",
             "satisfied": task.criterion_assessments.iter().filter(|assessment| assessment.satisfied).count(),
             "unsatisfied": task.criterion_assessments.iter().filter(|assessment| !assessment.satisfied).count(),
             "recovery_json_pointer": "/task/criterion_assessments",

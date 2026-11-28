@@ -369,16 +369,17 @@ pub(crate) async fn handle_mcp_tool_call(
         )
         .await
     };
-    tokio::pin!(operation);
-
-    let outcome = tokio::select! {
-        biased;
-        _ = cancellation_token.cancelled() => McpToolCallOutcome::cancelled(
-            default_tool_input.clone(),
-            lifecycle_started.elapsed(),
-            dispatched.load(std::sync::atomic::Ordering::Acquire),
-        ),
-        outcome = &mut operation => outcome,
+    let outcome = {
+        tokio::pin!(operation);
+        tokio::select! {
+            biased;
+            _ = cancellation_token.cancelled() => McpToolCallOutcome::cancelled(
+                default_tool_input.clone(),
+                lifecycle_started.elapsed(),
+                dispatched.load(std::sync::atomic::Ordering::Acquire),
+            ),
+            outcome = &mut operation => outcome,
+        }
     };
 
     notify_mcp_tool_call_completed(
@@ -768,15 +769,17 @@ async fn execute_mcp_tool_call(
     .map_err(|e| format!("failed to build MCP tool request metadata: {e:#}"))?;
     let request_meta =
         with_tool_call_progress_token_meta(request_meta, turn_context.sub_id.as_str(), call_id);
-    dispatched.store(true, std::sync::atomic::Ordering::Release);
+    let (arguments, upload_custody) = rewritten_arguments.into_dispatch(dispatched);
     let result = manager
-        .call_tool(
+        .call_tool_observing_dispatch(
             &invocation.server,
             &invocation.tool,
-            rewritten_arguments.dispatched(),
+            arguments,
             request_meta,
+            dispatched,
         )
         .await;
+    drop(upload_custody);
     drop(tool_execution_timing_guard);
     let raw_server_result = result.map_err(|e| format!("tool call error: {e:?}"))?;
     let model_result = sanitize_mcp_tool_result_for_model(

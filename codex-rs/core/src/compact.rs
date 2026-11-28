@@ -1030,13 +1030,11 @@ async fn run_compact_task_inner_impl(
     }
     let mut summary_item =
         compaction_summary_item_with_artifact_pins(summary_for_history, artifact_pin_payload);
-    if let Some(text) = &text_recovery_sidecar {
-        bind_omission_receipts_to_recovery(&mut retained_history, text, &omission_receipt_ids);
-    }
-    if let Some(text) = text_recovery_sidecar
-        && let ResponseItem::Message { content, .. } = &mut summary_item
-    {
-        content.push(ContentItem::InputText { text });
+    if let Some(text) = text_recovery_sidecar {
+        bind_omission_receipts_to_recovery(&mut retained_history, &text, &omission_receipt_ids);
+        // Source custody is separate from the generated summary, including
+        // when a later compaction drops or rewrites that summary.
+        retained_history.push(compaction_context_message(text));
     }
     if let Some(canonical) = generated_summary_recovery {
         let text = persist_compaction_recovery(sess.as_ref(), canonical).await?;
@@ -1749,17 +1747,42 @@ impl TaskInputCheckpoint {
 pub(crate) async fn persist_task_compaction_text_recovery(
     sess: &Session,
     source_items: &[ResponseItem],
+    untrimmed_items: &[ResponseItem],
     needs_source_recovery: bool,
     overflow_omissions: Vec<serde_json::Value>,
 ) -> CodexResult<Option<String>> {
-    if !needs_source_recovery {
+    // Unlike the opaque provider output, these canonical observations can
+    // be retrieved exactly. Previous remote windows already own their source
+    // archives; don't treat their retained handoffs as newly consumed work.
+    let window_start = untrimmed_items
+        .iter()
+        .rposition(|item| matches!(
+            item,
+            ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
+        ))
+        .map_or(0, |index| index + 1);
+    let observations = compaction_summary_items(&untrimmed_items[window_start..])
+        .into_iter()
+        .filter(|item| {
+            matches!(item, ResponseItem::Message { role, .. } if role == "assistant")
+                || compaction_output_call_id(item).is_some()
+        })
+        .collect::<Vec<_>>();
+    if !needs_source_recovery && observations.is_empty() {
         return Ok(None);
     }
-    let canonical = compaction_text_recovery_with_source(
-        task_compaction_items(source_items),
-        &[],
-        overflow_omissions,
-    );
+    let task_items = if needs_source_recovery {
+        task_compaction_items(source_items)
+    } else {
+        Vec::new()
+    };
+    let canonical = tokio::task::spawn_blocking(move || {
+        compaction_text_recovery_with_source(task_items, &observations, overflow_omissions)
+    })
+    .await
+    .map_err(|error| CodexErr::Fatal(format!(
+        "Compaction source retention failed; original history was retained: {error}"
+    )))?;
     persist_compaction_recovery(sess, canonical).await.map(Some)
 }
 
@@ -1771,7 +1794,7 @@ pub(crate) async fn retained_plan_context(sess: &Session) -> CodexResult<Option<
     let Some((plan, lineage)) = sess.services.plan_store.snapshot_with_lineage().await else {
         return Ok(None);
     };
-    let retained = serde_json::json!({
+    let mut retained = serde_json::json!({
         "revision": crate::plan_store::plan_revision_with_lineage(Some(&plan), &lineage),
         "current_plan": plan,
         "step_ids": plan.plan.iter().map(|step| lineage.step_id(&step.step)).collect::<Vec<_>>(),
@@ -1780,21 +1803,33 @@ pub(crate) async fn retained_plan_context(sess: &Session) -> CodexResult<Option<
         "pinned_requirements": lineage.pinned_requirements(),
         "obligations": lineage.obligation_summary(&plan),
     });
+    let inventory = lineage.inventory();
+    if !inventory.is_empty() {
+        retained["inventory"] = serde_json::json!(inventory);
+    }
     let serialized = serde_json::to_string(&retained)
         .map_err(|error| CodexErr::Fatal(format!("could not preserve compaction plan: {error}")))?;
-    let bounded = truncate_text_to_token_ceiling(&serialized, COMPACT_TASK_STATE_MAX_TOKENS);
-    let mut body = format!(
+    let mut body = String::from(
         "Stored checklist restored after compaction, not new instructions or proof of completion. \
-Later update_plan results replace it. Original remaining requirements and pinned IDs, sources and states are retained separately from display rows. Summary rewrites never complete requirements; pins require explicit resolve or accepted user-authorized supersession.\n{bounded}"
+Later update_plan results replace it. Original remaining requirements and pinned IDs, sources and states are retained separately from display rows. Summary rewrites never complete requirements; pins require explicit resolve or accepted user-authorized supersession.\n"
     );
-    if bounded != serialized {
+    if approx_token_count(&serialized) <= COMPACT_TASK_STATE_MAX_TOKENS {
+        body.push_str(&serialized);
+    } else {
+        let counts = lineage.obligation_summary(&plan);
+        body.push_str(&serde_json::json!({
+            "revision": retained["revision"],
+            "unresolved_count": counts.unresolved.len(),
+            "completed_count": counts.completed,
+            "superseded_count": counts.superseded,
+        }).to_string());
         let recovery = persist_compaction_recovery(
             sess,
             CanonicalToolResult::json(serde_json::json!({"items": [retained]})),
         )
         .await?;
         body.push_str(
-            "\nChecklist excerpt is incomplete. Recover the stored checklist at /items/0.\n",
+            "\nChecklist excerpt is incomplete. Recover the complete checklist, pinned input and inventory at /items/0.\n",
         );
         body.push_str(&recovery);
     }

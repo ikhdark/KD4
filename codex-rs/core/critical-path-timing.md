@@ -19,6 +19,9 @@ process-clock `activityTimeline`. It does not change scheduling or admission.
   shell-aware read-only proof that grants shared repository admission also join
   the cohort instead of taking the global exclusive gate one at a time; writers
   and unproven commands still exclude them.
+  At global admission, closing the current cohort and queueing the other
+  claimant are one boundary: a newly formed cohort cannot jump that claimant.
+  Known-root work still acquires its scoped resource first.
 - Dependency-wait observers cover ordered tool-result collection and interrupt
   resolution. Explicit edges also link model-issued (direct) tool executions to
   their emitting generation and a resumed generation to model-visible tool
@@ -48,20 +51,21 @@ graph below; an incomplete graph leaves them unavailable.
 Terminal timing also exports a typed `dependencyGraph` in the same clock domain.
 Its model nodes use retained request IDs and dispatch/completion boundaries;
 tool nodes use native execution IDs and acceptance/delivery boundaries. Edges
-come only from the emitting-generation and consumed-result owners. Host handoff
+come from recorded emission and result-consumption owners, including qualified
+nested calls within their parent envelope. Nested calls have no direct edge
+from the model generation. Host handoff
 boundary spans cover the intervening envelope, without assigning a CPU/wait cause.
 Checkpoints omit the graph: an in-flight observation cannot certify task finish.
 
 A rollout record timestamp describes persistence order, not a shared execution endpoint. A native command completion, the enclosing Code Mode cell, nested publication, and the outer response can be recorded in a different order. Join by call, cell and attempt identities and use the matching native clock endpoints for durations; do not subtract heterogeneous timestamps to infer handler time or clamp an invalid interval to zero.
 
-`complete` is independent of elapsed coverage. Missing identities/endpoints,
-overflow, open processes, nested fork/join and model-prefix release remain
-explicit `unavailableReasons`. In particular, `emitted_by` does not establish
-that a tool waited for the *whole* model request to finish, even when rounded
-timestamps coincide. Such graphs stay partial. Descendants are not claimed.
-The current full-request graph contract cannot certify streaming-prefix or
-arbitrary JavaScript task dependencies; those require authoritative segmented
-fork/join evidence, not chronology or fabricated waits.
+`complete` is independent of elapsed coverage. Schema 2 segments lanes at
+recorded prefix releases and represents qualified nested fork/join. Missing or
+ambiguous identities, endpoints, dependency records, overflow, and open
+processes can leave the graph partial with explicit `unavailableReasons`.
+`emitted_by` does not mean the tool waited for the *whole* model request.
+Chronology alone does not establish an edge, and arbitrary JavaScript task
+dependencies and process descendants are not inferred.
 
 The existing `update_plan.measurements.dependencyNodes` annotation lane accepts
 referenced repeat/input/work identity and necessity assessments for retained

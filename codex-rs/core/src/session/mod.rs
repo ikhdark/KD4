@@ -2775,21 +2775,6 @@ impl Session {
             }
             config.tool_suggest =
                 resolve_tool_suggest_config_from_layer_stack(&config.config_layer_stack);
-            // Resolve from the retained thread layers, not the host snapshot's
-            // derived fields. The legacy file reload also uses this path.
-            config.include_skill_instructions = match config
-                .config_layer_stack
-                .effective_config()
-                .get("skills")
-                .and_then(|skills| skills.get("include_instructions"))
-            {
-                Some(value) => value.as_bool().ok_or_else(|| {
-                    let message = "skills.include_instructions must be a boolean";
-                    tracing::warn!("{message}");
-                    std::io::Error::new(std::io::ErrorKind::InvalidData, message)
-                })?,
-                None => true,
-            };
             Arc::new(config)
         };
         if invalidate_discovery {
@@ -5196,7 +5181,7 @@ impl Session {
         turn_context: &Arc<TurnContext>,
         items: &[ResponseItem],
     ) -> std::io::Result<()> {
-        self.record_conversation_items_committed(turn_context, items, true, None, None)
+        self.record_conversation_items_committed(turn_context, items, true, None, None, false)
             .await
     }
 
@@ -5208,7 +5193,7 @@ impl Session {
         turn_context: &Arc<TurnContext>,
         items: &[ResponseItem],
     ) -> std::io::Result<()> {
-        self.record_conversation_items_committed(turn_context, items, false, None, None)
+        self.record_conversation_items_committed(turn_context, items, false, None, None, false)
             .await
     }
 
@@ -5227,6 +5212,7 @@ impl Session {
             false,
             Some(call_id.to_owned()),
             pending_continuation_ack,
+            false,
         )
         .await
     }
@@ -5238,6 +5224,7 @@ impl Session {
         wait_for_durability: bool,
         post_tool_context_call_id: Option<String>,
         pending_continuation_ack: Option<crate::tools::code_mode::PendingContinuationAcknowledgment>,
+        anchor_steering: bool,
     ) -> std::io::Result<()> {
         if self.live_thread().is_some() {
             codex_rollout::RolloutRecorder::validate_response_items(items)?;
@@ -5278,6 +5265,13 @@ impl Session {
         let commit = tokio::spawn(async move {
             let _in_flight = in_flight;
             let result = async {
+                // Match update_plan's lock order: plan publication, history,
+                // then plan state. Steering and its obligation publish together.
+                let plan_publication = if anchor_steering {
+                    Some(session.services.plan_store.publication_guard().await)
+                } else {
+                    None
+                };
                 let commit_permit = session
                     .durable_history_commit_gate
                     .acquire()
@@ -5354,16 +5348,35 @@ impl Session {
                 let persistence_timing_guard = turn_context
                     .turn_timing_state
                     .begin_local_phase(TurnLocalPhase::Persistence);
-                let rollout_items = items
+                let steering = if anchor_steering {
+                    let inputs = {
+                        let state = session.state.lock().await;
+                        crate::plan_store::PlanScopeInputs::for_turn(
+                            state.history.raw_items().iter().chain(&items),
+                            &turn_context.sub_id,
+                        )
+                    };
+                    session.services.plan_store.stage_steering(inputs).await
+                        .map_err(std::io::Error::other)?
+                } else {
+                    None
+                };
+                let mut rollout_items = items
                     .iter()
                     .cloned()
                     .map(RolloutItem::ResponseItem)
                     .collect::<Vec<_>>();
+                if let Some(steering) = &steering {
+                    rollout_items.push(RolloutItem::ResponseItem(steering.snapshot_item()));
+                }
                 // Record append acceptance before a separate flush can fail. A retry
                 // can then retry durability without appending the same batch again.
                 session
                     .persist_rollout_items_ordered(&rollout_items)
                     .await?;
+                if let Some(steering) = steering {
+                    steering.commit_published();
+                }
                 {
                     let mut state = session.state.lock().await;
                     state.workflow_checkpoint.note_recorded_items(&items);
@@ -5399,6 +5412,7 @@ impl Session {
                     Ok(())
                 };
                 drop(commit_permit);
+                drop(plan_publication);
                 Self::record_model_visible_tool_outputs(&turn_context, &items).await;
                 if wait_for_durability && durability_result.is_ok() {
                     turn_context
@@ -7097,17 +7111,76 @@ impl Session {
             .retirement_recovery_context(artifact_id, state.history.raw_items())
     }
 
+    /// Publish parent coverage before enabling a delegation effect.
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "Order durable delegation coverage with plan publication and steering"
+    )]
+    pub(crate) async fn retain_delegation_coverage(
+        self: &Arc<Self>,
+        turn: &TurnContext,
+        call_id: &str,
+        standalone_batch: bool,
+        completed_batch: Option<String>,
+    ) -> std::io::Result<Option<String>> {
+        if !turn.config.features.enabled(codex_features::Feature::Kd4Runtime)
+            || turn.collaboration_mode.mode == codex_protocol::config_types::ModeKind::Plan
+        {
+            return Ok(None);
+        }
+        let session = Arc::clone(self);
+        let turn_id = turn.sub_id.clone();
+        let call_id = call_id.to_string();
+        let worker = turn.session_source.is_non_root_agent();
+        let id = self.terminal_tasks.spawn(async move {
+            let store = &session.services.plan_store;
+            let _publication = store.publication_guard().await;
+            let (_history, inputs) = session.plan_scope_inputs_for_turn(Some(&turn_id)).await?;
+            // Forked root messages are not the worker's scope. The explicit
+            // standalone CSV delivery contract covers only that batch; any
+            // previously recorded parent scope remains open.
+            let inputs = if worker || standalone_batch { Default::default() } else { inputs };
+            let (id, staged) = store
+                .stage_delegation_coverage(&turn_id, &call_id, inputs, completed_batch.as_deref())
+                .await?;
+            if let Some(staged) = staged {
+                session.persist_rollout_items_then_sync(&[
+                    RolloutItem::ResponseItem(staged.snapshot_item()),
+                ]).await?;
+                staged.commit_published();
+            }
+            Ok::<_, std::io::Error>(id)
+        }).await.map_err(std::io::Error::other)??;
+        let _ = turn.extension_data.get_or_init(
+            crate::stream_events_utils::DeferredFinalOutput::default,
+        );
+        Ok(Some(id))
+    }
+
     /// Pinning and scope retirement need input provenance. Hold the existing history
     /// gate through the plan commit so steering/rollback cannot replace the
     /// authorization boundary between checking it and publishing the revision.
     pub(crate) async fn plan_scope_inputs(
         &self,
     ) -> std::io::Result<(tokio::sync::SemaphorePermit<'_>, crate::plan_store::PlanScopeInputs)> {
+        self.plan_scope_inputs_for_turn(None).await
+    }
+
+    pub(crate) async fn plan_scope_inputs_for_turn(
+        &self,
+        turn_id: Option<&str>,
+    ) -> std::io::Result<(tokio::sync::SemaphorePermit<'_>, crate::plan_store::PlanScopeInputs)> {
         let guard = self.durable_history_commit_gate.acquire().await
             .map_err(|_| std::io::Error::other("history commit gate is closed"))?;
-        let inputs = crate::plan_store::PlanScopeInputs::from_history(
-            self.state.lock().await.history.raw_items(),
-        );
+        let mut inputs = {
+            let state = self.state.lock().await;
+            let items = state.history.raw_items();
+            match turn_id {
+                Some(turn_id) => crate::plan_store::PlanScopeInputs::for_turn(items, turn_id),
+                None => crate::plan_store::PlanScopeInputs::from_history(items),
+            }
+        };
+        self.services.plan_store.include_retained_input_sources(&mut inputs).await;
         Ok((guard, inputs))
     }
 
@@ -8659,7 +8732,7 @@ impl Session {
             estimated_total_tokens,
         )
         .await;
-        let (info, _) = self.state.lock().await.token_info_and_rate_limits();
+        let info = self.state.lock().await.published_token_info();
         Some(TokenCountEvent { info, rate_limits: None })
     }
 
@@ -8686,17 +8759,14 @@ impl Session {
         turn_context
             .turn_timing_state
             .observe_credits(new_rate_limits.credits.as_ref());
-        // Only this fresh provider observation may publish account quota. Usage
-        // updates must not replay this session's older account-wide snapshot.
-        let (mut info, rate_limits) = {
+        // Quota changes are not model usage receipts. In particular, quota at
+        // the start of a request must not publish the previous request's usage.
+        let rate_limits = {
             let mut state = self.state.lock().await;
             state.set_rate_limits(new_rate_limits);
-            state.token_info_and_rate_limits()
+            state.active_rate_limits().cloned()
         };
-        if let Some(info) = info.as_mut() {
-            info.model_context_window = turn_context.model_context_window();
-        }
-        self.send_token_count(turn_context, TokenCountEvent { info, rate_limits }).await;
+        self.send_token_count(turn_context, TokenCountEvent { info: None, rate_limits }).await;
     }
 
     pub(crate) async fn mcp_dependency_prompted(&self) -> HashSet<String> {
@@ -8713,10 +8783,7 @@ impl Session {
     }
 
     pub(crate) async fn send_token_count_event(&self, turn_context: &TurnContext) {
-        let (mut info, _) = {
-            let state = self.state.lock().await;
-            state.token_info_and_rate_limits()
-        };
+        let mut info = self.state.lock().await.published_token_info();
         if let Some(info) = info.as_mut() {
             // Settings can change without a new usage receipt. Advertise the
             // active model's capacity, including an explicitly unknown value.
@@ -8725,10 +8792,8 @@ impl Session {
         self.send_token_count(turn_context, TokenCountEvent { info, rate_limits: None }).await;
     }
 
-    /// Publishes usage and rate limits unless they exactly repeat the last
-    /// publication. Unchanged rate-limit refreshes, transport fallbacks, and
-    /// lifecycle steps that change neither would otherwise persist duplicate
-    /// records that per-request readers cannot tell from new requests.
+    /// Usage and quota are independently produced. Publish changed usage even
+    /// if a quota event intervened, and never attach stale usage to fresh quota.
     async fn send_token_count(&self, turn_context: &TurnContext, event: TokenCountEvent) {
         if self.state.lock().await.repeats_published_token_count(&event) {
             return;
@@ -8737,7 +8802,7 @@ impl Session {
         self.send_event(turn_context, EventMsg::TokenCount(event)).await;
         // Record only after dispatch, so a cancelled send cannot suppress a
         // later identical publication.
-        self.state.lock().await.record_published_token_count(&published);
+        self.state.lock().await.record_published_token_count(published);
     }
 
     pub(crate) async fn set_total_tokens_full(&self, turn_context: &TurnContext) {
@@ -8770,6 +8835,7 @@ impl Session {
         turn_context: &Arc<TurnContext>,
         input: &[UserInput],
         identity: UserInputIdentity,
+        steering: bool,
     ) -> std::io::Result<()> {
         turn_context.turn_timing_state.record_user_input();
         let mut user_message_item = UserMessageItem::new(input);
@@ -8789,8 +8855,14 @@ impl Session {
         // Persist the user message to history, but emit the turn item from `UserInput` so
         // UI-only `text_elements` are preserved. `ResponseItem::Message` does not carry
         // those spans, and `record_response_item_and_emit_turn_item` would drop them.
-        self.record_conversation_items_ordered(turn_context, std::slice::from_ref(&response_item))
-            .await?;
+        // Recovered steering can arrive in the next turn's startup batch.
+        // Its durable input receipt retains the original admission kind.
+        let anchor_steering = (steering || identity.is_receipted_steering())
+            && turn_context.config.features.enabled(codex_features::Feature::Kd4Runtime)
+            && turn_context.collaboration_mode.mode != codex_protocol::config_types::ModeKind::Plan;
+        self.record_conversation_items_committed(
+            turn_context, std::slice::from_ref(&response_item), false, None, None, anchor_steering,
+        ).await?;
         let turn_item = TurnItem::UserMessage(user_message_item);
         self.emit_turn_item_started(turn_context, &turn_item).await;
         self.emit_turn_item_completed(turn_context, turn_item).await;

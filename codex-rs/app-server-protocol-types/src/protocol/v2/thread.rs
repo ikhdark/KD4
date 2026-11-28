@@ -79,7 +79,6 @@ pub struct ThreadStartParams {
     pub model_provider: Option<String>,
     /// Allow a provider with an authoritative static model catalog to replace an unavailable
     /// requested model with its default. Requested `gpt-5.6-sol` models remain pinned to Sol.
-    #[experimental("thread/start.allowProviderModelFallback")]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_provider_model_fallback: bool,
     #[serde(
@@ -93,23 +92,19 @@ pub struct ThreadStartParams {
     #[ts(optional = nullable)]
     pub cwd: Option<String>,
     /// Replace the thread's runtime workspace roots. Paths must be absolute.
-    #[experimental("thread/start.runtimeWorkspaceRoots")]
     #[ts(optional = nullable)]
     pub runtime_workspace_roots: Option<Vec<AbsolutePathBuf>>,
-    #[experimental(nested)]
     #[ts(optional = nullable)]
     pub approval_policy: Option<AskForApproval>,
     #[ts(optional = nullable)]
     pub sandbox: Option<SandboxMode>,
     /// Exact permission profile for this thread. When both this and the legacy
     /// `sandbox` projection are present, this field is authoritative.
-    #[experimental("thread/start.permissionProfile")]
     #[serde(default)]
     #[ts(optional = nullable)]
     pub permission_profile: Option<PermissionProfile>,
     /// Named profile id for this thread. Cannot be combined with `sandbox` or
     /// `permissionProfile`.
-    #[experimental("thread/start.permissions")]
     #[ts(optional = nullable)]
     pub permissions: Option<String>,
     #[ts(optional = nullable)]
@@ -127,7 +122,6 @@ pub struct ThreadStartParams {
     /// Preferred persisted thread history contract for this new thread.
     /// Local rollout-backed servers fall back to `legacy` for `paginated` requests.
     /// The returned thread's `historyMode` reports the selected contract.
-    #[experimental("thread/start.historyMode")]
     #[ts(optional = nullable)]
     pub history_mode: Option<ThreadHistoryMode>,
     #[ts(optional = nullable)]
@@ -137,7 +131,6 @@ pub struct ThreadStartParams {
     pub thread_source: Option<ThreadSource>,
     /// Optional project identity for this new thread. Durable threads persist
     /// the assignment; ephemeral threads expose it only in live responses.
-    #[experimental("thread/start.projectId")]
     #[ts(optional = nullable)]
     pub project_id: Option<String>,
     /// Optional sticky environments for this thread.
@@ -146,7 +139,6 @@ pub struct ThreadStartParams {
     /// enabled. Empty disables environment access for turns that do not
     /// provide a turn override. Non-empty selects the first environment as the
     /// current turn environment.
-    #[experimental("thread/start.environments")]
     #[ts(optional = nullable)]
     pub environments: Option<Vec<TurnEnvironmentParams>>,
     #[experimental("thread/start.dynamicTools")]
@@ -157,36 +149,12 @@ pub struct ThreadStartParams {
     #[ts(optional = nullable)]
     pub dynamic_tools: Option<Vec<DynamicToolSpec>>,
     /// Capability roots selected for this thread by the hosting platform.
-    #[experimental("thread/start.selectedCapabilityRoots")]
     #[ts(optional = nullable)]
     pub selected_capability_roots: Option<Vec<SelectedCapabilityRoot>>,
-    /// Test-only experimental field used to validate experimental gating and
-    /// schema filtering behavior in a stable way.
-    #[experimental("thread/start.mockExperimentalField")]
-    #[ts(optional = nullable)]
-    pub mock_experimental_field: Option<String>,
     /// If true, opt into emitting raw Responses API items on the event stream.
     /// This is for internal use only (e.g. Codex Cloud).
-    #[experimental("thread/start.experimentalRawEvents")]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub experimental_raw_events: bool,
-}
-
-#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct MockExperimentalMethodParams {
-    /// Test-only payload field.
-    #[ts(optional = nullable)]
-    pub value: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct MockExperimentalMethodResponse {
-    /// Echoes the input `value`.
-    pub echoed: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS, ExperimentalApi)]
@@ -260,7 +228,6 @@ pub struct ThreadSettingsUpdateParams {
     #[ts(optional = nullable)]
     pub cwd: Option<PathBuf>,
     /// Override the approval policy for subsequent turns.
-    #[experimental(nested)]
     #[ts(optional = nullable)]
     pub approval_policy: Option<AskForApproval>,
     /// Legacy compatibility selection; KD4 always executes with full access.
@@ -268,13 +235,11 @@ pub struct ThreadSettingsUpdateParams {
     pub sandbox_policy: Option<SandboxPolicy>,
     /// Compatibility permission profile, normalized to full access by KD4.
     /// Does not bypass the independent approval policy.
-    #[experimental("thread/settings/update.permissionProfile")]
     #[serde(default)]
     #[ts(optional = nullable)]
     pub permission_profile: Option<PermissionProfile>,
     /// Select a named permissions profile id for subsequent turns. Cannot be
     /// combined with `sandboxPolicy` or `permissionProfile`.
-    #[experimental("thread/settings/update.permissions")]
     #[ts(optional = nullable)]
     pub permissions: Option<String>,
     /// Override the model for subsequent turns.
@@ -300,7 +265,6 @@ pub struct ThreadSettingsUpdateParams {
     ///
     /// For `collaboration_mode.settings.developer_instructions`, `null` means
     /// "use the built-in instructions for the selected mode".
-    #[experimental("thread/settings/update.collaborationMode")]
     #[ts(optional = nullable)]
     pub collaboration_mode: Option<CollaborationMode>,
     /// Override the personality for subsequent turns.
@@ -391,7 +355,6 @@ pub struct ThreadResumeParams {
     /// [UNSTABLE] FOR CODEX CLOUD - DO NOT USE.
     /// If specified, the thread will be resumed with the provided history
     /// instead of loaded from disk.
-    #[experimental("thread/resume.history")]
     #[ts(optional = nullable)]
     pub history: Option<Vec<ResponseItem>>,
 
@@ -399,7 +362,6 @@ pub struct ThreadResumeParams {
     /// If specified for a non-running thread, the thread_id param will be ignored.
     /// If thread_id identifies a running thread, the path must match the active
     /// rollout path.
-    #[experimental("thread/resume.path")]
     #[serde(
         default,
         deserialize_with = "crate::protocol::serde_helpers::deserialize_empty_path_as_none"
@@ -423,23 +385,19 @@ pub struct ThreadResumeParams {
     #[ts(optional = nullable)]
     pub cwd: Option<String>,
     /// Replace the thread's runtime workspace roots. Paths must be absolute.
-    #[experimental("thread/resume.runtimeWorkspaceRoots")]
     #[ts(optional = nullable)]
     pub runtime_workspace_roots: Option<Vec<AbsolutePathBuf>>,
-    #[experimental(nested)]
     #[ts(optional = nullable)]
     pub approval_policy: Option<AskForApproval>,
     #[ts(optional = nullable)]
     pub sandbox: Option<SandboxMode>,
     /// Exact permission profile for the resumed thread. When both this and the
     /// legacy `sandbox` projection are present, this field is authoritative.
-    #[experimental("thread/resume.permissionProfile")]
     #[serde(default)]
     #[ts(optional = nullable)]
     pub permission_profile: Option<PermissionProfile>,
     /// Named profile id for the resumed thread. Cannot be combined with
     /// `sandbox` or `permissionProfile`.
-    #[experimental("thread/resume.permissions")]
     #[ts(optional = nullable)]
     pub permissions: Option<String>,
     #[ts(optional = nullable)]
@@ -453,14 +411,12 @@ pub struct ThreadResumeParams {
     /// When true, return only thread metadata and live-resume state without
     /// populating `thread.turns`. This is useful when the client plans to call
     /// `thread/turns/list` immediately after resuming.
-    #[experimental("thread/resume.excludeTurns")]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exclude_turns: bool,
     /// When present, include a `thread/turns/list` page in the resume response
     /// so clients can bootstrap recent turns without a second request.
     /// Set `excludeTurns: true` to avoid also populating the full `thread.turns` list;
     /// requesting a page does not implicitly exclude that list.
-    #[experimental("thread/resume.initialTurnsPage")]
     #[ts(optional = nullable)]
     pub initial_turns_page: Option<ThreadResumeInitialTurnsPageParams>,
 }
@@ -583,7 +539,6 @@ pub struct ThreadForkParams {
 
     /// [UNSTABLE] Specify the rollout path to fork from.
     /// If specified, the thread_id param will be ignored.
-    #[experimental("thread/fork.path")]
     #[serde(
         default,
         deserialize_with = "crate::protocol::serde_helpers::deserialize_empty_path_as_none"
@@ -607,23 +562,19 @@ pub struct ThreadForkParams {
     #[ts(optional = nullable)]
     pub cwd: Option<String>,
     /// Replace the thread's runtime workspace roots. Paths must be absolute.
-    #[experimental("thread/fork.runtimeWorkspaceRoots")]
     #[ts(optional = nullable)]
     pub runtime_workspace_roots: Option<Vec<AbsolutePathBuf>>,
-    #[experimental(nested)]
     #[ts(optional = nullable)]
     pub approval_policy: Option<AskForApproval>,
     #[ts(optional = nullable)]
     pub sandbox: Option<SandboxMode>,
     /// Exact permission profile for the forked thread. When both this and the
     /// legacy `sandbox` projection are present, this field is authoritative.
-    #[experimental("thread/fork.permissionProfile")]
     #[serde(default)]
     #[ts(optional = nullable)]
     pub permission_profile: Option<PermissionProfile>,
     /// Named profile id for the forked thread. Cannot be combined with
     /// `sandbox` or `permissionProfile`.
-    #[experimental("thread/fork.permissions")]
     #[ts(optional = nullable)]
     pub permissions: Option<String>,
     #[ts(optional = nullable)]
@@ -640,7 +591,6 @@ pub struct ThreadForkParams {
     /// When true, return only thread metadata and live fork state without
     /// populating `thread.turns`. This is useful when the client plans to call
     /// `thread/turns/list` immediately after forking.
-    #[experimental("thread/fork.excludeTurns")]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exclude_turns: bool,
 }
@@ -836,7 +786,6 @@ pub struct ThreadSetNameResponse {}
 pub struct ThreadMetadataUpdateParams {
     pub thread_id: String,
     /// Omit to leave unchanged, use an empty string to clear, or assign an existing project.
-    #[experimental("thread/metadata/update.projectId")]
     #[ts(optional = nullable)]
     pub project_id: Option<String>,
     /// Patch the stored Git metadata for this thread.

@@ -38,6 +38,8 @@ impl SpawnAgentsOnCsvHandler {
             session,
             step_context,
             cancellation_token,
+            call_id,
+            source,
             payload,
             ..
         } = invocation;
@@ -50,9 +52,16 @@ impl SpawnAgentsOnCsvHandler {
             }
         };
 
-        handle(session, step_context, arguments, cancellation_token)
-            .await
-            .map(boxed_tool_output)
+        handle(
+            session,
+            step_context,
+            arguments,
+            call_id,
+            matches!(source, crate::tools::context::ToolCallSource::Direct),
+            cancellation_token,
+        )
+        .await
+        .map(boxed_tool_output)
     }
 }
 
@@ -79,6 +88,8 @@ pub async fn handle(
     session: Arc<Session>,
     step: Arc<StepContext>,
     arguments: String,
+    call_id: String,
+    direct: bool,
     cancellation_token: CancellationToken,
 ) -> Result<FunctionToolOutput, FunctionCallError> {
     if matches!(step.turn.session_source, SessionSource::SubAgent(_)) {
@@ -94,7 +105,7 @@ pub async fn handle(
     session
         .terminal_tasks
         .spawn(
-            async move { handle_owned(owner_session, step, arguments, cancellation_token).await },
+            async move { handle_owned(owner_session, step, arguments, call_id, direct, cancellation_token).await },
         )
         .await
         .map_err(|error| FunctionCallError::Fatal(format!("agent job owner failed: {error}")))?
@@ -104,6 +115,8 @@ async fn handle_owned(
     session: Arc<Session>,
     step: Arc<StepContext>,
     arguments: String,
+    call_id: String,
+    direct: bool,
     cancellation_token: CancellationToken,
 ) -> Result<FunctionToolOutput, FunctionCallError> {
     let turn = &step.turn;
@@ -191,6 +204,13 @@ async fn handle_owned(
         args.max_runtime_seconds
             .or(turn.config.agent_job_max_runtime_seconds),
     )?;
+    let standalone_batch = direct && args.deliver;
+    let coverage_id = session
+        .retain_delegation_coverage(turn, &call_id, standalone_batch, /*completed_batch*/ None)
+        .await
+        .map_err(|error| FunctionCallError::RespondToModel(format!(
+            "spawn_agents_on_csv: parent coverage could not be retained; no job was started: {error}"
+        )))?;
     let _job = db
         .create_agent_job_with_cancellation(
             &codex_state::AgentJobCreateParams {
@@ -270,7 +290,7 @@ async fn handle_owned(
             db.clone(),
             job_id.clone(),
             options,
-            cancellation_token,
+            cancellation_token.clone(),
             active_items,
         )
         .await
@@ -411,8 +431,32 @@ async fn handle_owned(
     let output_sha256 = db.agent_job_artifact_digest(&job_id).await.map_err(|error| {
         FunctionCallError::RespondToModel(format!("failed to load publication provenance: {error}"))
     })?;
+    // Only the explicitly whole-request batch adapter can settle its own
+    // row, and only after all reports and the final durable export exist.
+    let coverage_id = if standalone_batch
+        && deliver
+        && let Some(digest) = output_sha256.as_deref()
+        && !cancellation_token.is_cancelled()
+    {
+        session
+            .retain_delegation_coverage(
+                turn,
+                &call_id,
+                /*standalone_batch*/ true,
+                Some(format!("Native CSV job {job_id}: all rows completed; final export SHA-256 {digest}")),
+            )
+            .await
+            .map_err(|error| FunctionCallError::RespondToModel(format!(
+                "CSV job {job_id} exported, but parent coverage settlement failed: {error}"
+            )))?;
+        // Preserve the final JSON export contract for existing callers.
+        None
+    } else {
+        coverage_id
+    };
     let content = serde_json::to_string(&SpawnAgentsOnCsvResult {
         job_id,
+        coverage_id,
         status: job.status.as_str().to_string(),
         output_csv_path: job.output_csv_path,
         output_sha256,

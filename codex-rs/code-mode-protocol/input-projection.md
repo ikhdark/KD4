@@ -44,12 +44,11 @@ function failureDecision(failure) {
 
 ## A smaller eager tool catalog for read-first tasks
 
-For an explicitly read-first Code Mode Only workload, set
-`features.code_mode.read_task_eager_only = true`. File and retained-output
+In Code Mode Only, a typed assignment with a nonempty read scope and an empty
+write scope automatically uses a smaller eager catalog. File and retained-output
 contracts stay eager. Other built-in contracts are discoverable by name and
 remain callable through `resolve_tool(name)`; direct tools and authorization
-are unchanged. Leave the option unset for general-purpose work. It does not
-select a task automatically or restrict what the agent is allowed to do.
+are unchanged. Root and writable assignments keep the ordinary catalog.
 
 ## One source binding for a set of exact lines
 

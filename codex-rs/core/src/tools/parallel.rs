@@ -413,21 +413,23 @@ pub(crate) async fn run_workspace_hook_with_receipt<T: Send + 'static>(
     let terminal_tasks = session.terminal_tasks.clone();
     terminal_tasks.spawn(async move {
         let _commit = commit;
-        close_read_cohort(&turn.workspace_execution_coordinator.global_gate_holders);
         let coordinator = &turn.workspace_execution_coordinator;
         let mut permit = None;
         let _lease = match inherited {
             Some(lease) => lease,
             None => {
                 let acquire = async {
+                    let acquire = || acquire_non_cohort_workspace_gate(
+                        Arc::clone(&coordinator.parallel_execution).write_owned(),
+                        &turn.turn_timing_state,
+                        &coordinator.global_gate_holders,
+                    );
                     if pre_hook_dispatch {
-                        let lease = session.services.elicitations.acquire_while_dispatch_clear(
-                            &mut permit,
-                            || Arc::clone(&coordinator.parallel_execution).write_owned(),
-                        ).await;
-                        lease
+                        session.services.elicitations.acquire_while_dispatch_clear(
+                            &mut permit, acquire,
+                        ).await
                     } else {
-                        Arc::clone(&coordinator.parallel_execution).write_owned().await
+                        acquire().await
                     }
                 };
                 tokio::select! {
@@ -535,41 +537,69 @@ async fn classify_workspace_call_at_admission(
 
 /// Resolve native file dependencies using the same ready environment as the
 /// handler. Remote/starting/unknown environments have no host-watcher proof.
-fn native_file_classification(
+async fn native_file_classification(
     original: crate::tool_history::WorkspaceCallClassification,
     tool_identity: &str,
     payload: &ToolPayload,
     step: &StepContext,
-) -> crate::tool_history::WorkspaceCallClassification {
+    reused_admission_hint: bool,
+) -> Result<crate::tool_history::WorkspaceCallClassification, FunctionCallError> {
     if !matches!(
         tool_identity,
         "read_file" | "list_files" | "exec_command" | "shell" | "shell_command"
     ) {
-        return original;
+        return Ok(original);
     }
-    let mut conservative = original;
-    conservative.source_dependencies.clear();
-    conservative.source_scope_complete = false;
     let Some(cwd) = native_workspace_analysis_cwd(step, payload) else {
-        return conservative;
+        let mut conservative = original;
+        conservative.source_dependencies.clear();
+        conservative.source_scope_complete = false;
+        return Ok(conservative);
     };
+    if !matches!(tool_identity, "read_file" | "list_files") {
+        if !reused_admission_hint {
+            // Already analyzed on the blocking lane for this invocation.
+            return Ok(original);
+        }
+        // A streamed direct call can wait between analysis and dispatch.
+        // Preserve its dependency refresh without blocking the async worker.
+        let tool_identity = tool_identity.to_string();
+        let payload = payload.clone();
+        return codex_command_analysis::run_blocking_command_analysis(move || {
+            crate::tool_history::classify_workspace_tool_call(
+                &tool_identity,
+                &payload,
+                cwd.as_path(),
+                true,
+            )
+        })
+        .await
+        .map_err(|error| {
+            FunctionCallError::Fatal(format!("workspace dependency refresh failed: {error}"))
+        });
+    }
+    // Native file selectors suppress dependencies until their actual
+    // environment and working directory have been resolved.
     let ToolPayload::Function { arguments } = payload else {
-        return conservative;
+        return Ok(original);
     };
     let Ok(mut arguments) = serde_json::from_str::<serde_json::Value>(arguments) else {
-        return conservative;
+        return Ok(original);
     };
-    if let Some(arguments) = arguments.as_object_mut() {
-        arguments.remove("environment_id");
+    let Some(arguments_object) = arguments.as_object_mut() else {
+        return Ok(original);
+    };
+    if arguments_object.remove("environment_id").is_none_or(|id| id.is_null()) {
+        return Ok(original);
     }
-    crate::tool_history::classify_workspace_tool_call(
+    Ok(crate::tool_history::classify_workspace_tool_call(
         tool_identity,
         &ToolPayload::Function {
             arguments: arguments.to_string(),
         },
         cwd.as_path(),
         true,
-    )
+    ))
 }
 
 fn workspace_tool_call_classifications_for_dispatch(
@@ -610,16 +640,14 @@ async fn executed_workspace_classification(
     let Some(payload) = executed_payload else {
         return Ok(original.clone());
     };
-    classify_workspace_call_at_admission(
+    let (classification, _) = classify_workspace_call_at_admission(
         tool_identity.to_string(),
         payload.clone(),
         step,
     )
     .await
-    .map(|(classification, _)| {
-        native_file_classification(classification, tool_identity, payload, step)
-    })
-    .map_err(|error| FunctionCallError::Fatal(format!("executed payload analysis failed: {error}")))
+    .map_err(|error| FunctionCallError::Fatal(format!("executed payload analysis failed: {error}")))?;
+    native_file_classification(classification, tool_identity, payload, step, false).await
 }
 
 fn canonical_workspace_resource_key(
@@ -943,42 +971,33 @@ fn nested_workspace_gate_grace(started: TokioInstant, return_bound: TokioInstant
     )
 }
 
-async fn acquire_shared_workspace_gate(
-    gate: Arc<RwLock<()>>,
+async fn acquire_non_cohort_workspace_gate<T>(
+    acquire: impl std::future::Future<Output = T>,
     turn_timing_state: &Arc<TurnTimingState>,
-) -> OwnedRwLockReadGuard<()> {
-    match Arc::clone(&gate).try_read_owned() {
-        Ok(guard) => guard,
-        Err(_) => {
-            let waiter_guard = LifecycleCounterGuard::increment(
+    holders: &WorkspaceGlobalHolders,
+) -> T {
+    let mut acquire = std::pin::pin!(acquire);
+    let first_poll = std::future::poll_fn(|cx| {
+        let mut state = holders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.cohort_closed = true;
+        // Close the old cohort and register with Tokio under the same guard
+        // that publishes new cohorts. Only the first poll is inside the mutex;
+        // a pending acquisition keeps its queue position as it waits below.
+        std::task::Poll::Ready(std::future::Future::poll(acquire.as_mut(), cx))
+    })
+    .await;
+    match first_poll {
+        std::task::Poll::Ready(guard) => guard,
+        std::task::Poll::Pending => {
+            let _waiter = LifecycleCounterGuard::increment(
                 turn_timing_state,
                 LifecycleCounter::ParallelGateWaiter,
             );
-            let guard = crate::tools::tool_dispatch_trace::observe_resource_wait(
-                "resource:workspace_global", gate.read_owned(),
-            ).await;
-            drop(waiter_guard);
-            guard
-        }
-    }
-}
-
-async fn acquire_exclusive_workspace_gate(
-    gate: Arc<RwLock<()>>,
-    turn_timing_state: &Arc<TurnTimingState>,
-) -> OwnedRwLockWriteGuard<()> {
-    match Arc::clone(&gate).try_write_owned() {
-        Ok(guard) => guard,
-        Err(_) => {
-            let waiter_guard = LifecycleCounterGuard::increment(
-                turn_timing_state,
-                LifecycleCounter::ParallelGateWaiter,
-            );
-            let guard = crate::tools::tool_dispatch_trace::observe_resource_wait(
-                "resource:workspace_global", gate.write_owned(),
-            ).await;
-            drop(waiter_guard);
-            guard
+            crate::tools::tool_dispatch_trace::observe_resource_wait(
+                "resource:workspace_global", acquire,
+            ).await
         }
     }
 }
@@ -1128,21 +1147,26 @@ async fn acquire_workspace_gate_with_additions(
         }
         .attributed(global_holders, false);
     }
-    // Close before queueing, so later readers cannot bypass a pending writer.
-    close_read_cohort(global_holders);
     if workspace_tool_may_use_parallel_gate(supports_parallel, workspace_capable) {
         return WorkspaceGateGuard::Shared {
-            _guard: acquire_shared_workspace_gate(parallel_execution, turn_timing_state).await,
+            _guard: acquire_non_cohort_workspace_gate(
+                parallel_execution.read_owned(), turn_timing_state, global_holders,
+            ).await,
         }
         .attributed(global_holders, true);
     }
     let Some(resource_key) = resource_key.filter(|_| supports_parallel && workspace_capable) else {
         return WorkspaceGateGuard::Exclusive {
-            _guard: acquire_exclusive_workspace_gate(parallel_execution, turn_timing_state).await,
+            _guard: acquire_non_cohort_workspace_gate(
+                parallel_execution.write_owned(), turn_timing_state, global_holders,
+            ).await,
         }
         .attributed(global_holders, false);
     };
 
+    // Stop extending the current cohort while the scoped claimant waits for
+    // its resource. Its global queue boundary is established after that wait.
+    close_read_cohort(global_holders);
     let resource_gate = workspace_resource_gate(workspace_execution.as_ref(), resource_key);
     *waiting_resource = Some(Arc::clone(&resource_gate));
     let resource = if let Some(additions) = additions {
@@ -1191,8 +1215,9 @@ async fn acquire_workspace_gate_with_additions(
     // before another same-resource waiter extends the read phase.
     *waiting_resource = None;
     // Resource acquisition may itself have waited while a new cohort started.
-    close_read_cohort(global_holders);
-    let global = acquire_shared_workspace_gate(parallel_execution, turn_timing_state).await;
+    let global = acquire_non_cohort_workspace_gate(
+        parallel_execution.read_owned(), turn_timing_state, global_holders,
+    ).await;
     WorkspaceGateGuard::ResourceScoped {
         _resource: resource,
         _global: global,
@@ -1790,6 +1815,7 @@ impl ToolCallRuntime {
             self.ensure_execution_allowed().map_err(|error| CodexErr::Fatal(error.to_string()))?;
             timing.mark_first_poll();
             let _tool_call_timing_guard = tool_call_timing_guard;
+            let reused_admission_hint = admission_hint.is_some();
             let (workspace_call_classification, read_only) = match admission_hint {
                 Some(classification) => classification,
                 None => classify_workspace_call_at_admission(
@@ -1802,8 +1828,8 @@ impl ToolCallRuntime {
             };
             let workspace_call_classification = native_file_classification(
                 workspace_call_classification, call.tool_name.name.as_str(), &call.payload,
-                &self.step_context,
-            );
+                &self.step_context, reused_admission_hint,
+            ).await.map_err(|error| CodexErr::Fatal(error.to_string()))?;
             let pre_tool_use_hook_may_run = self.pre_tool_use_hook_may_run(&call);
             if !pre_tool_use_hook_may_run
                 && let Some(registration) = signal_registration.as_ref()
@@ -2413,6 +2439,7 @@ impl ToolCallRuntime {
                 // Reserve before hooks or any workspace gate; cancellation drops the permit.
                 drop(session.services.elicitations.reserve_dispatch().await);
                 let admission_tool_name = router.semantic_tool_name(&dispatch_call.tool_name);
+                let reused_admission_hint = workspace_admission_hint.is_some();
                 let (admission, mut read_only) = match workspace_admission_hint {
                     Some(classification) => classification,
                     None => classify_workspace_call_at_admission(
@@ -2432,7 +2459,8 @@ impl ToolCallRuntime {
                     admission_tool_name.name.as_str(),
                     &dispatch_call.payload,
                     &step_context,
-                );
+                    reused_admission_hint,
+                ).await?;
                 let (workspace_admission_classification, workspace_call_classification) =
                     workspace_tool_call_classifications_for_dispatch(
                         &source,
@@ -2493,7 +2521,8 @@ impl ToolCallRuntime {
                             admission_tool_name.name.as_str(),
                             &dispatch_call.payload,
                             &step_context,
-                        );
+                            false,
+                        ).await?;
                         workspace_tool_call_classifications_for_dispatch(
                             &source,
                             admission_tool_name.name.as_str(),
@@ -2569,10 +2598,13 @@ impl ToolCallRuntime {
                     && !passive_poll
                     && !router.delegates_workspace_admission(&evidence_call)
                 {
-                    close_read_cohort(&global_gate_holders);
                     Some(Arc::new(session.services.elicitations.acquire_while_dispatch_clear(
                         &mut pending_dispatch,
-                        || acquire_exclusive_workspace_gate(Arc::clone(&lock), &turn.turn_timing_state),
+                        || acquire_non_cohort_workspace_gate(
+                            Arc::clone(&lock).write_owned(),
+                            &turn.turn_timing_state,
+                            &global_gate_holders,
+                        ),
                     ).await))
                 } else {
                     None

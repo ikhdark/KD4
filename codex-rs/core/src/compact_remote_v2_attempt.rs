@@ -50,7 +50,8 @@ pub(super) async fn run_remote_compact_v2_attempt(
     cancellation_token: &CancellationToken,
 ) -> CodexResult<RemoteCompactV2Attempt> {
     let turn_context = &step_context.turn;
-    let mut history = sess.clone_history().await;
+    let source_history = sess.clone_history().await;
+    let mut history = source_history.clone();
     // The turn's own rendered instructions, so the compaction request shares its cached prefix.
     let base_instructions = validation_mode_base_instructions(turn_context).await.as_ref().clone();
     let tool_router = built_tools(sess.as_ref(), step_context, &[], cancellation_token).await?;
@@ -182,7 +183,9 @@ pub(super) async fn run_remote_compact_v2_attempt(
     // Required recovery must be available before spending a provider request.
     // Use source IDs, not the lossy sampling projection or synthetic trigger.
     // Retention is awaited to completion: cancellation must not detach writes.
-    let retained_input = prepare_v2_retained_input_source(sess, history.raw_items()).await?;
+    let retained_input =
+        prepare_v2_retained_input_source(sess, history.raw_items(), source_history.raw_items())
+            .await?;
     {
         let current_history = sess.clone_history().await;
         let mut reference_items = current_history.raw_items().to_vec();

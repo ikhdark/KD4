@@ -2310,9 +2310,6 @@ def _maintenance_launch_lease(lane_root: Path, *, release: str | None = None) ->
 
 def request_cargo_lane_maintenance(repo_root: Path, lane_root: Path) -> None:
     """Request the shared worker; only explicit administration waits for pruning."""
-    if os.environ.get("CODEX_CARGO_LANE_MAINTENANCE_SYNC") == "1":
-        maintain_cargo_lanes(repo_root, lane_root)
-        return
     if os.environ.get("CODEX_CARGO_LANE_DISABLE_BACKGROUND_DELETE") == "1":
         return
     try:
@@ -3913,7 +3910,8 @@ def run_in_cargo_lane(
                 executables = (
                     _cargo_executables(messages_path, cache_reuse["cargoFreshness"],
                         link_crates=record_link_crates if code == 0 else (),
-                        link_artifacts=link_artifacts, observe_units=observe_units, failure=failure,
+                        link_artifacts=link_artifacts, observe_units=timing_path is not None,
+                        failure=failure,
                         render_diagnostics=timing_path is not None)
                     if messages_path is not None else []
                 )
@@ -4789,8 +4787,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     run_lane_parser.add_argument(
         "--observe-units", action="store_true",
-        help="With --timing-json, retain observed Cargo build/check unit freshness and outputs; "
-        "runs Cargo even when a frozen bundle matches.",
+        help=argparse.SUPPRESS,  # Legacy spelling also requests a fresh Cargo invocation.
     )
     run_lane_parser.add_argument(
         "--record-link-crate", action="append", default=[],

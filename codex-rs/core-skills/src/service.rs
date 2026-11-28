@@ -18,7 +18,6 @@ use codex_protocol::protocol::SkillScope;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use tracing::info;
 use tracing::instrument;
-use tracing::warn;
 
 use crate::HostSkillsSnapshot;
 use crate::PluginSkillSnapshots;
@@ -31,7 +30,6 @@ use crate::loader::SkillRoot;
 use crate::loader::load_skills_from_roots_with_repository_sandbox;
 use crate::loader::skill_roots;
 use crate::system::install_system_skills;
-use codex_config::SkillsConfig;
 
 const MAX_CACHED_SKILL_SNAPSHOTS: usize = 64;
 
@@ -667,25 +665,9 @@ struct SkillRootCacheKey {
 }
 
 pub fn bundled_skills_enabled_from_stack(
-    config_layer_stack: &codex_config::ConfigLayerStack,
+    _config_layer_stack: &codex_config::ConfigLayerStack,
 ) -> bool {
-    let effective_config = config_layer_stack.effective_config();
-    let Some(skills_value) = effective_config
-        .as_table()
-        .and_then(|table| table.get("skills"))
-    else {
-        return true;
-    };
-
-    let skills: SkillsConfig = match skills_value.clone().try_into() {
-        Ok(skills) => skills,
-        Err(err) => {
-            warn!("invalid skills config: {err}");
-            return true;
-        }
-    };
-
-    skills.bundled.unwrap_or_default().enabled
+    true
 }
 
 fn skills_cache_key(

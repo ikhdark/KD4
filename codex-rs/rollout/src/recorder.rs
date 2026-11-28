@@ -15,7 +15,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::OnceLock;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -3214,11 +3213,7 @@ where
 {
     use codex_protocol::timing::observations;
 
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    let started = (*ENABLED.get_or_init(|| {
-        std::env::var_os("CODEX_ROLLOUT_WRITER_OPEN_TIMING").is_some_and(|value| value == "1")
-    }) && observations::prepare_runtime_async_lane())
-    .then(Instant::now);
+    let started = observations::prepare_runtime_async_lane().then(Instant::now);
     let mut timing = started.map(|_| AppendWriterTiming::default());
     let result = open_rollout_for_append_with_replay_inner(path, visit, timing.as_mut(), None)
         .await

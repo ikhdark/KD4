@@ -1772,6 +1772,8 @@ pub struct ExecCommandToolOutput {
     pub tool_cwd: Option<codex_utils_path_uri::PathUri>,
     pub raw_output_artifact: Option<RawOutputArtifact>,
     pub repair_notice: Option<String>,
+    pub(crate) validation_receipt_id: Option<String>,
+    pub(crate) criterion_evidence: Option<codex_agent_task_store::CriterionEvidenceRef>,
     /// Deferred results already in history that no request has carried yet.
     ///
     /// Carried on every poll while they are pending so an agent waiting on an
@@ -1994,6 +1996,10 @@ impl ToolOutput for ExecCommandToolOutput {
         #[derive(Serialize)]
         struct UnifiedExecCodeModeResult {
             #[serde(skip_serializing_if = "Option::is_none")]
+            validation_receipt_id: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            criterion_evidence: Option<codex_agent_task_store::CriterionEvidenceRef>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             environment_receipt: Option<codex_utils_pty::process_observation::ProcessStartSnapshot>,
             #[serde(skip_serializing_if = "Option::is_none")]
             quiet_success: Option<bool>,
@@ -2193,6 +2199,8 @@ impl ToolOutput for ExecCommandToolOutput {
             })
         };
         let result = UnifiedExecCodeModeResult {
+            validation_receipt_id: self.validation_receipt_id.clone(),
+            criterion_evidence: self.criterion_evidence.clone(),
             output_reference: RawOutputArtifact::output_reference(self.raw_output_artifact.as_ref()),
             environment_receipt: self.environment_receipt.clone(),
             quiet_success: self.quiet_success_applied().then_some(true),
@@ -3189,6 +3197,12 @@ impl ExecCommandToolOutput {
                 if let Some(receipt) = &self.environment_receipt {
                     metadata["environment_receipt"] = serde_json::json!(receipt);
                 }
+                if let Some(call_id) = &self.validation_receipt_id {
+                    metadata["validation_receipt_id"] = serde_json::json!(call_id);
+                }
+                if let Some(reference) = &self.criterion_evidence {
+                    metadata["criterion_evidence"] = serde_json::json!(reference);
+                }
                 if let Some(error) = &self.error {
                     metadata["error"] = JsonValue::String(error.clone());
                 }
@@ -3479,6 +3493,12 @@ impl ExecCommandToolOutput {
         }
         if let Some(receipt) = &self.environment_receipt {
             fields.insert("environment_receipt".into(), serde_json::json!(receipt));
+        }
+        if let Some(call_id) = &self.validation_receipt_id {
+            fields.insert("validation_receipt_id".into(), serde_json::json!(call_id));
+        }
+        if let Some(reference) = &self.criterion_evidence {
+            fields.insert("criterion_evidence".into(), serde_json::json!(reference));
         }
         if self.quiet_success_applied() {
             fields.insert("quiet_success".into(), true.into());

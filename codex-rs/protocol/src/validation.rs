@@ -3,35 +3,15 @@ use serde::Deserialize;
 use serde::Serialize;
 use ts_rs::TS;
 
-/// Authoritative runtime policy for validation command execution.
+/// Serialized identity of the fixed Full .5 validation policy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(rename_all = "snake_case", export_to = "v2/")]
+#[ts(export_to = "v2/")]
 pub enum ValidationMode {
-    Off,
-    Compile,
     #[default]
-    #[serde(rename = "full.5", alias = "benchmark")]
+    // Decode old config and rollout records without restoring removed modes.
+    #[serde(rename = "full.5", alias = "benchmark", alias = "off", alias = "compile", alias = "full")]
     #[ts(rename = "full.5")]
     FullHalf,
-    Full,
-}
-
-impl ValidationMode {
-    /// Parse an exact command on the first line of trusted, top-level user input.
-    /// A task may follow on subsequent lines. Arbitrary instruction or tool text
-    /// must never reach this API.
-    pub fn from_user_command(text: &str) -> Option<Self> {
-        let first_line = text.split('\n').next()?;
-        let first_line = first_line.strip_suffix('\r').unwrap_or(first_line);
-        match first_line {
-            "/validation off" => Some(Self::Off),
-            "/validation compile" => Some(Self::Compile),
-            "/validation full.5" | "/validation full .5" | "/validation benchmark" => Some(Self::FullHalf),
-            "/validation full" => Some(Self::Full),
-            _ => None,
-        }
-    }
 }
 
 /// Repository-relative paths whose current contents are checked by a direct

@@ -1373,6 +1373,8 @@ impl UnifiedExecProcessManager {
             tool_cwd: metadata.hook_cwd,
             raw_output_artifact,
             repair_notice: None,
+            validation_receipt_id: None,
+            criterion_evidence: None,
             pending_deferred_completions: Vec::new(),
         };
         let handles = process.output_handles();
@@ -1991,6 +1993,8 @@ impl UnifiedExecProcessManager {
             repair_notice: completion_pending.then(|| {
                 "Process exited; command completion is still being recorded. Do not rerun the command.".into()
             }),
+            validation_receipt_id: None,
+            criterion_evidence: None,
             pending_deferred_completions: Vec::new(),
         };
 
@@ -2557,6 +2561,8 @@ impl UnifiedExecProcessManager {
                 None => process.raw_output_artifact().await,
             },
             repair_notice: None,
+            validation_receipt_id: None,
+            criterion_evidence: None,
             pending_deferred_completions: Vec::new(),
         };
 
@@ -2680,6 +2686,8 @@ impl UnifiedExecProcessManager {
             process_id: None, session_capabilities: process.shutdown_status().map(|_| process.session_capabilities(entry.tty)), exit_code, process_exited: true,
             search_no_match: entry.search_exit_one_is_no_match && exit_code == Some(1),
             hook_command: None, tool_cwd: None, raw_output_artifact: artifact, repair_notice: None,
+            validation_receipt_id: None,
+            criterion_evidence: None,
             pending_deferred_completions: Vec::new(),
         };
         buffer.acknowledge_pending_output();
@@ -2805,6 +2813,8 @@ impl UnifiedExecProcessManager {
             tool_cwd: handles.hook_cwd.clone(),
             raw_output_artifact: handles.process.try_raw_output_artifact(),
             repair_notice: Some(notice),
+            validation_receipt_id: None,
+            criterion_evidence: None,
             pending_deferred_completions: Vec::new(),
         }
     }

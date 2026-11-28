@@ -12,7 +12,7 @@ The library is intentionally strict:
 
 - parsing fails on malformed placeholders
 - rendering fails on missing values
-- rendering fails on duplicate values
+- rendering fails on duplicate input names
 - rendering fails on extra values not used by the template
 
 ## Example

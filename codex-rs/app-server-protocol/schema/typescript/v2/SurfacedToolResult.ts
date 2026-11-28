@@ -9,4 +9,4 @@ import type { JsonValue } from "../serde_json/JsonValue";
  * unchanged into legacy last-message consumers. `value` is never rendered into
  * synthetic assistant prose by the host.
  */
-export type SurfacedToolResult = { adapter: string, value: JsonValue, canonicalMessage?: string, };
+export type SurfacedToolResult = { sourceCallId?: string, adapter: string, value: JsonValue, canonicalMessage?: string, };

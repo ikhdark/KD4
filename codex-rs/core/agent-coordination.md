@@ -6,6 +6,25 @@ still belongs to the coordinator. Delegate only when authorized. Keep the
 root's task and evidence obligations separate from worker status. These
 workflows do not add a background scheduler or transfer authority.
 
+## Parent coverage
+
+With KD4 runtime enabled in execution mode, native spawn and follow-up
+attempts and CSV jobs register a parent plan inventory row before dispatch. The
+`coverage_id` on an ordinary tracked dispatch identifies that row; a failed
+dispatch can leave the same kind of row open. The parent request and any
+previously recorded scope stay with the parent, including work not assigned
+to any child.
+
+Admission, waiting, partial reports, terminal worker receipts, and
+cancellation never resolve the row. Use `update_plan.inventory.dispositions` in the
+parent's plan to account for that work, not `resolve`. Unverified or blocked dispositions
+remain open. The ordinary completion gate reads this inventory from the same
+durable plan snapshot as other outstanding requirements; a checklist status
+alone cannot close it. The direct, explicitly standalone CSV delivery path
+can settle only its own row, after every row has reported successfully and
+the final durable export has a digest. It omits `coverage_id` from the final
+export receipt and cannot settle other obligations.
+
 ## Use one ownership view
 
 Give each assignment a stable task name and an explicit read/write scope.
@@ -91,15 +110,15 @@ Queue acceptance is not consumption and does not start a turn. Reconcile
 partial outcomes per recipient; do not resend to accepted targets. If the
 work requires a new turn, use an explicitly authorized follow-up.
 
-When a typed bound writer's `apply_patch` receipt settles as exactly
-committed, KD4 queues one advisory (`kdr_at14_settled_source_change`: source
-path, new SHA-256, operation ID, writer assignment and attempt) to each other
-active typed task in the same repository and workspace whose read scope covers
-a committed path inside the writer's write scope. It starts no turn, grants no
+For an exact, committed `apply_patch` receipt from a typed bound writer, KD4
+can queue an advisory (`kdr_at14_settled_source_change`: source path, new
+SHA-256, operation ID, writer assignment and attempt) to an active sibling
+in the same repository and workspace. A change needs a new SHA-256 and a path
+matching the writer's write scope and the reader's read scope. Delivery is not
+a substitute for refreshing relied-on source before writing. It starts no turn, grants no
 scope and is not a lock: a copy you already read is stale, so re-read the path
 before relying on it. Unknown, unchanged, failed, inexact, unbound,
-out-of-scope and other-workspace writes publish nothing, and delivery is best
-effort.
+out-of-scope and other-workspace writes publish nothing. Delivery is best effort.
 
 KD4 automatically coalesces safe queued revisions when the producer identifies
 progress that is useful and entirely replaceable. Send `progress:
@@ -249,3 +268,70 @@ cell output. Keep ordinary final synthesis when judgment, unresolved work,
 or additional verification remains. The parent still waits for and checks
 the exact sealed attempt; direct delivery does not accept the result or
 replace an explicitly required typed receipt.
+
+### Mechanical evidence identity
+
+A delegated `validation_execution` criterion can require current evidence from
+an exact command. List the exact argv as a JSON-encoded string both in the
+criterion's `evidence_policy.required_evidence` and in the assignment's
+`required_evidence` list. The parent runs this command to attach native evidence
+to the active assignment. Workers can run other permitted commands under
+inherited permissions and report their results; those reports do not replace
+this native evidence. The current input-bound producer accepts a local, direct, noninteractive `node.exe --check <file.cjs>`
+(or `-c`) with an absolute executable path and canonical, bound input paths. Run
+it while the matching attempt is active; the original native launch must settle
+successfully with exact output and a complete input binding. Workers may cite it
+or let the receipt tool bind a unique match on a completed draft without
+explicit validation call IDs or criterion evidence references. A writable assignment still
+requires owned source inspection.
+
+For plan inventory, use an explicit `validation_argv` list, then cite the
+command's `validation_receipt_id` to mark the item `verified`. This handle is
+owned by the same thread and does not expire on turn change, compaction or
+process restart. When consumed, the harness checks the exact workload and
+reobserves the source and executable revisions. Unbound historical command
+receipts and caller-authored coverage do not qualify for current credit.
+This is receipt applicability for the observed workload, not a claim of
+repository-wide correctness.
+
+### Return compact structured handoffs
+
+Compact handoffs are opt-in. Keep the existing worker report format unless
+the coordinating parent explicitly requests a compact handoff at dispatch.
+For an internal read-only assignment that needs finding rows rather than a
+report, agree on the receipt shape and ask for one JSON object as the entire
+final response, without fences or prose:
+
+```json
+{"v":1,"findings":[{"id":"F01","disposition":"confirmed","claim":"The reader omits the last row.","evidence":["src/reader.rs:41–47 @ <source SHA-256>"]},{"id":"F02","disposition":"blocked","claim":"Need the original capture.","evidence":[]}],"unresolved_ids":["F02"]}
+```
+
+Each finding is an object with `id`, `disposition`, `claim`, and an `evidence` array. Use the original
+finding IDs and the agreed disposition vocabulary. Keep a short claim or
+exact blocker per finding. Evidence references must identify
+the source revision and selection, or the producing thread, retained artifact
+and selector where applicable. Check that the parent can recover them. List
+every outstanding ID even if it also has a finding row. An absent row is not
+a pass; use empty arrays only when there is nothing to report in that field.
+
+The host seals the message-only worker's final response. After a selected
+`wait_agent`, use its exact `result_recovery` with `get_agent_task` and check
+the assignment ID, attempt ID, receipt status and blockers. Read
+`receipt.summary` as JSON only for an agreed handoff with a completed,
+unblocked receipt. In a [read wave](agent-read-wave.md), preserve each request
+ID, its producer mapping, and the wave's pending, unavailable and admission
+failure rows. Use the full exact receipt for a non-completed report or to
+inspect host blockers. The payload's `unresolved_ids` are distinct from
+uncollected wave requests and from the host's terminal status.
+
+Reconcile the schema and IDs against the assigned scope before integrating
+rows. Keep malformed, missing, conflicting or stale data unresolved; inspect
+the exact retained receipt or cited evidence rather than treating a blank
+projection as success. A valid payload is a worker claim, not acceptance or
+verification. Do not ask the worker to restate it in a second narrative.
+
+Explicit typed assignments still use `submit_agent_receipt` with truthful
+status, criterion results, native evidence references and blockers. If
+structured finding details already live in a provisional result, cite its
+exact assignment, attempt and version rather than copying the details into
+the final response. Keep any separate report that the task actually requires.

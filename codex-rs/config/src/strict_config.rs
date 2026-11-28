@@ -244,7 +244,9 @@ fn first_unknown_feature_path(
     let feature_key = features
         .keys()
         .map(String::as_str)
-        .find(|key| !is_known_feature_key(key))?;
+        .find(|key| {
+            !is_known_feature_key(key) && codex_features::feature_requirement_for_key(key).is_none()
+        })?;
     let mut path = prefix
         .iter()
         .map(|segment| (*segment).to_string())

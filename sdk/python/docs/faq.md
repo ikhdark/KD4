@@ -26,8 +26,8 @@ search `PATH`. An explicit local executable bypasses bundled-runtime discovery.
 - `Thread.run(...)` starts a turn and returns `TurnResult`.
 - `TurnHandle.run()` / `AsyncTurnHandle.run()` consumes events for an existing turn handle and
   returns the same `TurnResult` shape.
-- `TurnHandle.stream()` / `AsyncTurnHandle.stream()` yields raw notifications (`Notification`) so
-  you can react event-by-event.
+- `TurnHandle.stream()` / `AsyncTurnHandle.stream()` yields decoded `Notification`
+  objects. Known payloads are typed; unknown payloads are exposed as `UnknownNotification`.
 
 Choose `run()` for most apps. Choose `stream()` for progress UIs, custom timeout logic, or custom
 parsing.
@@ -119,9 +119,10 @@ Use `retry_on_overload(...)` for transient overload failures (`ServerBusyError`)
 
 Do not blindly retry all errors. For `InvalidParamsError` or
 `MethodNotFoundError`, fix the input or select a runtime that supports the operation.
-Buffered `run()` failures raise `TurnRunError` with observed items, usage and any
-terminal result. Earlier tools may already have completed; inspect those receipts
-before retrying.
+Once a turn handle is returned, buffered collection failures raise `TurnRunError`
+with observed items, usage, and any terminal result. Start errors propagate directly;
+an unacknowledged start can have an unknown outcome. Earlier tools may already have
+completed; inspect the available receipts before retrying.
 
 ## Common pitfalls
 

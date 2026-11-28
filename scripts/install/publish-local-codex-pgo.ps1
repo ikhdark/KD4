@@ -97,7 +97,7 @@ function Invoke-PgoPublisher {
         if ($InstallDir) { $arguments += @("-InstallDir", $InstallDir) }
         if ($Force) { $arguments += "-Force" }
     }
-    else { $arguments += @("-BuildOnly", "-AutoSkipBuild") }
+    else { $arguments += @("-BuildOnly") }
     Invoke-PgoNative -Program "powershell.exe" -CommandArgs $arguments -Description "PGO publisher"
 }
 

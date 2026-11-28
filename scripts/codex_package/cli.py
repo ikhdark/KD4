@@ -144,14 +144,6 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
-        "--reuse-source-builds",
-        action="store_true",
-        help=(
-            "Reuse Cargo package binaries when source, recipe, and output "
-            "fingerprints match; build missing or stale outputs."
-        ),
-    )
-    parser.add_argument(
         "--skip-build-if-present",
         action="store_true",
         help=(
@@ -162,12 +154,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--force-source-rebuild",
         action="store_true",
-        help="Invoke Cargo even when a reusable package-build stamp exists.",
-    )
-    parser.add_argument(
-        "--skip-validate",
-        action="store_true",
-        help="Skip package layout validation after copying files.",
+        help=(
+            "Compatibility flag: source builds already invoke Cargo by default. "
+            "Incompatible with --skip-build-if-present."
+        ),
     )
     parser.add_argument(
         "--reuse-package-dir",
@@ -255,14 +245,13 @@ def main() -> int:
                         inputs,
                         build_identity=build_identity,
                     )
-                if not getattr(args, "skip_validate", False):
-                    with timed_step("validate", timings):
-                        validate_package_dir(
-                            staged_package_dir,
-                            variant,
-                            spec,
-                            expected_version=version,
-                        )
+                with timed_step("validate", timings):
+                    validate_package_dir(
+                        staged_package_dir,
+                        variant,
+                        spec,
+                        expected_version=version,
+                    )
 
             archive_entries = None
             if args.archive_output:
@@ -821,10 +810,6 @@ def validate_cli_request(
                 "--skip-build-if-present cannot be combined with source binary "
                 f"overrides: {', '.join(ignored_source_flags)}"
             )
-        if getattr(args, "reuse_source_builds", False):
-            raise RuntimeError(
-                "--skip-build-if-present cannot be combined with --reuse-source-builds."
-            )
         if getattr(args, "force_source_rebuild", False):
             raise RuntimeError(
                 "--skip-build-if-present cannot be combined with --force-source-rebuild."
@@ -852,8 +837,6 @@ def validate_cli_request(
         is None
     ):
         raise RuntimeError("--release-version must be a semantic version")
-    if getattr(args, "archive_output", []) and getattr(args, "skip_validate", False):
-        raise RuntimeError("--skip-validate cannot be used with --archive-output")
     if getattr(args, "archive_output", []) and not release_version:
         raise RuntimeError("Distributable archives require --release-version")
     if (
@@ -942,7 +925,6 @@ def resolve_source_outputs(
             "prebuilt code-mode host executable",
             "--code-mode-host-bin",
         ),
-        reuse_existing=getattr(args, "reuse_source_builds", False),
         force_rebuild=getattr(args, "force_source_rebuild", False),
         release_version=getattr(args, "release_version", None),
     )

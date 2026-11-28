@@ -11,6 +11,9 @@
 //! The model-facing local-path schema is owned by `codex-mcp` alongside MCP tool inventory, so this
 //! module only handles uploading the files and rewriting the execution-time arguments.
 
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use codex_api::OPENAI_FILE_UPLOAD_LIMIT_BYTES;
@@ -69,11 +72,34 @@ pub(crate) struct PreparedOpenAiArguments {
 }
 
 impl PreparedOpenAiArguments {
-    pub(crate) fn dispatched(mut self) -> Option<JsonValue> {
-        if let Some(mut cleanup) = self.cleanup.take() {
+    pub(crate) fn into_dispatch(
+        self,
+        dispatch_started: &AtomicBool,
+    ) -> (Option<JsonValue>, OpenAiDispatchCustody<'_>) {
+        (
+            self.arguments,
+            OpenAiDispatchCustody {
+                cleanup: self.cleanup,
+                dispatch_started,
+            },
+        )
+    }
+}
+
+pub(crate) struct OpenAiDispatchCustody<'a> {
+    cleanup: Option<OpenAiUploadCleanup>,
+    dispatch_started: &'a AtomicBool,
+}
+
+impl Drop for OpenAiDispatchCustody<'_> {
+    fn drop(&mut self) {
+        // A transport attempt may already have consumed these IDs. Only the
+        // proven pre-dispatch path may hand them to the rollback owner.
+        if self.dispatch_started.load(Ordering::Acquire)
+            && let Some(cleanup) = &mut self.cleanup
+        {
             cleanup.file_ids.clear();
         }
-        self.arguments.take()
     }
 }
 

@@ -459,7 +459,7 @@ pub(crate) fn authorize_assignment_tool(
         TypedToolClass::RootTaskControl => Err(refused(
             "subagents cannot create or broaden execution contracts; ask the root to admit work explicitly")),
         _ => Err(refused(
-            "this external/IO tool cannot enforce the worker's write contract; use native read/search, commands within inherited permissions and task scope, or scoped apply_patch, with root-owned integration")),
+            "this external/IO tool cannot enforce the worker's write contract; use native read/search or scoped apply_patch, with root-owned integration")),
     }
 }
 

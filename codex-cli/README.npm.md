@@ -23,7 +23,8 @@ canonical runtime tree. Installing only the main tarball does not supply that
 runtime. The launcher's alias pin requires the exact KD4 native version, so do
 not mix it with an upstream registry package.
 
-Run `codex` after local installation. Use your configured Codex authentication;
+Run `codex --help` to check the local installation. Use an explicit subcommand,
+such as `codex exec`, for work. Use your configured Codex authentication;
 [upstream authentication documentation](https://developers.openai.com/codex/auth)
 describes the account flows, not publication or deployment of this checkout.
 

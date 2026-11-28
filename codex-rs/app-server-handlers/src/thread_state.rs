@@ -1342,6 +1342,11 @@ struct ThreadStateManagerInner {
     turn_start_cancellation: HashMap<ThreadId, tokio_util::sync::CancellationToken>,
 }
 
+/// Retains the subscription index fence until the resume response is enqueued.
+pub(crate) struct ResumeSubscriptionFence {
+    _state: tokio::sync::OwnedMutexGuard<ThreadStateManagerInner>,
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct OutOfBandElicitationLeaseKey {
     connection_id: ConnectionId,
@@ -1928,24 +1933,36 @@ impl ThreadStateManager {
         Some(thread_state)
     }
 
-    pub(crate) async fn try_add_connection_to_thread(
+    pub(crate) async fn prepare_connection_subscription(
         &self,
         thread_id: ThreadId,
         connection_id: ConnectionId,
-    ) -> bool {
-        let mut state = self.state.lock().await;
+        listener: &Mutex<ThreadState>,
+    ) -> Result<Option<impl FnOnce() -> ResumeSubscriptionFence + use<>>, ()> {
+        let mut state = Arc::clone(&self.state).lock_owned().await;
         if !state.live_connections.contains_key(&connection_id) {
-            return false;
+            return Ok(None);
         }
-        state
-            .thread_ids_by_connection
-            .entry(connection_id)
-            .or_default()
-            .insert(thread_id);
-        let thread_entry = state.threads.entry(thread_id).or_default();
-        thread_entry.connection_ids.insert(connection_id);
-        thread_entry.update_has_connections();
-        true
+        // A retired listener's state can still be locked by its old worker.
+        // Do not recreate a removed entry or subscribe to a replacement.
+        if !state
+            .threads
+            .get(&thread_id)
+            .is_some_and(|entry| std::ptr::eq(entry.state.as_ref(), listener))
+        {
+            return Err(());
+        }
+        Ok(Some(move || {
+            state
+                .thread_ids_by_connection
+                .entry(connection_id)
+                .or_default()
+                .insert(thread_id);
+            let thread_entry = state.threads.entry(thread_id).or_default();
+            thread_entry.connection_ids.insert(connection_id);
+            thread_entry.update_has_connections();
+            ResumeSubscriptionFence { _state: state }
+        }))
     }
 
     pub(crate) async fn remove_connection(&self, connection_id: ConnectionId) -> Vec<ThreadId> {

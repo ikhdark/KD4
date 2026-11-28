@@ -10,7 +10,6 @@ use crate::session::PreviousTurnSettings;
 use crate::session::turn_context::TurnContext;
 use codex_execpolicy::Policy;
 use codex_features::Feature;
-use codex_protocol::config_types::MultiAgentMode;
 use codex_protocol::config_types::Personality;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
@@ -109,9 +108,16 @@ fn build_multi_agent_mode_update_item(
 
     match effective_multi_agent_mode {
         Some(multi_agent_mode) => Some(MultiAgentModeInstructions::new(multi_agent_mode).render()),
-        None if previous.multi_agent_mode == Some(MultiAgentMode::Proactive) => Some(
-            MultiAgentModeInstructions::new(EffectiveMultiAgentMode::ExplicitRequestOnly).render(),
-        ),
+        None if previous
+            .multi_agent_mode
+            .as_ref()
+            .is_some_and(EffectiveMultiAgentMode::needs_inactive_reset) =>
+        {
+            Some(
+                MultiAgentModeInstructions::new(EffectiveMultiAgentMode::ExplicitRequestOnly)
+                    .render(),
+            )
+        }
         None => None,
     }
 }

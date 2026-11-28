@@ -5,6 +5,6 @@ import type { Thread } from "./Thread";
 
 export type ThreadSearchResult = { thread: Thread,
 /**
- * The first matching excerpt from persisted rollout content.
+ * The first matching excerpt from persisted user or assistant message text.
  */
 snippet: string, };

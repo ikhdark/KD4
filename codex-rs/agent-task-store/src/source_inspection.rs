@@ -96,7 +96,9 @@ pub(super) async fn assess_with_calls_tx(
         .collect::<Vec<_>>();
     if criteria.is_empty() { return Ok((Vec::new(), false)); }
     let root = if criteria.iter().any(|criterion| criterion.evidence_policy.as_ref()
-        .is_some_and(|policy| policy.kind == CriterionEvidenceRequirement::SourceInspection)) {
+        .is_some_and(|policy| policy.kind == CriterionEvidenceRequirement::SourceInspection
+            || (policy.kind == CriterionEvidenceRequirement::ValidationExecution
+                && policy.freshness == EvidenceFreshness::Current))) {
         sqlx::query_scalar::<_, String>(
         "SELECT canonical_root FROM assignment_repositories WHERE assignment_id = ?",
         ).bind(assignment.assignment_id.to_string()).fetch_optional(&mut **transaction).await?
@@ -111,15 +113,53 @@ pub(super) async fn assess_with_calls_tx(
         let result = results.iter().find(|result| result.criterion_id == criterion.id);
         let reference = result.and_then(|result| result.evidence_ref.as_ref());
         if policy.kind == CriterionEvidenceRequirement::ValidationExecution {
+            if policy.freshness == EvidenceFreshness::Current {
+                let expected = crate::required_command_argv(requirement);
+                let find_proof = |call: &ValidationCall| {
+                    (call.attempt_id == attempt.attempt_id
+                        && call.verified_evidence_kind() == Some(CriterionEvidenceKind::ValidationExecution))
+                        .then(|| super::native_command_result(call)).flatten()
+                };
+                let proof = if let Some(reference) = reference {
+                    calls.iter().find(|call| call.call_id == reference.call_id
+                        && cited_call_ids.contains(&call.call_id)
+                        && reference.workspace_id == assignment.workspace_id
+                        && reference.kind == CriterionEvidenceKind::ValidationExecution
+                        && call.evidence.end_epoch == Some(reference.evidence_epoch))
+                        .and_then(find_proof)
+                } else if allow_uncited {
+                    calls.iter().rev().filter_map(find_proof)
+                        .find(|proof| expected.as_ref() == Some(&proof.argv) && !proof.input_fingerprints.is_empty())
+                } else { None };
+                let outcome = match (proof, expected, root.as_deref()) {
+                    (Some(proof), Some(expected), Some(root))
+                        if (allow_uncited || result.is_some_and(|r| r.status == CriterionStatus::Passed))
+                            && assignment.required_evidence.iter().any(|required| required == requirement) =>
+                    {
+                        observes_live_source = true;
+                        proof.verify_current(&expected, std::path::Path::new(root), None).await
+                    }
+                    _ => Err("missing cited successful attempt-owned native validation receipt or criterion binding"),
+                };
+                assessments.push(CriterionAssessment {
+                    criterion_id: criterion.id.clone(),
+                    satisfied: outcome.is_ok(),
+                    reason: outcome.err().unwrap_or(
+                        "native validation receipt matches the criterion and current source and binary revisions"
+                    ).into(),
+                });
+                continue;
+            }
             let expected = crate::required_command_argv(requirement);
             let owned = |call: &&ValidationCall| {
                 call.attempt_id == attempt.attempt_id
                     && call.verified_evidence_kind() == Some(CriterionEvidenceKind::ValidationExecution)
                     && expected.as_ref().is_some_and(|expected| {
-                        call.evidence.validation_result.as_ref()
-                            .and_then(|value| value.get("argv"))
-                            .and_then(|value| serde_json::from_value::<Vec<String>>(value.clone()).ok())
-                            .as_ref() == Some(expected)
+                        super::native_command_result(call).is_some_and(|proof| &proof.argv == expected)
+                            || call.evidence.validation_result.as_ref()
+                                .and_then(|value| value.get("argv"))
+                                .and_then(|value| serde_json::from_value::<Vec<String>>(value.clone()).ok())
+                                .as_ref() == Some(expected)
                     })
             };
             let call = if let Some(reference) = reference {
@@ -143,14 +183,10 @@ pub(super) async fn assess_with_calls_tx(
                 reason: if satisfied {
                     "successful owned exact-command execution; historical applicability only".into()
                 } else {
-                    let gap = if policy.freshness != EvidenceFreshness::Historical {
-                        "current-freshness binding is unsupported".to_string()
-                    } else {
-                        reference_gap(assignment, attempt, requirement, result, reference,
-                            cited_call_ids, allow_uncited, calls, CriterionEvidenceKind::ValidationExecution)
-                            .unwrap_or_else(|| "cited call is not a successful owned run of the exact required command".into())
-                    };
-                    format!("validation_execution requires a cited successful owned exact-command receipt; current input binding is unsupported ({gap})")
+                    let gap = reference_gap(assignment, attempt, requirement, result, reference,
+                        cited_call_ids, allow_uncited, calls, CriterionEvidenceKind::ValidationExecution)
+                        .unwrap_or_else(|| "cited call is not a successful owned run of the exact required command".into());
+                    format!("historical validation_execution requires a cited successful owned exact-command receipt ({gap})")
                 },
             });
             continue;

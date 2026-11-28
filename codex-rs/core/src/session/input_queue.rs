@@ -209,6 +209,15 @@ impl InputQueue {
             .incorporated
     }
 
+    /// True once a steer has committed to input custody but has not been drained.
+    pub(super) fn has_pending_user_intent(&self) -> bool {
+        let intent = self
+            .user_intent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        intent.accepted != intent.incorporated
+    }
+
     /// Wait for successfully admitted steering newer than a request's input.
     /// Subscribe before checking the retained epoch so an arrival cannot be
     /// lost, even when a later mailbox wake overwrites the watch's value.
@@ -759,18 +768,37 @@ impl InputQueue {
     }
 
     async fn restore_startup_input_groups(&self, groups: Vec<(Option<String>, Vec<TurnInput>)>) {
+        // Size payloads before taking either recovery lock. Cancellation can
+        // change during sizing, so filter live starts at publication as before.
+        let mut groups = groups
+            .into_iter()
+            .map(|(id, items)| {
+                let items = items
+                    .into_iter()
+                    .map(|item| {
+                        let bytes = turn_input_size_bytes(&item);
+                        (item, bytes)
+                    })
+                    .collect::<Vec<_>>();
+                (id, items)
+            })
+            .collect::<Vec<_>>();
         let mut recovered = self.startup_recovery_items.lock().await;
         // Once recovery ownership is acquired, marker and item publication have
         // no cancellation point. A failed startup cannot strand a seen marker.
         let mut receipts = self.input_receipt_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut input = Vec::new();
         let mut new_ids = Vec::new();
-        for (id, items) in groups {
-            if id.as_ref().is_some_and(|id| receipts.contains(id)) { continue; }
-            input.extend(items);
-            if let Some(id) = id { new_ids.push(id); }
+        let mut restored = TurnInputQueue::default();
+        for (id, items) in &mut groups {
+            if id.as_ref().is_some_and(|id| receipts.contains(id)) {
+                continue;
+            }
+            for (item, bytes) in items.extract_if(.., |(item, _)| !item.is_cancelled_start()) {
+                restored.bytes = restored.bytes.saturating_add(bytes);
+                restored.items.push(item);
+            }
+            new_ids.extend(id.take());
         }
-        let mut restored = TurnInputQueue::from_items(input);
         restored.append(&mut recovered);
         receipts.extend(new_ids);
         *recovered = restored;
@@ -791,6 +819,8 @@ impl InputQueue {
                 .then_some(InputQueueActivity::Mailbox)
         });
         drop(recovered);
+        // Duplicates and cancelled starts can own large payloads.
+        drop(groups);
         if let Some(activity) = agent_activity {
             self.agent_activity_tx.send_replace(activity);
         }

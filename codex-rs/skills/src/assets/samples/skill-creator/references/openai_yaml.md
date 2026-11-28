@@ -47,3 +47,6 @@ Top-level constraints:
 - `policy.allow_implicit_invocation`: When false, the skill is not injected into
   the model context by default, but can still be invoked explicitly via `$skill`.
   Defaults to true.
+- `policy.products`: Optional native KD4 product filter. Omission or an empty
+  list imposes no product restriction. The bundled plugin validator does not
+  accept this field.

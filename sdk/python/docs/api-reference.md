@@ -72,7 +72,7 @@ Codex(config: CodexConfig | None = None)
 Properties/methods:
 
 - `metadata -> InitializeResponse`
-- `next_notification(timeout_s: float | None = None) -> Notification`
+- `next_notification(timeout_s: float | None = None) -> Notification` (raises `queue.Empty` if the timed wait expires)
 - `close() -> None`
 - `login_api_key(api_key: str) -> None`
 - `login_chatgpt() -> ChatgptLoginHandle`
@@ -331,8 +331,7 @@ async with AsyncCodex() as codex:
 - `auth_url: str`
 - `wait() -> AccountLoginCompletedNotification`
 - `cancel() -> CancelLoginAccountResponse`
-
-Async handle methods return awaitables.
+- `close() -> None`
 
 ### DeviceCodeLoginHandle / AsyncDeviceCodeLoginHandle
 
@@ -341,13 +340,12 @@ Async handle methods return awaitables.
 - `user_code: str`
 - `wait() -> AccountLoginCompletedNotification`
 - `cancel() -> CancelLoginAccountResponse`
+- `close() -> None`
 
-Async handle methods return awaitables.
-
-`wait()` consumes only the completion notification for its matching login
-attempt. The async `wait()` closes the notification route when it exits,
-including on cancellation, and discards unread events. This does not cancel
-the server-side login attempt; use `cancel()` to request that separately.
+Only `wait()` and `cancel()` are awaited on async handles; `close()` is
+synchronous. `wait()` consumes only its matching login completion and closes
+the notification route on exit, including on async cancellation. Closing
+unsubscribes without cancelling server login; use `cancel()` to request that.
 API-key login completes synchronously and does not return a handle.
 
 ## Thread / AsyncThread
@@ -371,7 +369,7 @@ available for more configuration options.
   output_schema=None, personality=None, sandbox: Sandbox | None = None, service_tier=UNSET,
   summary=None) -> TurnResult`
 - `turn(input: str | Input, *, approval_mode=None, allow_no_prose=None, cwd=None, effort=None, model=None,
-  output_schema=None, personality=None, run_independently=None, sandbox: Sandbox | None = None, service_tier=UNSET,
+  output_schema=None, personality=None, sandbox: Sandbox | None = None, service_tier=UNSET,
   summary=None) -> TurnHandle`
 - `read(*, include_turns: bool = False) -> ThreadReadResponse`
 - `recorded_answer(turn_id: str, *, fallback: RunInput | None = None) -> str | None`
@@ -384,7 +382,7 @@ available for more configuration options.
   output_schema=None, personality=None, sandbox: Sandbox | None = None, service_tier=UNSET,
   summary=None) -> Awaitable[TurnResult]`
 - `turn(input: str | Input, *, approval_mode=None, allow_no_prose=None, cwd=None, effort=None, model=None,
-  output_schema=None, personality=None, run_independently=None, sandbox: Sandbox | None = None, service_tier=UNSET,
+  output_schema=None, personality=None, sandbox: Sandbox | None = None, service_tier=UNSET,
   summary=None) -> Awaitable[AsyncTurnHandle]`
 - `read(*, include_turns: bool = False) -> Awaitable[ThreadReadResponse]`
 - `recorded_answer(turn_id: str, *, fallback: RunInput | None = None) -> Awaitable[str | None]`
@@ -420,15 +418,15 @@ message suppresses visible-item fallback. Older runtimes fall back to an
 uninterrupted final-answer or phase-less assistant message; without one the value
 is `None`. Timing diagnostics alone do not certify completion.
 
-Failed or incomplete buffered runs raise `TurnRunError`, retaining observed
+Once a turn handle is returned, failed or incomplete buffered collection raises
+`TurnRunError`, retaining observed
 `items`, `usage`, `turn_id`, `thread_id`, and any `terminal` / collected `result`.
 Inspect those receipts before retrying because prior tool effects may be committed.
-Async cancellation continues to propagate `CancelledError`.
+Start errors propagate directly; an unacknowledged start can have an unknown
+outcome. Async cancellation continues to propagate `CancelledError`.
 
 `allow_no_prose=True` explicitly permits an exactly empty final answer for that
 request only; it does not waive work, schemas, or completion hooks.
-`run_independently` is available on `turn(...)`, not on the buffered `run(...)`
-shortcut, and is forwarded to the runtime.
 
 Use `turn(...)` when you need low-level turn control (`stream()`, `steer()`,
 `interrupt()`) before collecting the turn result.
@@ -503,8 +501,8 @@ Input = list[InputItem] | InputItem
 RunInput = Input | str
 ```
 
-Use `ImageInput` with a base64-encoded `data:image/...` URL. HTTP and HTTPS image URLs are
-deprecated; download remote images and pass their local paths with `LocalImageInput` instead.
+KD4 rejects HTTP and HTTPS image URLs in `ImageInput`. Use a base64-encoded
+`data:image/...` URL or pass an existing local file through `LocalImageInput`.
 
 Use a plain `str` as shorthand for `TextInput(...)` anywhere a turn input is accepted:
 `thread.run("...")`, `thread.turn("...")`, and `turn.steer("...")`.

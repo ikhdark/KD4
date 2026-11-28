@@ -20,6 +20,7 @@ use crate::startup_timing::StartupPhase;
 use crate::startup_timing::StartupTimingState;
 use crate::tools::router::ToolRouter;
 use codex_features::Feature;
+use codex_model_client::client::StartupWebsocketPreconnectFailure;
 use codex_otel::STARTUP_PREWARM_AGE_AT_FIRST_TURN_METRIC;
 use codex_otel::STARTUP_PREWARM_DURATION_METRIC;
 use codex_otel::SessionTelemetry;
@@ -40,8 +41,10 @@ pub(crate) struct SessionStartupPrewarmHandle {
     started_at: Instant,
 }
 
+type StartupTransportResult = Result<ModelClientSession, StartupWebsocketPreconnectFailure>;
+
 pub(crate) struct SessionStartupTransportHandle {
-    task: AbortOnDropHandle<CodexResult<ModelClientSession>>,
+    task: AbortOnDropHandle<StartupTransportResult>,
 }
 
 pub(crate) struct PreparedStartupRouter {
@@ -261,7 +264,7 @@ impl SessionStartupPrewarmHandle {
 }
 
 impl SessionStartupTransportHandle {
-    fn new(task: JoinHandle<CodexResult<ModelClientSession>>) -> Self {
+    fn new(task: JoinHandle<StartupTransportResult>) -> Self {
         Self {
             task: AbortOnDropHandle::new(task),
         }
@@ -272,7 +275,7 @@ impl SessionStartupTransportHandle {
         let _ = self.task.await;
     }
 
-    pub(crate) fn into_dial(self) -> AbortOnDropHandle<CodexResult<ModelClientSession>> {
+    pub(crate) fn into_dial(self) -> AbortOnDropHandle<StartupTransportResult> {
         self.task
     }
 }
@@ -288,7 +291,7 @@ impl Session {
             let task = tokio::spawn(async move {
                 let auth = tokio::select! {
                     biased;
-                    _ = cancellation.cancelled() => return Err(CodexErr::TurnAborted),
+                    _ = cancellation.cancelled() => return Err(CodexErr::TurnAborted.into()),
                     auth = model_client.prewarm_auth() => auth,
                 };
                 if let Err(err) = auth {
@@ -333,7 +336,7 @@ impl Session {
             client_session.set_startup_timing(Arc::clone(&startup_timing));
             let result = tokio::select! {
                 biased;
-                _ = cancellation.cancelled() => return Err(CodexErr::TurnAborted),
+                _ = cancellation.cancelled() => return Err(CodexErr::TurnAborted.into()),
                 result = client_session
                 .preconnect_websocket(
                     &model_info,
@@ -349,10 +352,7 @@ impl Session {
                 "transport_failed"
             });
             if let Err(err) = result {
-                return Err(CodexErr::Stream(
-                    format!("startup websocket preconnect failed: {err}"),
-                    None,
-                ));
+                return Err(client_session.startup_websocket_preconnect_failure(err));
             }
             Ok(client_session)
         });

@@ -669,6 +669,7 @@ async fn collect_compaction_output(
 async fn prepare_v2_retained_input_source(
     sess: &Session,
     prompt_input: &[ResponseItem],
+    untrimmed_items: &[ResponseItem],
 ) -> CodexResult<crate::compact::TaskInputCheckpoint> {
     let mut retained = crate::compact::build_task_input_checkpoint_with_details(prompt_input);
     crate::compact::bound_compaction_tool_outputs(sess, &mut retained.items).await?;
@@ -678,6 +679,7 @@ async fn prepare_v2_retained_input_source(
     if let Some(text) = crate::compact::persist_task_compaction_text_recovery(
         sess,
         prompt_input,
+        untrimmed_items,
         needs_source_recovery,
         std::mem::take(&mut retained.overflow_omissions),
     )

@@ -5,9 +5,10 @@ and select workspace roots. Local KD4 always uses full filesystem/network access
 legacy sandbox options do not impose restrictions.
 
 Historical `thread/goal/*` wrappers require an older compatible runtime; current
-KD4 uses ordinary thread/turn operations. The `externalAgentConfig/*` compatibility
-API supports detection, config/environment, MCP, skills, AGENTS.md, plugins, hooks,
-subagents, commands, sessions, and persistent import histories. Imports preserve
+KD4 uses ordinary thread/turn operations. The app server's `externalAgentConfig/*`
+RPCs support detection, config/environment, MCP, skills, AGENTS.md, plugins, hooks,
+subagents, commands, sessions, and persistent import histories. Use them through the
+low-level client; `Codex` and `AsyncCodex` do not expose convenience methods. Imports preserve
 existing target configuration and report unsupported source controls as per-item
 failures. Imported session tool activity is inert history, not executable tool calls.
 A runtime missing the API raises `MethodNotFoundError` without retrying.
@@ -48,7 +49,9 @@ with Codex(config) as codex:
 `thread.run(...)` returns a `TurnResult` containing the final response,
 collected items, and token usage.
 
-Failed or incomplete buffered runs raise `TurnRunError` (a `RuntimeError`).
+Once start returns a turn handle, failed or incomplete buffered collection raises
+`TurnRunError` (a `RuntimeError`). Start errors propagate directly; an
+unacknowledged start can have an unknown outcome.
 It retains `items`, `usage`, `turn_id`, the observed `terminal` and `result`
 when available, and the original stream exception as `__cause__`.
 Earlier tools may already have completed: inspect these receipts before retrying.
@@ -107,8 +110,9 @@ with Codex(config) as codex:
 The high-level `Codex` and `AsyncCodex` facades opt out of redundant
 `thread/started` and `thread/status/changed` mirrors. Turn streams and creation
 responses remain authoritative. Consume other global/account/warning events with
-`next_notification()` (sync accepts `timeout_s`); an undrained important-event
-stream still fails explicitly at the configured buffer limit. Low-level clients
+`next_notification()`. A sync `timeout_s` wait that expires without an event
+raises `queue.Empty`. An undrained important-event stream still fails explicitly
+at the configured buffer limit. Low-level clients
 retain their default subscriptions and pull ownership.
 
 Server-request callbacks run in a separate four-worker, nonqueueing lane. A held

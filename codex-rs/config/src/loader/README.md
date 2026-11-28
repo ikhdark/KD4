@@ -51,10 +51,11 @@ excludes them. UI callers that need disabled layers must use `get_layers()` with
 `include_disabled = true`. Requirement sources are tracked separately and are
 not part of ordinary config-layer origins.
 
-Untrusted project config is retained but disabled. Enabled project-local config
-cannot set credential destinations, providers, `notify`, profile selection, or
-telemetry (`otel`); `PROJECT_LOCAL_CONFIG_DENYLIST` in `mod.rs` owns the exact
-restriction list.
+An untrusted project contributes only a disabled, empty layer entry; its TOML
+contents are not retained in the stack. Enabled project-local config cannot set
+credential destinations, providers, `notify`, profile selection, or telemetry
+(`otel`). See `sanitize_project_config` in [mod.rs](mod.rs) for the complete
+restrictions, including `features.respect_system_proxy` and `debug.config_lockfile`.
 
 ### Cloud policy lifetime and trust
 

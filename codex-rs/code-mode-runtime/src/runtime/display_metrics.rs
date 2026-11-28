@@ -1,5 +1,7 @@
 //! Opt-in, content-free observations at the actual V8 display boundary.
 //!
+//! The journal destination and legacy trace opt-in select independent sinks.
+//!
 //! Heap endpoints are not a peak measurement. Windows working-set peaks are
 //! lifetime-to-observation high water, while thread cycles cover this conversion.
 use std::cell::Cell;
@@ -18,6 +20,7 @@ pub(super) struct Observation {
     used_heap: usize,
     total_heap: usize,
     windows: Option<WindowsCounters>,
+    trace_requested: bool,
     journal_scope: Option<JournalScope>,
 }
 
@@ -35,14 +38,12 @@ impl Observation {
         origin: &'static str,
         budget: usize,
     ) -> Option<Self> {
-        static ENABLED: OnceLock<bool> = OnceLock::new();
-        if !*ENABLED.get_or_init(|| {
-            std::env::var_os("CODEX_CODE_MODE_DISPLAY_METRICS").is_some_and(|value| value == "1")
-        }) || scope.is_execution_terminating()
-        {
+        let trace_requested = trace_requested();
+        let directory = journal_directory();
+        if (!trace_requested && directory.is_none()) || scope.is_execution_terminating() {
             return None;
         }
-        let journal_scope = JournalScope::enter();
+        let journal_scope = directory.map(|_| JournalScope::enter());
         let heap = scope.get_heap_statistics();
         let windows = windows_counters();
         Some(Self {
@@ -51,6 +52,7 @@ impl Observation {
             used_heap: heap.used_heap_size(),
             total_heap: heap.total_heap_size(),
             windows,
+            trace_requested,
             journal_scope,
             started: Instant::now(),
         })
@@ -69,20 +71,22 @@ impl Observation {
             private_bytes: 0,
         });
         let after = windows.unwrap_or(before);
-        tracing::info!(target: "codex_code_mode_runtime::display_metrics", {
-            event.name = "codex.code_mode.display_metrics", version = 1u64,
-            process_id = std::process::id(), origin = self.origin,
-            budget_bytes = self.budget, elapsed_ns,
-            result_ok = result.is_ok(), output_bytes = result.as_ref().map_or(0, String::len),
-            heap_available, used_heap_before = self.used_heap,
-            used_heap_after = heap.as_ref().map_or(0, v8::HeapStatistics::used_heap_size), total_heap_before = self.total_heap,
-            total_heap_after = heap.as_ref().map_or(0, v8::HeapStatistics::total_heap_size), cpu_available,
-            thread_cycles = after.thread_cycles.saturating_sub(before.thread_cycles),
-            working_set_before = before.working_set, working_set_after = after.working_set,
-            lifetime_peak_working_set_before = before.peak_working_set,
-            lifetime_peak_working_set_after = after.peak_working_set,
-            private_bytes_before = before.private_bytes, private_bytes_after = after.private_bytes,
-        }, "content-free native display observation");
+        if self.trace_requested {
+            tracing::info!(target: "codex_code_mode_runtime::display_metrics", {
+                event.name = "codex.code_mode.display_metrics", version = 1u64,
+                process_id = std::process::id(), origin = self.origin,
+                budget_bytes = self.budget, elapsed_ns,
+                result_ok = result.is_ok(), output_bytes = result.as_ref().map_or(0, String::len),
+                heap_available, used_heap_before = self.used_heap,
+                used_heap_after = heap.as_ref().map_or(0, v8::HeapStatistics::used_heap_size), total_heap_before = self.total_heap,
+                total_heap_after = heap.as_ref().map_or(0, v8::HeapStatistics::total_heap_size), cpu_available,
+                thread_cycles = after.thread_cycles.saturating_sub(before.thread_cycles),
+                working_set_before = before.working_set, working_set_after = after.working_set,
+                lifetime_peak_working_set_before = before.peak_working_set,
+                lifetime_peak_working_set_after = after.peak_working_set,
+                private_bytes_before = before.private_bytes, private_bytes_after = after.private_bytes,
+            }, "content-free native display observation");
+        }
         if self.journal_scope.as_ref().is_some_and(|scope| scope.outermost) {
             // All native timing/heap/CPU snapshots above precede journal I/O.
             // Only explicit diagnostics block here; no runtime/dispatch/queue
@@ -112,17 +116,19 @@ const JOURNAL_RECORD_LIMIT: usize = 256;
 const JOURNAL_BYTE_LIMIT: usize = 256 * 1024;
 const JOURNAL_FAILURE_RESERVE: usize = 512;
 
+fn trace_requested() -> bool {
+    // The standalone host accepts INFO by default. A subscriber accepting the
+    // event is not itself an explicit request to emit display diagnostics.
+    static REQUESTED: OnceLock<bool> = OnceLock::new();
+    *REQUESTED.get_or_init(|| {
+        std::env::var_os("CODEX_CODE_MODE_DISPLAY_METRICS").is_some_and(|value| value == "1")
+    })
+}
+
 fn journal_directory() -> Option<&'static Path> {
     static DIRECTORY: OnceLock<Option<PathBuf>> = OnceLock::new();
     DIRECTORY
-        .get_or_init(|| {
-            if !std::env::var_os("CODEX_CODE_MODE_DISPLAY_METRICS")
-                .is_some_and(|value| value == "1")
-            {
-                return None;
-            }
-            std::env::var_os("CODEX_CODE_MODE_DISPLAY_METRICS_DIR").map(PathBuf::from)
-        })
+        .get_or_init(|| std::env::var_os("CODEX_CODE_MODE_DISPLAY_METRICS_DIR").map(PathBuf::from))
         .as_deref()
 }
 
@@ -138,13 +144,12 @@ struct JournalScope {
 }
 
 impl JournalScope {
-    fn enter() -> Option<Self> {
-        journal_directory()?;
-        Some(JOURNAL_DEPTH.with(|depth| {
+    fn enter() -> Self {
+        JOURNAL_DEPTH.with(|depth| {
             let previous = depth.get();
             depth.set(previous.saturating_add(1));
             Self { outermost: previous == 0 }
-        }))
+        })
     }
 }
 

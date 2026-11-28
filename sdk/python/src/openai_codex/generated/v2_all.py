@@ -589,6 +589,13 @@ class CollabAgentToolCallStatus(Enum):
     failed = "failed"
 
 
+class CollaborationModeListParams(BaseModel):
+    pass
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+
+
 class ListFilesCommandAction(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -874,6 +881,13 @@ class ConfigReadParams(BaseModel):
             description="Optional working directory to resolve project config layers. If specified, return the effective config as seen from that directory (i.e., including any project layers between `cwd` and the project/repo root)."
         ),
     ] = None
+    explain_paths: Annotated[
+        list[str] | None,
+        Field(
+            alias="explainPaths",
+            description="Explain selected dotted key paths instead of returning config values and layers. The result contains no raw settings, environment values or layer filenames.",
+        ),
+    ] = None
     include_layers: Annotated[bool | None, Field(alias="includeLayers")] = None
 
 
@@ -1129,6 +1143,13 @@ class DynamicToolSpec(RootModel[FunctionDynamicToolSpec | NamespaceDynamicToolSp
     root: FunctionDynamicToolSpec | NamespaceDynamicToolSpec
 
 
+class EnvironmentInfoParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    environment_id: Annotated[str, Field(alias="environmentId")]
+
+
 class EnvironmentProvenance(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -1140,6 +1161,21 @@ class EnvironmentProvenance(BaseModel):
             alias="ownerId",
             description="Opaque registration/logical-session identity captured before dispatch.",
         ),
+    ]
+
+
+class EnvironmentShellInfo(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    name: Annotated[
+        str,
+        Field(
+            description="Stable shell name, for example `zsh`, `bash`, `powershell`, `sh`, or `cmd`."
+        ),
+    ]
+    path: Annotated[
+        str, Field(description="Target-native shell executable path or command name.")
     ]
 
 
@@ -1687,6 +1723,29 @@ class FuzzyFileSearchResult(BaseModel):
     path: str
     root: str
     score: Annotated[int, Field(ge=0)]
+
+
+class FuzzyFileSearchSessionStartParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    roots: list[str]
+    session_id: Annotated[str, Field(alias="sessionId")]
+
+
+class FuzzyFileSearchSessionStopParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    session_id: Annotated[str, Field(alias="sessionId")]
+
+
+class FuzzyFileSearchSessionUpdateParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    query: str
+    session_id: Annotated[str, Field(alias="sessionId")]
 
 
 class FuzzyFileSearchSessionUpdatedNotification(BaseModel):
@@ -3105,6 +3164,13 @@ class ProjectChangedNotification(BaseModel):
     project_id: Annotated[str, Field(alias="projectId")]
 
 
+class ProjectReadParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    project_id: Annotated[str, Field(alias="projectId")]
+
+
 class ProjectRoot(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -4173,6 +4239,86 @@ class ThreadArchivedNotification(BaseModel):
     thread_id: Annotated[str, Field(alias="threadId")]
 
 
+class ThreadBackgroundTerminal(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    command: str
+    cpu_percent: Annotated[float | None, Field(alias="cpuPercent")] = None
+    cwd: Annotated[
+        AbsolutePathBuf | None,
+        Field(
+            description="Legacy host-native cwd, present when the terminal cwd can be represented on the app-server host."
+        ),
+    ] = None
+    cwd_uri: Annotated[
+        PathUri,
+        Field(
+            alias="cwdUri",
+            description="Authoritative environment-native cwd for the terminal.",
+        ),
+    ]
+    item_id: Annotated[str, Field(alias="itemId")]
+    os_pid: Annotated[int | None, Field(alias="osPid", ge=0)] = None
+    process_id: Annotated[str, Field(alias="processId")]
+    rss_kb: Annotated[int | None, Field(alias="rssKb", ge=0)] = None
+
+
+class ThreadBackgroundTerminalsCleanParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    thread_id: Annotated[str, Field(alias="threadId")]
+
+
+class ThreadBackgroundTerminalsCleanResponse(BaseModel):
+    pass
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+
+
+class ThreadBackgroundTerminalsListParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    cursor: Annotated[
+        str | None,
+        Field(description="Opaque pagination cursor returned by a previous call."),
+    ] = None
+    limit: Annotated[int | None, Field(description="Optional page size.", ge=0)] = None
+    thread_id: Annotated[str, Field(alias="threadId")]
+
+
+class ThreadBackgroundTerminalsListResponse(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    data: list[ThreadBackgroundTerminal]
+    next_cursor: Annotated[
+        str | None,
+        Field(
+            alias="nextCursor",
+            description="Opaque cursor to pass to the next call to continue after the last item. If None, there are no more items to return.",
+        ),
+    ] = None
+
+
+class ThreadBackgroundTerminalsTerminateParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    process_id: Annotated[str, Field(alias="processId")]
+    thread_id: Annotated[str, Field(alias="threadId")]
+
+
+class ThreadBackgroundTerminalsTerminateResponse(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    terminated: bool
+
+
 class ThreadClosedNotification(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -4192,6 +4338,41 @@ class ThreadCompactStartResponse(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
+
+
+class ThreadDecrementElicitationParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    lease_id: Annotated[
+        str,
+        Field(
+            alias="leaseId",
+            description="`leaseId` returned by the successful increment on this same connection.",
+        ),
+    ]
+    thread_id: Annotated[
+        str,
+        Field(alias="threadId", description="Thread on which the lease was acquired."),
+    ]
+
+
+class ThreadDecrementElicitationResponse(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    count: Annotated[
+        int,
+        Field(
+            description="Current active out-of-band elicitation lease count after the idempotent release."
+        ),
+    ]
+    paused: Annotated[
+        bool,
+        Field(
+            description="Whether timeout accounting remains paused after releasing the lease."
+        ),
+    ]
 
 
 class ThreadDeleteParams(BaseModel):
@@ -4305,6 +4486,51 @@ class ThreadId(RootModel[str]):
         populate_by_name=True,
     )
     root: str
+
+
+class ThreadIncrementElicitationParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    hold_dispatch: Annotated[
+        bool | None,
+        Field(
+            alias="holdDispatch",
+            description="Also hold new tool handler admissions until this lease is released.",
+        ),
+    ] = False
+    thread_id: Annotated[
+        str,
+        Field(
+            alias="threadId",
+            description="Thread on which a connection-owned out-of-band elicitation lease should be acquired.",
+        ),
+    ]
+
+
+class ThreadIncrementElicitationResponse(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    count: Annotated[
+        int,
+        Field(
+            description="Current active out-of-band elicitation lease count after the acquisition."
+        ),
+    ]
+    lease_id: Annotated[
+        str,
+        Field(
+            alias="leaseId",
+            description="Server-issued token that uniquely identifies this lease within the connection.",
+        ),
+    ]
+    paused: Annotated[
+        bool,
+        Field(
+            description="Whether timeout accounting is paused after acquiring the lease."
+        ),
+    ]
 
 
 class ThreadInjectItemsParams(BaseModel):
@@ -4499,6 +4725,36 @@ class ContextCompactionThreadItem(BaseModel):
         Field(alias="tokensBefore", description="Active context tokens before the replacement."),
     ] = None
     type: Annotated[Literal["contextCompaction"], Field(title="ContextCompactionThreadItemType")]
+
+
+class ThreadItemsListParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    cursor: Annotated[
+        str | None,
+        Field(
+            description="Opaque cursor to pass to the next call to continue after the last item."
+        ),
+    ] = None
+    limit: Annotated[
+        int | None, Field(description="Optional item page size.", ge=0)
+    ] = None
+    sort_direction: Annotated[
+        SortDirection | None,
+        Field(
+            alias="sortDirection",
+            description="Optional item pagination direction; defaults to ascending.",
+        ),
+    ] = None
+    thread_id: Annotated[str, Field(alias="threadId")]
+    turn_id: Annotated[
+        str | None,
+        Field(
+            alias="turnId",
+            description="Optional turn id to filter by. When omitted, returns items across the thread.",
+        ),
+    ] = None
 
 
 class ThreadListCwdFilter(RootModel[str | list[str]]):
@@ -6187,6 +6443,30 @@ class ThreadUnsubscribeRequest(BaseModel):
     params: ThreadUnsubscribeParams
 
 
+class ThreadIncrementElicitationRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[
+        Literal["thread/incrementElicitation"],
+        Field(title="Thread/incrementElicitationRequestMethod"),
+    ]
+    params: ThreadIncrementElicitationParams
+
+
+class ThreadDecrementElicitationRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[
+        Literal["thread/decrementElicitation"],
+        Field(title="Thread/decrementElicitationRequestMethod"),
+    ]
+    params: ThreadDecrementElicitationParams
+
+
 class ThreadNameSetRequest(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -6238,6 +6518,42 @@ class ThreadShellCommandRequest(BaseModel):
     params: ThreadShellCommandParams
 
 
+class ThreadBackgroundTerminalsCleanRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[
+        Literal["thread/backgroundTerminals/clean"],
+        Field(title="Thread/backgroundTerminals/cleanRequestMethod"),
+    ]
+    params: ThreadBackgroundTerminalsCleanParams
+
+
+class ThreadBackgroundTerminalsListRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[
+        Literal["thread/backgroundTerminals/list"],
+        Field(title="Thread/backgroundTerminals/listRequestMethod"),
+    ]
+    params: ThreadBackgroundTerminalsListParams
+
+
+class ThreadBackgroundTerminalsTerminateRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[
+        Literal["thread/backgroundTerminals/terminate"],
+        Field(title="Thread/backgroundTerminals/terminateRequestMethod"),
+    ]
+    params: ThreadBackgroundTerminalsTerminateParams
+
+
 class ThreadRollbackRequest(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -6287,6 +6603,15 @@ class ThreadQueueStartRequest(BaseModel):
     params: ThreadQueueStartParams
 
 
+class ProjectReadRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[Literal["project/read"], Field(title="Project/readRequestMethod")]
+    params: ProjectReadParams
+
+
 class ThreadLoadedListRequest(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -6303,6 +6628,17 @@ class ThreadReadRequest(BaseModel):
     id: RequestId
     method: Annotated[Literal["thread/read"], Field(title="Thread/readRequestMethod")]
     params: ThreadReadParams
+
+
+class ThreadItemsListRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[
+        Literal["thread/items/list"], Field(title="Thread/items/listRequestMethod")
+    ]
+    params: ThreadItemsListParams
 
 
 class ThreadInjectItemsRequest(BaseModel):
@@ -6669,6 +7005,29 @@ class ExperimentalFeatureEnablementSetRequest(BaseModel):
     params: ExperimentalFeatureEnablementSetParams
 
 
+class CollaborationModeListRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[
+        Literal["collaborationMode/list"],
+        Field(title="CollaborationMode/listRequestMethod"),
+    ]
+    params: CollaborationModeListParams
+
+
+class EnvironmentInfoRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[
+        Literal["environment/info"], Field(title="Environment/infoRequestMethod")
+    ]
+    params: EnvironmentInfoParams
+
+
 class McpServerOauthLoginRequest(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -6901,6 +7260,42 @@ class FuzzyFileSearchRequest(BaseModel):
     id: RequestId
     method: Annotated[Literal["fuzzyFileSearch"], Field(title="FuzzyFileSearchRequestMethod")]
     params: FuzzyFileSearchParams
+
+
+class FuzzyFileSearchSessionStartRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[
+        Literal["fuzzyFileSearch/sessionStart"],
+        Field(title="FuzzyFileSearch/sessionStartRequestMethod"),
+    ]
+    params: FuzzyFileSearchSessionStartParams
+
+
+class FuzzyFileSearchSessionUpdateRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[
+        Literal["fuzzyFileSearch/sessionUpdate"],
+        Field(title="FuzzyFileSearch/sessionUpdateRequestMethod"),
+    ]
+    params: FuzzyFileSearchSessionUpdateParams
+
+
+class FuzzyFileSearchSessionStopRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[
+        Literal["fuzzyFileSearch/sessionStop"],
+        Field(title="FuzzyFileSearch/sessionStopRequestMethod"),
+    ]
+    params: FuzzyFileSearchSessionStopParams
 
 
 class ActiveTurnNotSteerable(BaseModel):
@@ -7305,6 +7700,19 @@ class ContentItem(
         populate_by_name=True,
     )
     root: InputTextContentItem | InputImageContentItem | OutputTextContentItem | RefusalContentItem
+
+
+class EnvironmentInfoResponse(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    cwd: Annotated[
+        PathUri | None,
+        Field(
+            description="Default working directory reported by the environment, as a canonical file URI."
+        ),
+    ] = None
+    shell: EnvironmentShellInfo
 
 
 class ExperimentalFeature(BaseModel):
@@ -8149,6 +8557,124 @@ class Project(BaseModel):
     updated_at: Annotated[int, Field(alias="updatedAt")]
 
 
+class ProjectListParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    cursor: str | None = None
+    limit: Annotated[int | None, Field(ge=0)] = None
+    sort_direction: Annotated[
+        SortDirection | None,
+        Field(
+            alias="sortDirection",
+            description="Requires sortKey. Defaults to asc for position and desc for recencyAt.",
+        ),
+    ] = None
+    sort_key: Annotated[
+        ProjectSortKey | None,
+        Field(
+            alias="sortKey",
+            description="Defaults to position. Recency sorting always places empty projects last.",
+        ),
+    ] = None
+
+
+class ProjectListResponse(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    data: list[Project]
+    next_cursor: Annotated[str | None, Field(alias="nextCursor")] = None
+
+
+class ProjectCreateParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    idempotency_key: Annotated[str, Field(alias="idempotencyKey")]
+    metadata: dict[str, str] | None = None
+    name: str
+    roots: list[ProjectRoot]
+
+
+class ProjectCreateResponse(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    project: Project
+
+
+class ProjectDeleteParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    project_id: Annotated[str, Field(alias="projectId")]
+
+
+class ProjectDeleteResponse(BaseModel):
+    pass
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+
+
+class ProjectImportParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    idempotency_key: Annotated[str, Field(alias="idempotencyKey")]
+    metadata: dict[str, str] | None = None
+    name: str
+    roots: list[ProjectRoot]
+    threads: list[str] | None = None
+
+
+class ProjectImportResponse(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    project: Project
+
+
+class ProjectMoveParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    before_project_id: Annotated[str | None, Field(alias="beforeProjectId")] = None
+    project_id: Annotated[str, Field(alias="projectId")]
+
+
+class ProjectMoveResponse(BaseModel):
+    pass
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+
+
+class ProjectUpdateParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    metadata: dict[str, str] | None = None
+    name: str | None = None
+    project_id: Annotated[str, Field(alias="projectId")]
+    roots: list[ProjectRoot] | None = None
+
+
+class ProjectUpdateResponse(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    project: Project
+
+
+class ProjectReadResponse(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    project: Project
+
+
 class QueuedSubmission(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -8906,6 +9432,27 @@ class ThreadItem(
     ]
 
 
+class ThreadItemsListResponse(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    backwards_cursor: Annotated[
+        str | None,
+        Field(
+            alias="backwardsCursor",
+            description="Opaque cursor to pass as `cursor` when reversing `sortDirection`. This is only populated when the page contains at least one item.",
+        ),
+    ] = None
+    data: list[ThreadItem]
+    next_cursor: Annotated[
+        str | None,
+        Field(
+            alias="nextCursor",
+            description="Opaque cursor to pass to the next call to continue after the last item. if None, there are no more items to return.",
+        ),
+    ] = None
+
+
 class ThreadListParams(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -8917,7 +9464,8 @@ class ThreadListParams(BaseModel):
         ),
     ] = None
     cursor: Annotated[
-        str | None, Field(description="Opaque pagination cursor returned by a previous call.")
+        str | None,
+        Field(description="Opaque pagination cursor returned by a previous call."),
     ] = None
     cwd: Annotated[
         ThreadListCwdFilter | None,
@@ -8927,7 +9475,10 @@ class ThreadListParams(BaseModel):
     ] = None
     limit: Annotated[
         int | None,
-        Field(description="Optional page size; defaults to a reasonable server-side value.", ge=0),
+        Field(
+            description="Optional page size; defaults to a reasonable server-side value.",
+            ge=0,
+        ),
     ] = None
     model_providers: Annotated[
         list[str] | None,
@@ -8940,7 +9491,7 @@ class ThreadListParams(BaseModel):
         str | None,
         Field(
             alias="searchTerm",
-            description="Optional substring filter for thread summary metadata used by listing (the title and, when available, cached preview text). This does not scan arbitrary rollout content or return match snippets; use the experimental `thread/search` method for that capability.",
+            description="Optional substring filter for thread summary metadata used by listing (the title and, when available, cached preview text). For persisted conversation messages and matching excerpts, use the `thread/search` method.",
         ),
     ] = None
     sort_direction: Annotated[
@@ -8952,7 +9503,9 @@ class ThreadListParams(BaseModel):
     ] = None
     sort_key: Annotated[
         ThreadSortKey | None,
-        Field(alias="sortKey", description="Optional sort key; defaults to created_at."),
+        Field(
+            alias="sortKey", description="Optional sort key; defaults to created_at."
+        ),
     ] = None
     source_kinds: Annotated[
         list[ThreadSourceKind] | None,
@@ -9035,6 +9588,56 @@ class ThreadResumeInitialTurnsPageParams(BaseModel):
     ] = None
 
 
+class ThreadSearchParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    archived: Annotated[
+        bool | None,
+        Field(
+            description="Optional archived filter; when set to true, only archived threads are returned. If false or null, only non-archived threads are returned."
+        ),
+    ] = None
+    cursor: Annotated[
+        str | None,
+        Field(description="Opaque pagination cursor returned by a previous call."),
+    ] = None
+    limit: Annotated[
+        int | None,
+        Field(
+            description="Optional page size; defaults to a reasonable server-side value.",
+            ge=0,
+        ),
+    ] = None
+    search_term: Annotated[
+        str,
+        Field(
+            alias="searchTerm",
+            description="Required query for persisted user and assistant message text. Unlike `thread/list.searchTerm`, results include a matching excerpt from the conversation. Tool calls, command output, and diagnostics do not produce results.",
+        ),
+    ]
+    sort_direction: Annotated[
+        SortDirection | None,
+        Field(
+            alias="sortDirection",
+            description="Optional sort direction; defaults to descending (newest first).",
+        ),
+    ] = None
+    sort_key: Annotated[
+        ThreadSortKey | None,
+        Field(
+            alias="sortKey", description="Optional sort key; defaults to created_at."
+        ),
+    ] = None
+    source_kinds: Annotated[
+        list[ThreadSourceKind] | None,
+        Field(
+            alias="sourceKinds",
+            description="Optional source filter; when set, only sessions from these source kinds are returned. When omitted or empty, defaults to interactive sources.",
+        ),
+    ] = None
+
+
 class ThreadSettings(_WireDefaultModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -9109,6 +9712,36 @@ class ThreadStartParams(BaseModel):
             description="Optional client-supplied analytics source classification for this thread.",
         ),
     ] = None
+
+
+class ThreadTurnsListParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    cursor: Annotated[
+        str | None,
+        Field(
+            description="Opaque cursor to pass to the next call to continue after the last turn."
+        ),
+    ] = None
+    items_view: Annotated[
+        TurnItemsView | None,
+        Field(
+            alias="itemsView",
+            description="How much item detail to include for each returned turn; defaults to summary.",
+        ),
+    ] = None
+    limit: Annotated[
+        int | None, Field(description="Optional turn page size.", ge=0)
+    ] = None
+    sort_direction: Annotated[
+        SortDirection | None,
+        Field(
+            alias="sortDirection",
+            description="Optional turn pagination direction; defaults to descending.",
+        ),
+    ] = None
+    thread_id: Annotated[str, Field(alias="threadId")]
 
 
 class ThreadUnsubscribeResponse(BaseModel):
@@ -9278,13 +9911,6 @@ class TurnStartParams(BaseModel):
     personality: Annotated[
         Personality | None,
         Field(description="Override the personality for this turn and subsequent turns."),
-    ] = None
-    run_independently: Annotated[
-        bool | None,
-        Field(
-            alias="runIndependently",
-            description="Bypass identical in-flight task coalescing. Intended for intentional independent runs such as A/B tests.",
-        ),
     ] = None
     sandbox_policy: Annotated[
         SandboxPolicy | None,
@@ -10174,6 +10800,37 @@ class ThreadListRequest(BaseModel):
     params: ThreadListParams
 
 
+class ProjectListRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[Literal["project/list"], Field(title="Project/listRequestMethod")]
+    params: ProjectListParams
+
+
+class ThreadSearchRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[
+        Literal["thread/search"], Field(title="Thread/searchRequestMethod")
+    ]
+    params: ThreadSearchParams
+
+
+class ThreadTurnsListRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[
+        Literal["thread/turns/list"], Field(title="Thread/turns/listRequestMethod")
+    ]
+    params: ThreadTurnsListParams
+
+
 class PluginShareUpdateTargetsRequest(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -10266,6 +10923,13 @@ class ConfigValueWriteRequest(BaseModel):
     params: ConfigValueWriteParams
 
 
+class CollaborationModeListResponse(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    data: list[CollaborationModeMask]
+
+
 class Config(BaseModel):
     model_config = ConfigDict(
         extra="allow",
@@ -10324,6 +10988,12 @@ class ConfigReadResponse(BaseModel):
     config: Config
     layers: list[ConfigLayer] | None = None
     origins: dict[str, ConfigLayerMetadata]
+    provenance: Annotated[
+        dict[str, Any] | None,
+        Field(
+            description="Present only for an explainPaths request. Keys are the requested paths."
+        ),
+    ] = None
 
 
 class ConfigWriteResponse(BaseModel):
@@ -11455,6 +12125,59 @@ class ExternalAgentConfigImportRequest(BaseModel):
     params: ExternalAgentConfigImportParams
 
 
+class ProjectCreateRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[
+        Literal["project/create"], Field(title="Project/createRequestMethod")
+    ]
+    params: ProjectCreateParams
+
+
+class ProjectImportRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[
+        Literal["project/import"], Field(title="Project/importRequestMethod")
+    ]
+    params: ProjectImportParams
+
+
+class ProjectUpdateRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[
+        Literal["project/update"], Field(title="Project/updateRequestMethod")
+    ]
+    params: ProjectUpdateParams
+
+
+class ProjectMoveRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[Literal["project/move"], Field(title="Project/moveRequestMethod")]
+    params: ProjectMoveParams
+
+
+class ProjectDeleteRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[
+        Literal["project/delete"], Field(title="Project/deleteRequestMethod")
+    ]
+    params: ProjectDeleteParams
+
+
 class ClientRequest(
     RootModel[
         InitializeRequest
@@ -11464,11 +12187,16 @@ class ClientRequest(
         | ThreadArchiveRequest
         | ThreadDeleteRequest
         | ThreadUnsubscribeRequest
+        | ThreadIncrementElicitationRequest
+        | ThreadDecrementElicitationRequest
         | ThreadNameSetRequest
         | ThreadMetadataUpdateRequest
         | ThreadUnarchiveRequest
         | ThreadCompactStartRequest
         | ThreadShellCommandRequest
+        | ThreadBackgroundTerminalsCleanRequest
+        | ThreadBackgroundTerminalsListRequest
+        | ThreadBackgroundTerminalsTerminateRequest
         | ThreadRollbackRequest
         | ThreadQueueListRequest
         | ThreadQueueAddRequest
@@ -11477,8 +12205,18 @@ class ClientRequest(
         | ThreadQueueReorderRequest
         | ThreadQueueStartRequest
         | ThreadListRequest
+        | ProjectListRequest
+        | ProjectReadRequest
+        | ProjectCreateRequest
+        | ProjectImportRequest
+        | ProjectUpdateRequest
+        | ProjectMoveRequest
+        | ProjectDeleteRequest
+        | ThreadSearchRequest
         | ThreadLoadedListRequest
         | ThreadReadRequest
+        | ThreadTurnsListRequest
+        | ThreadItemsListRequest
         | ThreadInjectItemsRequest
         | SkillsListRequest
         | SkillsExtraRootsSetRequest
@@ -11521,6 +12259,8 @@ class ClientRequest(
         | ExperimentalFeatureListRequest
         | PermissionProfileListRequest
         | ExperimentalFeatureEnablementSetRequest
+        | CollaborationModeListRequest
+        | EnvironmentInfoRequest
         | McpServerOauthLoginRequest
         | ConfigMcpServerReloadRequest
         | McpServerStatusListRequest
@@ -11551,6 +12291,9 @@ class ClientRequest(
         | ConfigRequirementsReadRequest
         | AccountReadRequest
         | FuzzyFileSearchRequest
+        | FuzzyFileSearchSessionStartRequest
+        | FuzzyFileSearchSessionUpdateRequest
+        | FuzzyFileSearchSessionStopRequest
     ]
 ):
     model_config = ConfigDict(
@@ -11564,11 +12307,16 @@ class ClientRequest(
         | ThreadArchiveRequest
         | ThreadDeleteRequest
         | ThreadUnsubscribeRequest
+        | ThreadIncrementElicitationRequest
+        | ThreadDecrementElicitationRequest
         | ThreadNameSetRequest
         | ThreadMetadataUpdateRequest
         | ThreadUnarchiveRequest
         | ThreadCompactStartRequest
         | ThreadShellCommandRequest
+        | ThreadBackgroundTerminalsCleanRequest
+        | ThreadBackgroundTerminalsListRequest
+        | ThreadBackgroundTerminalsTerminateRequest
         | ThreadRollbackRequest
         | ThreadQueueListRequest
         | ThreadQueueAddRequest
@@ -11577,8 +12325,18 @@ class ClientRequest(
         | ThreadQueueReorderRequest
         | ThreadQueueStartRequest
         | ThreadListRequest
+        | ProjectListRequest
+        | ProjectReadRequest
+        | ProjectCreateRequest
+        | ProjectImportRequest
+        | ProjectUpdateRequest
+        | ProjectMoveRequest
+        | ProjectDeleteRequest
+        | ThreadSearchRequest
         | ThreadLoadedListRequest
         | ThreadReadRequest
+        | ThreadTurnsListRequest
+        | ThreadItemsListRequest
         | ThreadInjectItemsRequest
         | SkillsListRequest
         | SkillsExtraRootsSetRequest
@@ -11621,6 +12379,8 @@ class ClientRequest(
         | ExperimentalFeatureListRequest
         | PermissionProfileListRequest
         | ExperimentalFeatureEnablementSetRequest
+        | CollaborationModeListRequest
+        | EnvironmentInfoRequest
         | McpServerOauthLoginRequest
         | ConfigMcpServerReloadRequest
         | McpServerStatusListRequest
@@ -11650,8 +12410,13 @@ class ClientRequest(
         | ConfigBatchWriteRequest
         | ConfigRequirementsReadRequest
         | AccountReadRequest
-        | FuzzyFileSearchRequest,
-        Field(description="Request from the client to the server.", title="ClientRequest"),
+        | FuzzyFileSearchRequest
+        | FuzzyFileSearchSessionStartRequest
+        | FuzzyFileSearchSessionUpdateRequest
+        | FuzzyFileSearchSessionStopRequest,
+        Field(
+            description="Request from the client to the server.", title="ClientRequest"
+        ),
     ]
 
 
@@ -12029,7 +12794,10 @@ class ThreadSearchResult(BaseModel):
         populate_by_name=True,
     )
     snippet: Annotated[
-        str, Field(description="The first matching excerpt from persisted rollout content.")
+        str,
+        Field(
+            description="The first matching excerpt from persisted user or assistant message text."
+        ),
     ]
     thread: Thread
 
@@ -12076,6 +12844,27 @@ class ThreadStartedNotification(BaseModel):
         populate_by_name=True,
     )
     thread: Thread
+
+
+class ThreadTurnsListResponse(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    backwards_cursor: Annotated[
+        str | None,
+        Field(
+            alias="backwardsCursor",
+            description="Opaque cursor to pass as `cursor` when reversing `sortDirection`. This is only populated when the page contains at least one turn. Use it with the opposite `sortDirection` to include the anchor turn again and catch updates to that turn.",
+        ),
+    ] = None
+    data: list[Turn]
+    next_cursor: Annotated[
+        str | None,
+        Field(
+            alias="nextCursor",
+            description="Opaque cursor to pass to the next call to continue after the last turn. if None, there are no more turns to return.",
+        ),
+    ] = None
 
 
 class ThreadUnarchiveResponse(BaseModel):
@@ -12220,3 +13009,24 @@ class ServerNotification(
             title="ServerNotification",
         ),
     ]
+
+
+class ThreadSearchResponse(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    backwards_cursor: Annotated[
+        str | None,
+        Field(
+            alias="backwardsCursor",
+            description="Opaque cursor to pass as `cursor` when reversing `sortDirection`. This is only populated when the page contains at least one thread. Use it with the opposite `sortDirection`; for timestamp sorts it anchors at the start of the page timestamp so same-second updates are not skipped.",
+        ),
+    ] = None
+    data: list[ThreadSearchResult]
+    next_cursor: Annotated[
+        str | None,
+        Field(
+            alias="nextCursor",
+            description="Opaque cursor to pass to the next call to continue after the last item. if None, there are no more items to return.",
+        ),
+    ] = None

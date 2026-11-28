@@ -113,8 +113,6 @@ pub enum Feature {
     /// Without it, code mode is unavailable: `code_mode` turns use direct tools
     /// and `code_mode_only` turns fail closed.
     CodeModeHost,
-    /// Restrict model-visible tools to code mode entrypoints (`exec`, `wait`).
-    CodeModeOnly,
     /// Use the single unified PTY-backed exec tool.
     UnifiedExec,
     /// Stream structured progress while apply_patch input is being generated.
@@ -123,14 +121,10 @@ pub enum Feature {
     ExecPermissionApprovals,
     /// Legacy key for the removed request_permissions tool; KD4 has no sandbox and ignores it.
     RequestPermissionsTool,
-    /// Expose the extension-backed standalone web search tool.
-    StandaloneWebSearch,
     /// Experimental shell snapshotting.
     ShellSnapshot,
     /// Allow turns to start while selected executors are still starting.
     DeferredExecutor,
-    /// Enable runtime metrics snapshots via a manual reader.
-    RuntimeMetrics,
     /// Persist intermediate reasoning, plan, tool progress, and phase events in rollouts.
     RolloutActivity,
     /// Compress cold local thread-store rollout files.
@@ -143,7 +137,7 @@ pub enum Feature {
     Collab,
     /// Enable task-path-based multi-agent routing.
     MultiAgentV2,
-    /// Enable CSV-backed agent job tools.
+    /// Managed permission to run CSV fanout jobs.
     SpawnCsv,
     /// Enable apps.
     Apps,
@@ -193,8 +187,6 @@ pub enum Feature {
     PluginSharing,
     /// Enable extension-backed image generation.
     ImageGeneration,
-    /// Request sequential cutoff reasoning summary delivery.
-    ConcurrentReasoningSummaries,
     /// Allow prompting and installing missing MCP dependencies.
     SkillMcpDependencyInstall,
     /// Allow request_user_input in Default collaboration mode.
@@ -334,8 +326,6 @@ impl Features {
             }
         }
 
-        features.normalize_dependencies();
-
         features
     }
 
@@ -351,15 +341,6 @@ impl Features {
         // the ordering callers received from the previous BTreeSet representation.
         enabled.sort_unstable();
         enabled
-    }
-
-    pub fn normalize_dependencies(&mut self) {
-        if self.enabled(Feature::SpawnCsv) && !self.enabled(Feature::Collab) {
-            self.enable(Feature::Collab);
-        }
-        if self.enabled(Feature::CodeModeOnly) && !self.enabled(Feature::CodeMode) {
-            self.enable(Feature::CodeMode);
-        }
     }
 }
 
@@ -385,11 +366,22 @@ pub fn user_settable_feature_for_key(key: &str) -> Option<Feature> {
 }
 
 /// Resolves a feature key accepted by managed feature requirements.
-///
-/// Requirements accept exactly the user-settable canonical keys; internal-only
-/// features cannot be pinned.
 pub fn feature_requirement_for_key(key: &str) -> Option<Feature> {
-    user_settable_feature_for_key(key)
+    match canonical_feature_for_key(key)? {
+        feature @ (Feature::Kd4Runtime
+        | Feature::CodeMode
+        | Feature::CodeModeHost
+        | Feature::Collab
+        | Feature::MultiAgentV2
+        | Feature::SpawnCsv
+        | Feature::DeferredExecutor
+        | Feature::ApplyPatchStreamingEvents
+        | Feature::ToolSuggest
+        | Feature::ImageGeneration
+        | Feature::DefaultModeRequestUserInput) => Some(feature),
+        feature if !matches!(feature.stage(), Stage::Internal) => Some(feature),
+        _ => None,
+    }
 }
 
 /// Feature definitions exposed by current catalogs and listing commands.
@@ -478,6 +470,25 @@ impl FeaturesToml {
         ] {
             self.entries.remove(key);
         }
+        self.entries.retain(|key, enabled| {
+            !*enabled
+                || !feature_requirement_for_key(key)
+                    .is_some_and(|feature| matches!(feature.stage(), Stage::Internal))
+        });
+        match self.code_mode.as_mut() {
+            Some(FeatureToml::Enabled(true)) => self.code_mode = None,
+            Some(FeatureToml::Config(config)) if config.enabled == Some(true) => {
+                config.enabled = None;
+            }
+            _ => {}
+        }
+        match self.multi_agent_v2.as_mut() {
+            Some(FeatureToml::Enabled(true)) => self.multi_agent_v2 = None,
+            Some(FeatureToml::Config(config)) if config.enabled == Some(true) => {
+                config.enabled = None;
+            }
+            _ => {}
+        }
     }
 
     pub fn entries(&self) -> BTreeMap<String, bool> {
@@ -500,11 +511,20 @@ impl FeaturesToml {
             entries,
         } = self;
         for spec in FEATURES {
-            if matches!(spec.stage, Stage::Internal) {
+            let enabled = features.enabled(spec.id);
+            if matches!(spec.stage, Stage::Internal)
+                && (enabled || feature_requirement_for_key(spec.key).is_none())
+            {
                 entries.remove(spec.key);
+                if spec.id == Feature::CodeMode {
+                    match code_mode.as_mut() {
+                        Some(FeatureToml::Config(config)) => config.enabled = None,
+                        Some(FeatureToml::Enabled(_)) => *code_mode = None,
+                        None => {}
+                    }
+                }
                 continue;
             }
-            let enabled = features.enabled(spec.id);
             if spec.id == Feature::CodeMode {
                 entries.remove(spec.key);
                 materialize_resolved_feature_enabled(code_mode, enabled);
@@ -653,7 +673,7 @@ define_features! {
     FeatureSpec {
         id: Feature::Kd4Runtime,
         key: "kd4_runtime",
-        stage: Stage::Stable,
+        stage: Stage::Internal,
         default_enabled: true,
     },
     FeatureSpec {
@@ -683,38 +703,20 @@ define_features! {
     FeatureSpec {
         id: Feature::DeferredExecutor,
         key: "deferred_executor",
-        stage: Stage::Stable,
+        stage: Stage::Internal,
         default_enabled: true,
     },
     FeatureSpec {
         id: Feature::CodeMode,
         key: "code_mode",
-        stage: Stage::Stable,
+        stage: Stage::Internal,
         default_enabled: true,
     },
     FeatureSpec {
         id: Feature::CodeModeHost,
         key: "code_mode_host",
-        stage: Stage::Stable,
+        stage: Stage::Internal,
         default_enabled: true,
-    },
-    FeatureSpec {
-        id: Feature::CodeModeOnly,
-        key: "code_mode_only",
-        stage: Stage::UnderDevelopment,
-        default_enabled: false,
-    },
-    FeatureSpec {
-        id: Feature::StandaloneWebSearch,
-        key: "standalone_web_search",
-        stage: Stage::UnderDevelopment,
-        default_enabled: false,
-    },
-    FeatureSpec {
-        id: Feature::RuntimeMetrics,
-        key: "runtime_metrics",
-        stage: Stage::UnderDevelopment,
-        default_enabled: false,
     },
     FeatureSpec {
         id: Feature::RolloutActivity,
@@ -731,7 +733,7 @@ define_features! {
     FeatureSpec {
         id: Feature::ApplyPatchStreamingEvents,
         key: "apply_patch_streaming_events",
-        stage: Stage::Stable,
+        stage: Stage::Internal,
         default_enabled: true,
     },
     FeatureSpec {
@@ -779,20 +781,20 @@ define_features! {
     FeatureSpec {
         id: Feature::Collab,
         key: "multi_agent",
-        stage: Stage::Stable,
+        stage: Stage::Internal,
         default_enabled: true,
     },
     FeatureSpec {
         id: Feature::MultiAgentV2,
         key: "multi_agent_v2",
-        stage: Stage::Stable,
+        stage: Stage::Internal,
         default_enabled: true,
     },
     FeatureSpec {
         id: Feature::SpawnCsv,
         key: "enable_fanout",
-        stage: Stage::UnderDevelopment,
-        default_enabled: false,
+        stage: Stage::Internal,
+        default_enabled: true,
     },
     FeatureSpec {
         id: Feature::Apps,
@@ -803,7 +805,7 @@ define_features! {
     FeatureSpec {
         id: Feature::ToolSuggest,
         key: "tool_suggest",
-        stage: Stage::Stable,
+        stage: Stage::Internal,
         default_enabled: true,
     },
     FeatureSpec {
@@ -890,14 +892,8 @@ define_features! {
     FeatureSpec {
         id: Feature::ImageGeneration,
         key: "image_generation",
-        stage: Stage::Stable,
+        stage: Stage::Internal,
         default_enabled: true,
-    },
-    FeatureSpec {
-        id: Feature::ConcurrentReasoningSummaries,
-        key: "concurrent_reasoning_summaries",
-        stage: Stage::UnderDevelopment,
-        default_enabled: false,
     },
     FeatureSpec {
         id: Feature::SkillMcpDependencyInstall,
@@ -908,7 +904,7 @@ define_features! {
     FeatureSpec {
         id: Feature::DefaultModeRequestUserInput,
         key: "default_mode_request_user_input",
-        stage: Stage::Stable,
+        stage: Stage::Internal,
         default_enabled: true,
     },
     FeatureSpec {
@@ -993,7 +989,8 @@ pub fn unknown_features_warning_event_with_origins(
             | "direct_runtime" | "current_time_reminder"
             | "web_search" | "web_search_request" | "web_search_cached"
             | "prevent_idle_sleep" | "non_prefixed_mcp_tool_names"
-            | "terminal_visualization_instructions");
+            | "terminal_visualization_instructions" | "concurrent_reasoning_summaries"
+            | "enable_fanout" | "standalone_web_search" | "code_mode_only" | "runtime_metrics");
         let origin = origins.get(key).and_then(Option::as_deref);
         serde_json::json!({
             "key": key,

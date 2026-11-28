@@ -520,7 +520,7 @@ impl ExecCommandHandler {
             .await
             .map_err(|error| command_not_started(format!("command policy worker failed: {error}")))?;
         if let Some(refusal) = crate::validation_task::mode_refusal(
-            &turn, policy_classification, args.validation.is_some(),
+            &turn, policy_classification,
         ) {
             return Ok(boxed_tool_output(refusal));
         }
@@ -554,7 +554,7 @@ impl ExecCommandHandler {
                 .await
                 .map_err(|error| command_not_started(format!("command policy worker failed: {error}")))?;
             if let Some(refusal) = crate::validation_task::mode_refusal(
-                &turn, policy_classification, args.validation.is_some(),
+                &turn, policy_classification,
             ) {
                 return Ok(boxed_tool_output(refusal));
             }
@@ -896,6 +896,8 @@ impl ExecCommandHandler {
                     tool_cwd: hook_tool_cwd.clone(),
                     raw_output_artifact,
                     repair_notice,
+                    validation_receipt_id: None,
+                    criterion_evidence: None,
                     pending_deferred_completions: Vec::new(),
                 };
                 response
@@ -937,6 +939,13 @@ impl ExecCommandHandler {
             .await
             .map_err(|error| command_not_started(error.to_string()))?;
         let process_id = process_id_reservation.process_id();
+        let validation_targets = if !shell_wrapper_is_owned && !tty && !pipe_stdin && !environment_is_remote
+            && turn.full_suite_budget.compilation_evidence_inputs(
+                &crate::validation_task::reservation_owner(&session, &turn, &call_id),
+            ).is_some()
+        {
+            Some(crate::validation_task::native_validation_targets(&session).await)
+        } else { None };
         let exec_result = manager
             .exec_command(
                 ExecCommandRequest {
@@ -1104,6 +1113,7 @@ impl ExecCommandHandler {
                     .await;
                 crate::validation_task::retain_exec_compilation(
                     &session, &turn, &call_id, &mut response, &turn_environment,
+                    validation_targets,
                 ).await;
                 Ok(boxed_tool_output(response))
             }
@@ -1177,6 +1187,8 @@ impl ExecCommandHandler {
                     tool_cwd: hook_tool_cwd.clone(),
                     raw_output_artifact: Some(finalized_artifact),
                     repair_notice,
+                    validation_receipt_id: None,
+                    criterion_evidence: None,
                     pending_deferred_completions: Vec::new(),
                 };
                 attach_powershell_failure_advisory(&mut response, shell_type, is_powershell_script);

@@ -57,6 +57,25 @@ pub fn create_update_plan_tool() -> ToolSpec {
             ..evidence_object()
         }),
     ]), Some(vec!["samplingRequestId".into()]), Some(false.into()));
+    let validation_argv = JsonSchema::array(JsonSchema::string(None), Some("Exact argv required by the criterion. Only verified with a matching native input-bound receipt closes this criterion; blocked and unverified leave it open.".into()));
+    let inventory_id = || JsonSchema::string(Some("Exact case-sensitive inventory ID (1–128 bytes, no whitespace, controls or brackets).".into()));
+    let inventory_statuses = ["verified", "no_defect", "not_applicable", "blocked", "unverified"];
+    let inventory = JsonSchema {
+        description: Some("Register exact required IDs from an established inventory or record evidence-backed dispositions for individual IDs. Blocks and unverified dispositions remain unresolved; checklist edits and resolve cannot close inventory IDs.".into()),
+        ..JsonSchema::object(BTreeMap::from([
+            ("required".into(), JsonSchema::array(JsonSchema::object(BTreeMap::from([
+                ("id".into(), inventory_id()),
+                ("requirement".into(), JsonSchema::string(Some("Required outcome for this ID (nonblank, up to 2048 bytes).".into()))),
+                ("validation_argv".into(), validation_argv),
+            ]), Some(vec!["id".into(), "requirement".into()]), Some(false.into())), Some("Add required IDs without dropping earlier ones. Re-registering identical entries is allowed.".into()))),
+            ("dispositions".into(), JsonSchema::array(JsonSchema::object(BTreeMap::from([
+                ("id".into(), inventory_id()),
+                ("status".into(), JsonSchema::string_enum(inventory_statuses.iter().map(|status| json!(status)).collect(), None)),
+                ("evidence".into(), JsonSchema::string(Some("Evidence reference or concrete rationale (nonblank, up to 2048 bytes).".into()))),
+                ("validation_receipt_id".into(), JsonSchema::string(Some("For a validation_argv criterion marked verified, cite validation_receipt_id from an eligible exec owned by this thread whose launch returned exact closed output without a live handle. A poll or reuse receipt does not supply this ID. Cite at most eight receipts per inventory update. The harness rechecks the source, binary and workload; copied text cannot substitute.".into()))),
+            ]), Some(vec!["id".into(), "status".into(), "evidence".into()]), Some(false.into())), Some("Record at most one disposition per registered ID. Use at least one required entry or disposition per call.".into()))),
+        ]), None, Some(false.into()))
+    };
     let properties = BTreeMap::from([
         ("receipt".into(), JsonSchema::string_enum(vec![json!("status_v1")], Some("Opt in to compact status-only receipts; other effects and omitted receipt retain the full projection.".into()))),
         ("measurements".into(), JsonSchema::object(BTreeMap::from([
@@ -70,6 +89,7 @@ pub fn create_update_plan_tool() -> ToolSpec {
             Some("Replace the checklist. Rows may be renamed or removed, but unfinished requirements must be retained via continues or retired with accepted user authorization.".into()))),
         ("set".into(), updates),
         ("pin".into(), pins),
+        ("inventory".into(), inventory),
         ("report_blocked".into(), JsonSchema::object(BTreeMap::from([
             ("obligation_ids".into(), JsonSchema::array(JsonSchema::string(None), Some(
                 "Exact still-unresolved requirement IDs. Complete independently ready work first; the report never resolves these IDs.".into()))),
@@ -110,11 +130,11 @@ pub fn create_update_plan_tool() -> ToolSpec {
     ]);
     ToolSpec::Function(ResponsesApiTool {
         name: "update_plan".into(),
-        description: format!("{}\n\n{}", "Update a progress checklist or pin task requirements through its existing owner. Unavailable in Plan mode. Use exactly one of plan, set, pin or report_blocked; at most one checklist step may be in_progress. Pins survive compaction with stable IDs, authentic input provenance and explicit states; they do not discard other requirements. Checklist statuses are model reports, not proof of task correctness. report_blocked requires expected_revision and exact native evidence; it leaves debt unresolved.", include_str!("plan_progress.md").trim()),
+        description: format!("{}\n\n{}", "Update a progress checklist or pin task requirements through its existing owner. Unavailable in Plan mode. Use exactly one of plan, set, pin, inventory or report_blocked; at most one checklist step may be in_progress. Pins survive compaction with stable IDs, authentic input provenance and explicit states; they do not discard other requirements. Checklist statuses are model reports, not proof of task correctness. report_blocked requires expected_revision and exact native evidence; it leaves debt unresolved.", include_str!("plan_progress.md").trim()),
         strict: false,
         defer_loading: None,
         parameters: JsonSchema {
-            one_of: Some(["plan", "set", "pin", "report_blocked"].into_iter().map(|key| JsonSchema {
+            one_of: Some(["plan", "set", "pin", "inventory", "report_blocked"].into_iter().map(|key| JsonSchema {
                 required: Some(vec![key.into()]),
                 ..JsonSchema::object(BTreeMap::new(), None, None)
             }).collect()),
@@ -147,7 +167,19 @@ pub fn create_update_plan_tool() -> ToolSpec {
                         },"required":["input_id","sha256"],"additionalProperties":false}
                     },"required":["text","state","source"],"additionalProperties":false
                 }},
-                "obligations":{"type":"object","description":"Derived from the existing requirement owner. Summary rewrites cannot close these IDs; use an explicit checklist completion/resolve or authorized supersession.","properties":{
+                "inventory":{"type":"object","description":"Registered rows keyed by exact inventory ID. Unresolved entries appear in obligations as inventory:<id>. Ordinary evidence is reported; explicit native validation evidence is checked at disposition.","additionalProperties":{
+                    "type":"object","properties":{
+                        "requirement":{"type":"string"},
+                        "validation_argv":{"type":"array","items":{"type":"string"}},
+                        "disposition":{"type":"object","properties":{
+                            "status":{"enum":["verified","no_defect","not_applicable","blocked","unverified","superseded"]},
+                            "evidence":{"type":"string"},
+                            "validation_receipt_id":{"type":"string"},
+                            "source":{"type":"object","properties":{"input_id":{"type":"string"},"sha256":{"type":"string"}},"required":["input_id","sha256"],"additionalProperties":false}
+                        },"required":["status","evidence"],"additionalProperties":false}
+                    },"required":["requirement"],"additionalProperties":false
+                }},
+                "obligations":{"type":"object","description":"Derived from the existing requirement owner. Inventory IDs need explicit dispositions or authorized supersession; checklist requirements retain their completion and resolve rules.","properties":{
                     "completed":{"type":"integer","minimum":0},
                     "superseded":{"type":"integer","minimum":0},
                     "unresolved":{"type":"array","items":{"type":"string"}}

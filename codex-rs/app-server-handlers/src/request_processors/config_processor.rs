@@ -31,8 +31,7 @@ use futures::StreamExt;
 use serde_json::json;
 use std::path::PathBuf;
 
-const SUPPORTED_EXPERIMENTAL_FEATURE_ENABLEMENT: &[&str] =
-    &["auth_elicitation", "remote_plugin", "tool_suggest"];
+const SUPPORTED_EXPERIMENTAL_FEATURE_ENABLEMENT: &[&str] = &["auth_elicitation", "remote_plugin"];
 
 fn runtime_refreshable_features_for_batch(params: &ConfigBatchWriteParams) -> Vec<Feature> {
     let paths = params
@@ -80,7 +79,18 @@ impl ConfigRequestProcessor {
         &self,
         params: ConfigReadParams,
     ) -> Result<ConfigReadResponse, JSONRPCErrorError> {
-        let (mut response, features) = self.config_manager.read(params).await.map_err(map_error)?;
+        let explaining = params.explain_paths.is_some();
+        let (mut response, features) = self.config_manager.read(params).await.map_err(|err| {
+            match err {
+                ConfigManagerError::InvalidProvenance(message) => invalid_request(message),
+                // Loader and TOML validation errors can contain raw values and filenames.
+                _ if explaining => internal_error("configuration provenance is unavailable"),
+                _ => map_error(err),
+            }
+        })?;
+        if explaining {
+            return Ok(response);
+        }
         for feature_key in SUPPORTED_EXPERIMENTAL_FEATURE_ENABLEMENT {
             let Some(feature) = feature_for_key(feature_key) else {
                 continue;

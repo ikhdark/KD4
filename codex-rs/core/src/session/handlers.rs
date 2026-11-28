@@ -300,24 +300,6 @@ pub(super) async fn user_input_or_turn_inner(
         )
         .await;
     }
-    let requested_validation_mode = validation_mode_from_user_input(
-        &session_configuration.session_source,
-        &items,
-    );
-    if requested_validation_mode.is_some() && sess.active_turn.lock().await.is_some() {
-        let error = CodexErr::InvalidRequest(
-            "validation mode can only change between turns; interrupt the active turn first".into(),
-        );
-        sess.send_event_raw(Event {
-            id: sub_id.clone(),
-            msg: EventMsg::Error(error.to_error_event(None)),
-        }).await;
-        if let Some((permit, admission)) = start_only_admission.take() {
-            drop(permit);
-            let _ = admission.send(Err(error));
-        }
-        return;
-    }
     let items = if start_only_admission.is_some() {
         items
     } else {
@@ -344,25 +326,6 @@ pub(super) async fn user_input_or_turn_inner(
         }
     };
 
-    if let Some(validation_mode) = validation_mode_for_new_user_turn(
-        &session_configuration.session_source,
-        &items,
-        session_configuration.original_config_do_not_use.validation_mode,
-    ) {
-        session_configuration = match sess.apply_turn_settings(&sub_id, &SessionSettingsUpdate {
-            validation_mode: Some(validation_mode),
-            ..Default::default()
-        }).await {
-            Ok(configuration) => configuration,
-            Err(error) => {
-                if let Some((permit, admission)) = start_only_admission.take() {
-                    drop(permit);
-                    let _ = admission.send(Err(error));
-                }
-                return;
-            }
-        };
-    }
     // A fresh top-level user turn gets a new launch scope. Child input and
     // resumed/internal contexts keep the captured root turn and shared ledger
     // unless an admitted turn start adopts their root's current turn for a
@@ -474,31 +437,6 @@ pub(super) async fn user_input_or_turn_inner(
         )
         .await;
     }
-}
-
-fn validation_mode_from_user_input(
-    source: &SessionSource,
-    items: &[UserInput],
-) -> Option<codex_protocol::validation::ValidationMode> {
-    if source.is_non_root_agent() {
-        return None;
-    }
-    match items {
-        [UserInput::Text { text, .. }] => {
-            codex_protocol::validation::ValidationMode::from_user_command(text)
-        }
-        _ => None,
-    }
-}
-
-fn validation_mode_for_new_user_turn(
-    source: &SessionSource,
-    items: &[UserInput],
-    configured_default: codex_protocol::validation::ValidationMode,
-) -> Option<codex_protocol::validation::ValidationMode> {
-    (!source.is_non_root_agent()).then(|| {
-        validation_mode_from_user_input(source, items).unwrap_or(configured_default)
-    })
 }
 
 /// Queues an inter-agent message, then lets the shared pending-work scheduler

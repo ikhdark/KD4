@@ -75,10 +75,6 @@ pub struct TurnStartParams {
     pub thread_id: String,
     #[ts(optional = nullable)]
     pub client_user_message_id: Option<String>,
-    /// Bypass identical in-flight task coalescing. Intended for intentional
-    /// independent runs such as A/B tests.
-    #[ts(optional = nullable)]
-    pub run_independently: Option<bool>,
     pub input: Vec<UserInput>,
     /// Optional metadata to enrich Codex's ResponsesAPI turn metadata.
     ///
@@ -87,11 +83,9 @@ pub struct TurnStartParams {
     ///
     /// They are not sent as top-level ResponsesAPI `client_metadata` keys, and reserved keys
     /// such as `session_id`, `thread_id`, `turn_id`, and `window_id` cannot be overridden.
-    #[experimental("turn/start.responsesapiClientMetadata")]
     #[ts(optional = nullable)]
     pub responsesapi_client_metadata: Option<HashMap<String, String>>,
     /// Optional client-provided context fragments keyed by an opaque source identifier.
-    #[experimental("turn/start.additionalContext")]
     #[ts(optional = nullable)]
     pub additional_context: Option<IndexMap<String, AdditionalContextEntry>>,
     /// Optional environments for this turn and subsequent turns.
@@ -99,7 +93,6 @@ pub struct TurnStartParams {
     /// Omitted preserves the thread's environment selection. Empty disables
     /// environment access; non-empty selects the first environment as current.
     /// Explicit selections persist for subsequent turns until replaced.
-    #[experimental("turn/start.environments")]
     #[ts(optional = nullable)]
     pub environments: Option<Vec<TurnEnvironmentParams>>,
     /// Override the legacy host working directory for this and subsequent turns.
@@ -109,11 +102,9 @@ pub struct TurnStartParams {
     pub cwd: Option<PathBuf>,
     /// Replace the thread's runtime workspace roots for this turn and
     /// subsequent turns. Paths must be absolute.
-    #[experimental("turn/start.runtimeWorkspaceRoots")]
     #[ts(optional = nullable)]
     pub runtime_workspace_roots: Option<Vec<AbsolutePathBuf>>,
     /// Override the approval policy for this turn and subsequent turns.
-    #[experimental(nested)]
     #[ts(optional = nullable)]
     pub approval_policy: Option<AskForApproval>,
     /// Legacy compatibility selection; KD4 always executes with full access.
@@ -121,13 +112,11 @@ pub struct TurnStartParams {
     pub sandbox_policy: Option<SandboxPolicy>,
     /// Compatibility permission profile, normalized to full access by KD4.
     /// Does not bypass the independent approval policy.
-    #[experimental("turn/start.permissionProfile")]
     #[serde(default)]
     #[ts(optional = nullable)]
     pub permission_profile: Option<PermissionProfile>,
     /// Select a named permissions profile id for this turn and subsequent
     /// turns. Cannot be combined with `sandboxPolicy` or `permissionProfile`.
-    #[experimental("turn/start.permissions")]
     #[ts(optional = nullable)]
     pub permissions: Option<String>,
     /// Override the model for this turn and subsequent turns.
@@ -167,7 +156,6 @@ pub struct TurnStartParams {
     ///
     /// For `collaboration_mode.settings.developer_instructions`, `null` means
     /// "use the built-in instructions for the selected mode".
-    #[experimental("turn/start.collaborationMode")]
     #[ts(optional = nullable)]
     pub collaboration_mode: Option<CollaborationMode>,
 }
@@ -196,11 +184,9 @@ pub struct TurnSteerParams {
     ///
     /// They are not sent as top-level ResponsesAPI `client_metadata` keys, and reserved keys
     /// such as `session_id`, `thread_id`, `turn_id`, and `window_id` cannot be overridden.
-    #[experimental("turn/steer.responsesapiClientMetadata")]
     #[ts(optional = nullable)]
     pub responsesapi_client_metadata: Option<HashMap<String, String>>,
     /// Optional client-provided context fragments keyed by an opaque source identifier.
-    #[experimental("turn/steer.additionalContext")]
     #[ts(optional = nullable)]
     pub additional_context: Option<IndexMap<String, AdditionalContextEntry>>,
     /// Required active turn id precondition. The request fails when it does not

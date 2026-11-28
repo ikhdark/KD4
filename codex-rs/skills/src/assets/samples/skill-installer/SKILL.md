@@ -33,19 +33,18 @@ After installing a skill, tell the user it will be available on their next turn.
 
 These scripts use the network. Use already-permitted network access; request additional permissions only when needed and allowed by the active policy. Never request escalation when the policy forbids it.
 
-- `scripts/list-skills.py` (prints skills list with installed annotations)
-- `scripts/list-skills.py --format json`
-- Example (experimental list): `scripts/list-skills.py --path skills/.experimental`
-- `scripts/install-skill-from-github.py --repo <owner>/<repo> --path <path/to/skill> [<path/to/skill> ...]`
-- `scripts/install-skill-from-github.py --url https://github.com/<owner>/<repo>/tree/<ref>/<path>`
-- Example (experimental skill): `scripts/install-skill-from-github.py --repo openai/skills --path skills/.experimental/<skill-name>`
+- `python scripts/list-skills.py` (prints skills list with installed annotations)
+- `python scripts/list-skills.py --format json`
+- Example (experimental list): `python scripts/list-skills.py --path skills/.experimental`
+- `python scripts/install-skill-from-github.py --repo <owner>/<repo> --path <path/to/skill> [<path/to/skill> ...]`
+- `python scripts/install-skill-from-github.py --url https://github.com/<owner>/<repo>/tree/<ref>/<path>`
+- Example (experimental skill): `python scripts/install-skill-from-github.py --repo openai/skills --path skills/.experimental/<skill-name>`
 
 ## Behavior and Options
 
-- Defaults to direct download for public GitHub repos.
-- If download fails with auth/permission errors, falls back to git sparse checkout.
+- `--method auto` tries direct download first and falls back to Git sparse checkout on HTTP 401, 403, or 404.
 - Aborts if the destination skill directory already exists.
-- Installs into `$CODEX_HOME/skills/<skill-name>` (defaults to `~/.codex/skills`).
+- The helper defaults to the legacy `$CODEX_HOME/skills/<skill-name>` location (`~/.codex/skills` when unset). Pass `--dest` to use the personal `$HOME/.agents/skills` root instead.
 - Multiple `--path` values install multiple skills in one run, each named from its path basename. `--name` overrides the destination name only for a single-path install; it is ignored when multiple paths are supplied.
 - Options: `--ref <ref>` (default `main`), `--dest <path>`, `--method auto|download|git`.
 
@@ -54,5 +53,5 @@ These scripts use the network. Use already-permitted network access; request add
 - Curated listing is fetched from `https://github.com/openai/skills/tree/main/skills/.curated` via the GitHub API. If it is unavailable, explain the error and exit.
 - Private GitHub repos can be accessed via existing git credentials or optional `GITHUB_TOKEN`/`GH_TOKEN` for download.
 - Git fallback tries HTTPS first, then SSH.
-- The skills at https://github.com/openai/skills/tree/main/skills/.system are preinstalled; explain that no installation is needed. For an explicitly requested separate copy, use a non-conflicting `--dest` or `--name`. Do not overwrite the managed `.system` directory; the helper rejects existing destinations.
-- Installed annotations come from `$CODEX_HOME/skills`.
+- Bundled skills need no separate installation. For an explicitly requested separate copy, use a non-conflicting `--dest` or `--name`. Do not overwrite the managed `.system` directory; the helper rejects existing destinations.
+- The listing's installed annotations come from immediate subdirectories of the legacy `$CODEX_HOME/skills` root; they do not inventory all discovered skills.

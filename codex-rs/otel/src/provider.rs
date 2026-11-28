@@ -66,7 +66,13 @@ impl OtelProvider {
             crate::metrics::uninstall_global(metrics);
         }
         if let Some(tracer_provider) = &self.tracer_provider {
-            let _ = tracer_provider.shutdown();
+            if crate::otlp::current_tokio_runtime_is_multi_thread() {
+                // The OTLP HTTP batch processor runs on Tokio. Give its shutdown
+                // task a worker while the SDK synchronously waits for its reply.
+                let _ = tokio::task::block_in_place(|| tracer_provider.shutdown());
+            } else {
+                let _ = tracer_provider.shutdown();
+            }
         }
         if let Some(metrics) = &self.metrics {
             let _ = metrics.shutdown();
@@ -111,15 +117,13 @@ impl OtelProvider {
         let metrics = if matches!(metric_exporter, OtelExporter::None) {
             None
         } else {
-            let mut config = MetricsConfig::otlp(
+            let config = MetricsConfig::otlp(
                 settings.environment.clone(),
                 settings.service_name.clone(),
                 settings.service_version.clone(),
                 metric_exporter,
-            );
-            if settings.runtime_metrics {
-                config = config.with_runtime_reader();
-            }
+            )
+            .with_runtime_reader();
             Some(MetricsClient::new(config)?)
         };
 

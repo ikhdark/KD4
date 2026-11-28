@@ -348,7 +348,7 @@ impl ShellCommandHandler {
             .await
             .map_err(|error| command_not_started(format!("command policy worker failed: {error}")))?;
         if let Some(refusal) = crate::validation_task::mode_refusal(
-            &turn, policy_classification, params.validation.is_some(),
+            &turn, policy_classification,
         ) {
             return Ok(boxed_tool_output(refusal));
         }
@@ -380,7 +380,7 @@ impl ShellCommandHandler {
                 .await
                 .map_err(|error| command_not_started(format!("command policy worker failed: {error}")))?;
             if let Some(refusal) = crate::validation_task::mode_refusal(
-                &turn, policy_classification, params.validation.is_some(),
+                &turn, policy_classification,
             ) {
                 return Ok(boxed_tool_output(refusal));
             }

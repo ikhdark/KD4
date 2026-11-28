@@ -11,7 +11,7 @@ Create or update task-specific skills containing useful, non-obvious guidance. A
 
 ## Structure and scope
 
-A skill requires `SKILL.md` with YAML `name` and `description`, followed by its instructions. The description supplies the capability and invocation triggers; the body is loaded after selection. Preserve supported optional fields such as `license`, `allowed-tools`, and `metadata`; do not invent unsupported fields.
+A skill requires `SKILL.md` with YAML `name` and `description`, followed by its instructions. The description supplies the capability and invocation triggers; the body is loaded after selection. Preserve validator-accepted optional fields such as `license`, `allowed-tools`, and `metadata`; do not invent unsupported fields. `allowed-tools` does not grant tool access in KD4.
 
 Use these optional resources only when needed:
 
@@ -36,7 +36,7 @@ Follow these steps, skipping those already satisfied or inapplicable to an updat
 
 Use lowercase letters, digits, and hyphens; normalize titles to hyphen-case and keep names at most 64 characters long. Prefer short verb-led names, adding a tool/domain namespace when it improves discovery. The folder must match the skill name.
 
-Honor the user's destination. Otherwise use `$CODEX_HOME/skills`, or `~/.codex/skills` when unset; ask only if a material ambiguity remains.
+Honor the user's destination. For a new personal skill, default to `$HOME/.agents/skills`. `$CODEX_HOME/skills` remains supported for existing installs. Ask only if a material ambiguity remains.
 
 ### Initialization and metadata
 
@@ -49,7 +49,7 @@ python scripts/init_skill.py <skill-name> --path <output-directory> [--resources
 
 The initializer creates the directory, frontmatter/body starter, and `agents/openai.yaml`; optional resources/examples require their flags. Replace or delete generated placeholders and unused examples.
 
-Generate `display_name`, `short_description`, and `default_prompt` from the skill and pass them with `--interface key=value`. To regenerate metadata:
+Generate `display_name`, `short_description`, and `default_prompt` from the skill and pass them with `--interface key=value`. To regenerate metadata, use a Python environment with PyYAML. The generator preserves existing fields that you do not override:
 
 ```bash
 python scripts/generate_openai_yaml.py <path/to/skill-folder> --interface key=value

@@ -242,6 +242,17 @@
     },
     "CollabAgentState": {
       "properties": {
+        "completion": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HistoricalTaskCompletionGate"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Recorded v1 gate result, independent of the execution lifecycle status."
+        },
         "lastAgentMessage": {
           "type": [
             "string",
@@ -660,6 +671,39 @@
         "path"
       ],
       "type": "object"
+    },
+    "HistoricalTaskCompletionGate": {
+      "description": "Historical diagnostics, not a live acceptance decision.",
+      "properties": {
+        "evidencePath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reasons": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "status": {
+          "$ref": "#/definitions/HistoricalTaskCompletionStatus"
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "type": "object"
+    },
+    "HistoricalTaskCompletionStatus": {
+      "description": "Disposition of the retired v1 task completion gate.",
+      "enum": [
+        "passed",
+        "partial",
+        "blocked"
+      ],
+      "type": "string"
     },
     "HookPromptFragment": {
       "properties": {

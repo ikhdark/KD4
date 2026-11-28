@@ -1,6 +1,5 @@
 use crate::config::Config;
 use codex_config::types::OtelExporterKind as Kind;
-use codex_features::Feature;
 use codex_login::default_client::originator;
 use codex_otel::OtelExporter;
 use codex_otel::OtelProvider;
@@ -131,7 +130,6 @@ fn provider_settings(
 
     let originator = originator();
     let service_name = service_name_override.unwrap_or(originator.value.as_str());
-    let runtime_metrics = config.features.enabled(Feature::RuntimeMetrics);
 
     OtelSettings {
         service_name: service_name.to_string(),
@@ -141,7 +139,6 @@ fn provider_settings(
         exporter,
         trace_exporter,
         metrics_exporter,
-        runtime_metrics,
         span_attributes: config.otel.span_attributes.clone(),
         tracestate: config.otel.tracestate.clone(),
     }

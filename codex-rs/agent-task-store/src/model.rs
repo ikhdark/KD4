@@ -95,6 +95,79 @@ pub enum EvidenceFreshness {
     Current,
 }
 
+/// Settled native command observation. Only the execution owner can bind
+/// an exact set of observed inputs. Legacy unbound receipts stay historical.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NativeCommandResult {
+    pub kind: String,
+    pub argv: Vec<String>,
+    pub call_id: String,
+    pub status: crate::ValidationCallStatus,
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub input_fingerprints: std::collections::BTreeMap<std::path::PathBuf, String>,
+}
+
+impl NativeCommandResult {
+    pub fn is_success(&self, call_id: &str) -> bool {
+        self.kind == "native_command_execution_v1" && self.call_id == call_id
+            && !call_id.trim().is_empty() && self.status == crate::ValidationCallStatus::Succeeded
+            && self.argv.first().is_some_and(|arg| !arg.trim().is_empty())
+    }
+
+    pub async fn verify_current(&self, argv: &[String], repository: &std::path::Path,
+        sandbox: Option<&codex_file_system::FileSystemSandboxContext>,
+    ) -> Result<(), &'static str> {
+        use codex_file_system::ExecutorFileSystem;
+        use codex_utils_absolute_path::AbsolutePathBuf;
+        use codex_utils_path_uri::PathUri;
+        use sha2::Digest;
+        if !self.is_success(&self.call_id) || self.argv != argv {
+            return Err("successful native receipt does not match the required command");
+        }
+        let binary = std::path::Path::new(&self.argv[0]);
+        if !binary.is_absolute() || self.input_fingerprints.len() < 2
+            || self.input_fingerprints.len() > 256 || !self.input_fingerprints.contains_key(binary)
+        {
+            return Err("receipt has no complete native binary and source input binding");
+        }
+        let repository = AbsolutePathBuf::from_absolute_path_checked(repository)
+            .map_err(|_| "repository identity unavailable")?;
+        let fs = codex_exec_server::LocalFileSystem::default();
+        let mut remaining = 256 * 1024 * 1024u64;
+        for (path, expected) in &self.input_fingerprints {
+            let native = AbsolutePathBuf::from_absolute_path_checked(path)
+                .map_err(|_| "invalid bound input path")?;
+            let uri = PathUri::from_abs_path(&native);
+            let canonical = fs.canonicalize(&uri, sandbox).await.ok()
+                .and_then(|value| value.to_abs_path().ok()).ok_or("bound input unavailable")?;
+            if canonical != native || (path != binary && !canonical.as_path().starts_with(repository.as_path())) {
+                return Err("bound input no longer identifies the applicable repository or binary");
+            }
+            let limit = remaining.min(128 * 1024 * 1024);
+            if !fs.get_metadata(&uri, sandbox).await.is_ok_and(|meta| meta.is_file && meta.size <= limit) {
+                return Err("bound input unavailable or exceeds receipt verification bounds");
+            }
+            let digest = fs.checksum_file(&uri, false, sandbox).await.ok().flatten()
+                .filter(|digest| digest.file_bytes <= limit).ok_or("bound input unavailable or changed while reading")?;
+            if Self::input_fingerprint(&digest) != *expected
+                || fs.canonicalize(&uri, sandbox).await.ok().and_then(|value| value.to_abs_path().ok()).as_ref() != Some(&canonical)
+            {
+                return Err("source or binary revision no longer matches the retained receipt");
+            }
+            remaining -= digest.file_bytes;
+        }
+        Ok(())
+    }
+
+    pub fn input_fingerprint(digest: &codex_file_system::FileDigest) -> String {
+        use sha2::Digest;
+        let identity = serde_json::json!([digest.sha256, digest.revision]).to_string();
+        hex::encode(sha2::Sha256::digest(identity.as_bytes()))
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CriterionEvidencePolicy {
@@ -126,13 +199,6 @@ impl AcceptanceCriterion {
             }
             return Ok(());
         }
-        if policy.kind == CriterionEvidenceRequirement::ValidationExecution
-            && policy.freshness == EvidenceFreshness::Current
-        {
-            return Err(StoreError::InvalidAssignment(
-                "current validation_execution requires trusted execution input binding, which is unavailable; another run cannot satisfy it. Historical is valid only for an explicitly historical execution requirement".into(),
-            ));
-        }
         let requirement = policy
             .required_evidence
             .as_deref()
@@ -155,9 +221,7 @@ impl AcceptanceCriterion {
                 }
             }
             CriterionEvidenceRequirement::ValidationExecution => {
-                if requirement.starts_with("inspect:")
-                    || required_command_argv(requirement).is_none()
-                {
+                if requirement.starts_with("inspect:") || required_command_argv(requirement).is_none() {
                     return Err(StoreError::InvalidAssignment(
                         "validation_execution requires exact command argv".into(),
                     ));

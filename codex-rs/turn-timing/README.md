@@ -3,6 +3,12 @@
 Terminal `TurnTiming` snapshots retain diagnostic facts on the existing process
 clock. These are observations, not task acceptance or achievable savings.
 
+- `modelRequests[].generationPurpose`: the recorded purpose of the sampling
+  interval, used by usage reports to group provider tokens. A classified
+  mutating command or attributed edit can select `implementation` or `repair`.
+  An unclassified command alone does not prove either; it still triggers the
+  same conservative cache invalidation. Command classification is not proof of
+  a file change, and purpose labels do not establish waste or charges.
 - `creditDelta`: observed balance change for one account, not turn billing.
   Requires two finite balance observations: a cached same-account baseline or
   the first fresh sample, followed by a fresh sample. Missing endpoints or a
@@ -117,24 +123,33 @@ manufacture those observations from server flush or elapsed residuals.
 
 ## Opt-in owner journals and client hooks
 
-Set `CODEX_RUNTIME_OBSERVATIONS=1` and `CODEX_RUNTIME_OBSERVATIONS_DIR` to an
-existing absolute private capture directory before launching the process.
+These captures are separate from [runtime metrics and OpenTelemetry export](../runtime-config/src/config/schema.md#runtime-metrics).
+
+`CODEX_RUNTIME_OBSERVATIONS_DIR` selects an existing absolute private capture
+directory. An explicit non-`1` value of `CODEX_RUNTIME_OBSERVATIONS` disables
+capture; older binaries require `1` alongside the directory.
 `protocol::timing::observations` retains content-free, sequence-numbered JSONL
 with exact identities and the process clock, independently of terminal snapshots.
-Each process creates a runtime journal (32 MiB) and separate `-mobile` (32 MiB),
-`-lifecycle` (64 KiB retirement reserve, `mobile_connection_retired`) and
-`-request` (4 MiB, `mobile_rpc_*` and `mobile_socket_*`) lanes, with a 1 MiB row
-limit and explicit overflow: a lane ends with one `capture_overflow` row whose
-reason is `row_too_large`, `byte_limit`, `segment_limit` or
-`rollover_create_failed`, then records nothing further. With
-`CODEX_RUNTIME_OBSERVATIONS_ROLLOVER=1` a full lane instead continues in
-`-partNNNNNN` files, each with the lane's limit, up to 128 segments per lane;
-rows then carry `journal_segment` and `previous_segment_last_id`. Retain all
+The synchronous runtime journal uses 32 MiB per segment. Separate lanes cover
+`-mobile` (32 MiB), `-lifecycle` (64 KiB retirement reserve,
+`mobile_connection_retired`), and `-request` (4 MiB, `mobile_rpc_*` and
+`mobile_socket_*`). The prepared `-async` and `-terminal` lanes also use 32 MiB
+per segment; async admission has a 64 KiB row limit and records its own gap
+on loss. The synchronous lanes use a 1 MiB row limit and explicit overflow:
+a lane can end with one `capture_overflow` row whose reason is `row_too_large`,
+`byte_limit`, `segment_limit` or `rollover_create_failed`.
+When rollover is enabled, lanes continue in `-partNNNNNN` files, up to 128
+segments per lane. Rows then carry `journal_segment` and
+`previous_segment_last_id`. Leave `CODEX_RUNTIME_OBSERVATIONS_ROLLOVER` unset or
+set it to `1` to enable rollover; any other explicit value disables it. Retain all
 available lane and part files. If a secondary lane cannot
 open, its observations fall back to the runtime budget and rows identify
 `unavailable_journal_lanes`; lane isolation is then unavailable. The
 [journal owner](../protocol/src/timing/observations.rs) defines these limits.
 The numeric `client_probe` format and genuine provider token capture are unchanged.
+For the client-probe journal, set `CODEX_CLIENT_OBSERVATIONS_DIR` to the
+absolute path of an existing private directory. An explicit non-`1` value of
+`CODEX_CLIENT_OBSERVATIONS` disables it.
 
 The journal covers stream milestones, accepted/settled tools, nested dispatch and
 promise settlement, validated `run_graph` node scopes, agent spawn/completion
@@ -254,8 +269,8 @@ recorded. An assembled result does not attest client receipt.
 
 Local stdio ingress uses an exact allowlist: `thread/list`, `thread/read`,
 `thread/resume`, `thread/turns/list`, `thread/items/list`, `thread/queue/list`,
-`thread/queue/add`, `thread/metadata/update`, `turn/start`, `config/read` and
-`fs/getMetadata`. With journaling enabled, `local_rpc_received` records the
+`thread/queue/add`, `thread/metadata/update`, `turn/start`, `config/read`,
+`hooks/list` and `fs/getMetadata`. With journaling enabled, `local_rpc_received` records the
 canonical method, server connection ID, versioned SHA-256 of the JSON wire
 request ID, and an opaque `local:` operation ID for joining the applicable
 admission, queue and handler events. These RPC observations do not log raw

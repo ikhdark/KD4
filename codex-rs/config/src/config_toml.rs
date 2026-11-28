@@ -299,7 +299,8 @@ pub struct ConfigToml {
     /// Whether to inject the `<permissions instructions>` developer block.
     pub include_permissions_instructions: Option<bool>,
 
-    /// Whether to inject the `<apps_instructions>` developer block.
+    #[serde(skip_serializing)]
+    #[schemars(skip)]
     pub include_apps_instructions: Option<bool>,
 
     /// Whether to inject the `<collaboration_mode>` developer block.
@@ -375,16 +376,15 @@ pub struct ConfigToml {
     /// Token budget applied when storing tool/function outputs in the context manager.
     pub tool_output_token_limit: Option<usize>,
 
-    /// Default validation execution policy. Defaults to `full.5` (Full .5): compile checks and other operations are allowed, but tests/full test suites are not. Non-compilation checks are prohibited except in permitted non-test KD4 scripts workflows. Legacy `benchmark` settings remain accepted.
+    /// Compatibility field. Full .5 (`full.5`) is the only policy; legacy settings are read as Full .5.
     pub validation_mode: Option<ValidationMode>,
 
-    /// Whether completed textual tool outputs may be represented by bounded,
-    /// exactly retrievable receipts in manually managed prompt history.
+    #[serde(skip_serializing)]
+    #[schemars(skip)]
     pub completed_tool_history_projection: Option<bool>,
 
-    /// When a context-pressure retirement rewrites prompt history,
-    /// also leave reasoning older than the newest kept generations out of
-    /// sampling requests. Stored history is unchanged. Default: true.
+    #[serde(skip_serializing)]
+    #[schemars(skip)]
     pub pressure_reasoning_retirement: Option<bool>,
 
     /// Maximum poll window for background terminal output (`write_stdin`), in milliseconds.
@@ -396,7 +396,8 @@ pub struct ConfigToml {
     pub history: Option<History>,
 
     /// Directory where Codex stores the SQLite state DB.
-    /// Defaults to `$CODEX_SQLITE_HOME` when set. Otherwise uses `$CODEX_HOME`.
+    /// Defaults to a nonblank `$CODEX_SQLITE_HOME` (relative to cwd if not
+    /// absolute), otherwise `$CODEX_HOME`.
     pub sqlite_home: Option<AbsolutePathBuf>,
 
     /// Directory where Codex writes log files. Setting this value explicitly

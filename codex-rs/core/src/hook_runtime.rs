@@ -651,6 +651,7 @@ pub(crate) async fn record_pending_input(
     turn_context: &Arc<TurnContext>,
     pending_input: TurnInput,
     additional_contexts: Vec<String>,
+    steering: bool,
 ) -> std::io::Result<()> {
     match pending_input {
         TurnInput::AdditionalContext { values, .. } => {
@@ -658,7 +659,7 @@ pub(crate) async fn record_pending_input(
                 .await?;
         }
         TurnInput::UserInput { content, identity, .. } => {
-            sess.record_user_prompt_and_emit_turn_item(turn_context, content.as_slice(), identity)
+            sess.record_user_prompt_and_emit_turn_item(turn_context, content.as_slice(), identity, steering)
                 .await?;
         }
         TurnInput::ResponseItem(item) | TurnInput::InternalResponseItem(item) => {
