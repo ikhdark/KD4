@@ -22,6 +22,7 @@ use codex_agent_task_store::AssignmentId;
 use codex_agent_task_store::AssignmentRelation;
 use codex_agent_task_store::Attempt;
 use codex_agent_task_store::AttemptState;
+use codex_agent_task_store::CompactHandoffContract;
 use codex_agent_task_store::DependencyAdmission;
 use codex_agent_task_store::IntegrationPlan;
 use codex_agent_task_store::LocalAgentTaskStore;
@@ -585,6 +586,7 @@ async fn handle_spawn_agent(
                         )
                     })?,
                     legacy_parent_assignment_id,
+                    args.compact_handoff.take(),
                 ),
                 Vec::new(),
             ),
@@ -1141,6 +1143,7 @@ struct SpawnAgentArgs {
     message: Option<String>,
     // Required for writable tasks. Message-only calls are enforced read-only.
     assignment: Option<TypedAssignmentArgs>,
+    compact_handoff: Option<CompactHandoffContract>,
     task_name: String,
     cwd: Option<String>,
     #[serde(default)]
@@ -1155,6 +1158,17 @@ struct SpawnAgentArgs {
 
 impl SpawnAgentArgs {
     fn validate_generic(&self) -> Result<(), FunctionCallError> {
+        if let Some(contract) = &self.compact_handoff {
+            if self.assignment.is_some() {
+                return Err(pre_effect_refusal(
+                    "spawn_agent_compact_handoff",
+                    "spawn_agent: compact_handoff is only for message-only assignments",
+                ));
+            }
+            contract.validate().map_err(|error| {
+                pre_effect_refusal("spawn_agent_compact_handoff", format!("compact_handoff: {error}"))
+            })?;
+        }
         if self.cwd.as_deref().is_some_and(|cwd| !Path::new(cwd).is_absolute()) {
             return Err(pre_effect_refusal("spawn_agent_cwd", "spawn_agent: cwd must be an absolute local directory; assignment scopes remain repository-relative"));
         }
@@ -1277,15 +1291,28 @@ fn legacy_message_draft(
     root_session_id: String,
     message: &str,
     parent_assignment_id: Option<AssignmentId>,
+    compact_handoff: Option<CompactHandoffContract>,
 ) -> AssignmentDraft {
     let role = AgentRole::Explorer;
     let read_scope = vec![RepoScope { path: ".".into(), recursive: true }];
     let write_scope = Vec::new();
+    let stop_condition = match &compact_handoff {
+        Some(contract) => format!(
+            "Return exactly one JSON object as the entire final response, without fences or prose: \
+             {{\"v\":1,\"findings\":[{{\"id\":\"...\",\"disposition\":\"...\",\"claim\":\"...\",\"evidence\":[\"...\"]}}],\"unresolved_ids\":[\"...\"]}}. \
+             Use only the declared IDs and dispositions: {}. \
+             List every assigned ID as a finding, unresolved, or both. Keep evidence references exact and parent-recoverable. \
+             The final response is host-recorded; no receipt tool call is required.",
+            serde_json::json!(contract),
+        ),
+        None => "Stop after reporting the requested result to the parent agent.".to_string(),
+    };
     AssignmentDraft {
         root_session_id,
         independent_verification: false,
         admission_origin: AssignmentAdmissionOrigin::LegacyMessage {
             parent_assignment_id,
+            compact_handoff,
         },
         role,
         capability_profile: role.capability_profile(),
@@ -1297,8 +1324,7 @@ fn legacy_message_draft(
         }],
         read_scope,
         write_scope,
-        stop_condition: "Stop after reporting the requested result to the parent agent."
-            .to_string(),
+        stop_condition,
         dependencies: Vec::new(),
         risk_hints: Vec::new(),
         required_evidence: Vec::new(),
@@ -1521,6 +1547,9 @@ fn typed_assignment_message(
         assignment.admission_origin,
         AssignmentAdmissionOrigin::LegacyMessage { .. }
     ) {
+        if assignment.admission_origin.compact_handoff_for(attempt).is_some() {
+            return format!("{}\n\n{}", assignment.objective, assignment.stop_condition);
+        }
         return format!(
             "{}\n\nReturn your result in the final response. The host records the outcome; no receipt tool call is required.",
             assignment.objective

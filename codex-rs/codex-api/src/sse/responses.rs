@@ -100,11 +100,11 @@ fn bound_sse_events(stream: ByteStream, limit: usize) -> ByteStream {
             if state.pending.is_empty() {
                 match state.stream.next().await {
                     Some(Ok(chunk)) => {
-                        trace!(target: "codex_network_stream_observation", chunk_bytes = chunk.len(), "sse_chunk_polled");
                         if !state.observed_body_byte && !chunk.is_empty() {
                             state.observed_body_byte = true;
                             codex_http_client::record_first_response_body_byte();
                         }
+                        trace!(target: "codex_network_stream_observation", chunk_bytes = chunk.len(), "sse_chunk_polled");
                         state.pending = chunk;
                     }
                     Some(Err(error)) => {

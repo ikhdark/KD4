@@ -45,6 +45,7 @@ use codex_config::schema::canonicalize as canonicalize_json;
 use codex_extension_api::ToolCallOutcome;
 use codex_hooks::PostToolUseOutcome;
 use codex_otel::TOOL_LIFECYCLE_PHASE_DURATION_METRIC;
+use codex_protocol::config_types::ModeKind;
 use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::FunctionCallOutputPayload;
@@ -71,6 +72,22 @@ use std::time::Duration;
 use std::time::Instant;
 
 pub(crate) type ToolTelemetryTags = Vec<(&'static str, String)>;
+
+pub(crate) fn require_implementation_mode(
+    mode: ModeKind,
+    operation: &str,
+) -> Result<(), FunctionCallError> {
+    if mode == ModeKind::Plan {
+        return Err(FunctionCallError::structured(
+            codex_protocol::tool_failure::ToolFailure::no_effects(
+                codex_protocol::tool_failure::ToolFailureCode::PermissionDenied,
+                format!("`{operation}` is not allowed in Plan Mode"),
+            )
+            .with_completed_execution(),
+        ));
+    }
+    Ok(())
+}
 
 fn record_lifecycle_phase(invocation: &ToolInvocation, phase: &'static str, started: Instant) {
     let tool_name = flat_tool_name(&invocation.tool_name);
@@ -1723,6 +1740,15 @@ impl ToolRegistry {
                     "expanded tool operation is not available in this session".into(),
                 ));
             }
+        }
+        // Check the resolved operation before hooks, for direct and nested calls.
+        if let Some(registered) = self.tools.get(&invocation.tool_name)
+            && registered.authorization_class() == TypedToolClass::StructuredEdit
+        {
+            require_implementation_mode(
+                invocation.step_context.turn.collaboration_mode.mode,
+                &registered.runtime().semantic_tool_name().name,
+            )?;
         }
         let expansion_notice = (invocation.tool_name != original_name).then(|| {
             format!(

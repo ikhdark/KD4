@@ -110,7 +110,27 @@ def _gha_group(title: str):
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description="Stage local Codex npm tarballs; this command never publishes.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "From the KD4 root, for a prehydrated canonical vendor tree:\n"
+            '  python scripts/codex_package/stage_npm_packages.py --release-version 0.0.0-dev '
+            '--vendor-src "C:/path/to/vendor" --package codex --package codex-sdk\n\n'
+            "Native tarballs contain vendor/<target>/; the launcher and SDK do not embed\n"
+            "native payloads. Current native packages do not require sandbox helpers.\n"
+            "Local vendor input does not make SDK staging offline: pnpm installs dependencies\n"
+            "with lifecycle scripts and the SDK builds before packing. When staged together,\n"
+            "the SDK smoke install uses this run's launcher and host native tarballs. For an\n"
+            "offline SDK smoke install, set NPM_CONFIG_OFFLINE=true and point NPM_CONFIG_CACHE\n"
+            "at a prepared cache for the SDK's other dependencies.\n\n"
+            "After interruption, rerun the original command with the same inputs and output\n"
+            f"directory. A pending {ACTIVATION_JOURNAL} checks the request and tarball\n"
+            "digests and resumes activation without downloading, building, or packing again.\n"
+            "Before the journal exists, staging starts over. After reported success, the next\n"
+            "run is new. If recovery refuses, keep the journal, tarballs, and hidden files."
+        ),
+    )
     parser.add_argument(
         "--release-version",
         required=True,
@@ -121,18 +141,22 @@ def parse_args() -> argparse.Namespace:
         dest="packages",
         action="append",
         required=True,
-        help="Package name to stage. May be provided multiple times.",
+        help=(
+            "Repeat for multiple packages. codex expands to the launcher and native "
+            f"packages for {', '.join(BINARY_TARGETS)}; codex-sdk stages the TypeScript SDK."
+        ),
     )
     parser.add_argument(
         "--workflow-url",
-        help="Optional workflow URL to reuse for native artifacts.",
+        help="Explicit GitHub Actions run URL to download native artifacts from; requires gh access.",
     )
     parser.add_argument(
         "--vendor-src",
         type=Path,
         help=(
-            "Local canonical package tree containing one directory per target. "
-            "Use this for repository-local releases without a GitHub workflow."
+            "Prehydrated canonical vendor tree with one directory per selected target. "
+            "Cannot be combined with --workflow-url or --workflow-name "
+            "(including CODEX_STAGE_WORKFLOW_NAME)."
         ),
     )
     parser.add_argument(
@@ -1196,7 +1220,8 @@ def continue_activation(output_dir: Path, state: dict, *, resumed: bool = False)
         if not matches:
             raise RuntimeError(
                 f"npm activation files disagree with the receipt at {destination}; "
-                f"no writes replayed. Inspect {journal}"
+                "no writes replayed. Keep the journal, tarballs, and hidden "
+                f"backup/payload files for manual reconciliation: {journal}"
             )
 
     if resumed and index < len(steps):

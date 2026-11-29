@@ -26,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 struct State {
     version: AtomicU64,
     epoch: AtomicU64,
+    reverse_list: AtomicBool,
     lists: AtomicU64,
     calls: AtomicU64,
     held: AtomicBool,
@@ -198,6 +199,12 @@ fn serve(mut stream: TcpStream, state: &State) -> Result<()> {
             if version > 1 {
                 tools.push(json!({"name": "forbidden", "inputSchema": {"type": "object"}}));
             }
+            if version >= 5 {
+                tools.push(json!({"name": "lookup_aux", "inputSchema": {"type": "object"}}));
+                if state.reverse_list.load(Ordering::Acquire) {
+                    tools.reverse();
+                }
+            }
             json!({"tools": tools})
         }
         "resources/list" => json!({"resources": []}),
@@ -311,6 +318,47 @@ async fn await_version(
     }
 }
 
+async fn wait_for_list_count(state: &State, count: u64) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while state.lists.load(Ordering::Acquire) < count {
+        let now = Instant::now();
+        ensure!(now < deadline, "catalog peer did not receive list request {count}");
+        tokio::time::sleep_until((now + Duration::from_millis(5)).min(deadline)).await;
+    }
+    Ok(())
+}
+
+async fn observe_catalog_permutation(manager: &McpConnectionManager, state: &State) -> Result<Value> {
+    state.version.store(5, Ordering::Release);
+    manager
+        .call_tool("catalog", "lookup", Some(json!({"notify": true})), None)
+        .await?;
+    let (_, original) = await_version(manager, 5).await?;
+    let revision = manager.tool_catalog_revision();
+    let first_list = state.lists.load(Ordering::Acquire);
+    state.reverse_list.store(true, Ordering::Release);
+    let start = Instant::now();
+    manager
+        .call_tool("catalog", "lookup", Some(json!({"notify": true})), None)
+        .await?;
+    wait_for_list_count(state, first_list + 1).await?;
+    manager
+        .call_tool("catalog", "lookup", Some(json!({"notify": true})), None)
+        .await?;
+    // The connection's serial refresh owner cannot issue this second list
+    // request until the first permutation has been published.
+    wait_for_list_count(state, first_list + 2).await?;
+    let after = manager.list_all_tools_snapshot().await;
+    Ok(json!({
+        "two_distinct_callables": original.len() == 2,
+        "peer_lists": state.lists.load(Ordering::Acquire) - first_list,
+        "observation_ms": start.elapsed().as_secs_f64() * 1000.0,
+        "catalog_revision_preserved": revision == manager.tool_catalog_revision(),
+        "aggregate_snapshot_reused": Arc::ptr_eq(&original, &after),
+        "declaration_unchanged": declaration(&original)? == declaration(&after)?,
+    }))
+}
+
 async fn observe() -> Result<Value> {
     let mut peer = Peer::start()?;
     let home = tempfile::tempdir()?;
@@ -401,7 +449,7 @@ async fn observe() -> Result<Value> {
     peer.state.epoch.store(2, Ordering::Release);
     manager.list_resources("catalog", None).await?;
     let (reconnect_ms, final_tools) = await_version(&manager, 4).await?;
-    let row = json!({"baseline_stale": baseline_stale,
+    let mut row = json!({"baseline_stale": baseline_stale,
         "invalidation_refreshed": after > before,
         "notification_refreshed": notification_revision > after,
         "reconnect_refreshed": manager.tool_catalog_revision() > notification_revision,
@@ -414,6 +462,7 @@ async fn observe() -> Result<Value> {
         "peer_calls": peer.state.calls.load(Ordering::Acquire),
         "catalog_lists": peer.state.lists.load(Ordering::Acquire),
         "invalidation_ms": invalidation_ms, "notification_ms": notification_ms, "reconnect_ms": reconnect_ms});
+    row["equivalent_catalog_permutation"] = observe_catalog_permutation(&manager, &peer.state).await?;
     manager.shutdown().await;
     peer.finish()?;
     Ok(row)

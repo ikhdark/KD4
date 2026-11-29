@@ -126,29 +126,30 @@ impl ConfigManager {
             .map(parse_explain_paths)
             .transpose()
             .map_err(ConfigManagerError::InvalidProvenance)?;
-        let layers = match params.cwd.as_deref() {
-            Some(cwd) => {
-                let cwd = AbsolutePathBuf::try_from(PathBuf::from(cwd)).map_err(|err| {
-                    ConfigManagerError::io("failed to resolve config cwd to an absolute path", err)
-                })?;
-                self.load_config_layers(Some(cwd)).await.map_err(|err| {
-                    ConfigManagerError::io("failed to read configuration layers", err)
-                })?
-            }
-            None => self.load_thread_agnostic_config().await.map_err(|err| {
-                ConfigManagerError::io("failed to read configuration layers", err)
-            })?,
-        };
+        let cwd = params
+            .cwd
+            .as_deref()
+            .map(|cwd| AbsolutePathBuf::try_from(PathBuf::from(cwd)))
+            .transpose()
+            .map_err(|err| {
+                ConfigManagerError::io("failed to resolve config cwd to an absolute path", err)
+            })?;
+        let (layers, candidate) = self
+            .load_config_layers_with_candidate(cwd)
+            .await
+            .map_err(|err| ConfigManagerError::io("failed to read configuration layers", err))?;
 
-        let effective = layers.effective_config();
-        let effective_config_toml: ConfigToml = effective
+        let effective_config_toml: ConfigToml = layers
+            .effective_config()
             .try_into()
+            .inspect_err(|_| candidate.reject_loaded_candidate())
             .map_err(|err| ConfigManagerError::toml("invalid configuration", err))?;
 
         let mut features = resolve_configured_features(
             &effective_config_toml,
             layers.requirements().feature_requirements.as_ref(),
         )
+        .inspect_err(|_| candidate.reject_loaded_candidate())
         .map_err(|err| ConfigManagerError::io("failed to resolve configuration features", err))?;
         self.apply_runtime_feature_enablement_to_features(&mut features, &layers);
 

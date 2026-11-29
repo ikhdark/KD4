@@ -523,6 +523,7 @@ incremental = false
 reqwest = { path = "../third_party/reqwest" }
 hyper-util = { path = "../third_party/hyper-util" }
 hyper-rustls = { path = "../third_party/hyper-rustls" }
+# notify 9.0.0-rc.5, vendored from upstream 853729a63960392a02fd5fc2aae099e0e25bc0a9.
 notify = { path = "../third_party/notify" }
 # Keep the locked release; narrowly repair UDP wildcard endpoint binding and port pinning.
 tokio-tungstenite = { git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "0e5b2d73aa18dd9f0a50ee9ff199d5aef7594186" }

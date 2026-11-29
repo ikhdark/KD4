@@ -3514,16 +3514,7 @@ impl Session {
             return true;
         };
 
-        let receipt = turn_context
-            .agent_task_binding
-            .get()
-            .and_then(Option::as_ref)
-            .map(|binding| {
-                format!(
-                    "Receipt: get_agent_task({{\"assignment_id\":\"{}\"}})\nProducer attempt: {}",
-                    binding.assignment_id, binding.attempt_id,
-                )
-            });
+        let binding = turn_context.agent_task_binding.get().and_then(Option::as_ref);
         let communication =
             crate::session_prefix::inter_agent_completion_communication_with_diagnostics(
                 &self.services.agent_control,
@@ -3534,7 +3525,7 @@ impl Session {
                 self.thread_id,
                 &status,
                 handoff,
-                receipt.as_deref(),
+                binding,
                 protected_host_summary,
             ).await;
         let mut communication = match communication {
@@ -6392,7 +6383,7 @@ impl Session {
         world_state: &WorldState,
         estimate: bool,
     ) -> InitialContextBuild {
-        self.build_context_candidate(turn_context, world_state, estimate, None, None)
+        self.build_context_candidate(turn_context, world_state, estimate, None, None, None)
             .await
     }
 
@@ -6403,9 +6394,11 @@ impl Session {
         estimate: bool,
         represented_context: Option<&TurnContextItem>,
         represented_digests: Option<&[ContextFragmentDigest]>,
+        staged_world_state: Option<&WorldStateSnapshot>,
     ) -> InitialContextBuild {
         let mut developer_sections = Vec::<String>::with_capacity(8);
         let mut contextual_user_sections = Vec::<String>::with_capacity(2);
+        let mut host_skill_catalog = Vec::new();
         // Settings and world state have typed baselines and dedicated diff protocols. Fragment
         // receipts intentionally cover only unstructured prompt material that cannot otherwise be
         // compared safely.
@@ -6419,15 +6412,15 @@ impl Session {
                 crate::stable_context::retractable_markers(state.history.raw_items()),
             )
         };
-        if let Some(model_switch_message) =
+        // The previous model and catalog withdrawals are runtime state, not
+        // reusable policy. Keep their developer authority in a separate message.
+        let mut runtime_developer_sections =
             crate::context_manager::updates::build_model_switch_update_item(
                 previous_turn_settings.as_ref(),
                 turn_context,
             )
-        {
-            developer_sections.push(model_switch_message);
-        }
-        let permissions_index = developer_sections.len();
+            .into_iter()
+            .collect::<Vec<_>>();
 
         let projected_instructions = turn_context
             .developer_instructions
@@ -6552,7 +6545,7 @@ impl Session {
                     .await;
                 }
                 let skills_instructions = skills_instructions.render();
-                contextual_user_sections.push(skills_instructions.clone());
+                host_skill_catalog.push(skills_instructions.clone());
                 stable_contextual_user_sections.push(skills_instructions);
             }
         }
@@ -6572,7 +6565,7 @@ impl Session {
             if !present && !unavailable {
                 stable_developer_sections.push(removal.to_string());
                 if retractable.contains(&removal) {
-                    developer_sections.push(removal.to_string());
+                    runtime_developer_sections.push(removal.to_string());
                 }
             }
         }
@@ -6887,33 +6880,67 @@ impl Session {
             };
         }
         if let Some(permissions) = rendered_permissions {
-            developer_sections.insert(permissions_index, permissions);
+            developer_sections.insert(0, permissions);
         }
 
-        let (world_state_fragments, delivered_world_state_snapshot) =
-            world_state.render_full_with_snapshot();
+        // A stable guidance change still appends to the retained history; it
+        // does not bootstrap world state again. Only the cold or replacement
+        // path needs an independent full render.
+        let accepted_world_state = represented_context
+            .is_some()
+            .then(|| retained_history.world_state_baseline())
+            .flatten();
+        let (world_state_fragments, delivered_world_state_snapshot, world_state_delta_items) =
+            if let Some(previous) = staged_world_state.or(accepted_world_state.as_ref()) {
+                let (fragments, snapshot) = world_state.render_history_diff_with_snapshot(
+                    Some(previous),
+                    retained_history.raw_items(),
+                );
+                (
+                    Vec::new(),
+                    snapshot,
+                    crate::context_manager::updates::merge_contextual_fragments(fragments),
+                )
+            } else {
+                let (fragments, snapshot) =
+                    world_state.render_full_with_snapshot(retained_history.raw_items());
+                (fragments, snapshot, Vec::new())
+            };
+        use crate::context::world_state::{
+            AgentsMdState, AppsInstructionsState, EnvironmentTimeState, PluginsInstructionsState,
+            WorldStateSection,
+        };
+        use crate::tools::handlers::evidence_memory::VERIFICATION_LEDGER_SECTION_ID;
+        let mut world_state_items = Vec::new();
         let mut environment_time = Vec::new();
-        for fragment in world_state_fragments {
-            let item = fragment.into_boxed_response_item();
-            if let ResponseItem::Message { role, content, .. } = item {
-                for part in content {
-                    if let codex_protocol::models::ContentItem::InputText { text } = part {
-                        match role.as_str() {
-                            "developer" => developer_sections.push(text),
-                            "user"
-                                if crate::context_manager::updates::is_environment_time(&text) =>
-                            {
-                                environment_time.push(text);
-                            }
-                            "user" => contextual_user_sections.push(text),
-                            _ => {}
-                        }
-                    }
+        let mut verification_ledger_sections = Vec::new();
+        for (section, fragment) in world_state_fragments {
+            // Only known guidance belongs in the reusable startup messages.
+            // The AGENTS.md producer can also emit live developer observations,
+            // which are distinct from its user-role instruction body.
+            let sections = match (section, fragment.role()) {
+                (AgentsMdState::ID, "user") => &mut contextual_user_sections,
+                (AppsInstructionsState::ID | PluginsInstructionsState::ID, "developer") => {
+                    &mut developer_sections
                 }
+                (EnvironmentTimeState::ID, "user") => &mut environment_time,
+                (VERIFICATION_LEDGER_SECTION_ID, "developer") => &mut verification_ledger_sections,
+                _ => {
+                    // Preserve the order and authority of admitted observations,
+                    // including extension withdrawals before lower-role replacements.
+                    world_state_items.push(fragment.into_boxed_response_item());
+                    continue;
+                }
+            };
+            if let ResponseItem::Message { content, .. } = fragment.into_boxed_response_item() {
+                sections.extend(content.into_iter().filter_map(|part| match part {
+                    codex_protocol::models::ContentItem::InputText { text } => Some(text),
+                    _ => None,
+                }));
             }
         }
 
-        let mut items = Vec::with_capacity(4);
+        let mut items = Vec::with_capacity(6 + world_state_items.len());
         if let Some(developer_message) =
             crate::context_manager::updates::build_developer_update_item(developer_sections)
         {
@@ -6937,12 +6964,38 @@ impl Session {
             items.push(contextual_user_message);
         }
 
+        // Catalog membership can change independently of project instructions.
+        // Keep the exact contextual-user catalog before the task, but outside
+        // the reusable message carrying repository guidance.
+        items.extend(crate::context_manager::updates::build_contextual_user_message(
+            host_skill_catalog,
+        ));
+
+        items.extend(crate::context_manager::updates::build_developer_update_item(
+            runtime_developer_sections,
+        ));
+
+        items.extend(world_state_items);
+
         // Keep clock changes out of the message carrying stable user context.
         if let Some(message) = crate::context_manager::updates::build_contextual_user_message(
             environment_time,
         ) {
             items.push(message);
         }
+
+        // Ledger revisions should not split the reusable startup guidance.
+        // Keep the exact developer notice before the task and leave world-state
+        // admission, retained evidence identity, and incremental updates alone.
+        if let Some(ledger) =
+            crate::context_manager::updates::build_developer_update_item(verification_ledger_sections)
+        {
+            items.push(ledger);
+        }
+
+        // Preserve live delta ordering: a repository observation follows the
+        // user instruction update it describes, just as on the delta-only path.
+        items.extend(world_state_delta_items);
 
         // Compaction installs these items directly into replacement history.
         items.extend(disabled_builtin_items);
@@ -8150,6 +8203,9 @@ impl Session {
                 estimate,
                 represented_context_item,
                 represented_fragment_digests,
+                pending_context_baseline
+                    .as_ref()
+                    .map(|candidate| &candidate.world_state_snapshot),
             )
             .await;
         let InitialContextBuild {
@@ -8706,7 +8762,9 @@ impl Session {
             // off by a provider error leaves the parent retrievable progress. Its sources are
             // host-observed recorded tool outputs (call id + SHA-256 of the recorded output text), not
             // worker claims. It never accepts, seals or completes work.
-            if let Some(store) = coordinator.store() {
+            // Only the successful sampling path updates context. Failed attempts
+            // and compaction can record usage, but do not advance this cadence.
+            if update_context && let Some(store) = coordinator.store() {
                 const PERIODIC_PARTIAL_GENERATIONS: u64 = 25;
                 const HOST_PERIODIC_PARTIAL_PREFIX: &str = "Host periodic partial";
                 let period = PERIODIC_PARTIAL_GENERATIONS;
@@ -8751,31 +8809,32 @@ impl Session {
                             break;
                         }
                     }
-                    if !sources.is_empty() {
-                        let draft = codex_agent_task_store::PartialResultDraft {
-                            summary: format!(
-                                "{HOST_PERIODIC_PARTIAL_PREFIX} at generation {count} (period {period})"
-                            ),
-                            evidence,
-                            sources,
-                            limitations: vec![
-                                "Host-synthesized from the newest recorded tool outputs; not worker analysis, not accepted evidence, not a receipt.".to_string(),
-                            ],
-                            findings: Vec::new(),
-                        };
-                        // Host rows are numbered apart from a worker's own versions and are written
-                        // only while the worker has published none (`Ok(None)` = it has, nothing
-                        // written), so a worker keeps the `expected_version` it holds.
-                        let published = store
-                            .publish_host_partial_result(
-                                binding.root_session_id.clone(),
-                                binding.attempt_id,
-                                draft,
-                            )
-                            .await;
-                        if let Err(error) = published {
-                            warn!(attempt_id = %binding.attempt_id, %error, "periodic partial publication failed");
-                        }
+                    if sources.is_empty() {
+                        evidence.push_str("No recorded tool output text is available for this checkpoint.");
+                    }
+                    let draft = codex_agent_task_store::PartialResultDraft {
+                        summary: format!(
+                            "{HOST_PERIODIC_PARTIAL_PREFIX} at generation {count} (period {period})"
+                        ),
+                        evidence,
+                        sources,
+                        limitations: vec![
+                            "Host-synthesized from the newest recorded tool outputs; not worker analysis, not accepted evidence, not a receipt.".to_string(),
+                        ],
+                        findings: Vec::new(),
+                    };
+                    // Host rows are numbered apart from a worker's own versions and are written
+                    // only while the worker has published none (`Ok(None)` = it has, nothing
+                    // written), so a worker keeps the `expected_version` it holds.
+                    let published = store
+                        .publish_host_partial_result(
+                            binding.root_session_id.clone(),
+                            binding.attempt_id,
+                            draft,
+                        )
+                        .await;
+                    if let Err(error) = published {
+                        warn!(attempt_id = %binding.attempt_id, %error, "periodic partial publication failed");
                     }
                 }
             }

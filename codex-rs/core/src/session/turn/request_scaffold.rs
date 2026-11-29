@@ -18,6 +18,7 @@ use crate::context::PromptContextCategory;
 use crate::context_manager::PreparedPromptInput;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
+use crate::stable_context::RequestScaffoldPrefix;
 use crate::stable_context::StableContextKind;
 use crate::tools::ToolRouter;
 use codex_features::Feature;
@@ -63,9 +64,42 @@ impl RequestScaffoldOwner {
 }
 
 #[derive(Debug)]
-struct RequestScaffold {
-    base_instructions: BaseInstructions,
+struct InvariantRequestPrefix {
+    model_slug: String,
+    base_instructions: Arc<str>,
     tools: Arc<ToolSchemaArtifact>,
+    components: RequestScaffoldPrefix,
+}
+
+impl InvariantRequestPrefix {
+    fn new(
+        model_slug: &str,
+        base_instructions: Arc<str>,
+        tools: Arc<ToolSchemaArtifact>,
+    ) -> Self {
+        let components = RequestScaffoldPrefix::new(
+            model_slug,
+            &base_instructions,
+            tools.serialized(),
+            tools.has_request_user_input(),
+            tools.has_wait(),
+        );
+        Self {
+            model_slug: model_slug.to_owned(),
+            base_instructions,
+            tools,
+            components,
+        }
+    }
+
+    fn policy_matches(&self, model_slug: &str, base_instructions: &BaseInstructions) -> bool {
+        self.model_slug == model_slug && self.base_instructions.as_ref() == base_instructions.text
+    }
+}
+
+#[derive(Debug)]
+struct RequestScaffold {
+    prefix: Arc<InvariantRequestPrefix>,
     stable_context_manifest: crate::stable_context::StableContextManifest,
     reused_stable_context_manifest: crate::stable_context::StableContextManifest,
     stable_input_bytes: u64,
@@ -78,8 +112,8 @@ impl RequestScaffold {
     fn build(
         prepared: &PreparedPromptInput,
         step_context: &StepContext,
-        tools: Arc<ToolSchemaArtifact>,
-        base_instructions: BaseInstructions,
+        prefix: Arc<InvariantRequestPrefix>,
+        prefix_reused: bool,
         exec_policy: Option<&codex_execpolicy::Policy>,
     ) -> Self {
         let (manifest, stable_input_bytes, stable_input_tokens) =
@@ -88,15 +122,12 @@ impl RequestScaffold {
                     .agents_md_stable_context
                     .as_ref()
                     .map(RepositoryStableContextBundle::metadata),
-                &step_context.turn.model_info.slug,
-                &base_instructions.text,
-                tools.serialized(),
-                tools.has_request_user_input(),
-                tools.has_wait(),
+                &prefix.components,
+                prefix_reused,
             );
         let digests = PromptDigests {
             instructions: manifest.active_content_hash(StableContextKind::BaseModel),
-            tools: Some(tools.digest()),
+            tools: Some(prefix.tools.digest()),
             history: None,
         };
         let reused_stable_context_manifest = manifest.with_local_reused(true);
@@ -149,8 +180,7 @@ impl RequestScaffold {
             ));
         }
         Self {
-            base_instructions,
-            tools,
+            prefix,
             stable_context_manifest: manifest,
             reused_stable_context_manifest,
             stable_input_bytes,
@@ -237,6 +267,7 @@ impl RequestScaffoldCache {
             .config
             .include_permissions_instructions
             .then(|| sess.services.exec_policy.current());
+        let model_slug = step_context.turn.model_info.slug.as_str();
         let tool_schema_surface =
             ToolSchemaSurfaceToken::capture(router, &step_context.turn, terminal_completion_only);
         // Check the cheap surface token before materializing the schema artifact so a repeated
@@ -246,7 +277,7 @@ impl RequestScaffoldCache {
             && entry
                 .owner
                 .matches(prepared, step_context, exec_policy.as_ref())
-            && entry.scaffold.base_instructions == *base_instructions
+            && entry.scaffold.prefix.policy_matches(model_slug, base_instructions)
         {
             return ResolvedRequestScaffold {
                 scaffold: Arc::clone(&entry.scaffold),
@@ -262,8 +293,8 @@ impl RequestScaffoldCache {
             && entry
                 .owner
                 .matches(prepared, step_context, exec_policy.as_ref())
-            && entry.scaffold.base_instructions == *base_instructions
-            && tool_schema_surface_matches(&entry.scaffold.tools, &tools)
+            && entry.scaffold.prefix.policy_matches(model_slug, base_instructions)
+            && tool_schema_surface_matches(&entry.scaffold.prefix.tools, &tools)
         {
             entry.tool_schema_surface = tool_schema_surface;
             return ResolvedRequestScaffold {
@@ -272,6 +303,26 @@ impl RequestScaffoldCache {
             };
         }
 
+        // Live context can change without changing policy or tool declarations.
+        // Rebind it without hashing or estimating those same declarations again.
+        let previous_prefix = self.entry.as_ref().map(|entry| &entry.scaffold.prefix);
+        let reusable_prefix = previous_prefix.filter(|prefix| {
+            prefix.policy_matches(model_slug, base_instructions)
+                && tool_schema_surface_matches(&prefix.tools, &tools)
+        });
+        let prefix_reused = reusable_prefix.is_some();
+        let prefix = reusable_prefix.cloned().unwrap_or_else(|| {
+            Arc::new(InvariantRequestPrefix::new(
+                model_slug,
+                previous_prefix
+                    .filter(|prefix| prefix.base_instructions.as_ref() == base_instructions.text)
+                    .map_or_else(
+                        || Arc::from(base_instructions.text.as_str()),
+                        |prefix| Arc::clone(&prefix.base_instructions),
+                    ),
+                tools,
+            ))
+        });
         let owner = RequestScaffoldOwner {
             config: Arc::clone(&step_context.turn.config),
             exec_policy: exec_policy.as_ref().map(Arc::clone),
@@ -282,8 +333,8 @@ impl RequestScaffoldCache {
         let scaffold = Arc::new(RequestScaffold::build(
             prepared,
             step_context,
-            tools,
-            base_instructions.clone(),
+            prefix,
+            prefix_reused,
             exec_policy.as_deref(),
         ));
         self.entry = Some(RequestScaffoldCacheEntry {
@@ -359,8 +410,12 @@ pub(crate) fn build_projected_prompt(
         scaffold: Arc::new(RequestScaffold::build(
             prepared,
             step_context,
-            router.model_visible_schemas_for_turn(&step_context.turn),
-            base_instructions,
+            Arc::new(InvariantRequestPrefix::new(
+                &step_context.turn.model_info.slug,
+                Arc::from(base_instructions.text),
+                router.model_visible_schemas_for_turn(&step_context.turn),
+            )),
+            false,
             step_context
                 .turn
                 .config
@@ -406,7 +461,10 @@ pub(super) fn build_projected_prompt_from_scaffold(
         tool_history_substitutions: prepared.tool_history_substitutions(),
         stable_context_fallback_tool_history_substitutions: prepared
             .fallback_tool_history_substitutions(),
-        stable_context_manifest: scaffold.manifest(resolved_scaffold.locally_reused).clone(),
+        stable_context_manifest: scaffold
+            .manifest(resolved_scaffold.locally_reused)
+            .clone()
+            .with_filtering_receipts_from(prepared.stable_context_manifest()),
         deferred_dynamic_history: Some(
             crate::client_common::DeferredDynamicHistoryMeasurement::new(
                 scaffold.stable_input_bytes,
@@ -415,11 +473,11 @@ pub(super) fn build_projected_prompt_from_scaffold(
         ),
         prompt_provenance,
         digests,
-        tools: Arc::clone(&scaffold.tools),
+        tools: Arc::clone(&scaffold.prefix.tools),
         parallel_tool_calls: step_context.turn.model_info.supports_parallel_tool_calls,
         tool_calls_disabled: false,
         soft_limit_waiver: false,
-        base_instructions: scaffold.base_instructions.clone(),
+        base_instructions: Arc::clone(&scaffold.prefix.base_instructions),
         output_schema: step_context
             .turn
             .final_output_json_schema

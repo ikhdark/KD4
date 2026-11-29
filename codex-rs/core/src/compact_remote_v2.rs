@@ -28,6 +28,7 @@ use codex_analytics::CompactionImplementation;
 use codex_analytics::CompactionPhase;
 use codex_analytics::CompactionReason;
 use codex_analytics::CompactionTrigger;
+use codex_analytics::SkillInvocation;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
@@ -81,6 +82,7 @@ pub(crate) async fn run_inline_remote_auto_compact_task(
     sess: Arc<Session>,
     step_context: Arc<StepContext>,
     fallback_step_context: Option<Arc<StepContext>>,
+    selected_skill_invocations: &[SkillInvocation],
     client_session: &mut ModelClientSession,
     initial_context_injection: InitialContextInjection,
     reason: CompactionReason,
@@ -99,6 +101,7 @@ pub(crate) async fn run_inline_remote_auto_compact_task(
         &sess,
         &step_context,
         fallback_step_context.as_ref(),
+        selected_skill_invocations,
         Some(client_session),
         initial_context_injection,
         compaction_metadata,
@@ -138,6 +141,7 @@ pub(crate) async fn run_remote_compact_task(
         &sess,
         &step_context,
         /*fallback_step_context*/ None,
+        /*selected_skill_invocations*/ &[],
         /*client_session*/ None,
         initial_context_injection.clone(),
         compaction_metadata,
@@ -217,6 +221,7 @@ async fn run_remote_compact_task_inner(
     sess: &Arc<Session>,
     step_context: &Arc<StepContext>,
     fallback_step_context: Option<&Arc<StepContext>>,
+    selected_skill_invocations: &[SkillInvocation],
     client_session: Option<&mut ModelClientSession>,
     initial_context_injection: InitialContextInjection,
     compaction_metadata: CompactionTurnMetadata,
@@ -261,6 +266,7 @@ async fn run_remote_compact_task_inner(
         sess,
         step_context,
         fallback_step_context,
+        selected_skill_invocations,
         client_session,
         initial_context_injection,
         compaction_metadata,
@@ -308,6 +314,7 @@ async fn run_remote_compact_task_inner_impl(
     sess: &Arc<Session>,
     step_context: &Arc<StepContext>,
     fallback_step_context: Option<&Arc<StepContext>>,
+    selected_skill_invocations: &[SkillInvocation],
     mut client_session: Option<&mut ModelClientSession>,
     initial_context_injection: InitialContextInjection,
     compaction_metadata: CompactionTurnMetadata,
@@ -323,6 +330,7 @@ async fn run_remote_compact_task_inner_impl(
     let attempt = run_remote_compact_v2_attempt(
         sess,
         step_context,
+        selected_skill_invocations,
         client_session.as_deref_mut(),
         compaction_metadata,
         analytics_details,
@@ -352,6 +360,7 @@ async fn run_remote_compact_task_inner_impl(
             let fallback_result = run_remote_compact_v2_attempt(
                 sess,
                 fallback_step_context,
+                selected_skill_invocations,
                 client_session.as_deref_mut(),
                 compaction_metadata,
                 analytics_details,

@@ -37,6 +37,7 @@ struct IncludedContent<'a> {
     artifact_sources: HashMap<(String, String), String>,
     plan_calls: std::collections::HashSet<&'a str>,
     exec_calls: std::collections::HashSet<&'a str>,
+    exec_wait_calls: std::collections::HashSet<&'a str>,
     plan_labels: HashMap<String, Value>,
 }
 
@@ -58,6 +59,13 @@ pub(super) fn deduplicate(source: &Arc<[ResponseItem]>) -> Arc<[ResponseItem]> {
                     && namespace.as_deref().is_none_or(str::is_empty) =>
             {
                 included.exec_calls.insert(call_id);
+                continue;
+            }
+            ResponseItem::FunctionCall { name, namespace, call_id, .. }
+                if name == codex_code_mode_protocol::WAIT_TOOL_NAME
+                    && namespace.as_deref().is_none_or(str::is_empty) =>
+            {
+                included.exec_wait_calls.insert(call_id);
                 continue;
             }
             ResponseItem::FunctionCall { name, namespace, call_id, .. }
@@ -102,16 +110,26 @@ pub(super) fn deduplicate(source: &Arc<[ResponseItem]>) -> Arc<[ResponseItem]> {
             && matches!(item, ResponseItem::FunctionCallOutput { .. })
             && output.success == Some(true)
             && matches!(&output.body, FunctionCallOutputBody::Text(_));
-        let is_exec_evidence = included.exec_calls.remove(call_id.as_str())
+        let is_successful_exec = included.exec_calls.remove(call_id.as_str())
             && output.success == Some(true)
-            && matches!(item, ResponseItem::CustomToolCallOutput { .. })
+            && matches!(item, ResponseItem::CustomToolCallOutput { .. });
+        let is_successful_exec_wait = included.exec_wait_calls.remove(call_id.as_str())
+            && output.success == Some(true)
+            && matches!(item, ResponseItem::FunctionCallOutput { .. });
+        let is_exec_evidence = is_successful_exec
             && matches!(&output.body, FunctionCallOutputBody::Text(_));
         for (content_index, text) in texts {
             let location = json!({"call_id":call_id,"content_index":content_index});
             let Some(replacement) = is_exec_evidence
                 .then(|| included.project_packed_evidence(text, &location))
                 .flatten()
-                .or_else(|| included.project_text(text, &location, is_direct_plan, is_exec_evidence))
+                .or_else(|| included.project_text(
+                    text,
+                    &location,
+                    is_direct_plan,
+                    is_exec_evidence,
+                    is_successful_exec || is_successful_exec_wait,
+                ))
             else {
                 continue;
             };
@@ -269,7 +287,6 @@ impl<'a> IncludedContent<'a> {
     fn project_exec_excerpt(&mut self, text: &'a str, location: &Value) -> Option<String> {
         if !(MIN_EXEC_EXCERPT_BYTES..=MAX_EXEC_EXCERPT_OWNER_BYTES).contains(&text.len())
             || !text.contains('\n')
-            || text.trim_start().starts_with(['[', '{', '"'])
         {
             return None;
         }
@@ -282,8 +299,14 @@ impl<'a> IncludedContent<'a> {
                 let line_start = start == 0 || owner.as_bytes()[start - 1] == b'\n';
                 let line_end = end == owner.len()
                     || text.ends_with('\n')
-                    || owner[end..].starts_with(['\r', '\n']);
+                    || owner[end..].starts_with('\n')
+                    || owner[end..].starts_with("\r\n");
                 if line_start && line_end {
+                    // A leading brace may be source code. Keep actual JSON
+                    // values literal rather than treating them as excerpts.
+                    if serde_json::from_str::<Value>(text).is_ok() {
+                        break;
+                    }
                     let mut excerpt = reference(origin, text);
                     excerpt["output_utf8_byte_range"] = json!({"start":start,"end_exclusive":end});
                     let display = json!({"already_in_context":excerpt}).to_string();
@@ -307,6 +330,7 @@ impl<'a> IncludedContent<'a> {
         location: &Value,
         is_plan: bool,
         is_exec_evidence: bool,
+        is_code_mode_result: bool,
     ) -> Option<String> {
         if text.len() < MIN_BODY_BYTES {
             return None;
@@ -385,7 +409,8 @@ impl<'a> IncludedContent<'a> {
                 }
             } else if let Ok(mut value) = serde_json::from_str::<Value>(line) {
                 frames.clear();
-                let shaped = self.project_json(&mut value, None, location, &mut frames);
+                let shaped =
+                    self.project_json(&mut value, None, location, &mut frames, is_code_mode_result);
                 let shared_plan = is_plan && cursor == 0 && line_end == text.len()
                     && self.project_plan_labels(&mut value, location);
                 if shaped || shared_plan {
@@ -419,12 +444,18 @@ impl<'a> IncludedContent<'a> {
         inherited: Option<&str>,
         location: &Value,
         frames: &mut Vec<FrameSource>,
+        is_code_mode_result: bool,
     ) -> bool {
         let own_key = self.source_key(value);
         let key = own_key.as_deref().or(inherited);
         let mut changed = false;
         match value {
             Value::Object(object) => {
+                // await_command's terminal receipt is also the last observation.
+                // Keep a receipt at that index before projecting any of its fields.
+                if is_code_mode_result {
+                    changed |= compact_command_terminal_alias(object);
+                }
                 changed |= compact_listing_cutoffs(object);
                 changed |= self.project_requirements(object, location);
                 let spawn_capabilities = object.get("task_name").is_some_and(Value::is_string)
@@ -504,13 +535,13 @@ impl<'a> IncludedContent<'a> {
                     // A capability owner must remain literal; never reference an
                     // original whose nested fields this traversal rewrites later.
                     if name != "included_content" && !(spawn_capabilities && name == "effective_capabilities") {
-                        changed |= self.project_json(child, key, location, frames);
+                        changed |= self.project_json(child, key, location, frames, is_code_mode_result);
                     }
                 }
             }
             Value::Array(array) => {
                 for child in array {
-                    changed |= self.project_json(child, key, location, frames);
+                    changed |= self.project_json(child, key, location, frames, is_code_mode_result);
                 }
             }
             _ => {}
@@ -754,6 +785,31 @@ fn source_key(value: &Value) -> Option<String> {
         ])
         .to_string(),
     )
+}
+
+/// The alias is local to this JSON object; it cannot outlive its receipt
+/// through transport deltas, history retirement or compaction.
+fn compact_command_terminal_alias(object: &mut serde_json::Map<String, Value>) -> bool {
+    let Some(terminal) = object.get("terminal").filter(|value| value.is_object()) else {
+        return false;
+    };
+    let Some(observations) = object.get("observations").and_then(Value::as_array) else {
+        return false;
+    };
+    // Require command receipt fields and complete equality, not just matching
+    // text or exit codes. Distinct diagnostics, handles and stream slices win.
+    if !terminal.get("output_drained").is_some_and(Value::is_boolean)
+        || !terminal.get("exit_code").is_some_and(|value| value.is_number() || value.is_null())
+        || observations.last() != Some(terminal)
+    {
+        return false;
+    }
+    let alias = json!({"same_as_observation_index":observations.len() - 1});
+    if alias.to_string().len() + 32 >= terminal.to_string().len() {
+        return false;
+    }
+    object.insert("terminal".to_string(), alias);
+    true
 }
 
 fn reference(location: &Value, text: &str) -> Value {

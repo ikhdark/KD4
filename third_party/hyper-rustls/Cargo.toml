@@ -20,7 +20,6 @@ include = [
     "LICENSE-MIT",
     "LICENSE-APACHE",
     "LICENSE-ISC",
-    "README.md",
     "src/**/*.rs",
 ]
 autolib = false
@@ -31,7 +30,7 @@ autobenches = false
 description = "Rustls+hyper integration for pure rust HTTPS"
 homepage = "https://github.com/rustls/hyper-rustls"
 documentation = "https://docs.rs/hyper-rustls/"
-readme = "README.md"
+readme = false
 license = "Apache-2.0 OR ISC OR MIT"
 repository = "https://github.com/rustls/hyper-rustls"
 

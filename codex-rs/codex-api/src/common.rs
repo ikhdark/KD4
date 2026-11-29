@@ -182,8 +182,13 @@ pub struct ResponsesInput {
 
 impl ResponsesInput {
     pub fn with_prefix(prefix: Vec<ResponseItem>, shared: Arc<[ResponseItem]>) -> Self {
+        Self::with_shared_prefix(prefix.into(), shared)
+    }
+
+    /// Bind an immutable request envelope to the history for this dispatch.
+    pub fn with_shared_prefix(prefix: Arc<[ResponseItem]>, shared: Arc<[ResponseItem]>) -> Self {
         Self {
-            prefix: prefix.into(),
+            prefix,
             shared,
             contiguous: Arc::default(),
         }
@@ -290,8 +295,8 @@ pub struct PromptCacheOptions {
 #[derive(Debug, Serialize, Clone, PartialEq)]
 pub struct ResponsesApiRequest {
     pub model: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub instructions: String,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub instructions: Arc<str>,
     pub input: ResponsesInput,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Arc<[Value]>>,
@@ -334,7 +339,7 @@ impl From<&ResponsesApiRequest> for ResponseCreateWsRequest {
     fn from(request: &ResponsesApiRequest) -> Self {
         Self {
             model: request.model.clone(),
-            instructions: request.instructions.clone(),
+            instructions: Arc::clone(&request.instructions),
             previous_response_id: None,
             input: request.input.clone(),
             tools: request.tools.clone(),
@@ -357,8 +362,8 @@ impl From<&ResponsesApiRequest> for ResponseCreateWsRequest {
 #[derive(Debug, Serialize, Clone)]
 pub struct ResponseCreateWsRequest {
     pub model: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub instructions: String,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub instructions: Arc<str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_response_id: Option<String>,
     pub input: ResponsesInput,
@@ -417,6 +422,82 @@ pub enum ResponsesWsRequest {
     ResponseCreate(ResponseCreateWsRequest),
 }
 
+// Canonicalize schema syntax, not arbitrary JSON. In particular the order
+// inside "properties" controls Structured Outputs field order.
+fn canonicalize_output_schema(schema: &mut Value) {
+    let Some(fields) = schema.as_object_mut() else {
+        return;
+    };
+    fields.sort_keys();
+    for (keyword, value) in fields {
+        match keyword.as_str() {
+            "required" => sort_schema_string_set(value, /* schema_types */ false),
+            "type" => sort_schema_string_set(value, /* schema_types */ true),
+            "properties" | "patternProperties" | "dependentSchemas" | "$defs" | "definitions" => {
+                if let Some(children) = value.as_object_mut() {
+                    if matches!(keyword.as_str(), "$defs" | "definitions") {
+                        children.sort_keys();
+                    }
+                    for child in children.values_mut() {
+                        canonicalize_output_schema(child);
+                    }
+                }
+            }
+            "dependentRequired" | "dependencies" => {
+                if let Some(entries) = value.as_object_mut() {
+                    entries.sort_keys();
+                    for dependency in entries.values_mut() {
+                        if dependency.is_array() {
+                            sort_schema_string_set(dependency, /* schema_types */ false);
+                        } else if keyword == "dependencies" {
+                            canonicalize_output_schema(dependency);
+                        }
+                    }
+                }
+            }
+            "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
+                if let Some(children) = value.as_array_mut() {
+                    for child in children {
+                        canonicalize_output_schema(child);
+                    }
+                }
+            }
+            "items" if value.is_array() => {
+                if let Some(children) = value.as_array_mut() {
+                    for child in children {
+                        canonicalize_output_schema(child);
+                    }
+                }
+            }
+            "items" | "additionalItems" | "additionalProperties" | "contains" | "if" | "then"
+            | "else" | "not" | "propertyNames" | "unevaluatedItems" | "unevaluatedProperties" => {
+                canonicalize_output_schema(value);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn sort_schema_string_set(value: &mut Value, schema_types: bool) {
+    let Some(values) = value.as_array_mut() else {
+        return;
+    };
+    let mut seen = std::collections::HashSet::with_capacity(values.len());
+    // Do not repair malformed arrays or reinterpret literal/default data.
+    if values.iter().all(|value| {
+        value.as_str().is_some_and(|name| {
+            (!schema_types
+                || matches!(
+                    name,
+                    "array" | "boolean" | "integer" | "null" | "number" | "object" | "string"
+                ))
+                && seen.insert(name)
+        })
+    }) {
+        values.sort_unstable_by(|left, right| left.as_str().cmp(&right.as_str()));
+    }
+}
+
 pub fn create_text_param_for_request(
     verbosity: Option<VerbosityConfig>,
     output_schema: &Option<Value>,
@@ -428,11 +509,15 @@ pub fn create_text_param_for_request(
 
     Some(TextControls {
         verbosity: verbosity.map(std::convert::Into::into),
-        format: output_schema.as_ref().map(|schema| TextFormat {
-            r#type: TextFormatType::JsonSchema,
-            strict: output_schema_strict,
-            schema: schema.clone(),
-            name: "codex_output_schema".to_string(),
+        format: output_schema.as_ref().map(|schema| {
+            let mut schema = schema.clone();
+            canonicalize_output_schema(&mut schema);
+            TextFormat {
+                r#type: TextFormatType::JsonSchema,
+                strict: output_schema_strict,
+                schema,
+                name: "codex_output_schema".to_string(),
+            }
         }),
     })
 }

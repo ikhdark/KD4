@@ -30,8 +30,7 @@ use crate::server::processor::ConnectionProcessor;
 use crate::telemetry::ConnectionTransport;
 
 pub const DEFAULT_LISTEN_URL: &str = "ws://127.0.0.1:0";
-/// Per-launch capability passed privately by the launcher to the server and its loopback clients.
-pub const EXEC_SERVER_AUTH_TOKEN_ENV_VAR: &str = "CODEX_EXEC_SERVER_AUTH_TOKEN";
+pub use codex_protocol::shell_environment::EXEC_SERVER_AUTH_TOKEN_ENV_VAR;
 
 fn listener_authorization() -> io::Result<http::HeaderValue> {
     let token = std::env::var(EXEC_SERVER_AUTH_TOKEN_ENV_VAR).map_err(|_| {
@@ -48,14 +47,25 @@ fn listener_authorization() -> io::Result<http::HeaderValue> {
     Ok(authorization)
 }
 
-pub(crate) fn loopback_authorization(url: &str) -> Result<Option<http::HeaderValue>, tokio_tungstenite::tungstenite::Error> {
-    let is_loopback = url::Url::parse(url).ok().and_then(|url| url.host().map(|host| match host {
-        url::Host::Ipv4(ip) => ip.is_loopback(),
-        url::Host::Ipv6(ip) => ip.is_loopback(),
-        url::Host::Domain(_) => false,
-    })).unwrap_or(false);
+pub(crate) fn loopback_authorization(
+    uri: &http::Uri,
+) -> Result<Option<http::HeaderValue>, tokio_tungstenite::tungstenite::Error> {
+    // Use the same host spelling as the dialer. WHATWG parsing can turn
+    // percent-encoded names and trailing-dot DNS names into numeric hosts;
+    // don't attach credentials when the unmodified name could require DNS.
+    let host = uri
+        .host()
+        .filter(|host| !host.ends_with('.') && !host.contains('%'))
+        .and_then(|host| url::Host::parse(host).ok());
+    let is_loopback = match host {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
     if is_loopback && std::env::var_os(EXEC_SERVER_AUTH_TOKEN_ENV_VAR).is_some() {
-        return listener_authorization().map(Some).map_err(tokio_tungstenite::tungstenite::Error::Io);
+        return listener_authorization()
+            .map(Some)
+            .map_err(tokio_tungstenite::tungstenite::Error::Io);
     }
     Ok(None)
 }

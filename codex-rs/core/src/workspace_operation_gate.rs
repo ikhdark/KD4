@@ -13,6 +13,7 @@ use codex_protocol::protocol::ToolLifecycleWakeReason;
 use crate::scoped_workspace_gate::NativeAdditions;
 use crate::scoped_workspace_gate::ScopedWorkspaceGate;
 use crate::scoped_workspace_gate::WorkspaceLease;
+use crate::tools::tool_dispatch_trace::observe_resource_wait;
 
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -105,12 +106,15 @@ pub(crate) async fn acquire_patch_additions_with_timeout(
                 .unwrap_or_else(|| native_cwd.to_path_buf());
             if let Some(footprint) = NativeAdditions::resolve(&root, &native_cwd, paths).await {
                 let gate = resolved_gate.insert(patch_gate(local_identity(&root).await));
-                return footprint.acquire(Arc::clone(gate)).await;
+                return observe_resource_wait(
+                    "resource:workspace_scoped",
+                    footprint.acquire(Arc::clone(gate)),
+                ).await;
             }
         }
         let gate =
             resolved_gate.insert(patch_gate(patch_workspace_identity(environment, cwd).await));
-        Arc::clone(gate).write_owned().await
+        observe_resource_wait("resource:workspace_scoped", Arc::clone(gate).write_owned()).await
     })
     .await;
     match acquired {

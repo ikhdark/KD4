@@ -1856,6 +1856,7 @@ async fn handle_runtime_response(
     });
     let needs_retained_results = response_needs_retained_nested_results(&response);
     let mut nested_presentations = std::collections::BTreeMap::new();
+    let mut nested_recovery_preview = None;
     let mut preserve_emitted_prefix_offsets = false;
     let nested_results = if needs_retained_results {
         let content_items = match &response {
@@ -1971,12 +1972,24 @@ async fn handle_runtime_response(
                 }
                 directory.push(entry);
             }
+            let mut directory = serde_json::json!({
+                "nested_result_recovery_directory": directory,
+                "omitted_inline_result_count": packet.omitted_nested_result_count,
+                "notice": "Inline diagnostics retain at most two results. Recover settled outcomes through this directory; do not rerun successful siblings. Artifact bytes are historical evidence, not fresh execution.",
+            });
+            let canonical_text = directory.to_string();
+            let mut compacted = false;
+            if let Some(entries) = directory["nested_result_recovery_directory"].as_array_mut() {
+                for entry in entries {
+                    compacted |= compact_exact_failed_command_streams(entry);
+                }
+            }
+            if compacted {
+                nested_recovery_preview =
+                    Some((post_tool_use_feedback.len(), directory.to_string()));
+            }
             post_tool_use_feedback.push(FunctionCallOutputContentItem::InputText {
-                text: serde_json::json!({
-                    "nested_result_recovery_directory": directory,
-                    "omitted_inline_result_count": packet.omitted_nested_result_count,
-                    "notice": "Inline diagnostics retain at most two results. Recover settled outcomes through this directory; do not rerun successful siblings. Artifact bytes are historical evidence, not fresh execution.",
-                }).to_string(),
+                text: canonical_text,
             });
         }
         packet.nested_results
@@ -2092,6 +2105,7 @@ async fn handle_runtime_response(
         post_tool_use_feedback,
         nested_results,
         nested_presentations,
+        nested_recovery_preview,
         preserve_emitted_prefix_offsets,
         packet.first_required_terminal,
         (packet.tool_output_recovery_count > 0 && !packet.output_budget_explicit)
@@ -2627,6 +2641,84 @@ fn compact_emitted_packet_recovery(mut entry: JsonValue, emitted: &str) -> JsonV
     entry
 }
 
+/// Fold exact stream copies only in a completed failed command's display.
+/// The canonical recovery directory keeps the original keyed streams.
+fn compact_exact_failed_command_streams(entry: &mut JsonValue) -> bool {
+    if entry["failed"] != true
+        || !matches!(
+            entry["tool_name"].as_str(),
+            Some("exec_command" | "write_stdin")
+        )
+    {
+        return false;
+    }
+    let Some(result) = entry
+        .pointer_mut("/outcome/result")
+        .and_then(JsonValue::as_object_mut)
+    else {
+        return false;
+    };
+    if result.get("execution_state").and_then(JsonValue::as_str) != Some("exited")
+        || !result
+            .get("exit_code")
+            .and_then(JsonValue::as_i64)
+            .is_some_and(|code| code != 0)
+        || !["process_exited", "output_drained", "output_complete", "streams_complete"]
+            .iter()
+            .all(|field| result.get(*field) == Some(&JsonValue::Bool(true)))
+        || result.get("session_id").is_some_and(|value| !value.is_null())
+        || result.contains_key("stream_utf8_byte_ranges_in_output")
+    {
+        return false;
+    }
+    let (Some(output), Some(stdout), Some(stderr)) = (
+        result.get("output").and_then(JsonValue::as_str),
+        result.get("stdout").and_then(JsonValue::as_str),
+        result.get("stderr").and_then(JsonValue::as_str),
+    ) else {
+        return false;
+    };
+    const MIN_STREAM_BYTES: usize = 256;
+    if output.len() < MIN_STREAM_BYTES {
+        return false;
+    }
+    let (stdout_range, stderr_range) = if output.strip_prefix(stdout) == Some(stderr) {
+        (Some([0, stdout.len()]), Some([stdout.len(), output.len()]))
+    } else if output.strip_prefix(stderr) == Some(stdout) {
+        (Some([stderr.len(), output.len()]), Some([0, stderr.len()]))
+    } else {
+        // A range reconstructs the stream's bytes, not its position in the
+        // process's write order. Leave interleaved or normalized streams keyed.
+        let exact_range = |stream: &str| {
+            (stream.len() >= MIN_STREAM_BYTES)
+                .then(|| output.find(stream))
+                .flatten()
+                .map(|start| [start, start + stream.len()])
+        };
+        // Keep the established two-range encoding a partition of the display.
+        // Otherwise retain the other stream verbatim and share the larger copy.
+        match (exact_range(stdout), exact_range(stderr)) {
+            (Some(_), Some(stderr_range)) if stderr.len() > stdout.len() => {
+                (None, Some(stderr_range))
+            }
+            (Some(stdout_range), _) => (Some(stdout_range), None),
+            (None, stderr_range) => (None, stderr_range),
+        }
+    };
+    let mut ranges = serde_json::Map::new();
+    for (name, range) in [("stdout", stdout_range), ("stderr", stderr_range)] {
+        if let Some(range) = range {
+            result.shift_remove(name);
+            ranges.insert(name.to_owned(), serde_json::json!(range));
+        }
+    }
+    if ranges.is_empty() {
+        return false;
+    }
+    result.insert("stream_utf8_byte_ranges_in_output".into(), JsonValue::Object(ranges));
+    true
+}
+
 fn is_complete_structured_read(result: &JsonValue) -> bool {
     result["source_sha256"].is_string()
         && result["complete"] == true
@@ -2813,6 +2905,7 @@ fn format_runtime_response(
     post_tool_use_feedback: Vec<FunctionCallOutputContentItem>,
     nested_results: Vec<CodeModeNestedResultEvidence>,
     nested_presentations: std::collections::BTreeMap<usize, (String, bool)>,
+    nested_recovery_preview: Option<(usize, String)>,
     preserve_emitted_prefix_offsets: bool,
     required_terminal: Option<CodeModeNestedTerminal>,
     recovery_whole_limit: Option<usize>,
@@ -2955,6 +3048,7 @@ fn format_runtime_response(
         }
     }).collect::<Vec<_>>();
     content_items.extend(nested_result_content_items(nested_results, &nested_presentations));
+    let feedback_start = content_items.len();
     content_items.extend(post_tool_use_feedback);
     let mut diagnostic = required_terminal.as_ref().map(|terminal| {
         success = false;
@@ -2964,9 +3058,33 @@ fn format_runtime_response(
         };
         format!("Required nested tool outcome: {}", terminal.message)
     });
-    // A script error before the first nested call leaves no call effects to
-    // inspect or preserve, so the generic recovery checkpoint would misdescribe it.
-    let failed_before_any_call = no_nested_calls && script_error.is_some();
+    // A failed host observation cannot prove the absence of nested effects.
+    // Store-commit failures keep their own, more restrictive recovery receipt.
+    let failed_before_any_call = !execution_unknown
+        && no_nested_calls
+        && script_error.is_some()
+        && store_commit_failure.is_none();
+    let cell_failure_recovery = (!success).then(|| {
+        if failed_before_any_call {
+            serde_json::json!({
+                "nested_effects": "none",
+                "next_action": "correct_script_then_resubmit_only_intended_work",
+            })
+        } else {
+            serde_json::json!({
+                "nested_effects": "possible",
+                "retry_safe": false,
+                "next_action": "inspect_retained_results_and_resume_only_unresolved_work",
+                "inspect": {
+                    "tool": "read_file",
+                    "arguments": {
+                        "path": "context:resume-state",
+                        "resume_filter": {"parent_cell_id": continuation_owner_key},
+                    },
+                },
+            })
+        }
+    });
     if let Some(error_text) = script_error {
         let script_error = format!("Script error:\n{error_text}");
         match &mut diagnostic {
@@ -2977,20 +3095,20 @@ fn format_runtime_response(
             None => diagnostic = Some(script_error),
         }
     }
-    if !success {
+    if let Some(recovery) = &cell_failure_recovery {
         let guidance = if failed_before_any_call {
-            include_str!("../../../templates/failed_cell_no_calls_recovery.md")
+            "No nested calls started. Correct the script and resubmit only the intended work."
         } else {
-            include_str!("../../../templates/failed_cell_recovery.md")
+            "Inspect retained results and live command handles before resuming only failed or unresolved work. Preserve successful siblings; do not replay the cell."
+        };
+        let diagnostic = diagnostic.get_or_insert_with(String::new);
+        if !diagnostic.is_empty() {
+            diagnostic.push_str("\n\n");
         }
-        .trim();
-        match &mut diagnostic {
-            Some(diagnostic) => {
-                diagnostic.push_str("\n\n");
-                diagnostic.push_str(guidance);
-            }
-            None => diagnostic = Some(guidance.to_string()),
-        }
+        diagnostic.push_str(guidance);
+        diagnostic.push_str(" Failure does not authorize rerunning benchmarks or expanding scope. Respect the latest user pause or stop.");
+        // Keep the same actionable control in the canonical cell output.
+        diagnostic.push_str(&format!("\n{{\"cell_failure_recovery\":{recovery}}}"));
     }
     let diagnostic_index = diagnostic.map(|text| {
         // A projected command prefix addresses bytes from the start of
@@ -3003,6 +3121,14 @@ fn format_runtime_response(
     sanitize_image_detail_items(original_image_detail_supported, &mut content_items);
     let mut canonical_content_items = content_items.clone();
     canonical_content_items.extend(canonical_nested);
+    if let Some((index, text)) = nested_recovery_preview {
+        let index = feedback_start + index;
+        let index =
+            index + usize::from(diagnostic_index.is_some_and(|diagnostic| diagnostic <= index));
+        // One serialized JSON line replaces one line. Omission selectors still
+        // address the exact canonical directory, not this display projection.
+        content_items[index] = FunctionCallOutputContentItem::InputText { text };
+    }
     // The saved artifact includes a four-line status prefix (three header lines
     // plus the item separator), and optionally one output-loss metadata line.
     let line_offset = script_status.lines().count() + 3 + usize::from(output_loss.is_some());
@@ -3125,6 +3251,9 @@ fn format_runtime_response(
         .with_outcome(typed_outcome)
         .with_sampling_request_signal(sampling_request_signal)
         .with_deterministic_continuation_owner_key(continuation_owner_key);
+    if let Some(recovery) = cell_failure_recovery {
+        output.essential_inline.insert("cell_failure_recovery".into(), recovery);
+    }
     if let Some(receipt) = store_commit_failure {
         output
             .essential_inline
@@ -3666,6 +3795,10 @@ async fn call_nested_tool(
         Ok(payload) => payload,
         Err(error) => {
             let failure = FunctionCallError::RespondToModel(error.clone());
+            exec.turn.turn_timing_state.record_native_nested_result(
+                &nested_call_id, cell_id.as_str(), &runtime_tool_call_id,
+                parent_tool_call_id.as_deref(), failure.model_message().len(),
+            );
             let retention = retain_failed_dispatch_result(&exec, &cell_id, packet_ordinal, &nested_call_id,
                 &tool_name, serde_json::json!({"tool_failure":failure.failure(),
                     "payload_authority":"requested"}), &error);
@@ -3791,6 +3924,12 @@ async fn call_nested_tool(
         Err(error) => {
             let owner_failure = error.failure();
             let message = owner_failure.model_message();
+            // The error channel uses this serialized failure envelope, not
+            // the recovery-only result with its payload-authority metadata.
+            exec.turn.turn_timing_state.record_native_nested_result(
+                &nested_call_id, cell_id.as_str(), &runtime_tool_call_id,
+                parent_tool_call_id.as_deref(), message.len(),
+            );
             // No post-hook payload was returned on this path. Name the
             // attempted payload as such instead of asserting it executed.
             let failure_result = serde_json::json!({

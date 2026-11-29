@@ -1,3 +1,4 @@
+use codex_agent_task_store::AgentTaskBinding;
 use codex_context_fragments::ContextualUserFragment;
 use codex_protocol::AgentPath;
 use codex_protocol::ThreadId;
@@ -66,12 +67,19 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
     sender_thread_id: ThreadId,
     status: &AgentStatus,
     handoff: Option<AgentHandoff>,
-    receipt: Option<&str>,
+    binding: Option<&AgentTaskBinding>,
     protected_host_summary: Option<&str>,
 ) -> Result<Option<InterAgentCommunication>, String> {
     if matches!(status, AgentStatus::PendingInit | AgentStatus::Running | AgentStatus::Interrupted) {
         return Ok(None);
     }
+    let receipt = binding.map(|binding| {
+        format!(
+            "Receipt: get_agent_task({{\"assignment_id\":\"{}\",\"attempt_id\":\"{}\"}})\nProducer attempt: {}",
+            binding.assignment_id, binding.attempt_id, binding.attempt_id,
+        )
+    });
+    let receipt = receipt.as_deref();
     // Retain first, in the recipient's existing artifact namespace. A bounded
     // handoff must never be the only surviving copy of a report or surfaced result.
     let mut retained = serde_json::json!({
@@ -90,7 +98,6 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
         && artifact.retained_bytes == canonical.exact_bytes && artifact.unavailable_ranges.is_empty())
         .ok_or_else(|| format!("Full child result retention failed; no lossy completion was published: {}",
             artifact.error.as_deref().unwrap_or("incomplete artifact")))?;
-    let original_receipt = receipt;
     let recovery = serde_json::json!({"tool":"read_tool_output", "arguments":{
         "artifact_id":artifact_id, "selectors":[{"kind":"json_pointer", "pointer":""}],
     }, "canonical_sha256":canonical.sha256, "canonical_bytes":canonical.exact_bytes});
@@ -127,11 +134,19 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
         let mut digest = Sha256::new();
         // Hash the full error, not its bounded display. Length framing avoids
         // ambiguous concatenations; the receipt distinguishes explicit retries.
+        // Keep the historical identity spelling so pending deliveries can
+        // deduplicate against mailbox entries created before locators were pinned.
+        let receipt_identity = binding.map(|binding| {
+            format!(
+                "Receipt: get_agent_task({{\"assignment_id\":\"{}\"}})\nProducer attempt: {}",
+                binding.assignment_id, binding.attempt_id,
+            )
+        });
         for part in [
             sender_thread_id.to_string().as_str(),
             communication.author.as_str(),
             communication.recipient.as_str(),
-            original_receipt.unwrap_or_default(),
+            receipt_identity.as_deref().unwrap_or_default(),
             error.as_str(),
         ] {
             digest.update((part.len() as u64).to_le_bytes());

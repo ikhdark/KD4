@@ -1964,7 +1964,9 @@ impl ToolHistoryState {
         target_tokens: u64,
         capture: bool,
     ) -> (Vec<String>, u64, serde_json::Value) {
-        self.pressure_retirement_decision_excluding(items, keep_generations, target_tokens, capture, None)
+        self.pressure_retirement_decision_excluding(
+            items, keep_generations, target_tokens, capture, None, usize::MAX,
+        )
     }
 
     /// Credit only exact output bodies present in the completed logical prompt.
@@ -2002,6 +2004,7 @@ impl ToolHistoryState {
         target_tokens: u64,
         capture: bool,
         exclude: Option<&str>,
+        max_calls: usize,
     ) -> (Vec<String>, u64, serde_json::Value) {
         let reused = crate::tool_occurrence::reused_call_ids(items);
         let retired = items
@@ -2056,10 +2059,17 @@ impl ToolHistoryState {
                     else if sha256(output.as_bytes()) != candidate.derived.bounded_model_output_sha256 { "representation_changed" }
                     else if let Some((_, tokens)) = self.checkpoint_pin_for(candidate) {
                         pin_tokens = Some(tokens);
+                        let reclaim = candidate.derived.bounded_model_output_tokens.saturating_sub(tokens as u64);
                         if exclude == Some(call_id) {
                             "before_candidate_cut"
+                        } else if selected.len() >= max_calls {
+                            "selection_limit"
+                        } else if selected.len() == max_calls - 1 && reclaim < target_tokens - saved {
+                            // Reserve the final slot for a result that meets the target.
+                            // A smaller result here would require retiring an extra output.
+                            "insufficient_reclaim_for_last_slot"
                         } else {
-                            saved = saved.saturating_add(candidate.derived.bounded_model_output_tokens.saturating_sub(tokens as u64));
+                            saved = saved.saturating_add(reclaim);
                             selected.push(call_id.to_string());
                             "selected"
                         }

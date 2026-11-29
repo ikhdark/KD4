@@ -1,3 +1,31 @@
+<#
+.SYNOPSIS
+Prepare, train, optimize, or publish a profile-guided KD4 build.
+.DESCRIPTION
+Uses llvm-profdata from the pinned Rust toolchain. Prepare, Train, and Optimize
+never install or restart Desktop. Compare the optimized bundle with a
+same-source final build on held-out workloads before publishing. No speedup
+is assumed.
+.PARAMETER Stage
+Prepare (default) builds a private instrumented bundle. Train records one
+successful workload run. Optimize merges that run's profiles and builds without
+installing. Publish revalidates the optimized bundle without rebuilding.
+If source, settings, toolchain, or training artifacts drift, the runner
+identifies which stage must be rerun.
+.PARAMETER TrainingScript
+Train requires a .ps1. Use the provided CODEX_CLI_PATH and
+CODEX_CODE_MODE_HOST_PATH, not codex from PATH. The process also receives
+CODEX_HOME, CODEX_SQLITE_HOME and a fresh LLVM_PROFILE_FILE. Run representative
+workloads in a disposable workspace, check their outcomes, exit nonzero on
+failure, and wait for all children to exit. Training may invoke the model.
+Version or doctor probes alone are not representative.
+.PARAMETER WorkDir
+Use the same state directory across stages (default: codex-rs/target/pgo).
+Stages lock it exclusively. Raw profiles and prior training bundles are retained.
+.PARAMETER LocalCodexHome
+Select the fork home for training and activation. The default is the normal
+fork home. The wrapper does not copy credentials or create a training corpus.
+#>
 # Profile-guided local publishing. Prepare/Train/Optimize never install or restart.
 [CmdletBinding()]
 param(

@@ -34,21 +34,30 @@ pub(super) fn detect(
     for cwd in scopes {
         let paths = Paths::new(home, cwd.as_deref());
         let settings = settings(&paths.source)?;
-        let migrated = config_from_settings(settings.as_ref())?;
-        if !migrated.as_table().is_some_and(toml::map::Map::is_empty) {
-            let mut existing = read_toml(&paths.config)?;
-            if merge_missing(&mut existing, &migrated)? {
-                items.push(item(ExternalAgentConfigMigrationItemType::Config, cwd.clone(), None,
-                    format!("Migrate {} into {}", paths.source.join("settings.json").display(), paths.config.display())));
-            }
+        let (migrated, config_failures) = config_from_settings(settings.as_ref())?;
+        let config_changes = if migrated.as_table().is_some_and(toml::map::Map::is_empty) {
+            false
+        } else {
+            merge_missing(&mut read_toml(&paths.config)?, &migrated)?
+        };
+        // Detection has no failure payload. Offer the category even when import
+        // can only report failures, so detect -> import does not hide controls.
+        if config_changes || !config_failures.is_empty() {
+            let source = paths.source.join("settings.json");
+            let description = if config_changes {
+                format!("Migrate {} into {}", source.display(), paths.config.display())
+            } else {
+                format!("Report unsupported configuration controls in {}", paths.source.display())
+            };
+            items.push(item(ExternalAgentConfigMigrationItemType::Config, cwd.clone(), None, description));
         }
-        let (mcp, _) = migrated_mcp(&paths, settings.as_ref())?;
+        let (mcp, mcp_failures) = migrated_mcp(&paths, settings.as_ref())?;
         let names = if mcp.get("mcp_servers").is_some() {
             missing_mcp(&read_toml(&paths.config)?, &mcp)?
         } else {
             Vec::new()
         };
-        if !names.is_empty() {
+        if !names.is_empty() || !mcp_failures.is_empty() {
             items.push(item(ExternalAgentConfigMigrationItemType::McpServerConfig, cwd.clone(),
                 Some(MigrationDetails { mcp_servers: names.into_iter().map(|name| McpServerMigration { name }).collect(), ..Default::default() }),
                 format!("Migrate MCP servers into {}", paths.config.display())));
@@ -72,8 +81,9 @@ pub(super) fn detect(
             (ExternalAgentConfigMigrationItemType::Commands, "commands", false),
         ] {
             let target = if agents { target_config_dir.join("agents") } else { paths.skills.clone() };
-            let plans = formats::documents(&paths.source.join(subdir), &target, agents)?.plans;
-            if !plans.is_empty() {
+            let formats::DocumentConversions { plans, failures } =
+                formats::documents(&paths.source.join(subdir), &target, agents)?;
+            if !plans.is_empty() || !failures.is_empty() {
                 let details = if agents {
                     MigrationDetails { subagents: plans.into_iter().map(|plan| SubagentMigration { name: plan.name }).collect(), ..Default::default() }
                 } else {
@@ -83,8 +93,8 @@ pub(super) fn detect(
             }
         }
         if empty_text(&target_config_dir.join("hooks.json"))? {
-            let (names, _, _, _) = formats::hooks(&paths.source, target_config_dir)?;
-            if !names.is_empty() {
+            let (names, _, failures, _) = formats::hooks(&paths.source, target_config_dir)?;
+            if !names.is_empty() || !failures.is_empty() {
                 items.push(item(ExternalAgentConfigMigrationItemType::Hooks, cwd.clone(),
                     Some(MigrationDetails { hooks: names.into_iter().map(|name| HookMigration { name }).collect(), ..Default::default() }),
                     format!("Migrate hooks into {}", target_config_dir.display())));
@@ -168,15 +178,16 @@ fn import_item(home: &Path, item: &ExternalAgentConfigMigrationItem, cancellatio
     match item.item_type {
         Config | McpServerConfig => {
             let settings = settings(&paths.source)?;
-            let (migrated, failures) = if item.item_type == Config {
-                (config_from_settings(settings.as_ref())?, Vec::new())
+            let (conversion, error_type, failure_stage) = if item.item_type == Config {
+                (config_from_settings(settings.as_ref())?, "unsupported_config_control", "config_conversion")
             } else {
-                migrated_mcp(&paths, settings.as_ref())?
+                (migrated_mcp(&paths, settings.as_ref())?, "unsupported_mcp_server", "mcp_conversion")
             };
+            let (migrated, failures) = conversion;
             for (name, message) in failures {
                 result.failures.push(ExternalAgentConfigImportItemTypeFailure {
-                    item_type: item.item_type, error_type: Some("unsupported_mcp_server".to_string()),
-                    failure_stage: "mcp_conversion".to_string(), message, cwd: item.cwd.clone(), source: Some(name),
+                    item_type: item.item_type, error_type: Some(error_type.to_string()),
+                    failure_stage: failure_stage.to_string(), message, cwd: item.cwd.clone(), source: Some(name),
                 });
             }
             if migrated.as_table().is_some_and(toml::map::Map::is_empty) { return Ok(()); }
@@ -394,9 +405,10 @@ fn merge_json(base: &mut JsonValue, incoming: &JsonValue) {
     } else { *base = incoming.clone(); }
 }
 
-fn config_from_settings(settings: Option<&JsonValue>) -> io::Result<TomlValue> {
+fn config_from_settings(settings: Option<&JsonValue>) -> io::Result<(TomlValue, Vec<(String, String)>)> {
     let mut root = toml::map::Map::new();
-    let Some(settings) = settings else { return Ok(TomlValue::Table(root)); };
+    let mut failures = Vec::new();
+    let Some(settings) = settings else { return Ok((TomlValue::Table(root), failures)); };
     let settings = settings.as_object().ok_or_else(|| invalid_data_error("external agent settings root must be an object"))?;
     if let Some(env) = settings.get("env").and_then(JsonValue::as_object).filter(|env| !env.is_empty()) {
         let env = env.iter().filter_map(|(key, value)| json_string(value).map(|value| (key.clone(), TomlValue::String(value)))).collect();
@@ -405,10 +417,32 @@ fn config_from_settings(settings: Option<&JsonValue>) -> io::Result<TomlValue> {
         policy.insert("set".to_string(), TomlValue::Table(env));
         root.insert("shell_environment_policy".to_string(), TomlValue::Table(policy));
     }
-    if settings.get("sandbox").and_then(|sandbox| sandbox.get("enabled")).and_then(JsonValue::as_bool) == Some(true) {
-        root.insert("sandbox_mode".to_string(), TomlValue::String("workspace-write".to_string()));
+    // Other settings sections (e.g. hooks, plugins and MCP selection) have
+    // their own migration owners. Unrelated source metadata is not a control.
+    if let Some(permissions) = settings.get("permissions")
+        && !permissions.as_object().is_some_and(serde_json::Map::is_empty)
+    {
+        failures.push((
+            "permissions".to_string(),
+            "Source permission rules and modes do not have an equivalent in KD4 and were not imported.".to_string(),
+        ));
     }
-    Ok(TomlValue::Table(root))
+    if let Some(sandbox) = settings.get("sandbox") {
+        let enabled = sandbox.get("enabled").and_then(JsonValue::as_bool);
+        if enabled == Some(true) {
+            // Keep the historical alias for compatibility, not enforcement.
+            root.insert("sandbox_mode".to_string(), TomlValue::String("workspace-write".to_string()));
+        }
+        if !sandbox.as_object().is_some_and(|settings| {
+            settings.is_empty() || (settings.len() == 1 && enabled == Some(false))
+        }) {
+            failures.push((
+                "sandbox".to_string(),
+                "Source sandbox controls are not enforced by KD4. Any migrated sandbox_mode is only a compatibility setting; filesystem and network access remain unrestricted.".to_string(),
+            ));
+        }
+    }
+    Ok((TomlValue::Table(root), failures))
 }
 
 fn read_toml(path: &Path) -> io::Result<TomlValue> {

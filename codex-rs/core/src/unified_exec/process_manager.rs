@@ -1796,6 +1796,7 @@ impl UnifiedExecProcessManager {
                     process_id_reservation,
                     request.tty,
                     request.attempt_key.clone(),
+                    request.managed_build_wait_key.take(),
                     request.raw_output_artifact.clone(),
                     Arc::clone(&transcript),
                     Arc::clone(&initial_exec_command_active),
@@ -2162,6 +2163,17 @@ impl UnifiedExecProcessManager {
     ) -> Result<ExecCommandToolOutput, UnifiedExecError> {
         let process_id = request.process_id;
 
+        // The background candidate scan cannot reserve the interaction.
+        // Recheck without joining the queue, before updating last_used; a
+        // user poll admitted since the scan owns this process for this drain.
+        let background_interaction = if observation == WriteStdinObservation::BackgroundCompletion {
+            Some(locked_process.interaction_lock().try_lock_owned().map_err(|_| {
+                UnifiedExecError::process_failed("background completion skipped a busy process".into())
+            })?)
+        } else {
+            None
+        };
+
         // Capture stable controls before spending the interaction-queue budget.
         // Timeout handback must not reacquire store or artifact readiness locks.
         let prepared_handles = match self
@@ -2214,7 +2226,9 @@ impl UnifiedExecProcessManager {
                 }
             }
         };
-        let guard = if input_operation {
+        let guard = if background_interaction.is_some() {
+            background_interaction
+        } else if input_operation {
             poll_stdin_before(poll_bound, cancellation, guard).await
         } else {
             match poll_bound {
@@ -2887,6 +2901,7 @@ impl UnifiedExecProcessManager {
         process_id_reservation: &mut ProcessIdReservation,
         tty: bool,
         attempt_key: crate::tools::command_execution::CommandAttemptKey,
+        managed_build_wait_key: Option<super::ManagedBuildWaitKey>,
         raw_output_artifact: crate::tools::command_output_artifact::RawOutputArtifact,
             transcript: Arc<tokio::sync::Mutex<HeadTailBuffer>>,
         initial_exec_command_active: Arc<AtomicBool>,
@@ -2920,6 +2935,7 @@ impl UnifiedExecProcessManager {
             hook_cwd,
             tty,
             validation_launch,
+            managed_build_wait: managed_build_wait_key.map(|key| (key, false)),
             session: Arc::downgrade(&context.session),
             last_used: started_at,
         };

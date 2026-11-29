@@ -1157,7 +1157,7 @@ pub(super) fn measure_responses_request_after_dispatch(
                         ModelRequestMeasurements::for_responses_request_from_encoded_cancellable(
                             &request,
                             &provenance,
-                            &prompt.base_instructions.text,
+                            &prompt.base_instructions,
                             Some(&blocking_cancellation),
                             encoded,
                             logical_request_bytes.unwrap_or(wire_request_bytes),
@@ -1173,7 +1173,7 @@ pub(super) fn measure_responses_request_after_dispatch(
                             ModelRequestMeasurements::for_responses_request_cancellable(
                                 &request,
                                 &provenance,
-                                &prompt.base_instructions.text,
+                                &prompt.base_instructions,
                                 Some(&blocking_cancellation),
                                 logical_request_bytes,
                             )
@@ -1182,7 +1182,7 @@ pub(super) fn measure_responses_request_after_dispatch(
                     None => ModelRequestMeasurements::for_responses_request_cancellable(
                         &request,
                         &provenance,
-                        &prompt.base_instructions.text,
+                        &prompt.base_instructions,
                         Some(&blocking_cancellation),
                         logical_request_bytes,
                     )?,

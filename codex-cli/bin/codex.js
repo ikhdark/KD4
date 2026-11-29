@@ -38,6 +38,29 @@ async function main() {
   const targetTriple = nativeTarget.targetTriple;
   const platformPackage = nativeTarget.package;
 
+  function localInstallHint() {
+    const recovery =
+      `Install the launcher and ${platformPackage} native tarballs from the same local KD4 staging run, not from the public registry.`;
+    const version = packageJson.version;
+    // Use the default filenames written by stage_npm_packages.py. Only
+    // interpolate known platform aliases and a shell-safe package version.
+    if (
+      platform !== "win32" ||
+      (arch !== "x64" && arch !== "arm64") ||
+      platformPackage !== `@openai/codex-win32-${arch}` ||
+      typeof version !== "string" ||
+      !/^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version)
+    ) {
+      return recovery;
+    }
+    return [
+      recovery,
+      "With the default tarball names, run this in PowerShell from their directory:",
+      `  npm install -g --offline --include=optional ".\\codex-npm-${version}.tgz" "${platformPackage}@file:.\\codex-npm-win32-${arch}-${version}.tgz"`,
+      "Then run codex --help.",
+    ].join("\n");
+  }
+
   function findCodexExecutable() {
     let vendorRoot;
     let resolvedPlatformPackage = false;
@@ -59,7 +82,7 @@ async function main() {
       }
       if (installedVersion !== expectedVersion) {
         throw new Error(
-          `Native package version mismatch for ${platformPackage}: expected ${expectedVersion}, found ${installedVersion ?? "no version"}. Reinstall this KD4 package from the same fork release artifact.`,
+          `Native package version mismatch for ${platformPackage}: expected ${expectedVersion}, found ${installedVersion ?? "no version"}.\n${localInstallHint()}`,
         );
       }
       vendorRoot = path.join(path.dirname(packageJsonPath), "vendor");
@@ -84,9 +107,7 @@ async function main() {
     const reason = resolvedPlatformPackage
       ? `Optional dependency ${platformPackage} is installed but its native executable is missing: ${codexExecutable}.`
       : `Missing optional dependency ${platformPackage}.`;
-    throw new Error(
-      `${reason} Reinstall this KD4 package from the same fork release artifact.`,
-    );
+    throw new Error(`${reason}\n${localInstallHint()}`);
   }
 
   const binaryPath = findCodexExecutable();

@@ -49,6 +49,8 @@ struct WriteStdinArgs {
     acknowledge_only: bool,
     #[serde(default)]
     status_only: bool,
+    #[serde(default, rename = "__codex_record_build_wait_timeout")]
+    record_build_wait_timeout: bool,
     #[serde(default)]
     event_filter: Option<crate::unified_exec::ProcessEventFilter>,
 }
@@ -183,6 +185,29 @@ impl WriteStdinHandler {
         };
 
         let args: WriteStdinArgs = parse_arguments(&arguments)?;
+        if args.record_build_wait_timeout {
+            if !matches!(source, ToolCallSource::CodeMode { .. }) {
+                return Err(argument_refusal("build wait acknowledgement is internal to Code Mode"));
+            }
+            let Some(incarnation) = args.incarnation.filter(|_| {
+                args.status_only && args.chars.is_empty() && !args.terminate
+                    && !args.close_stdin && !args.acknowledge_only && args.event_filter.is_none()
+                    && args.yield_time_ms.is_none() && args.wait_for_output.is_none()
+                    && args.max_output_tokens.is_none()
+            }) else {
+                return Err(argument_refusal("build wait acknowledgement requires only an owned handle"));
+            };
+            let recorded = session.services.unified_exec_manager
+                .record_managed_build_wait_timeout(&turn.sub_id, args.session_id, incarnation)
+                .await;
+            let result = serde_json::json!({
+                "status_only": true,
+                "build_wait_timeout_recorded": recorded,
+            });
+            return Ok(boxed_tool_output(
+                codex_tools::JsonToolOutput::skipped(result).with_code_mode_failure_as_data(),
+            ));
+        }
         if args.acknowledge_only
             && (args.chars.is_empty() || args.chars == "\u{3}" || args.close_stdin || args.terminate
                 || args.status_only || args.event_filter.is_some()

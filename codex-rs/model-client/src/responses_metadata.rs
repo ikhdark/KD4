@@ -193,10 +193,8 @@ impl CodexResponsesMetadata {
         self.session_id.clone()
     }
 
-    /// By default, `prompt_cache_key` follows the caller's session, including its agent tree.
-    /// Independent sessions no longer share installation buckets. This removes
-    /// client-side key contention; it does not establish why the provider missed
-    /// any particular request or guarantee a warm first request.
+    /// Fallback for requests without a named group or a supported shared accounting
+    /// scope. It follows the caller's session, including its agent tree.
     pub(crate) fn prompt_cache_routing_id(&self) -> String {
         self.session_id.clone()
     }

@@ -108,11 +108,12 @@ def _raise_for_failed_turn(
     raise TurnRunError(message, turn_id=turn.id, terminal=turn, result=result, thread_id=thread_id)
 
 
-def _collect_turn_result(stream: Iterator[Notification], *, turn_id: str) -> TurnResult:
+def _collect_turn_result(
+    stream: Iterator[Notification], *, turn_id: str, thread_id: str | None = None
+) -> TurnResult:
     completed: TurnCompletedNotification | None = None
     items: list[ThreadItem] = []
     usage: ThreadTokenUsage | None = None
-    thread_id: str | None = None
 
     try:
         for event in stream:
@@ -193,12 +194,11 @@ def _finish_turn_result(
 
 
 async def _collect_async_turn_result(
-    stream: AsyncIterator[Notification], *, turn_id: str
+    stream: AsyncIterator[Notification], *, turn_id: str, thread_id: str | None = None
 ) -> TurnResult:
     completed: TurnCompletedNotification | None = None
     items: list[ThreadItem] = []
     usage: ThreadTokenUsage | None = None
-    thread_id: str | None = None
 
     try:
         async for event in stream:

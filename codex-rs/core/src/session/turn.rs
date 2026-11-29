@@ -540,13 +540,7 @@ pub(crate) fn run_turn<'a>(
         let mut last_agent_message: Option<String> = None;
         let mut surfaced_result: Option<SurfacedToolResult> = None;
         let mut reconciled_final_epoch = None;
-        let mut output_state = TurnOutputState {
-            no_prose_authorized: turn_context
-                .extension_data
-                .get::<NoProseAuthorization>()
-                .is_some(),
-            ..Default::default()
-        };
+        let mut output_state = TurnOutputState::default();
         // Keep each proof only for the immediately following admitted sample.
         let mut blocked_delivery: Option<BlockedNativeDelivery> = None;
         let mut accepted_final_message = None;
@@ -663,6 +657,10 @@ pub(crate) fn run_turn<'a>(
                 completion_evidence = None;
                 provider_overflow_recovery_attempted = false;
                 turn_execution.accepted_context_input(recorded_input.instructions_changed);
+                // Only incorporated input revokes this turn's answer-delivery grant.
+                // Request composition (including compaction) and output acceptance
+                // read the same grant; rejected or deferred input leaves it alone.
+                turn_context.extension_data.remove::<NoProseAuthorization>();
                 output_state = TurnOutputState::default();
                 blocked_delivery = None;
                 if kd4_runtime && turn_context.collaboration_mode.mode != ModeKind::Plan {
@@ -854,8 +852,8 @@ pub(crate) fn run_turn<'a>(
                 .and_then(|_| turn_execution.unresolved_plan())
                 .map(|plan| plan.revision.clone());
             let sampling_request_result: CodexResult<_> = async {
-                // Resolve once: checkpoint references and this logical request
-                // must consume the same live policy, including explicit overrides.
+                // Resolve once so checkpoint references and this request use
+                // the same effective policy, including any explicit override.
                 let base_instructions = validation_mode_base_instructions(&turn_context).await;
                 if generation_id.ordinal == 0 {
                     super::workflow_checkpoint::audit_effective_policy_preflight(&base_instructions.text);
@@ -897,19 +895,17 @@ pub(crate) fn run_turn<'a>(
 
                 // Construct the input that we will send to the model.
                 let mcp_snapshot = step_context.mcp_tool_snapshot().await;
-                // The model needs to know which catalogs are incomplete, not which
-                // phase of startup or recovery each server is in. Keep operational
-                // status in MCP and append a notice only when the affected set changes.
-                let incomplete_servers = mcp_snapshot
-                    .pending_servers
-                    .iter()
-                    .chain(&mcp_snapshot.failed_servers)
-                    .map(String::as_str)
-                    .collect::<std::collections::BTreeSet<_>>();
-                if !incomplete_servers.is_empty() {
+                // Keep pending discovery distinct from a failed or cancelled
+                // attempt. Ordering alone is not a change in availability.
+                use crate::context::mcp_catalog_notice::MCP_DISCOVERY_COMPLETE_NOTICE;
+                use crate::context::mcp_catalog_notice::mcp_catalog_incomplete_notice;
+                if let Some(notice) = mcp_catalog_incomplete_notice(
+                    mcp_snapshot.pending_servers.iter().map(String::as_str),
+                    mcp_snapshot.failed_servers.iter().map(String::as_str),
+                ) {
                     record_context_notice_if_changed(
                         sess.as_ref(), turn_context.as_ref(), "mcp_catalog_availability",
-                        ContextNoticeUpdate::Upsert(&format!("MCP discovery is incomplete for {incomplete_servers:?}. Already advertised tools remain usable. A later step may discover more capabilities.")),
+                        ContextNoticeUpdate::Upsert(&notice),
                     ).await?;
                 } else if !mcp_snapshot.temporarily_unavailable {
                     // A coherent capture with nothing pending or failed supersedes an
@@ -975,6 +971,7 @@ pub(crate) fn run_turn<'a>(
                     Arc::clone(&turn_diff_tracker),
                     &mut client_session,
                     &responses_metadata,
+                    &mut world_state,
                     sampling_request_input,
                     &selected_skill_invocations,
                     &mut first_router,
@@ -1019,6 +1016,7 @@ pub(crate) fn run_turn<'a>(
                         tool_result_continuation,
                         server_end_turn_false,
                         required_tool_terminal,
+                        background_completions,
                     } = sampling_request_output;
                     turn_execution.refresh_plan(
                         if turn_context.collaboration_mode.mode == ModeKind::Plan {
@@ -1027,7 +1025,7 @@ pub(crate) fn run_turn<'a>(
                             sess.services.plan_store.execution_snapshot().await
                         },
                     );
-                    turn_execution.settle(&request_signals);
+                    turn_execution.settle(&request_signals, &background_completions);
                     let progress_kinds = turn_execution.observe_progress(
                         &request_baselines,
                         &request_signals,
@@ -1108,7 +1106,7 @@ pub(crate) fn run_turn<'a>(
                         final_message_candidate,
                         output_revision,
                         !tool_result_continuation,
-                        turn_context.final_output_json_schema.is_none(),
+                        no_prose_authorized(&turn_context),
                     );
                     if let Some(evidence) = request_signals.completion_evidence_key() {
                         completion_evidence = Some(evidence);
@@ -1337,11 +1335,22 @@ pub(crate) fn run_turn<'a>(
                     // Retire consumed, exactly recoverable evidence above the
                     // steady-state ceiling once re-sending it has cost more than
                     // the cache miss retiring it causes, rather than only at the
-                    // compaction limit. This costs no model request. Only a
-                    // continuing turn builds a next prompt, so a finishing turn
-                    // gains nothing from retiring.
+                    // compaction limit. A tool-free terminal continuation has no
+                    // further tool loop to amortize a proactive prefix rewrite.
+                    // Mandatory pressure relief and prepared-prompt admission
+                    // below still apply, including to the terminal request.
+                    // Admission also fences tools after a typed receipt is sealed
+                    // or when the regular-generation budget is exhausted. These
+                    // continuations need not already carry the terminal flag.
+                    let next_request_is_tool_free = pending_generation_request
+                        .as_ref()
+                        .is_some_and(|request| request.terminal_completion_only)
+                        || authored_receipt_sealed()
+                        || (!has_pending_input
+                            && !logical_generation_budget.has_regular_generation_capacity());
                     let mut token_status = token_status;
                     if needs_follow_up
+                        && !next_request_is_tool_free
                         && !token_status.token_limit_reached
                         && retire_consumed_tool_outputs_before_limit(
                             sess.as_ref(),
@@ -1447,6 +1456,7 @@ pub(crate) fn run_turn<'a>(
                             &sess,
                             Arc::clone(&step_context),
                             /*fallback_step_context*/ None,
+                            &selected_skill_invocations,
                             &mut client_session,
                             Some(Arc::clone(&world_state)),
                             CompactionReason::ContextLimit,
@@ -2076,9 +2086,16 @@ pub(crate) fn run_turn<'a>(
                             ).await;
                             return Ok(after_agent_abort_result(None, None, defer_pending_input));
                         }
+                        // A native picker dismissal has the same publish-time
+                        // steering race as a carried delivery. The original input
+                        // still owns its eligibility through the history append.
+                        if reused_final || candidate.as_ref().is_some_and(|result| {
+                            result.adapter == "artifact_handoff"
+                        }) {
+                            reconciled_final_epoch = Some(step_context.user_intent_epoch);
+                        }
                         surfaced_result = candidate;
                         if reused_final {
-                            reconciled_final_epoch = Some(step_context.user_intent_epoch);
                             last_agent_message = completion_message;
                         }
                         accepted_final_message = if surfaced_result.is_none() {
@@ -2170,6 +2187,7 @@ pub(crate) fn run_turn<'a>(
                         &sess,
                         Arc::clone(&step_context),
                         None,
+                        &selected_skill_invocations,
                         &mut client_session,
                         Some(Arc::clone(&world_state)),
                         CompactionReason::ContextLimit,
@@ -2306,6 +2324,11 @@ struct ComposedRequestPolicy {
 #[derive(Default)]
 struct RequestPolicyCache(Mutex<Option<ComposedRequestPolicy>>);
 
+fn no_prose_authorized(turn: &TurnContext) -> bool {
+    turn.final_output_json_schema.is_none()
+        && turn.extension_data.get::<NoProseAuthorization>().is_some()
+}
+
 /// Refresh the default policy for normal sampling and compaction alike. Explicit
 /// overrides and authored catalog policies retain their replacement semantics.
 pub(crate) async fn validation_mode_base_instructions(turn: &TurnContext) -> Arc<BaseInstructions> {
@@ -2322,8 +2345,7 @@ pub(crate) async fn validation_mode_base_instructions(turn: &TurnContext) -> Arc
     } else {
         RequestPolicySource::Prepared(Arc::clone(&turn.base_instructions))
     };
-    let allow_no_prose = turn.final_output_json_schema.is_none()
-        && turn.extension_data.get::<NoProseAuthorization>().is_some();
+    let allow_no_prose = no_prose_authorized(turn);
     let cache = turn.extension_data.get_or_init(RequestPolicyCache::default);
     let mut entry = cache.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(entry) = entry.as_ref()
@@ -2337,7 +2359,7 @@ pub(crate) async fn validation_mode_base_instructions(turn: &TurnContext) -> Arc
     // only avoids combining unchanged text and overlays again; it does not
     // participate in observing the file or deciding current turn authority.
     const DIRECTIVE: &str =
-        "Full .5 is the only validation policy: Compile checks and other task-authorized operations are allowed; tests, full test suites, and test creation remain forbidden in every language. Non-test KD4 scripts/ workflows, including their non-compilation checks and just publish-local-codex-final, are explicitly permitted after inspecting their current options and delegated workload. Other non-compilation checks remain prohibited. Builds, formatting/editing, benchmarks, and KDA/KDR operations remain allowed unless they execute a prohibited workload. Preserve permissions and built-in safeguards. The base instructions define authorization and restrictions.";
+        "Full .5 is the only validation policy. Compile checks and other task-authorized operations are allowed. Tests, full test suites, and test creation are forbidden in every language. Non-compilation checks are prohibited except for workflows explicitly permitted by the active validation policy; consult applicable project guidance for local workflows. Builds, formatting, editing, and benchmarks remain allowed unless they execute a prohibited workload. Preserve permissions and built-in safeguards. The base instructions define authorization and restrictions.";
     const VALIDATION_PREFIX: &str = "\n\n<validation_mode>\n";
     const VALIDATION_SUFFIX: &str = "\nFollow the base instructions for validation authorization, retry, evidence, and completion rules.\nThere is no validation attempt cap. When compilation is authorized, repair recompiles require changed relevant inputs. Explicit user restrictions still apply. Consume already-running work through its owner without launching duplicates.\n</validation_mode>";
     const ANSWER_DELIVERY: &str = "\n\n<answer_delivery>\nThe original turn/start request explicitly permits completion without prose. After completing all required work, you may declare that disposition with an exactly empty completed final_answer message, not an absent final item, commentary, or an interrupted response. This permission does not waive completion hooks or a truthful blocker. Later accepted input revokes this permission.\n</answer_delivery>";
@@ -2726,7 +2748,13 @@ fn context_notice_item_if_changed(
         _ => return None,
     };
     let rendered = format!("{opening}\n{text}\n</{marker}>");
-    if previous == Some(&rendered) {
+    if previous.is_some_and(|previous| {
+        previous == &rendered
+            || (marker == "mcp_catalog_availability"
+                && crate::context::mcp_catalog_notice::same_mcp_catalog_availability(
+                    previous, &rendered,
+                ))
+    }) {
         return None;
     }
     Some(ResponseItem::Message {
@@ -2737,9 +2765,6 @@ fn context_notice_item_if_changed(
         internal_chat_message_metadata_passthrough: None,
     })
 }
-
-/// Settled state that supersedes an earlier incomplete-discovery notice.
-const MCP_DISCOVERY_COMPLETE_NOTICE: &str = "MCP discovery is complete: no servers are pending, failed, or cancelled. Earlier incomplete-discovery notices no longer apply.";
 
 /// Rough text capacity illustration, not a measured token or timing model.
 const SCOPE_ESTIMATE_BYTES_PER_TOKEN: i64 = 4;
@@ -3923,6 +3948,7 @@ fn stabilize_pending_turn_plan<'a>(
                     turn_context,
                     client_session,
                     Arc::clone(&plan.step_context),
+                    &plan.skill_plan.invocations,
                     plan.projected_prompt_pressure,
                     plan.pending_body_floor_tokens,
                     plan.pending_body_growth_tokens,
@@ -3973,7 +3999,9 @@ fn stabilize_pending_turn_plan<'a>(
                     .record_planning_semantic_effect();
                 if inventory_changed {
                     last_retry_reason = "MCP dependency installation changed the inventory";
-                    client_session.invalidate_incremental_history("model-visible planning effect");
+                    // Rebuild the plan, not the provider's accepted history. The rebuilt
+                    // request still has to prove the same wire properties and inherited
+                    // input prefix before it can use previous_response_id.
                     turn_context
                         .turn_timing_state
                         .record_planning_invalidation();
@@ -4660,6 +4688,7 @@ async fn run_pending_input_pre_sampling_compact(
     turn_context: &Arc<TurnContext>,
     client_session: &mut ModelClientSession,
     step_context: Arc<StepContext>,
+    selected_skill_invocations: &[SkillInvocation],
     projected_prompt_pressure: ProjectedPromptPressure,
     pending_body_floor_tokens: i64,
     pending_body_growth_tokens: i64,
@@ -4775,6 +4804,7 @@ async fn run_pending_input_pre_sampling_compact(
         sess,
         step_context,
         /*fallback_step_context*/ None,
+        selected_skill_invocations,
         client_session,
         /*prefetched_world_state*/ None,
         CompactionReason::ContextLimit,
@@ -4915,6 +4945,7 @@ async fn maybe_run_previous_model_inline_compact(
             sess,
             step_context,
             fallback_step_context,
+            /*selected_skill_invocations*/ &[],
             client_session,
             /*prefetched_world_state*/ None,
             CompactionReason::CompHashChanged,
@@ -4984,6 +5015,7 @@ async fn maybe_run_previous_model_inline_compact(
             sess,
             step_context,
             fallback_step_context,
+            /*selected_skill_invocations*/ &[],
             client_session,
             /*prefetched_world_state*/ None,
             CompactionReason::ModelDownshift,
@@ -5013,6 +5045,12 @@ async fn maybe_run_previous_model_inline_compact(
 const CONTEXT_PRESSURE_KEPT_GENERATIONS: usize = 3;
 /// After the summary request failed, keep only the newest generation inline.
 const FAILED_COMPACTION_KEPT_GENERATIONS: usize = 1;
+/// Routine soft-limit retirement must reclaim at least this share of the band
+/// between the automatic-compaction limit and its two-thirds target (a
+/// twenty-fourth of the limit). In recorded sessions every smaller relief was
+/// back at the limit within sixteen requests, usually two, each re-read up to
+/// the whole history uncached, and the summary followed regardless.
+const ROUTINE_SOFT_RETIREMENT_MIN_RECLAIM_DIVISOR: i64 = 8;
 
 // Demand substantial absolute and relative savings before rewriting an old prefix.
 // In particular, switching back may still find the old model's prefix warm.
@@ -5231,8 +5269,6 @@ async fn retire_consumed_tool_outputs_before_limit(
         observation.outcome = "estimate_unavailable";
         return false;
     };
-    // The score no longer needs the snapshot; don't make the live append copy it.
-    drop(history);
     let rewritten = u64::try_from(history_tokens)
         .unwrap_or(0)
         .saturating_sub(saved);
@@ -5243,9 +5279,11 @@ async fn retire_consumed_tool_outputs_before_limit(
         "cached_cost_numerator":CACHED_INPUT_COST_NUMERATOR,
         "cached_cost_denominator":CACHED_INPUT_COST_DENOMINATOR,
     });
-    if u128::from(carried) * CACHED_INPUT_COST_NUMERATOR
-        < u128::from(rewritten) * (CACHED_INPUT_COST_DENOMINATOR - CACHED_INPUT_COST_NUMERATOR)
-    {
+    let rent_covers_rewrite = |rent: u64, suffix: u64| {
+        u128::from(rent) * CACHED_INPUT_COST_NUMERATOR
+            >= u128::from(suffix) * (CACHED_INPUT_COST_DENOMINATOR - CACHED_INPUT_COST_NUMERATOR)
+    };
+    if !rent_covers_rewrite(carried, rewritten) {
         trace!(
             carried_tokens = carried,
             estimated_saved_tokens = saved,
@@ -5255,6 +5293,64 @@ async fn retire_consumed_tool_outputs_before_limit(
         observation.outcome = "not_cost_effective";
         return false;
     }
+    // Only try a later cut once the default batch is ready to publish.
+    // Compare the pin projections: evicted arguments and reasoning retirement
+    // can move the first divergent item earlier than the first replaced result.
+    let (ids, estimate, decisions) = history.pressure_retirement_later_cut(
+        CONTEXT_PRESSURE_KEPT_GENERATIONS, excess, &call_ids[0], call_ids.len(),
+    );
+    let (call_ids, saved) = if estimate >= excess && ids.len() <= call_ids.len() {
+        let project = |ids: &[String]| {
+            let mut projected = history.clone();
+            let checkpoint = crate::tool_history::pressure_retirement_checkpoint(
+                ids,
+                crate::tool_history::PressureRetirementTrigger::Proactive,
+                serde_json::Value::Null,
+            );
+            projected.record_items(
+                std::iter::once(&checkpoint),
+                turn_context.model_info.truncation_policy.into(),
+            );
+            projected
+        };
+        let modalities = &turn_context.model_info.input_modalities;
+        let (baseline_prefix, baseline_tokens, baseline_suffix) =
+            history.retirement_sampling_rewrite(&project(&call_ids), modalities);
+        let (later_prefix, later_tokens, later_suffix) =
+            history.retirement_sampling_rewrite(&project(&ids), modalities);
+        // A later cut cannot spend rent paid by the output it leaves inline.
+        let later_carried = {
+            let state = sess.state.lock().await;
+            ids.iter()
+                .filter_map(|id| state.proactive_retirement_rent_by_call.get(id))
+                .copied()
+                .fold(0_u64, u64::saturating_add)
+        };
+        if later_prefix > baseline_prefix
+            && later_tokens <= baseline_tokens
+            && later_suffix < baseline_suffix
+            && rent_covers_rewrite(later_carried, later_suffix)
+        {
+            observation.output_decisions = decisions;
+            observation.selected_outputs = ids.len();
+            let saved = saved.min(estimate);
+            observation.estimated_saved_tokens = i64::try_from(saved).unwrap_or(i64::MAX);
+            observation.supporting_state["later_cut"] = serde_json::json!({
+                "baseline_shared_prefix_items":baseline_prefix,
+                "shared_prefix_items":later_prefix,
+                "baseline_prompt_tokens_estimate":baseline_tokens,
+                "prompt_tokens_estimate":later_tokens,
+                "carried_tokens":later_carried,
+                "rewritten_tokens_estimate":later_suffix,
+            });
+            (ids, saved)
+        } else {
+            (call_ids, saved)
+        }
+    } else {
+        (call_ids, saved)
+    };
+    drop(history);
     let checkpoint = crate::tool_history::pressure_retirement_checkpoint(
         &call_ids,
         crate::tool_history::PressureRetirementTrigger::Proactive,
@@ -5451,9 +5547,10 @@ impl Drop for RetirementAttemptObservation<'_> {
 /// Retires consumed tool results to their recovery pins; read_tool_output
 /// still recovers their exact bytes. Returns true when that alone brings the
 /// context under both its automatic-compaction and physical window limits,
-/// so the LLM summary is unnecessary. An insufficient candidate is left for
-/// summarization; if new history arrives during publication, valid pins remain
-/// and compaction follows.
+/// so the LLM summary is unnecessary. An insufficient candidate, including
+/// routine soft relief below `ROUTINE_SOFT_RETIREMENT_MIN_RECLAIM_DIVISOR`'s
+/// floor, is left for summarization; if new history arrives during
+/// publication, valid pins remain and compaction follows.
 ///
 /// `projected_pressure` is the next prompt's absolute projection when the
 /// caller triggered on it instead of on live usage. Retirement must clear the
@@ -5508,6 +5605,16 @@ async fn retire_consumed_tool_outputs_for_context_pressure(
         observation.outcome = "below_target";
         return false;
     }
+    // Pins rewrite the prompt behind the provider's cached prefix, so the next
+    // request re-reads the remaining history uncached. Routine soft relief
+    // that only dips under the limit returns to it within a few requests and
+    // repeats that rewrite until the summary runs anyway. Physical-window
+    // relief and recovery after a failed summary keep any fitting reclaim.
+    let minimum_reclaim = if hard_reclaim == 0 && kept_generations == CONTEXT_PRESSURE_KEPT_GENERATIONS {
+        limit.saturating_sub(target) / ROUTINE_SOFT_RETIREMENT_MIN_RECLAIM_DIVISOR
+    } else {
+        0
+    };
     let candidate = sess.clone_history().await;
     let (mut call_ids, _, decisions) = candidate.pressure_retirement_decision(kept_generations, excess);
     observation.output_decisions = decisions;
@@ -5552,23 +5659,38 @@ async fn retire_consumed_tool_outputs_for_context_pressure(
     observation.estimate_available = true;
     observation.estimated_saved_tokens = saved;
     let fits = |saved: i64| {
-        saved > 0 && status.auto_compact_scope_tokens.saturating_sub(saved) < limit
+        saved > 0 && saved >= minimum_reclaim
+            && status.auto_compact_scope_tokens.saturating_sub(saved) < limit
             && status.full_context_window_limit
                 .is_none_or(|full| pressure_tokens.saturating_sub(saved) < full)
     };
     if !fits(saved) {
+        // Published checkpoints keep their existing evidence; only a refused
+        // attempt records the floor it was measured against.
+        if minimum_reclaim > 0 {
+            observation.supporting_state["minimum_reclaim_tokens"] = minimum_reclaim.into();
+        }
         observation.outcome = "insufficient_reclaim";
         return false;
     }
-    // Exactly one trial, only on live routine total-scope soft relief. No
-    // publication, context discount or budget effect before choosing.
+    // Try one later cut only for live routine soft relief. Both limit scopes
+    // use the same absolute reclaim; body scope additionally needs an established
+    // prefill. Hard relief, projected admission and failure recovery keep the
+    // original selection.
+    let scope_has_baseline = match turn_context.config.model_auto_compact_token_limit_scope {
+        AutoCompactTokenLimitScope::Total => true,
+        AutoCompactTokenLimitScope::BodyAfterPrefix => {
+            status.auto_compact_window_prefill_tokens.is_some()
+        }
+    };
     if projected_pressure.is_none()
         && hard_reclaim == 0
         && kept_generations == CONTEXT_PRESSURE_KEPT_GENERATIONS
-        && matches!(turn_context.config.model_auto_compact_token_limit_scope, AutoCompactTokenLimitScope::Total)
+        && scope_has_baseline
     {
-        let (ids, estimate, decisions) =
-            candidate.pressure_retirement_later_cut(kept_generations, excess, &call_ids[0]);
+        let (ids, estimate, decisions) = candidate.pressure_retirement_later_cut(
+            kept_generations, excess, &call_ids[0], call_ids.len(),
+        );
         if !ids.is_empty() && ids.len() <= call_ids.len() && estimate >= excess {
             let baseline_decisions = std::mem::replace(&mut observation.output_decisions, decisions);
             observation.selected_outputs = ids.len();
@@ -5578,15 +5700,27 @@ async fn retire_consumed_tool_outputs_for_context_pressure(
                 let trial_saved = calibrated_before.saturating_sub(
                     sess.calibrated_prompt_tokens(turn_context, after_trial).await,
                 );
-                if fits(trial_saved)
-                    && candidate.shared_retirement_sampling_prefix_items(&rewritten, modalities)
-                        > candidate.shared_retirement_sampling_prefix_items(&baseline_rewrite, modalities)
-                {
-                    checkpoint = trial;
-                    call_ids = ids;
-                    saved = trial_saved;
-                    observation.estimated_saved_tokens = saved;
-                    preferred = true;
+                // A later item boundary alone says nothing about the cost of
+                // the remaining suffix. Keep the target headroom (or the
+                // baseline's reclaim if already below target) as well.
+                if fits(trial_saved) && trial_saved >= saved.min(soft_reclaim as i64) {
+                    let (baseline_prefix, _, baseline_suffix) =
+                        candidate.retirement_sampling_rewrite(&baseline_rewrite, modalities);
+                    let (trial_prefix, _, trial_suffix) =
+                        candidate.retirement_sampling_rewrite(&rewritten, modalities);
+                    if trial_prefix > baseline_prefix && trial_suffix < baseline_suffix {
+                        observation.supporting_state["later_cut"] = serde_json::json!({
+                            "baseline_shared_prefix_items": baseline_prefix,
+                            "shared_prefix_items": trial_prefix,
+                            "baseline_rewritten_tokens_estimate": baseline_suffix,
+                            "rewritten_tokens_estimate": trial_suffix,
+                        });
+                        call_ids = ids;
+                        saved = trial_saved;
+                        observation.estimated_saved_tokens = saved;
+                        checkpoint = checkpoint_for(&call_ids, &observation);
+                        preferred = true;
+                    }
                 }
             }
             if !preferred {
@@ -5704,6 +5838,7 @@ fn run_auto_compact<'a>(
     sess: &'a Arc<Session>,
     step_context: Arc<StepContext>,
     fallback_step_context: Option<Arc<StepContext>>,
+    selected_skill_invocations: &'a [SkillInvocation],
     client_session: &'a mut ModelClientSession,
     prefetched_world_state: Option<Arc<WorldState>>,
     reason: CompactionReason,
@@ -5765,6 +5900,7 @@ fn run_auto_compact<'a>(
                 Arc::clone(sess),
                 Arc::clone(&step_context),
                 fallback_step_context.clone(),
+                selected_skill_invocations,
                 client_session,
                 initial_context_injection.clone(),
                 reason,
@@ -5842,6 +5978,7 @@ fn run_auto_compact<'a>(
                 InlineAutoCompactReuse {
                     // Reuse the turn transport, matching the remote-compaction path above.
                     client_session,
+                    selected_skill_invocations,
                     prefetched_workspace_identity: None,
                 },
                 initial_context_injection.clone(),
@@ -5888,6 +6025,7 @@ fn run_auto_compact<'a>(
                         Arc::clone(fallback_turn_context),
                         InlineAutoCompactReuse {
                             client_session,
+                            selected_skill_invocations,
                             prefetched_workspace_identity: None,
                         },
                         initial_context_injection,
@@ -5997,6 +6135,7 @@ fn run_sampling_request<'a>(
     turn_diff_tracker: SharedTurnDiffTracker,
     client_session: &'a mut ModelClientSession,
     responses_metadata: &'a CodexResponsesMetadata,
+    world_state: &'a mut Arc<WorldState>,
     prepare_input: impl std::future::Future<Output = CodexResult<PreparedPromptInput>> + 'a,
     selected_skill_invocations: &'a [SkillInvocation],
     prebuilt_router: &'a mut Option<Arc<ToolRouter>>,
@@ -6317,6 +6456,11 @@ fn run_sampling_request<'a>(
                     ContextNoticeUpdate::Upsert(router.tool_search_sources()),
                 )
                 .await?;
+                // This rebuilt attempt already captured fresh world state. Stage its delta
+                // before taking history so the prompt and the retry's tools share it.
+                *world_state = sess
+                    .record_step_world_state_if_changed(world_state, step_context.as_ref())
+                    .await?;
                 let retry_input = prepare_sampling_prompt_for_client(
                     sess.clone_history().await,
                     turn_context.as_ref(),
@@ -6432,6 +6576,7 @@ struct SamplingRequestResult {
     tool_result_continuation: bool,
     server_end_turn_false: bool,
     required_tool_terminal: Option<RequiredToolTerminal>,
+    background_completions: Vec<BackgroundCommandCompletion>,
 }
 
 #[derive(Debug)]
@@ -6462,12 +6607,13 @@ impl UnsettledSamplingRequestResult {
 /// contextual envelope separately limits bytes after escaping.
 const BACKGROUND_COMPLETION_OUTPUT_TOKENS: usize = 700;
 const BACKGROUND_COMPLETION_LIMIT: usize = 4;
+type BackgroundCommandCompletion = (u32, crate::tools::context::ExecCommandToolOutput);
 
 /// Render the results of ordinary empty polls. A short batch uses one
 /// fragment; oversized batches keep each terminal receipt intact rather than
 /// letting the envelope splice together fields from different commands.
 fn background_completion_receipts(
-    receipts: &[(u32, crate::tools::context::ExecCommandToolOutput)],
+    receipts: &[BackgroundCommandCompletion],
 ) -> Vec<ResponseItem> {
     use crate::context::AdditionalContextUserFragment;
     use crate::context::ContextualUserFragment;
@@ -6550,9 +6696,10 @@ async fn drain_in_flight_with_buffer(
     in_flight: &mut FuturesOrdered<BoxFuture<'static, InFlightToolResult>>,
     sess: Arc<Session>,
     turn_context: Arc<TurnContext>,
-) -> CodexResult<Option<RequiredToolTerminal>> {
+) -> CodexResult<(Option<RequiredToolTerminal>, Vec<BackgroundCommandCompletion>)> {
     let mut first_error = None;
     let mut first_required_terminal = None;
+    let mut background_completions = Vec::new();
     let mut active_without_pending_passes = 0_u8;
     loop {
         let pending_tool_count = completed.len().saturating_add(in_flight.len());
@@ -6629,16 +6776,18 @@ async fn drain_in_flight_with_buffer(
         // the next request carries them without a model-issued poll.
         let collect_background = completed.is_empty()
             && in_flight.is_empty()
+            && first_error.is_none()
+            && first_required_terminal.is_none()
             && completion_error.is_none()
             && required_terminal.is_none();
         let call_id = completion.call_id;
         let commit = async {
             if !collect_background {
-                return sess
-                    .record_tool_completion_ordered(
-                        &turn_context, &call_id, &response_items, pending_continuation_ack,
-                    )
-                    .await;
+                sess.record_tool_completion_ordered(
+                    &turn_context, &call_id, &response_items, pending_continuation_ack,
+                )
+                .await?;
+                return Ok(Vec::new());
             }
 
             // Hand the final response and its background batch to an ordered
@@ -6669,7 +6818,8 @@ async fn drain_in_flight_with_buffer(
                     sess.record_tool_completion_ordered(
                         &turn_context, &call_id, &response_items, pending_continuation_ack,
                     )
-                    .await
+                    .await?;
+                    Ok::<_, std::io::Error>(receipts)
                 })
                 .await
                 .map_err(std::io::Error::other)?
@@ -6686,27 +6836,30 @@ async fn drain_in_flight_with_buffer(
                 }
             }
         };
-        if let Err(err) = commit_result {
-            let interrupt_terminal = sess
-                .active_turn
-                .lock()
-                .await
-                .as_ref()
-                .and_then(|active| active.terminal.clone())
-                .filter(|terminal| terminal.interrupt_pending())
-                .map(|terminal| {
-                    let generation = terminal.wake_generation_id();
-                    (terminal, generation)
-                });
-            if let Some((terminal, generation)) = interrupt_terminal {
-                let _ = terminal.mark_interrupt_persistence_failed(&generation);
+        match commit_result {
+            Ok(receipts) => background_completions.extend(receipts),
+            Err(err) => {
+                let interrupt_terminal = sess
+                    .active_turn
+                    .lock()
+                    .await
+                    .as_ref()
+                    .and_then(|active| active.terminal.clone())
+                    .filter(|terminal| terminal.interrupt_pending())
+                    .map(|terminal| {
+                        let generation = terminal.wake_generation_id();
+                        (terminal, generation)
+                    });
+                if let Some((terminal, generation)) = interrupt_terminal {
+                    let _ = terminal.mark_interrupt_persistence_failed(&generation);
+                    return Err(CodexErr::Fatal(format!(
+                        "failed to append interrupted tool output in order: {err}"
+                    )));
+                }
                 return Err(CodexErr::Fatal(format!(
-                    "failed to append interrupted tool output in order: {err}"
+                    "failed to durably append tool output in order: {err}"
                 )));
             }
-            return Err(CodexErr::Fatal(format!(
-                "failed to durably append tool output in order: {err}"
-            )));
         }
         record_reconciliation(
             &turn_context.turn_timing_state,
@@ -6725,7 +6878,7 @@ async fn drain_in_flight_with_buffer(
             first_required_terminal = required_terminal;
         }
     }
-    first_error.map_or(Ok(first_required_terminal), Err)
+    first_error.map_or(Ok((first_required_terminal, background_completions)), Err)
 }
 
 pub(crate) fn reconcile_turn_progress(
@@ -7413,16 +7566,15 @@ async fn prepared_prompt_admission(
             )
         }
     };
-    let status =
-        super::context_window::projected_context_window_token_status(sess, turn, total, scope)
-            .await;
+    let (full_context_window_limit_reached, token_limit_reached) =
+        super::context_window::prepared_context_window_limits_reached(turn, total, scope);
     // A selected one-request waiver preserves normal tool capability. Recheck
     // the reserve against the immutable prepared prompt, never just the prior receipt.
     let soft_limit_waived = prompt.soft_limit_waiver
         && can_defer_compaction_once(true, total.max(local_tokens), turn.model_context_window());
     PreparedPromptAdmission {
-        fits: !(status.full_context_window_limit_reached
-            || (status.token_limit_reached && !prompt.tool_calls_disabled && !soft_limit_waived)),
+        fits: !(full_context_window_limit_reached
+            || (token_limit_reached && !prompt.tool_calls_disabled && !soft_limit_waived)),
         local: ProjectedPromptPressure { total_tokens: local_tokens, auto_compact_scope_tokens: local_scope },
         calibrated: ProjectedPromptPressure { total_tokens: total, auto_compact_scope_tokens: scope },
     }
@@ -8368,7 +8520,7 @@ fn try_run_sampling_request<'a>(
                             (
                                 input,
                                 if turn_context.model_info.use_responses_lite {
-                                    usize::from(!prompt.base_instructions.text.is_empty()) + 1
+                                    usize::from(!prompt.base_instructions.is_empty()) + 1
                                 } else {
                                     0
                                 },
@@ -8612,7 +8764,7 @@ fn try_run_sampling_request<'a>(
         )
         .await;
         drop(tool_blocking_timing_guard);
-        let required_tool_terminal = required_tool_terminal?;
+        let (required_tool_terminal, background_completions) = required_tool_terminal?;
 
         let terminal = {
             let active_turn = sess.active_turn.lock().await;
@@ -8681,6 +8833,7 @@ fn try_run_sampling_request<'a>(
             tool_result_continuation: result.tool_result_continuation,
             server_end_turn_false: result.server_end_turn_false,
             required_tool_terminal,
+            background_completions,
         });
 
         if should_emit_turn_diff {

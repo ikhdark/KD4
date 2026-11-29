@@ -212,7 +212,7 @@ impl ExecServerClient {
         let (stream, _) = timeout(connect_timeout, async {
             let mut connector = routed_websocket_connector(args.http_client_factory.clone()).await?;
             let mut request = websocket_url.as_str().into_client_request()?;
-            if let Some(authorization) = crate::server::loopback_authorization(&websocket_url)? {
+            if let Some(authorization) = crate::server::loopback_authorization(request.uri())? {
                 connector = connector.with_direct_route_only();
                 request
                     .headers_mut()

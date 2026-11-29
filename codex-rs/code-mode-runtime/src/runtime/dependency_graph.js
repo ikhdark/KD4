@@ -37,18 +37,43 @@ Object.defineProperty(globalThis, "run_graph", {
       value.outcomes.every((outcome) =>
         Number.isSafeInteger(outcome?.session_id) &&
         typeof outcome.incarnation === "string" && typeof outcome.status === "string");
+    const commandReceiptReady = (receipt) =>
+      receipt.success !== false && receipt.error == null && receipt.tool_failure == null &&
+      receipt.session_id == null && receipt.status_only !== true &&
+      receipt.session_capabilities?.shutdown !== "shutdown_confirmed" &&
+      (receipt.execution_state == null || receipt.execution_state === "exited") &&
+      (receipt.process_exited == null || receipt.process_exited === true) &&
+      (receipt.completion_recovered !== true || receipt.success === true) &&
+      (receipt.pending_deferred_completions == null ||
+        (Array.isArray(receipt.pending_deferred_completions) &&
+          receipt.pending_deferred_completions.length === 0));
+    const isSettledSearchMiss = (receipt) =>
+      receipt.exit_code === 1 && receipt.search_no_match === true &&
+      receipt.execution_state === "exited" && receipt.process_exited === true &&
+      receipt.output_drained === true;
     const resultsSucceeded = (value) =>
-      (Array.isArray(value) ? value : [value]).every(
-        (item) => item?.success !== false && !isProcessSubscription(item) &&
-          !isGroupedProcessObservation(item) &&
-          (item?.completion_recovered !== true || item.success === true) &&
-          (!isCommand(item) ||
-            (item.error == null && item.status_only !== true && item.session_id == null &&
-              (item.exit_code === 0 ||
-                (item.exit_code === 1 && item.search_no_match === true &&
-                  item.execution_state === "exited" && item.process_exited === true &&
-                  item.output_drained === true)))),
-      );
+      (Array.isArray(value) ? value : [value]).every((item) => {
+        if (item?.success === false || isProcessSubscription(item) ||
+            isGroupedProcessObservation(item) ||
+            (item?.completion_recovered === true && item.success !== true) ||
+            // A managed-build wait acknowledgment has no command lifecycle fields.
+            (item?.status_only === true && typeof item.build_wait_timeout_recorded === "boolean") ||
+            // Recovering a patch receipt does not check the current guarded bytes.
+            (item?.historical_receipt === true && item.current_freshness_verified === false)) return false;
+        if (!isCommand(item)) return true;
+        if (!commandReceiptReady(item)) return false;
+        // await_command and run_command also expose a top-level exit code, but
+        // cancellation, pending work and other owner facts live on the terminal.
+        const observations = item.observations;
+        if (Array.isArray(observations) && observations.length > 0 && isCommand(item.terminal)) {
+          const terminal = item.terminal;
+          if (terminal.exit_code !== item.exit_code || !commandReceiptReady(terminal)) return false;
+          if (item.exit_code === 0) return true;
+          // Keep the existing owner-identity check for the typed nonzero exception.
+          return terminal === observations[observations.length - 1] && isSettledSearchMiss(terminal);
+        }
+        return item.exit_code === 0 || isSettledSearchMiss(item);
+      });
     // Capture definitions before running callbacks. Reject the entire graph
     // before starting any effect, including errors in disconnected components.
     const graph = new Map();

@@ -3969,6 +3969,8 @@ impl TurnTimingState {
         }
     }
 
+    pub const MAX_MODEL_STREAM_DELIVERY_BYTES: usize = 16 * 1024;
+
     pub fn record_model_stream_delivery(
         &self,
         sampling_request_id: &str,
@@ -3977,7 +3979,7 @@ impl TurnTimingState {
     ) {
         // One constant-size summary per retained attempt. No new retention
         // lifecycle, IO under the state lock, or model/transport work is added.
-        if summary.len() > 16 * 1024 {
+        if summary.len() > Self::MAX_MODEL_STREAM_DELIVERY_BYTES {
             return;
         }
         let mut state = self.state();
@@ -4816,12 +4818,16 @@ impl TurnTimingState {
                 .iter()
                 .find(|entry| entry.0 == message.item_id && entry.3 == digest)
         });
-        let direct_ms = surfaced
+        let direct_ms = surfaced.filter(|_| message.is_none())
             .and(state.final_content.direct_ms)
             .filter(|_| text.is_some());
         let source_call_id = surfaced.filter(|_| message.is_none()).and_then(|s| s.source_call_id.clone());
         let source_sampling_request_id = source_call_id.as_ref().and_then(|id| {
-            let mut calls = state.tool_calls.iter().filter(|c| c.call_id == *id);
+            if state.tool_call_timing_overflow != 0 || state.model_request_history_truncated {
+                return None;
+            }
+            let mut calls = state.tool_calls.iter().filter(|c|
+                c.source == TurnTimingToolCallSource::Direct && c.call_id == *id);
             let generation = calls.next()?.generation_index?;
             if calls.next().is_some() { return None; }
             let mut requests = state.model_requests.iter().filter(|r| r.generation_index == generation);

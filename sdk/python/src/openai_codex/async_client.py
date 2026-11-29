@@ -4,6 +4,7 @@ import asyncio
 import logging
 import sys
 import threading
+import time
 from concurrent.futures import Future
 from contextlib import nullcontext
 from typing import AsyncIterator, Callable, ParamSpec, TypeVar
@@ -18,6 +19,8 @@ from .generated.v2_all import (
     AccountLoginCompletedNotification,
     AgentMessageDeltaNotification,
     CancelLoginAccountResponse,
+    ChatgptDeviceCodeLoginAccountResponse,
+    ChatgptLoginAccountResponse,
     GetAccountParams as V2GetAccountParams,
     GetAccountResponse,
     LoginAccountParams as V2LoginAccountParams,
@@ -115,19 +118,25 @@ class AsyncCodexClient:
         cancelled = threading.Event()
         delivered = threading.Event()
         delivery_lock = threading.Lock()
+        timeout = (
+            self._sync.config.shutdown_timeout_s + 1
+            if shutdown
+            else self._sync.config.operation_timeout_s
+        )
+        deadline = time.monotonic() + timeout
 
         def run_operation() -> None:
             owner = None
             try:
                 with nullcontext() if shutdown else self._sync._operation(
-                    cancelled, rpc_control=control, expected_epoch=expected_epoch
+                    cancelled, rpc_control=control, expected_epoch=expected_epoch, deadline=deadline
                 ) as owner:
                     result = fn()
                 operation.set_result(result)
                 if on_cancel is not None:
                     # The same admitted worker owns late-result cleanup. No
                     # unbounded cleanup threads, even if cancellation races delivery.
-                    if not delivered.wait(self._sync.config.operation_timeout_s):
+                    if not delivered.wait(max(0.0, deadline - time.monotonic())):
                         with delivery_lock:
                             if not delivered.is_set():
                                 cancelled.set()
@@ -169,23 +178,20 @@ class AsyncCodexClient:
         wrapped = asyncio.wrap_future(operation)
         worker_exited = asyncio.wrap_future(exited)
         try:
-            timeout = (
-                self._sync.config.shutdown_timeout_s + 1
-                if shutdown
-                else self._sync.config.operation_timeout_s
-            )
-            result = await asyncio.wait_for(asyncio.shield(wrapped), timeout=timeout)
-        except (asyncio.CancelledError, asyncio.TimeoutError) as error:
+            # asyncio.wait leaves the RPC future owned by its worker. In
+            # particular, cancellation racing a ready result is propagated on
+            # Python 3.10, where wait_for can return that result instead.
+            done, _ = await asyncio.wait((wrapped,), timeout=max(0.0, deadline - time.monotonic()))
+            if not done:
+                raise TimeoutError("operation deadline exceeded")
+            result = wrapped.result()
+        except (asyncio.CancelledError, TimeoutError):
             cancelled.set()
             # Response waits detach independently; only an ambiguous in-progress
             # pipe write fails the shared transport. Workers still retain their
             # bounded slot until cancellation/late-start cleanup settles.
             operation.add_done_callback(_consume_background_future_result)
             wrapped.add_done_callback(lambda done: None if done.cancelled() else done.exception())
-            if isinstance(error, asyncio.TimeoutError) and not isinstance(error, TimeoutError):
-                # Before Python 3.11 asyncio's timeout is not the builtin class
-                # that every other SDK deadline raises.
-                raise TimeoutError(*error.args) from error
             raise
         else:
             # Commit delivery only if the worker has not claimed cleanup.
@@ -207,7 +213,11 @@ class AsyncCodexClient:
 
     async def start(self) -> None:
         """Start the wrapped sync client in a worker thread."""
-        await self._run_sync(self._sync.start, lambda _: self._sync.close())
+        def cleanup(created: bool) -> None:
+            if created:
+                self._sync.close()
+
+        await self._run_sync(self._sync._start_process, cleanup)
 
     async def close(self) -> None:
         """Close the wrapped sync client in a worker thread."""
@@ -263,7 +273,13 @@ class AsyncCodexClient:
         params: V2LoginAccountParams | JsonObject,
     ) -> LoginAccountResponse:
         """Start one account login attempt through the wrapped sync client."""
-        return await self._call_sync(self._sync.account_login_start, params)
+        def cleanup(result: LoginAccountResponse) -> None:
+            if isinstance(
+                result.root, ChatgptLoginAccountResponse | ChatgptDeviceCodeLoginAccountResponse
+            ):
+                self._sync.unregister_login_notifications(result.root.login_id)
+
+        return await self._run_sync(lambda: self._sync.account_login_start(params), cleanup)
 
     async def account_login_cancel(self, login_id: str) -> CancelLoginAccountResponse:
         """Cancel one active account login attempt through the wrapped sync client."""
@@ -393,8 +409,25 @@ class AsyncCodexClient:
     ) -> tuple[TurnStartResponse, _Operation]:
         def cleanup(result: tuple[TurnStartResponse, _Operation]) -> None:
             started, _ = result
+            operation = self._sync._operation_local.current
             try:
-                self._sync.turn_interrupt(thread_id, started.turn.id)
+                # Reuse the admitted ordinary worker but obtain the same
+                # reserved control capacity as an explicit interrupt.
+                if not self._control_slots.acquire(
+                    timeout=max(0.0, operation.deadline - time.monotonic())
+                ):
+                    raise TimeoutError("late turn interrupt admission deadline exceeded")
+                try:
+                    if not self._sync._control_slots.acquire(
+                        timeout=max(0.0, operation.deadline - time.monotonic())
+                    ):
+                        raise TimeoutError("late turn interrupt operation deadline exceeded")
+                    try:
+                        self._sync.turn_interrupt(thread_id, started.turn.id)
+                    finally:
+                        self._sync._control_slots.release()
+                finally:
+                    self._control_slots.release()
             except (TransportClosedError, InvalidRequestError):
                 pass
             finally:
@@ -447,7 +480,7 @@ class AsyncCodexClient:
         )
 
     async def next_notification(self) -> Notification:
-        """Wait for a global notification within the configured operation budget."""
+        """Wait for a global notification within the configured notification budget."""
         return await self._sync._router.global_notification_queue().get_async()
 
     async def next_login_notification(self, login_id: str) -> Notification:

@@ -1889,8 +1889,20 @@ pub struct LocalShellExecAction {
     pub command: Vec<String>,
     pub timeout_ms: Option<u64>,
     pub working_directory: Option<String>,
+    #[serde(serialize_with = "serialize_local_shell_env")]
     pub env: Option<HashMap<String, String>>,
     pub user: Option<String>,
+}
+
+fn serialize_local_shell_env<S: Serializer>(
+    env: &Option<HashMap<String, String>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    // Replayed calls deserialize into a fresh hash map. Keep the same request
+    // bytes without changing the values or the null/empty distinction.
+    env.as_ref()
+        .map(|env| env.iter().collect::<std::collections::BTreeMap<_, _>>())
+        .serialize(serializer)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema, TS)]

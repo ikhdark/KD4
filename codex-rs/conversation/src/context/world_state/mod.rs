@@ -59,6 +59,10 @@ trait ErasedWorldStateSection: Send + Sync {
 
     fn retained_state_supported(&self, previous: &Value, items: &[ResponseItem]) -> bool;
 
+    fn needs_full_history_retraction(&self, _items: &[ResponseItem]) -> bool {
+        false
+    }
+
     fn render_diff(
         &self,
         previous: PreviousSectionState<'_, Value>,
@@ -138,6 +142,10 @@ impl<S: WorldStateSection> ErasedWorldStateSection for S {
         }
         S::Snapshot::deserialize(previous)
             .is_ok_and(|previous| S::retained_state_supported(&previous, items))
+    }
+
+    fn needs_full_history_retraction(&self, items: &[ResponseItem]) -> bool {
+        WorldStateSection::needs_full_history_retraction(self, items)
     }
 
     fn render_diff(
@@ -382,6 +390,12 @@ pub trait WorldStateSection: Send + Sync + 'static {
         true
     }
 
+    /// A full render normally ignores prior delivery. Sections with explicit
+    /// retractions can still withdraw their own retained instructions.
+    fn needs_full_history_retraction(&self, _items: &[ResponseItem]) -> bool {
+        false
+    }
+
     fn render_diff(
         &self,
         previous: PreviousSectionState<'_, Self::Snapshot>,
@@ -555,10 +569,24 @@ impl WorldState {
     }
 
 
+    /// Keep producer identity for bootstrap layout without changing admission order.
     pub fn render_full_with_snapshot(
         &self,
-    ) -> (Vec<Box<dyn ContextualUserFragment>>, WorldStateSnapshot) {
-        self.render_with(None, |_, _| PreviousSectionState::Absent)
+        retained_items: &[ResponseItem],
+    ) -> (Vec<(&'static str, Box<dyn ContextualUserFragment>)>, WorldStateSnapshot) {
+        let mut fragments = Vec::new();
+        let snapshot = self.render_with(
+            None,
+            |_, section| {
+                if section.needs_full_history_retraction(retained_items) {
+                    PreviousSectionState::Unknown
+                } else {
+                    PreviousSectionState::Absent
+                }
+            },
+            |id, fragment| fragments.push((id, fragment)),
+        );
+        (fragments, snapshot)
     }
 
 
@@ -569,39 +597,45 @@ impl WorldState {
         previous: Option<&WorldStateSnapshot>,
         items: &[ResponseItem],
     ) -> (Vec<Box<dyn ContextualUserFragment>>, WorldStateSnapshot) {
-        self.render_with(previous, |id, section| {
-            if let Some(previous) = previous.and_then(|previous| previous.sections.get(id)) {
-                if section.records_delivery()
-                    && previous.get("_retained_delivery").is_none()
-                    && !has_legacy_fragment(items, section)
-                {
-                    // An empty section can advance its snapshot without ever
-                    // delivering a fragment. It is absent, not lost history.
-                    PreviousSectionState::Absent
-                } else if !section.retained_state_supported(previous, items) {
+        let mut fragments = Vec::new();
+        let snapshot = self.render_with(
+            previous,
+            |id, section| {
+                if let Some(previous) = previous.and_then(|previous| previous.sections.get(id)) {
+                    if section.records_delivery()
+                        && previous.get("_retained_delivery").is_none()
+                        && !has_legacy_fragment(items, section)
+                    {
+                        // An empty section can advance its snapshot without ever
+                        // delivering a fragment. It is absent, not lost history.
+                        PreviousSectionState::Absent
+                    } else if !section.retained_state_supported(previous, items) {
+                        PreviousSectionState::Unknown
+                    } else if section.has_retained_fragment_matcher()
+                        && !has_retained_fragment(items, section)
+                    {
+                        PreviousSectionState::Absent
+                    } else {
+                        PreviousSectionState::Known(previous)
+                    }
+                } else if has_legacy_fragment(items, section) {
                     PreviousSectionState::Unknown
-                } else if section.has_retained_fragment_matcher()
-                    && !has_retained_fragment(items, section)
-                {
-                    PreviousSectionState::Absent
                 } else {
-                    PreviousSectionState::Known(previous)
+                    PreviousSectionState::Absent
                 }
-            } else if has_legacy_fragment(items, section) {
-                PreviousSectionState::Unknown
-            } else {
-                PreviousSectionState::Absent
-            }
-        })
+            },
+            |_, fragment| fragments.push(fragment),
+        );
+        (fragments, snapshot)
     }
 
     fn render_with<'a>(
         &self,
         previous_snapshot: Option<&WorldStateSnapshot>,
         mut previous: impl FnMut(&str, &dyn ErasedWorldStateSection) -> PreviousSectionState<'a, Value>,
-    ) -> (Vec<Box<dyn ContextualUserFragment>>, WorldStateSnapshot) {
+        mut emit: impl FnMut(&'static str, Box<dyn ContextualUserFragment>),
+    ) -> WorldStateSnapshot {
         let mut budget = ModelContextBudget::default();
-        let mut fragments: Vec<Box<dyn ContextualUserFragment>> = Vec::new();
         let mut sections = BTreeMap::new();
         let mut extension_renderings = Map::new();
         let mut ordered = self.sections.iter().collect::<Vec<_>>();
@@ -701,10 +735,10 @@ impl WorldState {
                             // must not leave allowance for later optional sections.
                             budget = ModelContextBudget::new(0);
                         }
-                        fragments.push(Box::new(RenderedContextFragment::new(
-                            withdrawal.role(),
-                            rendered,
-                        )));
+                        emit(
+                            id,
+                            Box::new(RenderedContextFragment::new(withdrawal.role(), rendered)),
+                        );
                     }
                     for (fragment, rendered) in delivery.into_iter().zip(rendered) {
                         if section.records_delivery() {
@@ -715,8 +749,7 @@ impl WorldState {
                             accepted_rendering =
                                 Some(serde_json::json!({"role": role, "text": rendered}));
                         }
-                        fragments.push(Box::new(RenderedContextFragment::new(role, rendered))
-                            as Box<dyn ContextualUserFragment>);
+                        emit(id, Box::new(RenderedContextFragment::new(role, rendered)));
                     }
                     true
                 }
@@ -756,7 +789,7 @@ impl WorldState {
             );
         }
 
-        (fragments, WorldStateSnapshot { sections })
+        WorldStateSnapshot { sections }
     }
 }
 

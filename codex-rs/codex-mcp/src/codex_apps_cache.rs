@@ -237,8 +237,9 @@ impl CodexAppsToolsCacheContext {
     /// `session_is_current` is evaluated inside the publication critical
     /// section, after any wait for earlier publications and immediately before
     /// acceptance. A fetch whose MCP session was replaced while it waited
-    /// publishes nothing and receives the current tools instead, so the replaced
-    /// session's tools cannot reach the shared cache or its disk copy.
+    /// publishes nothing to the shared cache or its disk copy.
+    /// Always return the calling transport's own definitions, never the shared
+    /// winner: dispatch and output validation require the negotiated catalog.
     #[expect(
         clippy::expect_used,
         reason = "A panicked publication worker may have partially committed a generation; do not return fabricated success"
@@ -274,6 +275,7 @@ impl CodexAppsToolsCacheContext {
         session_is_current: impl FnOnce() -> bool,
     ) -> Vec<ToolInfo> {
         let publish_start = Instant::now();
+        sort_raw_tools(&mut tools);
         let mut last_accepted_generation = lock_unpoisoned(&self.entry.last_accepted_generation);
         if ticket.generation <= *last_accepted_generation {
             emit_duration(
@@ -281,7 +283,7 @@ impl CodexAppsToolsCacheContext {
                 publish_start.elapsed(),
                 &[("source", ticket.source.as_str()), ("result", "stale")],
             );
-            return self.current_tools().unwrap_or(tools);
+            return tools;
         }
         if !session_is_current() {
             emit_duration(
@@ -292,11 +294,10 @@ impl CodexAppsToolsCacheContext {
                     ("result", "session_changed"),
                 ],
             );
-            return self.current_tools().unwrap_or(tools);
+            return tools;
         }
 
         *last_accepted_generation = ticket.generation;
-        sort_raw_tools(&mut tools);
         let previous = self.current_snapshot();
         let content_revision = previous
             .as_ref()

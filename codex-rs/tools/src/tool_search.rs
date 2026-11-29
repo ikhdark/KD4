@@ -356,7 +356,7 @@ fn append_output_search_text(tool: &ResponsesApiTool, parts: &mut String) {
         return;
     };
     let start = parts.len();
-    for name in schema.search_field_names().take(64) {
+    for name in schema.search_field_names(64) {
         // No descriptions, literals, recursive refs, or unbounded field names.
         if name.len() > 256 {
             continue;

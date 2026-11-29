@@ -40,6 +40,7 @@ use crate::tools::registry::PreToolUsePayload;
 use crate::tools::registry::ToolArgumentDiffConsumer;
 use crate::tools::registry::ToolExecutionTiming;
 use crate::tools::registry::ToolExecutor;
+use crate::tools::registry::require_implementation_mode;
 use crate::tools::runtimes::apply_patch::ApplyPatchRequest;
 use crate::tools::runtimes::apply_patch::ApplyPatchRuntime;
 use crate::tools::sandboxing::ToolCtx;
@@ -380,6 +381,22 @@ fn apply_patch_payload_command(payload: &ToolPayload) -> Option<String> {
     }
 }
 
+fn validate_retained_retry_hunks(hunks: &[Hunk]) -> Result<(), String> {
+    if hunks.iter().any(Hunk::has_exact_anchor) {
+        return Err("codex-anchor-exact cannot be used in a retained retry; submit a fresh reconciled patch".into());
+    }
+    Ok(())
+}
+
+fn prepare_retained_retry(
+    retained: &apply_patch_retries::RetainedPatches,
+    patch: &str,
+) -> Result<apply_patch_retries::PreparedRetry, String> {
+    let retry = retained.prepare(patch)?;
+    validate_retained_retry_hunks(&retry.args.hunks)?;
+    Ok(retry)
+}
+
 
 /// Says whether each mismatched file still has the content of this session's
 /// latest read_file snapshot of it. Only exact snapshot hashes count: shell
@@ -671,13 +688,15 @@ impl ApplyPatchHandler {
         };
         let retry = if apply_patch_retries::is_retry(&patch_input) {
             Some(
-                session
-                    .services
-                    .retained_patches
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .prepare(&patch_input)
-                    .map_err(FunctionCallError::RespondToModel)?,
+                prepare_retained_retry(
+                    &session
+                        .services
+                        .retained_patches
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    &patch_input,
+                )
+                .map_err(FunctionCallError::RespondToModel)?,
             )
         } else {
             None
@@ -1083,13 +1102,15 @@ impl CoreToolRuntime for ApplyPatchHandler {
         let mut command = apply_patch_payload_command(&invocation.payload)?;
         let (operation_id, patch) = apply_patch_operations::split(&command).ok()?;
         if apply_patch_retries::is_retry(&patch)
-            && let Ok(retry) = invocation
-                .session
-                .services
-                .retained_patches
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .prepare(&patch)
+            && let Ok(retry) = prepare_retained_retry(
+                &invocation
+                    .session
+                    .services
+                    .retained_patches
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                &patch,
+            )
         {
             command = apply_patch_operations::with_id(&retry.args.patch, operation_id.as_deref()).ok()?;
         }
@@ -1115,17 +1136,37 @@ impl CoreToolRuntime for ApplyPatchHandler {
         let (_, patch) = apply_patch_operations::split(&command)?;
         if apply_patch_retries::is_retry(&original_patch)
         {
-            codex_apply_patch::parse_patch(&patch)
-                .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
+            let updated_guards = {
+                let args = codex_apply_patch::parse_patch(&patch)
+                    .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
+                validate_retained_retry_hunks(&args.hunks)
+                    .map_err(FunctionCallError::RespondToModel)?;
+                args.revision_guards
+            };
             let mut retained = invocation
                 .session
                 .services
                 .retained_patches
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let retry = retained
-                .prepare(&original_patch)
+            let retry = prepare_retained_retry(&retained, &original_patch)
                 .map_err(FunctionCallError::RespondToModel)?;
+            // Hooks can add or reorder preconditions, but not remove any of
+            // the path/revision pairs carried by the retained retry.
+            fn guard_key(guard: &codex_apply_patch::FileRevisionGuard) -> (&Path, Option<&str>) {
+                (guard.path.as_path(), guard.expected_sha256.as_ref().map(codex_apply_patch::SourceHashRef::as_str))
+            }
+            let updated_guard_keys = updated_guards.iter().map(guard_key).collect::<BTreeSet<_>>();
+            if !retry
+                .args
+                .revision_guards
+                .iter()
+                .all(|guard| updated_guard_keys.contains(&guard_key(guard)))
+            {
+                return Err(FunctionCallError::RespondToModel(
+                    "retained retry hook must preserve the original revision guards; submit a fresh reconciled patch to change them".into(),
+                ));
+            }
             let environment = resolve_tool_environment(
                 &invocation.step_context.environments,
                 Some(&retry.environment_id),
@@ -1199,91 +1240,166 @@ impl From<PatchWorkspaceWaitError> for FunctionCallError {
     }
 }
 
-/// CLAUDE-AT14/AT15: after a typed bound writer's apply_patch
-/// receipt is durably settled as exactly committed, queue one advisory message (no turn is started) to each other
-/// active typed task in the same repository and workspace whose read scope covers a committed path inside the writer's
-/// write scope. Unknown, unchanged, failed, inexact, unbound, out-of-scope and other-workspace writes publish nothing.
-/// The message carries the exact path and written sha256; the reader still re-reads explicitly. Best effort: any
-/// lookup or delivery failure is a no-op.
+/// CLAUDE-AT14/AT15: after an exact, successful receipt settles, notify
+/// active typed siblings in the same checkout about the paths they read.
+/// This is best effort and does not load or start a recipient turn.
 async fn publish_settled_change(session: &Session, turn: &TurnContext, receipt: &serde_json::Value) {
     use crate::agent_communication::{AgentCommunicationContext, AgentCommunicationKind};
+    use codex_agent_task_store::AssignmentAdmissionOrigin;
+    use codex_agent_task_store::normalize_absolute_source_path;
+    use codex_protocol::AgentPath;
+    use codex_protocol::ThreadId;
+    use codex_protocol::protocol::InterAgentCommunication;
+
     if receipt["success"].as_bool() != Some(true)
         || receipt["outcome"].as_str() != Some("committed")
         || receipt["changes_exact"].as_bool() != Some(true)
     {
         return;
     }
-    let Some(changes) = receipt["changes"].as_array() else { return };
+    let (Some(changes), Some(operation_id)) =
+        (receipt["changes"].as_array(), receipt["operation_id"].as_str())
+    else {
+        return;
+    };
     let control = &session.services.agent_control;
     let coordinator = control.task_coordinator();
-    let Some(writer) = coordinator.binding_for_turn(turn) else { return };
-    let (Some(store), Some(root)) = (coordinator.store(), coordinator.root_session_id()) else { return };
-    let Ok(writer_task) = coordinator.get_agent_task(writer.assignment_id, Some(0)).await else { return };
-    let Ok(bindings) = store.list_agent_task_bindings(root, None).await else { return };
-    let author = turn.session_source.get_agent_path().unwrap_or_else(codex_protocol::AgentPath::root);
-    let Ok(cwd) = std::fs::canonicalize(turn.cwd().as_path()) else { return };
-    let mut notified = BTreeSet::new();
+    let writer_thread = session.thread_id.to_string();
+    let Some(writer) = coordinator.binding_for_turn(turn)
+        .filter(|binding| binding.thread_id.as_deref() == Some(writer_thread.as_str()))
+    else {
+        return;
+    };
+    let Some(author) = turn.session_source.get_agent_path()
+        .filter(|path| !path.is_root() && path.as_str() == writer.agent_path)
+    else {
+        return;
+    };
+    let Some((parent_path, _)) = author.as_str().rsplit_once('/') else {
+        return;
+    };
+    let Ok(writer_task) = coordinator.get_agent_task_authorization(writer.assignment_id).await
+    else {
+        return;
+    };
+    if writer_task.admission_origin != AssignmentAdmissionOrigin::Typed
+        || writer_task.current_attempt.attempt_id != writer.attempt_id
+        || writer_task.assignment.repository_id.is_empty()
+        || writer_task.assignment.workspace_id.is_empty()
+    {
+        return;
+    }
+
+    // Changes are in application order. Retain the final written digest for
+    // each endpoint, not an intermediate write or a move's vanished source.
+    let root = Path::new(&writer_task.repo_root);
+    let relative = |path: &str| normalize_absolute_source_path(root, Path::new(path)).ok();
+    let mut writes = indexmap::IndexMap::new();
     for change in changes {
-        let (Some(path), Some(sha)) = (change["path"].as_str(), change["write_receipt"]["sha256"].as_str()) else {
+        let Some(path) = change["path"].as_str() else {
             continue;
         };
-        let Ok(canonical) = std::fs::canonicalize(path) else { continue };
-        let Ok(relative) = canonical.strip_prefix(&cwd) else { continue };
-        let relative = relative.to_string_lossy().replace('\\', "/");
-        if !writer_task.assignment.write_scope.iter().any(|scope| scope.covers_path(&relative)) {
+        let source = relative(path);
+        if change["kind"].as_str() == Some("delete") || change["move_path"].is_string() {
+            if let Some(source) = source.as_ref() {
+                writes.shift_remove(source);
+            }
+        }
+        let Some(sha) = change["write_receipt"]["sha256"].as_str() else {
+            continue;
+        };
+        let destination = match change["move_path"].as_str() {
+            Some(path) => relative(path),
+            None => source,
+        };
+        if let Some(path) = destination
+            && writer_task.assignment.write_scope.iter().any(|scope| scope.covers_path(&path))
+        {
+            writes.shift_remove(&path);
+            writes.insert(path, sha);
+        }
+    }
+    if writes.is_empty() {
+        return;
+    }
+
+    let (Some(store), Some(root)) = (coordinator.store(), coordinator.root_session_id()) else {
+        return;
+    };
+    let Ok(bindings) = store.list_agent_task_bindings(root, None).await else {
+        return;
+    };
+    for binding in bindings {
+        let Some(thread) = binding.thread_id.as_deref() else {
+            continue;
+        };
+        if thread == writer_thread
+            || !binding.agent_path.rsplit_once('/').is_some_and(|(parent, _)| parent == parent_path)
+        {
             continue;
         }
-        for binding in &bindings {
-            let Some(thread) = binding.thread_id.as_deref() else { continue };
-            if binding.attempt_id == writer.attempt_id || notified.contains(&(thread.to_string(), relative.clone())) {
-                continue;
-            }
-            let Ok(task) = coordinator.get_agent_task(binding.assignment_id, Some(0)).await else { continue };
-            if task.current_attempt.attempt_id != binding.attempt_id
-                || task.current_attempt.state.is_terminal()
-                || task.assignment.repository_id != writer_task.assignment.repository_id
-                || task.assignment.workspace_id != writer_task.assignment.workspace_id
-                || !task.assignment.read_scope.iter().any(|scope| scope.covers_path(&relative))
+        let Ok(task) = coordinator.get_agent_task_authorization(binding.assignment_id).await else {
+            continue;
+        };
+        if task.admission_origin != AssignmentAdmissionOrigin::Typed
+            || task.current_attempt.attempt_id != binding.attempt_id
+            || task.current_attempt.state.is_terminal()
+            || task.assignment.repository_id != writer_task.assignment.repository_id
+            || task.assignment.workspace_id != writer_task.assignment.workspace_id
+        {
+            continue;
+        }
+        // Build the list without a nested-reference filter closure in the
+        // Send future, and drop the map iterator before awaiting delivery.
+        let mut relevant = Vec::new();
+        for (path, sha) in &writes {
+            if task
+                .assignment
+                .read_scope
+                .iter()
+                .any(|scope| scope.covers_path(path))
             {
-                continue;
+                relevant.push((path, *sha));
             }
-            let delivered = async {
-                let thread_id = codex_protocol::ThreadId::from_string(thread).map_err(|e| e.to_string())?;
-                let recipient = binding.agent_path.parse::<codex_protocol::AgentPath>().map_err(|e| e.to_string())?;
-                control.ensure_agent_in_tree(thread_id).await.map_err(|e| e.to_string())?;
-                let text = serde_json::json!({
-                    "kind": "kdr_at14_settled_source_change",
-                    "source_path": relative,
-                    "new_sha256": sha,
-                    "operation_id": receipt["operation_id"],
-                    "writer_assignment": writer.assignment_id,
-                    "writer_attempt": writer.attempt_id,
-                    "workspace": writer_task.assignment.workspace_id,
-                    "advisory": "A sibling's apply_patch settled this exact change; a copy you already read is stale. Re-read before relying on it. Not a lock, instruction or scope grant.",
-                })
-                .to_string();
-                let mut communication = codex_protocol::protocol::InterAgentCommunication::new(
-                    author.clone(), recipient, Vec::new(), text, /*trigger_turn*/ false,
-                );
-                communication.trigger_turn = false;
-                control
-                    .send_inter_agent_communication(
-                        thread_id,
-                        communication,
-                        AgentCommunicationContext::new(
-                            AgentCommunicationKind::SettledSourceAdvisory,
-                            session.thread_id,
-                        ),
-                    )
-                    .await
-                    .map_err(|e| e.to_string())
-            }
-            .await;
-            match delivered {
-                Ok(_) => {
-                    notified.insert((thread.to_string(), relative.clone()));
-                }
-                Err(error) => tracing::warn!("settled-change push to {thread} was not queued: {error}"),
+        }
+        if relevant.is_empty() {
+            continue;
+        }
+        let (Ok(thread_id), Ok(recipient)) =
+            (ThreadId::from_string(thread), binding.agent_path.parse::<AgentPath>())
+        else {
+            continue;
+        };
+        if control.ensure_agent_in_tree(thread_id).await.is_err() {
+            continue;
+        }
+        for (path, sha) in relevant {
+            let text = serde_json::json!({
+                "kind": "kdr_at14_settled_source_change",
+                "source_path": path,
+                "new_sha256": sha,
+                "operation_id": operation_id,
+                "writer_assignment": writer.assignment_id,
+                "writer_attempt": writer.attempt_id,
+                "workspace": writer_task.assignment.workspace_id,
+                "advisory": "A sibling's apply_patch settled this exact change; a copy you already read is stale. Re-read before relying on it. Not a lock, instruction or scope grant.",
+            })
+            .to_string();
+            let communication = InterAgentCommunication::new(
+                author.clone(), recipient.clone(), Vec::new(), text, /*trigger_turn*/ false,
+            );
+            if let Err(error) = control
+                .send_inter_agent_communication(
+                    thread_id,
+                    communication,
+                    AgentCommunicationContext::new(
+                        AgentCommunicationKind::SettledSourceAdvisory,
+                        session.thread_id,
+                    ),
+                )
+                .await
+            {
+                tracing::warn!("settled-change push to {thread} was not queued: {error}");
             }
         }
     }
@@ -1734,6 +1850,9 @@ pub(crate) async fn intercept_apply_patch(
         tool_name: ToolName::plain(tool_name),
     };
     let scoped = patch_scope.is_some();
+    if scoped {
+        require_implementation_mode(turn.collaboration_mode.mode, "apply_patch")?;
+    }
     if scoped
         && let Some(refusal) =
             ApplyPatchRuntime::assignment_refusal(&refusal_ctx(), &turn_environment).await
@@ -1780,6 +1899,9 @@ pub(crate) async fn intercept_apply_patch(
     }
     match verified {
         codex_apply_patch::MaybeApplyPatchVerified::Body(changes) => {
+            if !scoped {
+                require_implementation_mode(turn.collaboration_mode.mode, "apply_patch")?;
+            }
             let (approval_keys, effective_additional_permissions, file_system_sandbox_policy) =
                 effective_patch_permissions(
                     session.as_ref(),

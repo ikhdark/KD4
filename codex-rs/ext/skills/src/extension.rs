@@ -155,10 +155,7 @@ where
                     true,
                 )
                 .await;
-            available_skills_fragment(&catalog)
-                .map(|fragment| PromptFragment::developer_capability(fragment.render()))
-                .into_iter()
-                .collect()
+            thread_skill_catalog_fragments(&catalog)
         })
     }
 
@@ -196,10 +193,7 @@ where
             for warning in &catalog.warnings {
                 self.emit_warning(thread_store, thread_store.level_id(), warning.clone());
             }
-            available_skills_fragment(&catalog)
-                .map(|fragment| PromptFragment::developer_capability(fragment.render()))
-                .into_iter()
-                .collect()
+            thread_skill_catalog_fragments(&catalog)
         })
     }
 
@@ -315,6 +309,18 @@ where
             thread_state,
         )
     }
+}
+
+fn thread_skill_catalog_fragments(catalog: &SkillCatalog) -> Vec<PromptFragment> {
+    if let Some(fragment) = available_skills_fragment(catalog) {
+        return vec![PromptFragment::developer_capability(fragment.render())];
+    }
+    if !catalog.warnings.is_empty() {
+        // A provider failure can leave no renderable entries or continuation.
+        // Do not revoke a previously admitted catalog as if discovery succeeded.
+        return vec![PromptFragment::unavailable()];
+    }
+    Vec::new()
 }
 
 impl<C> TurnInputContributor for SkillsExtension<C>

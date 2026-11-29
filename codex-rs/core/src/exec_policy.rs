@@ -472,6 +472,16 @@ impl ExecPolicyManager {
             None
         };
 
+        // A dangerous command may be approved for this invocation, but it must
+        // not seed a reusable allow rule. Check every segment, not just the one
+        // that supplied the candidate prefix.
+        let can_reuse_approval = |amendment: &ExecPolicyAmendment| {
+            !approval_prefix_is_broad(&amendment.command)
+                && !commands
+                    .iter()
+                    .any(|command| policy_command_might_be_dangerous(command, command_origin))
+        };
+
         match evaluation.decision {
             Decision::Forbidden => ExecApprovalRequirement::Forbidden {
                 reason: derive_forbidden_reason(policy_command, &evaluation),
@@ -486,15 +496,17 @@ impl ExecPolicyManager {
                     },
                     None => ExecApprovalRequirement::NeedsApproval {
                         reason: derive_prompt_reason(policy_command, &evaluation),
-                        proposed_execpolicy_amendment: requested_amendment.or_else(|| {
-                            if auto_amendment_allowed {
-                                try_derive_execpolicy_amendment_for_prompt_rules(
-                                    &evaluation.matched_rules,
-                                )
-                            } else {
-                                None
-                            }
-                        }),
+                        proposed_execpolicy_amendment: requested_amendment
+                            .or_else(|| {
+                                if auto_amendment_allowed {
+                                    try_derive_execpolicy_amendment_for_prompt_rules(
+                                        &evaluation.matched_rules,
+                                    )
+                                } else {
+                                    None
+                                }
+                            })
+                            .filter(can_reuse_approval),
                     },
                 }
             }
@@ -515,6 +527,7 @@ impl ExecPolicyManager {
                 }),
                 proposed_execpolicy_amendment: if auto_amendment_allowed {
                     try_derive_execpolicy_amendment_for_allow_rules(&evaluation.matched_rules)
+                        .filter(can_reuse_approval)
                 } else {
                     None
                 },
@@ -728,6 +741,16 @@ pub async fn load_exec_policy(config_stack: &ConfigLayerStack) -> Result<Policy,
     Ok(policy)
 }
 
+fn policy_command_might_be_dangerous(command: &[String], origin: ExecPolicyCommandOrigin) -> bool {
+    match origin {
+        ExecPolicyCommandOrigin::Generic => command_might_be_dangerous(command),
+        ExecPolicyCommandOrigin::DirectArgv => direct_argv_might_be_dangerous(command),
+        ExecPolicyCommandOrigin::PowerShell => {
+            codex_shell_command::is_dangerous_command::is_dangerous_powershell_words(command)
+        }
+    }
+}
+
 /// If a command is not matched by any execpolicy rule, derive a [`Decision`].
 pub(crate) fn render_decision_for_unmatched_command(
     command: &[String],
@@ -771,16 +794,9 @@ pub(crate) fn render_decision_for_unmatched_command(
     // We prefer to prompt the user rather than outright forbid the command,
     // but if the user has explicitly disabled prompts, we must
     // forbid the command.
-    let command_is_dangerous = match command_origin {
-        ExecPolicyCommandOrigin::Generic => command_might_be_dangerous(command),
-
-        ExecPolicyCommandOrigin::DirectArgv => direct_argv_might_be_dangerous(command),
-
-        ExecPolicyCommandOrigin::PowerShell => {
-            codex_shell_command::is_dangerous_command::is_dangerous_powershell_words(command)
-        }
-    };
-    if command_is_dangerous || windows_managed_fs_restrictions_without_sandbox_backend {
+    if policy_command_might_be_dangerous(command, command_origin)
+        || windows_managed_fs_restrictions_without_sandbox_backend
+    {
         return match approval_policy {
             AskForApproval::Never => {
                 let sandbox_is_explicitly_disabled = matches!(
@@ -955,21 +971,13 @@ fn try_derive_execpolicy_amendment_for_allow_rules(
         })
 }
 
-fn derive_requested_execpolicy_amendment_from_prefix_rule(
-    prefix_rule: Option<&Vec<String>>,
-    matched_rules: &[RuleMatch],
-    exec_policy: &Policy,
-    commands: &[Vec<String>],
-    exec_policy_fallback: &impl Fn(&[String]) -> Decision,
-    match_options: &MatchOptions,
-) -> Option<ExecPolicyAmendment> {
-    let prefix_rule = prefix_rule?;
-    if prefix_rule.is_empty() {
-        return None;
-    }
+fn approval_prefix_is_broad(prefix: &[String]) -> bool {
+    let Some(program) = prefix.first() else {
+        return true;
+    };
     // A runtime remains broad when addressed by an absolute path or its Windows
     // executable spelling. Preserve argument matching for specific scripts.
-    let program = prefix_rule[0]
+    let program = program
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or_default()
@@ -978,7 +986,7 @@ fn derive_requested_execpolicy_amendment_from_prefix_rule(
     // A cmd prefix containing only switches still permits an arbitrary command
     // body. Recognize combinations and casing without banning a fixed body.
     if program == "cmd"
-        && prefix_rule[1..].iter().all(|arg| {
+        && prefix[1..].iter().all(|arg| {
             matches!(
                 arg.to_ascii_lowercase().as_str(),
                 "/c" | "/k"
@@ -996,12 +1004,12 @@ fn derive_requested_execpolicy_amendment_from_prefix_rule(
             )
         })
     {
-        return None;
+        return true;
     }
-    if BANNED_PREFIX_SUGGESTIONS.iter().any(|banned| {
-        prefix_rule.len() == banned.len()
+    BANNED_PREFIX_SUGGESTIONS.iter().any(|banned| {
+        prefix.len() == banned.len()
             && program.eq_ignore_ascii_case(banned[0])
-            && prefix_rule[1..]
+            && prefix[1..]
                 .iter()
                 .map(String::as_str)
                 .zip(banned[1..].iter().copied())
@@ -1012,7 +1020,19 @@ fn derive_requested_execpolicy_amendment_from_prefix_rule(
                         actual == banned
                     }
                 })
-    }) {
+    })
+}
+
+fn derive_requested_execpolicy_amendment_from_prefix_rule(
+    prefix_rule: Option<&Vec<String>>,
+    matched_rules: &[RuleMatch],
+    exec_policy: &Policy,
+    commands: &[Vec<String>],
+    exec_policy_fallback: &impl Fn(&[String]) -> Decision,
+    match_options: &MatchOptions,
+) -> Option<ExecPolicyAmendment> {
+    let prefix_rule = prefix_rule?;
+    if approval_prefix_is_broad(prefix_rule) {
         return None;
     }
 

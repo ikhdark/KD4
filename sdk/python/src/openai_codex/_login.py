@@ -28,6 +28,11 @@ def _retain_login_owner(
         return router, router.retain_login(login_id), operation.epoch
 
 
+def _discard_unexpected_login(client: CodexClient, response: object) -> None:
+    if isinstance(response, ChatgptLoginAccountResponse | ChatgptDeviceCodeLoginAccountResponse):
+        client.unregister_login_notifications(response.login_id)
+
+
 def _ensure_current_login(client: CodexClient, epoch: int) -> None:
     if client.process_epoch != epoch or client._proc is None:
         raise TransportClosedError("login handle belongs to a closed Codex process")
@@ -81,6 +86,7 @@ def start_chatgpt_login(client: CodexClient) -> ChatgptLoginHandle:
         )
         response_root = response.root
         if not isinstance(response_root, ChatgptLoginAccountResponse):
+            _discard_unexpected_login(client, response_root)
             raise RuntimeError(f"unexpected ChatGPT login response: {response_root!r}")
         return ChatgptLoginHandle(
             client,
@@ -101,6 +107,7 @@ async def async_start_chatgpt_login(owner: _AsyncLoginOwner) -> AsyncChatgptLogi
             )
             response_root = response.root
             if not isinstance(response_root, ChatgptLoginAccountResponse):
+                _discard_unexpected_login(owner._client._sync, response_root)
                 raise RuntimeError(f"unexpected ChatGPT login response: {response_root!r}")
             return AsyncChatgptLoginHandle(
                 owner,
@@ -122,6 +129,7 @@ def start_device_code_login(client: CodexClient) -> DeviceCodeLoginHandle:
         )
         response_root = response.root
         if not isinstance(response_root, ChatgptDeviceCodeLoginAccountResponse):
+            _discard_unexpected_login(client, response_root)
             raise RuntimeError(f"unexpected device-code login response: {response_root!r}")
         return DeviceCodeLoginHandle(
             client,
@@ -145,6 +153,7 @@ async def async_start_device_code_login(
             )
             response_root = response.root
             if not isinstance(response_root, ChatgptDeviceCodeLoginAccountResponse):
+                _discard_unexpected_login(owner._client._sync, response_root)
                 raise RuntimeError(f"unexpected device-code login response: {response_root!r}")
             return AsyncDeviceCodeLoginHandle(
                 owner,

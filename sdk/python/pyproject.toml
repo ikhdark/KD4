@@ -6,7 +6,7 @@ build-backend = "uv_build"
 name = "openai-codex"
 version = "0.0.0-dev"
 description = "Python SDK for Codex"
-readme = "README.md"
+readme = { text = "Python SDK for the Codex app server, with synchronous and asynchronous clients.", content-type = "text/plain" }
 requires-python = ">=3.10"
 license = "Apache-2.0"
 authors = [{ name = "OpenAI" }]
@@ -22,7 +22,7 @@ dependencies = ["pydantic>=2.12", "openai-codex-cli-bin==0.149.0"]
 Homepage = "https://github.com/ikhdark/KD4"
 Repository = "https://github.com/ikhdark/KD4"
 Issues = "https://github.com/ikhdark/KD4/issues"
-Documentation = "https://github.com/ikhdark/KD4/blob/main/sdk/python/README.md"
+Documentation = "https://github.com/ikhdark/KD4/tree/main/sdk/python/examples"
 
 [dependency-groups]
 format = ["ruff>=0.15.8"]

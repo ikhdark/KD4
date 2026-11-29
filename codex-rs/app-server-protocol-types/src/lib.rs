@@ -1,4 +1,4 @@
-//! App-server wire types and method registration; see the [source map](../README.md).
+//! App-server wire types and method registration.
 
 mod experimental_api;
 mod protocol;

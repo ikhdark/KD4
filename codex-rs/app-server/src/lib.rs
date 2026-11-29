@@ -189,8 +189,8 @@ enum OutboundControlEvent {
     },
     /// Remove state for a closed/disconnected connection.
     Closed { connection_id: ConnectionId },
-    /// Disconnect all connection-oriented clients during graceful restart.
-    DisconnectAll,
+    /// Close output admission but drain already-accepted messages before retiring writers.
+    DrainOutput,
 }
 
 enum NormalDrain {
@@ -201,6 +201,7 @@ enum NormalDrain {
 fn apply_outbound_control(
     connections: &mut HashMap<ConnectionId, OutboundConnectionState>,
     stdio_drain: &mut Option<StdioOutboundDrain>,
+    outgoing_rx: &mut mpsc::Receiver<OutgoingEnvelope>,
     event: OutboundControlEvent,
 ) {
     match event {
@@ -213,7 +214,7 @@ fn apply_outbound_control(
         OutboundControlEvent::Closed { connection_id } => {
             connections.remove(&connection_id);
         }
-        OutboundControlEvent::DisconnectAll => connections.clear(),
+        OutboundControlEvent::DrainOutput => outgoing_rx.close(),
     }
 }
 
@@ -1126,7 +1127,7 @@ async fn run_main_owned(
             tokio::select! {
                 event = outbound_control_rx.recv(), if controls_open => {
                     match event {
-                        Some(event) => apply_outbound_control(&mut outbound_connections, &mut stdio_drain, event),
+                        Some(event) => apply_outbound_control(&mut outbound_connections, &mut stdio_drain, &mut outgoing_rx, event),
                         None => controls_open = false,
                     }
                 }
@@ -1139,7 +1140,7 @@ async fn run_main_owned(
                     // bound control work so churn cannot starve existing clients.
                     for _ in 0..CHANNEL_CAPACITY {
                         match outbound_control_rx.try_recv() {
-                            Ok(event) => apply_outbound_control(&mut outbound_connections, &mut stdio_drain, event),
+                            Ok(event) => apply_outbound_control(&mut outbound_connections, &mut stdio_drain, &mut outgoing_rx, event),
                             Err(mpsc::error::TryRecvError::Empty) => break,
                             Err(mpsc::error::TryRecvError::Disconnected) => {
                                 controls_open = false;
@@ -1546,7 +1547,7 @@ async fn run_main_owned(
             };
 
             init_watchdog_shutdown.cancel();
-            let disconnect_all = shutdown_state.requested();
+            let drain_output = shutdown_state.requested();
             let receive_cleanup_replies =
                 exit_reason == "shutdown_requested" && !shutdown_state.forced();
             let prepare_cleanup = async {
@@ -1654,11 +1655,10 @@ async fn run_main_owned(
                         retirements.drain().await;
                         processor.finish_shutdown_delivery().await;
                         stdio_producers_drained = threads_drained;
-                        if disconnect_all {
-                            let _ = outbound_control_tx
-                                .send(OutboundControlEvent::DisconnectAll)
-                                .await;
-                            transport_shutdown_token.cancel();
+                        if drain_output {
+                            // The router still owns accepted output and per-peer delivery.
+                            // Let it retire writers after draining, under the shared deadline.
+                            let _ = outbound_control_tx.send(OutboundControlEvent::DrainOutput).await;
                         }
                     },
                     async {

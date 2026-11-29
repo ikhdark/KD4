@@ -2114,7 +2114,7 @@ async fn classify_bug_report(
         internal_chat_message_metadata_passthrough: None,
     }]
     .into();
-    prompt.base_instructions.text = BUG_CLASSIFIER_INSTRUCTIONS.to_string();
+    prompt.base_instructions = Arc::from(BUG_CLASSIFIER_INSTRUCTIONS);
     prompt.output_schema = Some(bug_classifier_schema());
 
     let telemetry = SessionTelemetry::new(

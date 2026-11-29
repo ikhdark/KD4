@@ -12,7 +12,12 @@ use crate::tools::handlers::multi_agents_spec::create_followup_task_tool;
 use crate::tools::handlers::multi_agents_spec::create_send_message_tool;
 use codex_agent_task_store::AssignmentAdmissionOrigin;
 use codex_agent_task_store::AttemptState;
+use codex_protocol::error::CodexErr;
 use codex_protocol::protocol::InterAgentCommunication;
+use codex_protocol::tool_failure::ToolEffectsState;
+use codex_protocol::tool_failure::ToolExecutionState;
+use codex_protocol::tool_failure::ToolFailure;
+use codex_protocol::tool_failure::ToolFailureCode;
 use codex_tools::ToolSpec;
 use std::sync::Arc;
 
@@ -118,17 +123,18 @@ impl SendMessageHandler {
                 args.message,
                 args.message_id,
                 args.progress,
+                /*fanout_index*/ None,
             )
             .await
-            .map(boxed_tool_output),
+            .map(boxed_tool_output)
+            .map_err(|failure| failure.error),
             (None, Some(targets)) if !targets.is_empty() => {
                 let message = message_content(args.message)?;
                 // Each recipient uses the same resolution, session boundary, and queue-only
                 // delivery as the legacy call. A failure must not hide other outcomes.
                 let outcomes = futures::future::join_all(targets.into_iter().enumerate().map(
                     |(index, target)| {
-                        let mut recipient_invocation = invocation.clone();
-                        recipient_invocation.call_id = format!("{}:{index}", invocation.call_id);
+                        let recipient_invocation = invocation.clone();
                         let message = message.clone();
                         let message_id = args.message_id.clone();
                         let progress = args.progress.clone();
@@ -140,13 +146,15 @@ impl SendMessageHandler {
                                 message,
                                 message_id,
                                 progress,
+                                Some(index),
                             )
                             .await
                             {
                                 Ok(output) => serde_json::json!({"target": target, "status": "queued", "acknowledgment": serde_json::from_str::<serde_json::Value>(&output.into_text()).ok()}),
-                                Err(error) => serde_json::json!({
-                                    "target": target, "status": "failed", "error": error.to_string(),
-                                    "tool_failure": error.failure(),
+                                Err(failure) => serde_json::json!({
+                                    "target": target, "status": "failed", "error": failure.error.to_string(),
+                                    "admission": if failure.admission_uncertain { "uncertain" } else { "not_admitted" },
+                                    "tool_failure": failure.error.failure(),
                                 }),
                             }
                         }
@@ -158,23 +166,30 @@ impl SendMessageHandler {
                     .map(|row| row["target"].clone()).collect::<Vec<_>>();
                 let failed = outcomes.iter().filter(|row| row["status"] == "failed")
                     .map(|row| row["target"].clone()).collect::<Vec<_>>();
+                let uncertain = outcomes.iter().filter(|row| row["admission"] == "uncertain")
+                    .map(|row| row["target"].clone()).collect::<Vec<_>>();
+                let effects_unknown = outcomes.iter().any(|row| row["status"] == "failed"
+                    && row["tool_failure"]["effects"] != "none");
                 let mut value = serde_json::json!({
                     "status": if success { "success" } else if accepted.is_empty() { "failed" } else { "partial_success" },
-                    "accepted_targets": accepted, "failed_targets": failed, "recipients": outcomes,
-                    "retry": "Do not resend accepted recipients. Resolve and recover only failed targets; uncertain admissions still require their original owner.",
+                    "accepted_targets": accepted, "failed_targets": failed,
+                    "uncertain_targets": uncertain, "recipients": outcomes,
+                    "retry": "Do not resend accepted recipients. Recover uncertain admissions through their original owner; retry only otherwise authorized, confirmed no-effect refusals.",
                 });
                 if !success {
-                    use codex_protocol::tool_failure::{ToolEffectsState, ToolExecutionState, ToolFailure, ToolFailureCode};
                     let mut failure = ToolFailure::new(ToolFailureCode::Failed,
-                        "One or more message recipients failed; exact per-recipient admissions are retained.");
+                        "One or more recipients were not acknowledged; inspect per-recipient admissions.");
                     failure.execution_state = ToolExecutionState::Completed;
-                    failure.effects = if !accepted.is_empty() { ToolEffectsState::Reported }
-                        else if outcomes.iter().all(|row| row["tool_failure"]["effects"] == "none") {
-                            ToolEffectsState::None
-                        } else { ToolEffectsState::Unknown };
+                    failure.effects = if effects_unknown {
+                        ToolEffectsState::Unknown
+                    } else if !accepted.is_empty() {
+                        ToolEffectsState::Reported
+                    } else {
+                        ToolEffectsState::None
+                    };
                     failure.details = Some(serde_json::json!({
                         "accepted_targets": accepted, "failed_targets": failed,
-                        "per_recipient_outcomes": "/recipients",
+                        "uncertain_targets": uncertain, "per_recipient_outcomes": "/recipients",
                     }));
                     value["tool_failure"] = serde_json::json!(failure);
                 }
@@ -226,18 +241,20 @@ impl FollowupTaskHandler {
             serde_json::from_str(&arguments)
                 .ok()
                 .and_then(|value| ancestor_refusal(&invocation.step_context.turn, &value))
-                .map_or(error, FunctionCallError::RespondToModel)
+                .map_or(error, ancestor_message_refusal)
         })?;
         handle_message_string_tool(
             invocation,
             MessageDeliveryMode::TriggerTurn,
             args.target,
             args.message,
-            None,
-            None,
+            /*message_id*/ None,
+            /*progress*/ None,
+            /*fanout_index*/ None,
         )
         .await
         .map(boxed_tool_output)
+        .map_err(|failure| failure.error)
     }
 }
 
@@ -251,8 +268,9 @@ impl CoreToolRuntime for FollowupTaskHandler {
 
 pub(super) fn message_content(message: String) -> Result<String, FunctionCallError> {
     if message.trim().is_empty() {
-        return Err(FunctionCallError::RespondToModel(
-            "Empty message can't be sent to an agent".to_string(),
+        return Err(message_refusal(
+            ToolFailureCode::InvalidInput,
+            "Empty message can't be sent to an agent",
         ));
     }
     Ok(message)
@@ -290,23 +308,45 @@ pub(crate) fn ancestor_refusal(
 }
 
 fn ancestor_message_refusal(message: String) -> FunctionCallError {
-    FunctionCallError::structured(codex_protocol::tool_failure::ToolFailure::no_effects(
-        codex_protocol::tool_failure::ToolFailureCode::PermissionDenied, message,
-    ))
+    message_refusal(ToolFailureCode::PermissionDenied, message)
+}
+
+fn message_refusal(code: ToolFailureCode, message: impl Into<String>) -> FunctionCallError {
+    FunctionCallError::structured(ToolFailure::handler_refusal(code, message, "agent_message"))
+}
+
+// A routing/rehydration failure can leave runtime effects unknown without
+// uncertainty about the caller's envelope: it never reached mailbox admission.
+struct MessageDeliveryFailure {
+    error: FunctionCallError,
+    admission_uncertain: bool,
+}
+
+impl From<FunctionCallError> for MessageDeliveryFailure {
+    fn from(error: FunctionCallError) -> Self {
+        Self {
+            error,
+            admission_uncertain: false,
+        }
+    }
 }
 
 /// Handles the shared MultiAgentV2 message flow for both `send_message` and `followup_task`.
-pub(crate) async fn handle_message_string_tool(
+async fn handle_message_string_tool(
     invocation: ToolInvocation,
     mode: MessageDeliveryMode,
     target: String,
     message: String,
     message_id: Option<String>,
     progress: Option<codex_protocol::protocol::AgentProgressSnapshot>,
-) -> Result<FunctionToolOutput, FunctionCallError> {
+    fanout_index: Option<usize>,
+) -> Result<FunctionToolOutput, MessageDeliveryFailure> {
     let message = message_content(message)?;
     if message_id.as_ref().is_some_and(|id| id.trim().is_empty() || id.len() > 256) {
-        return Err(FunctionCallError::RespondToModel("message_id must be nonempty and at most 256 bytes".into()));
+        return Err(message_refusal(
+            ToolFailureCode::InvalidInput,
+            "message_id must be nonempty and at most 256 bytes",
+        ).into());
     }
     let ToolInvocation {
         session,
@@ -321,7 +361,7 @@ pub(crate) async fn handle_message_string_tool(
         Ok(thread_id) => thread_id,
         Err(error) => {
             return Err(ancestor_refusal(&turn, &serde_json::json!({ "target": target }))
-                .map_or(error, ancestor_message_refusal));
+                .map_or(error, ancestor_message_refusal).into());
         }
     };
     let receiver_agent = session
@@ -329,59 +369,9 @@ pub(crate) async fn handle_message_string_tool(
         .agent_control
         .ensure_agent_known(receiver_thread_id)
         .map_err(|err| collab_agent_error(receiver_thread_id, err))?;
-    if mode == MessageDeliveryMode::TriggerTurn
-        && receiver_agent
-            .agent_path
-            .as_ref()
-            .is_some_and(AgentPath::is_root)
-    {
-        return Err(FunctionCallError::RespondToModel(
-            "Follow-up tasks can't target the root agent".to_string(),
-        ));
-    }
     let receiver_agent_path = receiver_agent.agent_path.clone().ok_or_else(|| {
         FunctionCallError::RespondToModel("target agent is missing an agent_path".to_string())
     })?;
-    if mode == MessageDeliveryMode::TriggerTurn {
-        let coordinator = session.services.agent_control.task_coordinator();
-        if let Some(binding) = coordinator
-            .binding_for_agent_path(&receiver_agent_path)
-            .filter(|binding| {
-                binding.thread_id.as_deref() == Some(receiver_thread_id.to_string().as_str())
-            })
-        {
-            // Check durable state before loading or waking the child. Turn preparation
-            // still checks again: an active attempt can seal after this read.
-            let authorization = tokio::select! {
-                biased;
-                _ = cancellation_token.cancelled() => {
-                    return Err(FunctionCallError::RespondToModel(
-                        "Follow-up task cancelled before delivery".to_string(),
-                    ));
-                }
-                result = coordinator.get_agent_task_authorization(binding.assignment_id) => {
-                    result.map_err(|error| FunctionCallError::RespondToModel(
-                        task_store_error_detail("followup_task", error),
-                    ))?
-                }
-            };
-            if authorization.admission_origin == AssignmentAdmissionOrigin::Typed
-                && (authorization.current_attempt.attempt_id != binding.attempt_id
-                    || authorization.current_attempt.state != AttemptState::Active)
-            {
-                return Err(FunctionCallError::structured(
-                    codex_protocol::tool_failure::ToolFailure::handler_refusal(
-                        codex_protocol::tool_failure::ToolFailureCode::StaleInput,
-                        format!(
-                            "typed assignment {} has no active bound attempt; recover its current task and retained receipt with get_agent_task. For an eligible in-scope correction to a sealed worker assignment, use amend_agent_task before followup_task; otherwise explicitly admit authorized new work before requesting another turn",
-                            binding.assignment_id
-                        ),
-                        "followup_task_attempt",
-                    ),
-                ));
-            }
-        }
-    }
     let author = turn
         .session_source
         .get_agent_path()
@@ -418,6 +408,56 @@ pub(crate) async fn handle_message_string_tool(
     control
         .validate_inter_agent_communication(&communication, &context)
         .map_err(|err| ancestor_message_refusal(collab_agent_error(receiver_thread_id, err).to_string()))?;
+    if mode == MessageDeliveryMode::TriggerTurn
+        && receiver_agent
+            .agent_path
+            .as_ref()
+            .is_some_and(AgentPath::is_root)
+    {
+        return Err(FunctionCallError::RespondToModel(
+            "Follow-up tasks can't target the root agent".to_string(),
+        ).into());
+    }
+    if mode == MessageDeliveryMode::TriggerTurn {
+        let coordinator = session.services.agent_control.task_coordinator();
+        if let Some(binding) = coordinator
+            .binding_for_agent_path(&receiver_agent_path)
+            .filter(|binding| {
+                binding.thread_id.as_deref() == Some(receiver_thread_id.to_string().as_str())
+            })
+        {
+            // Check durable state before loading or waking the child. Turn preparation
+            // still checks again: an active attempt can seal after this read.
+            let authorization = tokio::select! {
+                biased;
+                _ = cancellation_token.cancelled() => {
+                    return Err(FunctionCallError::RespondToModel(
+                        "Follow-up task cancelled before delivery".to_string(),
+                    ).into());
+                }
+                result = coordinator.get_agent_task_authorization(binding.assignment_id) => {
+                    result.map_err(|error| FunctionCallError::RespondToModel(
+                        task_store_error_detail("followup_task", error),
+                    ))?
+                }
+            };
+            if authorization.admission_origin == AssignmentAdmissionOrigin::Typed
+                && (authorization.current_attempt.attempt_id != binding.attempt_id
+                    || authorization.current_attempt.state != AttemptState::Active)
+            {
+                return Err(FunctionCallError::structured(
+                    codex_protocol::tool_failure::ToolFailure::handler_refusal(
+                        codex_protocol::tool_failure::ToolFailureCode::StaleInput,
+                        format!(
+                            "typed assignment {} has no active bound attempt; recover its current task and retained receipt with get_agent_task. For an eligible in-scope correction to a sealed worker assignment, use amend_agent_task before followup_task; otherwise explicitly admit authorized new work before requesting another turn",
+                            binding.assignment_id
+                        ),
+                        "followup_task_attempt",
+                    ),
+                ).into());
+            }
+        }
+    }
     // Queue-only delivery has an existing retained owner even when the runtime
     // is cold. Reload only when there is no usable queue, or a turn is required.
     if mode == MessageDeliveryMode::TriggerTurn
@@ -430,7 +470,10 @@ pub(crate) async fn handle_message_string_tool(
             .map_err(|err| collab_agent_error(receiver_thread_id, err))?;
     }
     if cancellation_token.is_cancelled() {
-        return Err(FunctionCallError::RespondToModel("agent message cancelled before admission".into()));
+        return Err(message_refusal(
+            ToolFailureCode::Cancelled,
+            "agent message cancelled before admission",
+        ).into());
     }
     let coverage_id = if mode == MessageDeliveryMode::TriggerTurn {
         session
@@ -452,13 +495,30 @@ pub(crate) async fn handle_message_string_tool(
         .agent_control
         .send_inter_agent_communication(receiver_thread_id, communication, context)
         .await
-        .map_err(|err| collab_agent_error(receiver_thread_id, err));
+        .map_err(|err| {
+            // The queue's InvalidRequest checks are all before envelope ownership.
+            // An I/O/owner failure can instead occur after installation; keep it
+            // uncertain and preserve the existing owner diagnostics.
+            let queue_refused = mode == MessageDeliveryMode::QueueOnly
+                && matches!(&err, CodexErr::InvalidRequest(_));
+            let error = collab_agent_error(receiver_thread_id, err);
+            if queue_refused {
+                message_refusal(ToolFailureCode::InvalidInput, error.to_string()).into()
+            } else {
+                MessageDeliveryFailure {
+                    error,
+                    admission_uncertain: true,
+                }
+            }
+        });
     result?;
     emit_sub_agent_activity(
         &session,
         &turn,
         SubAgentActivityItem {
-            id: call_id,
+            // Distinguish activity rows while using the shared call identity for
+            // delivery, so aliases of one receiver cannot enqueue twice.
+            id: fanout_index.map_or_else(|| call_id.clone(), |index| format!("{call_id}:{index}")),
             agent_thread_id: receiver_thread_id,
             agent_path: receiver_agent_path,
             kind: SubAgentActivityKind::Interacted,

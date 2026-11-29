@@ -1,3 +1,19 @@
+<#
+.SYNOPSIS
+Install or remove the Windows standalone KD4 CLI.
+.DESCRIPTION
+Installation verifies release digests, stages the package under CODEX_HOME, and
+exposes the selected binary on PATH. Codex releases before 0.133.0 are not
+supported. Conflicts with npm, bun, or older standalone installs are handled
+separately.
+.PARAMETER Release
+Version or latest. Defaults to CODEX_RELEASE, then latest.
+.PARAMETER ReleaseRepository
+GitHub owner/name. Defaults to CODEX_RELEASE_REPOSITORY, then ikhdark/KD4.
+.PARAMETER Uninstall
+Remove the owned installation and PATH entry. Retain the standalone root and
+install.lock so concurrent installs continue to use the same lock.
+#>
 [CmdletBinding()]
 param(
     [string]$Release = $env:CODEX_RELEASE,

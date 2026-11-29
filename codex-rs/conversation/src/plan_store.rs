@@ -678,7 +678,7 @@ struct PlanState {
     delegation_predecessors: Vec<String>,
 }
 
-/// Bounds the live-only predecessor list; older revisions become stale again.
+/// Retain the caller's pre-delegation revision and a bounded tail of recent revisions.
 const MAX_DELEGATION_PREDECESSORS: usize = 16;
 
 /// Derived views share the immutable owner revision, never durable authority.
@@ -995,25 +995,31 @@ impl PlanToolArgs {
         Some(Sha256::digest(binding).into())
     }
 
-    pub fn needs_scope_inputs(&self, previous: Option<&UpdatePlanArgs>) -> bool {
+    fn needs_scope_inputs(&self, current: &PlanState) -> bool {
+        let previous = current.plan.as_ref();
         ((self.plan.is_some() || self.inventory.is_some()) && previous.is_none())
-            || self.anchors_new_work(previous)
+            || self.anchors_new_work(current)
             || !self.pin.is_empty() || !self.superseded.is_empty() || self.plan.as_ref().is_some_and(|plan| {
-            (!self.superseded.is_empty() || !self.scope_change_instructions.is_empty()
-                || !self.scope_change_refs.is_empty())
+            (!self.scope_change_instructions.is_empty() || !self.scope_change_refs.is_empty())
                 && (previous.is_none_or(|old| old.plan.len() != plan.len()
                     || old.plan.iter().zip(plan).any(|(old, new)| old.step != new.step))
                     || plan.iter().any(|step| !step.continues.is_empty()))
         })
     }
 
-    fn anchors_new_work(&self, previous: Option<&UpdatePlanArgs>) -> bool {
+    fn anchors_new_work(&self, current: &PlanState) -> bool {
         self.anchor_work_input
             && (self.inventory.as_ref().is_some_and(|update| !update.required.is_empty())
-                || self.plan.as_ref().zip(previous).is_some_and(|(plan, old)| {
+                || self.plan.as_ref().zip(current.plan.as_ref()).is_some_and(|(plan, old)| {
                     old.plan.len() != plan.len()
                         || old.plan.iter().zip(plan).any(|(old, new)| {
-                            old.step != new.step || old.status != new.status || !new.continues.is_empty()
+                            // A row already carries its own lineage. A self-continuation
+                            // in a retry or explicit resolve isn't a new work anchor.
+                            old.step != new.step || old.status != new.status
+                                || (!new.continues.is_empty() && {
+                                    let own_id = current.lineage.step_id(&old.step);
+                                    new.continues.iter().any(|id| *id != own_id)
+                                })
                         })
                         || !self.superseded.is_empty()
                 }))
@@ -1264,6 +1270,14 @@ impl PlanStore {
         inputs.include_retained_sources(&self.current.lock().await.lineage);
     }
 
+    pub async fn tool_needs_scope_inputs(&self, args: &PlanToolArgs) -> bool {
+        if args.set.is_some() {
+            return false;
+        }
+        let current = self.current.lock().await;
+        args.needs_scope_inputs(&current)
+    }
+
     pub async fn snapshot(&self) -> Option<UpdatePlanArgs> {
         self.current.lock().await.plan.clone()
     }
@@ -1394,9 +1408,13 @@ impl PlanStore {
             superseded_reason: None,
             inventory: Some(InventoryItem::default()),
         });
+        // A provisional blocked or unverified disposition still leaves this
+        // row open. A final export can settle it without rewriting a closed
+        // disposition or an accepted supersession.
         if let Some(evidence) = completed_batch
+            && requirement.status != StepStatus::Completed
+            && requirement.superseded_reason.is_none()
             && let Some(item) = requirement.inventory.as_mut()
-            && item.disposition.is_none()
         {
             requirement.status = StepStatus::Completed;
             item.disposition = Some(InventoryDisposition {
@@ -1415,7 +1433,10 @@ impl PlanStore {
             let previous = current.revision().to_string();
             if !next.delegation_predecessors.contains(&previous) {
                 if next.delegation_predecessors.len() >= MAX_DELEGATION_PREDECESSORS {
-                    next.delegation_predecessors.remove(0);
+                    // The first predecessor is the revision visible before
+                    // this run of hidden updates. Never evict it for another
+                    // hidden revision; any non-delegation edit resets the list.
+                    next.delegation_predecessors.remove(1);
                 }
                 next.delegation_predecessors.push(previous);
             }
@@ -1472,7 +1493,7 @@ impl PlanStore {
     /// Prepare an update without publishing the plan or its revision.
     pub async fn stage_tool(&self, args: PlanToolArgs) -> Result<StagedPlanUpdate<'_>, String> {
         let guard = self.current.lock().await;
-        let anchor_input = guard.plan.is_none() || args.anchors_new_work(guard.plan.as_ref());
+        let anchor_input = guard.plan.is_none() || args.anchors_new_work(&guard);
         let closure = args.closure_fingerprint(&guard);
         let PlanToolArgs {
             explanation,

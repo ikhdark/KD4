@@ -312,6 +312,16 @@ sdk-python-check:
 [no-cd]
 codex-cli-wrapper-check:
     node --check "{{ justfile_directory() }}/codex-cli/bin/codex.js"
+# Regenerate the editor schema from ConfigToml.
+[windows]
+write-config-schema:
+    @just cargo-lane auto cargo run -p codex-core --bin codex-write-config-schema -- --out "{{ justfile_directory() }}/codex-rs/core/config.schema.json"; exit $LASTEXITCODE
+
+# Fail if the checked-in editor schema differs from ConfigToml; do not write.
+[windows]
+check-config-schema:
+    @just cargo-lane auto cargo run -p codex-core --bin codex-write-config-schema -- --check --out "{{ justfile_directory() }}/codex-rs/core/config.schema.json"; exit $LASTEXITCODE
+
 # Regenerate hook schema artifacts through the Rust workspace from any cwd.
 write-hooks-schema:
     cargo run --manifest-path "{{ justfile_directory() }}/codex-rs/Cargo.toml" -p codex-hooks --bin write_hooks_schema_fixtures

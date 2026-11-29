@@ -1,4 +1,4 @@
-// KD4: production-only 4fffad30 vendor; test/doc examples omitted, handshake log redacted. See README.md.
+// KD4: production-only 4fffad30 vendor; test/doc examples omitted, handshake log redacted.
 //! Client handshake machine.
 
 use std::{
@@ -169,7 +169,7 @@ pub fn generate_request(
             "{header}: {value}\r\n",
             header = header,
             value = value.to_str().map_err(|err| {
-                Error::Utf8(format!("{err} for header name '{header}' with value: {value:?}"))
+                Error::Utf8(format!("{err} for header name '{header}'"))
             })?
         )
         .unwrap();
@@ -212,7 +212,7 @@ pub fn generate_request(
             "{}: {}\r",
             name,
             v.to_str().map_err(|err| {
-                Error::Utf8(format!("{err} for header name '{name}' with value: {v:?}"))
+                Error::Utf8(format!("{err} for header name '{name}'"))
             })?
         )
         .unwrap();

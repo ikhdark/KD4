@@ -80,6 +80,8 @@ fn bounded_ledger_snapshot(repositories: &[Value], budget: usize) -> Option<Stri
     (bounded.len() <= budget).then_some(bounded)
 }
 
+pub(crate) const VERIFICATION_LEDGER_SECTION_ID: &str = "verification_ledger";
+
 /// A recorded work queue, not a fresh behavioral pass or a source-write gate.
 /// Captured through the same world-state owner on new turns and resumes.
 pub(crate) async fn ledger_context(step: &crate::session::step_context::StepContext)
@@ -87,10 +89,10 @@ pub(crate) async fn ledger_context(step: &crate::session::step_context::StepCont
 {
     use codex_extension_api::{PreviousWorldStateSection, RenderedWorldStateFragment, WorldStateSectionContribution};
     if !step.turn.file_system_sandbox_policy().has_full_disk_read_access() { return None; }
-    const SECTION_ID: &str = "verification_ledger";
+    const MAX_LEDGER_ENVIRONMENTS: usize = 8;
     let capture = async {
         let mut repositories = Vec::new();
-        for environment in step.environments.turn_environments.iter().take(8) {
+        for environment in step.environments.turn_environments.iter().take(MAX_LEDGER_ENVIRONMENTS) {
             if environment.environment.is_remote() { continue; }
             let fs = environment.environment.get_filesystem();
             let sandbox = step.turn.file_system_sandbox_context(None, environment.cwd());
@@ -116,9 +118,20 @@ pub(crate) async fn ledger_context(step: &crate::session::step_context::StepCont
                 "closed_count":fixes.iter().filter(|f| f["status"] == "verified_closed").count(),
                 "evidence_gaps":view["evidence_gaps"]}));
         }
-        if repositories.is_empty() { return Ok(None); }
+        if repositories.is_empty() {
+            // No captured ledger is not confirmed absence when selected environments
+            // are still unavailable or outside this bounded discovery pass.
+            if !step.environments.starting.is_empty()
+                || step.environments.turn_environments.len() > MAX_LEDGER_ENVIRONMENTS
+            {
+                return Ok(Some(WorldStateSectionContribution::unavailable(
+                    VERIFICATION_LEDGER_SECTION_ID,
+                )));
+            }
+            return Ok(None);
+        }
         let Some(snapshot) = bounded_ledger_snapshot(&repositories, NOTICE_BYTES - LEDGER_NOTICE_INTRO.len()) else {
-            return Ok(Some(WorldStateSectionContribution::unavailable(SECTION_ID)));
+            return Ok(Some(WorldStateSectionContribution::unavailable(VERIFICATION_LEDGER_SECTION_ID)));
         };
         let body = format!("{LEDGER_NOTICE_INTRO}{snapshot}");
         // Recording freshness is not a changed work queue. Keep it in the
@@ -130,7 +143,7 @@ pub(crate) async fn ledger_context(step: &crate::session::step_context::StepCont
         }
         let identity = json!({"repositories":repositories});
         let rendered = identity.clone();
-        Ok::<_, std::io::Error>(Some(WorldStateSectionContribution::new(SECTION_ID, identity, move |previous| {
+        Ok::<_, std::io::Error>(Some(WorldStateSectionContribution::new(VERIFICATION_LEDGER_SECTION_ID, identity, move |previous| {
             if matches!(previous, PreviousWorldStateSection::Known(old) if old == &rendered) { return None; }
             Some(RenderedWorldStateFragment::new("developer", ("<verification_ledger>", "</verification_ledger>"), body.clone()))
         })))
@@ -138,7 +151,7 @@ pub(crate) async fn ledger_context(step: &crate::session::step_context::StepCont
     match tokio::time::timeout(Duration::from_millis(50), capture).await {
         Ok(Ok(section)) => section,
         // Uncertain discovery and deadline exhaustion cannot withdraw the accepted queue.
-        Ok(Err(_)) | Err(_) => Some(WorldStateSectionContribution::unavailable(SECTION_ID)),
+        Ok(Err(_)) | Err(_) => Some(WorldStateSectionContribution::unavailable(VERIFICATION_LEDGER_SECTION_ID)),
     }
 }
 

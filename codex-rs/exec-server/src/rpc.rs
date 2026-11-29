@@ -630,6 +630,7 @@ impl RpcClient {
                     | crate::protocol::CAPABILITY_MANIFEST_METHOD
                     | crate::protocol::CAPABILITY_QUERY_METHOD
                     | crate::protocol::EXEC_READ_METHOD
+                    | crate::protocol::FS_READ_BLOCK_METHOD
                     | crate::protocol::EXEC_TERMINATE_METHOD
                     | crate::protocol::HTTP_REQUEST_CANCEL_METHOD
                     | crate::protocol::FS_CHECKSUM_FILE_CANCEL_METHOD

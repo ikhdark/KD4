@@ -73,6 +73,7 @@ pub struct ToolRouter {
     resolved_planning_identity: Option<ResolvedToolPlanningIdentity>,
     pub(crate) tool_suggest_candidates: Option<ToolSuggestCandidates>,
     pub(crate) tool_search_sources: String,
+    tool_search_handler: Option<Arc<super::handlers::ToolSearchHandler>>,
     schema_cache: Mutex<Option<(HashSet<ToolName>, Arc<ToolSchemaArtifact>)>>,
     manifest_cache: Mutex<ToolManifestCache>,
     deferred_tool_capability_revisions: OnceLock<Arc<HashMap<ToolName, String>>>,
@@ -207,9 +208,13 @@ impl ToolRouter {
         model_visible_specs: Vec<ToolSpec>,
         planning_warnings: Vec<String>,
         exposure_identity: ToolExposureIdentity,
-        search_sources: Option<String>,
+        search: Option<(String, Arc<super::handlers::ToolSearchHandler>)>,
     ) -> Self {
         registry.set_model_visible_specs(model_visible_specs);
+        let (search_sources, tool_search_handler) = match search {
+            Some((sources, handler)) => (Some(sources), Some(handler)),
+            None => (None, None),
+        };
         let mut tool_search_sources = search_sources.unwrap_or_else(|| {
             let search_infos = registry
                 .manifest_entries()
@@ -253,6 +258,7 @@ impl ToolRouter {
             resolved_planning_identity: None,
             tool_suggest_candidates: None,
             tool_search_sources,
+            tool_search_handler,
             schema_cache: Mutex::new(None),
             manifest_cache: Mutex::new(ToolManifestCache::default()),
             deferred_tool_capability_revisions: OnceLock::new(),
@@ -265,6 +271,16 @@ impl ToolRouter {
 
     pub(crate) fn tool_search_sources(&self) -> &str {
         &self.tool_search_sources
+    }
+
+    /// Reuse the registered search handler only under its original discovery scope.
+    pub(crate) fn matches_tool_search_context(&self, step_context: &StepContext) -> bool {
+        self.tool_search_handler.as_ref().is_none_or(|handler| {
+            handler.matches_cache_context(&super::spec_plan::tool_search_cache_context(
+                step_context,
+                &self.exposure_identity,
+            ))
+        })
     }
 
     /// Tools the deferred Desktop guidance names that this inventory, including
@@ -844,20 +860,20 @@ fn merge_visible_tool_spec(visible: &mut Vec<ToolSpec>, spec: ToolSpec) {
     let mut namespace = match spec {
         ToolSpec::Namespace(namespace) => namespace,
         spec => {
-            if !visible
-                .iter()
-                .any(|existing| existing.name() == spec.name())
-            {
+            // A bare callable and a namespace can share a container name.
+            if !visible.iter().any(|existing| {
+                !matches!(existing, ToolSpec::Namespace(_)) && existing.name() == spec.name()
+            }) {
                 visible.push(spec);
             }
             return;
         }
     };
 
-    if let Some(ToolSpec::Namespace(existing)) = visible
-        .iter_mut()
-        .find(|existing| existing.name() == namespace.name.as_str())
-    {
+    if let Some(existing) = visible.iter_mut().find_map(|existing| match existing {
+        ToolSpec::Namespace(existing) if existing.name == namespace.name => Some(existing),
+        _ => None,
+    }) {
         for tool in namespace.tools.drain(..) {
             let codex_tools::ResponsesApiNamespaceTool::Function(candidate) = &tool;
             let duplicate = existing.tools.iter().any(|existing_tool| {

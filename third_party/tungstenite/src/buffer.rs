@@ -1,4 +1,4 @@
-// KD4: production-only 4fffad30 vendor; test/doc examples omitted, handshake log redacted. See README.md.
+// KD4: production-only 4fffad30 vendor; test/doc examples omitted, handshake log redacted.
 //! A buffer for reading data from the network.
 //!
 //! The `ReadBuffer` is a buffer of bytes similar to a first-in, first-out queue.

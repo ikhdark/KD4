@@ -130,7 +130,7 @@ pub fn create_update_plan_tool() -> ToolSpec {
     ]);
     ToolSpec::Function(ResponsesApiTool {
         name: "update_plan".into(),
-        description: format!("{}\n\n{}", "Update a progress checklist or pin task requirements through its existing owner. Unavailable in Plan mode. Use exactly one of plan, set, pin, inventory or report_blocked; at most one checklist step may be in_progress. Pins survive compaction with stable IDs, authentic input provenance and explicit states; they do not discard other requirements. Checklist statuses are model reports, not proof of task correctness. report_blocked requires expected_revision and exact native evidence; it leaves debt unresolved.", include_str!("plan_progress.md").trim()),
+        description: "Update a progress checklist or pin task requirements through its existing owner. Unavailable in Plan mode. Use exactly one of plan, set, pin, inventory or report_blocked; at most one checklist step may be in_progress. Pins survive compaction with stable IDs, authentic input provenance and explicit states; they do not discard other requirements. Checklist statuses are model reports, not proof of task correctness. report_blocked requires expected_revision and exact native evidence; it leaves debt unresolved.".into(),
         strict: false,
         defer_loading: None,
         parameters: JsonSchema {

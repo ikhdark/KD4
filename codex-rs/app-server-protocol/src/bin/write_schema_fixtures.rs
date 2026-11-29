@@ -4,7 +4,10 @@ use clap::Parser;
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
-#[command(about = "Regenerate vendored app-server schema fixtures")]
+#[command(
+    about = "Regenerate vendored app-server schema fixtures",
+    long_about = "Generate both fixture trees, then replace the local typescript/ and json/ subtrees. If replacement fails, recovery data is retained. This command does not install or publish Codex."
+)]
 struct Args {
     /// Root directory containing `typescript/` and `json/`.
     #[arg(long = "schema-root", value_name = "DIR")]

@@ -157,12 +157,13 @@ pub(crate) struct ManagedClient {
     pub(crate) client: Arc<RmcpClient>,
     pub(crate) catalog: Arc<ArcSwap<NegotiatedCatalog>>,
     tool_catalog_refresh: Sender<()>,
+    pub(crate) catalog_refresh_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) tool_filter: ToolFilter,
     pub(crate) tool_timeout: Duration,
     pub(crate) codex_apps_tools_cache_context: Option<CodexAppsToolsCacheContext>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct NegotiatedCatalog {
     pub(crate) generation: u64,
     pub(crate) server_info: McpServerInfo,
@@ -171,6 +172,20 @@ pub(crate) struct NegotiatedCatalog {
     pub(crate) server_supports_sandbox_state_meta_capability: bool,
     pub(crate) server_supports_resources_capability: bool,
     pub(crate) server_supports_tools_capability: bool,
+}
+
+impl NegotiatedCatalog {
+    fn matches_snapshot(&self, next: &Self) -> bool {
+        self.generation == next.generation
+            && self.server_info == next.server_info
+            && self.server_instructions == next.server_instructions
+            && self.server_supports_sandbox_state_meta_capability
+                == next.server_supports_sandbox_state_meta_capability
+            && self.server_supports_resources_capability
+                == next.server_supports_resources_capability
+            && self.server_supports_tools_capability == next.server_supports_tools_capability
+            && equivalent_tool_list(&self.tools, &next.tools)
+    }
 }
 
 impl ManagedClient {
@@ -220,15 +235,17 @@ impl ManagedClient {
         {
             return Err(anyhow!("MCP session changed during tool discovery"));
         }
-        self.catalog.rcu(|current| {
-            if current.generation != generation {
-                return Arc::clone(current);
-            }
-            let mut next = current.as_ref().clone();
-            next.tools = tools.clone();
-            Arc::new(next)
-        });
-        revision.fetch_add(1, Ordering::AcqRel);
+        // The refresh lock serializes per-connection discovery/publication.
+        let previous = self.catalog.load_full();
+        if previous.generation != generation {
+            return Err(anyhow!("MCP session changed during tool discovery"));
+        }
+        if !equivalent_tool_list(&previous.tools, &tools) {
+            let mut next = previous.as_ref().clone();
+            next.tools = tools;
+            self.catalog.store(Arc::new(next));
+            revision.fetch_add(1, Ordering::AcqRel);
+        }
         Ok(())
     }
 }
@@ -261,6 +278,7 @@ pub(crate) type ManagedClientFuture =
 struct CodexAppsStartupReconnectState {
     current_client: Option<ManagedClient>,
     pending_client: Option<ManagedClientFuture>,
+    initial_catalog_retired: bool,
     consecutive_failures: u32,
     retry_not_before: Option<TokioInstant>,
 }
@@ -329,7 +347,14 @@ impl CodexAppsStartupReconnect {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(current) = state.current_client.as_ref() {
+            if state.pending_client.is_some()
+                || state
+                    .retry_not_before
+                    .is_some_and(|retry_not_before| TokioInstant::now() < retry_not_before)
+            {
+                return;
+            }
+            let lost_active_catalog = if let Some(current) = state.current_client.as_ref() {
                 if !failed_client
                     .as_ref()
                     .is_some_and(|failed| Arc::ptr_eq(failed, &current.client))
@@ -337,21 +362,15 @@ impl CodexAppsStartupReconnect {
                     return;
                 }
                 state.current_client = None;
-            }
-            if state.pending_client.is_some() {
-                return;
-            }
-            if state
-                .retry_not_before
-                .is_some_and(|retry_not_before| TokioInstant::now() < retry_not_before)
-            {
-                return;
-            }
-            // The initial shared future can keep returning the same failed
-            // client after a replacement attempt fails. Only the first loss
-            // invalidates the published catalog; later attempts do not hide
-            // any additional tools. Success resets the failure count below.
-            let lost_active_catalog = failed_client.is_some() && state.consecutive_failures == 0;
+                true
+            } else if failed_client.is_some() && !state.initial_catalog_retired {
+                // The shared startup future can still return this retired
+                // client on later retries, including after a replacement dies.
+                state.initial_catalog_retired = true;
+                true
+            } else {
+                false
+            };
             let startup = (self.factory)();
             let pending_client = async move {
                 if let Some(failed_client) = failed_client {
@@ -400,6 +419,7 @@ impl CodexAppsStartupReconnect {
                 match result {
                     Ok(client) => {
                         state.current_client = Some(client.clone());
+                        state.initial_catalog_retired = true;
                         reconnect.connection_generation.fetch_add(1, Ordering::AcqRel);
                         reconnect.tool_catalog_revision.fetch_add(1, Ordering::AcqRel);
                         advance_tool_catalog_revision_if_changed(
@@ -1183,6 +1203,7 @@ async fn discover_tools_if_supported<F, Fut>(
     supports_tools: bool,
     cache_context: Option<&CodexAppsToolsCacheContext>,
     server_info: &McpServerInfo,
+    session_is_current: impl FnOnce() -> bool + Send + 'static,
     fetch: F,
 ) -> Result<Vec<ToolInfo>>
 where
@@ -1197,7 +1218,7 @@ where
     };
     Ok(match (cache_context, ticket) {
         (Some(context), Some(ticket)) => context
-            .publish_if_newest_accepted(ticket, server_info, tools, || true)
+            .publish_if_newest_accepted(ticket, server_info, tools, session_is_current)
             .await,
         (None, None) => tools,
         _ => unreachable!("fetch ticket requires cache context"),
@@ -1416,6 +1437,7 @@ fn spawn_tool_catalog_refresh_worker(
     catalog: Arc<ArcSwap<NegotiatedCatalog>>,
     tool_catalog_revision: Arc<AtomicU64>,
     connection_generation: Arc<AtomicU64>,
+    catalog_refresh_lock: Arc<tokio::sync::Mutex<()>>,
     notifications: Receiver<()>,
 ) {
     tokio::spawn(async move {
@@ -1423,6 +1445,7 @@ fn spawn_tool_catalog_refresh_worker(
             let client = client.upgrade()?;
             let list_start = Instant::now();
             let refresh: Result<()> = async {
+                let _catalog_refresh = catalog_refresh_lock.lock().await;
                 let (generation, peer) = client.negotiated_session().await?;
                 let mut next = negotiated_catalog(generation, peer, discover_tools, Vec::new());
                 let fetch_ticket = codex_apps_tools_cache_context.as_ref()
@@ -1456,10 +1479,15 @@ fn spawn_tool_catalog_refresh_worker(
                     return Err(anyhow!("MCP session changed during catalog publication"));
                 }
                 next.tools = filter_tools(refreshed, &tool_filter);
-                let session_changed = catalog.load().generation != generation;
-                catalog.store(Arc::new(next));
-                tool_catalog_revision.fetch_add(1, Ordering::AcqRel);
-                if session_changed {
+                let next = Arc::new(next);
+                // Refresh the negotiated snapshot every time, but only invalidate
+                // aggregate discovery for a different catalog or transport generation.
+                // Compare against the snapshot actually replaced by this publication.
+                let previous = catalog.swap(Arc::clone(&next));
+                if !previous.matches_snapshot(&next) {
+                    tool_catalog_revision.fetch_add(1, Ordering::AcqRel);
+                }
+                if previous.generation != generation {
                     connection_generation.fetch_add(1, Ordering::AcqRel);
                 }
                 Ok(())
@@ -1523,9 +1551,26 @@ fn advance_tool_catalog_revision_if_changed(
     current_tools: &[ToolInfo],
     tool_catalog_revision: &AtomicU64,
 ) {
-    if previously_exposed_tools.unwrap_or_default() != current_tools {
+    if !equivalent_tool_list(previously_exposed_tools.unwrap_or_default(), current_tools) {
         tool_catalog_revision.fetch_add(1, Ordering::AcqRel);
     }
+}
+
+fn equivalent_tool_list(previous: &[ToolInfo], next: &[ToolInfo]) -> bool {
+    if previous == next {
+        return true;
+    }
+    if previous.len() != next.len() {
+        return false;
+    }
+    // Discovery canonicalizes output fields and the aggregate catalog orders
+    // callables. Preserve the relative order of repeated raw names because
+    // generation-bound dispatch selects its output contract by raw name.
+    let mut previous = previous.iter().collect::<Vec<_>>();
+    let mut next = next.iter().collect::<Vec<_>>();
+    previous.sort_by(|a, b| a.tool.name.cmp(&b.tool.name));
+    next.sort_by(|a, b| a.tool.name.cmp(&b.tool.name));
+    previous == next
 }
 
 /// Construction may already own blocking credential I/O or a remote process
@@ -1636,27 +1681,39 @@ async fn start_server_task(
         discover_tools && initialize_result.capabilities.tools.is_some();
     let server_info = mcp_server_info_from_implementation(initialize_result.server_info);
     let server_instructions = initialize_result.instructions;
-    let tools = discover_tools_if_supported(server_supports_tools_capability,
-        codex_apps_tools_cache_context.as_ref(), &server_info, || async {
-        let list_start = Instant::now();
-        let tools = list_tools_for_client_uncached(
-            &server_name,
-            is_codex_apps_mcp_server,
-            /*codex_apps_refresh_trigger*/ "initial",
-            &client,
-            tool_timeout,
-            server_instructions.as_deref(),
-        )
-        .await?;
-        if is_codex_apps_mcp_server {
-            emit_duration(
-                MCP_TOOLS_LIST_DURATION_METRIC,
-                list_start.elapsed(),
-                &[("cache", "miss")],
-            );
-        }
-        Ok(tools)
-    })
+    // The initialize result belongs to the first transport generation even
+    // if listing subsequently triggers transport recovery.
+    let generation = 1;
+    let publication_client = Arc::clone(&client);
+    let tools = discover_tools_if_supported(
+        server_supports_tools_capability,
+        codex_apps_tools_cache_context.as_ref(),
+        &server_info,
+        move || {
+            publication_client.session_generation() == generation
+                && publication_client.managed_auth_scope_is_current()
+        },
+        || async {
+            let list_start = Instant::now();
+            let tools = list_tools_for_client_uncached(
+                &server_name,
+                is_codex_apps_mcp_server,
+                /*codex_apps_refresh_trigger*/ "initial",
+                &client,
+                tool_timeout,
+                server_instructions.as_deref(),
+            )
+            .await?;
+            if is_codex_apps_mcp_server {
+                emit_duration(
+                    MCP_TOOLS_LIST_DURATION_METRIC,
+                    list_start.elapsed(),
+                    &[("cache", "miss")],
+                );
+            }
+            Ok(tools)
+        },
+    )
     .await
     .map_err(StartupOutcomeError::from)?;
     let tools = filter_tools(tools, &tool_filter);
@@ -1664,7 +1721,7 @@ async fn start_server_task(
         tool_catalog_revision.fetch_add(1, Ordering::AcqRel);
     }
     let catalog = Arc::new(ArcSwap::from_pointee(NegotiatedCatalog {
-        generation: 1,
+        generation,
         tools,
         server_info,
         server_instructions,
@@ -1673,6 +1730,7 @@ async fn start_server_task(
         server_supports_tools_capability,
     }));
 
+    let catalog_refresh_lock = Arc::new(tokio::sync::Mutex::new(()));
     {
         spawn_tool_catalog_refresh_worker(
             server_name.clone(),
@@ -1685,6 +1743,7 @@ async fn start_server_task(
             Arc::clone(&catalog),
             tool_catalog_revision,
             Arc::clone(&connection_generation),
+            Arc::clone(&catalog_refresh_lock),
             tool_list_changed_rx,
         );
     }
@@ -1693,6 +1752,7 @@ async fn start_server_task(
         client: Arc::clone(&client),
         catalog,
         tool_catalog_refresh,
+        catalog_refresh_lock,
         tool_timeout,
         tool_filter,
         codex_apps_tools_cache_context,

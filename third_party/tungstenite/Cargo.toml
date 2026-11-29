@@ -1,4 +1,4 @@
-# KD4 production-only vendor of upstream revision 4fffad30fe373adbdcffab9545e9e9bf4f2fc19f.
+# KD4 production-only vendor of the fork recorded in the package metadata below.
 [package]
 name = "tungstenite"
 description = "Lightweight stream-based WebSocket implementation"
@@ -6,7 +6,7 @@ categories = ["web-programming::websocket", "network-programming"]
 keywords = ["websocket", "io", "web"]
 authors = ["Alexey Galakhov", "Daniel Abramov"]
 license = "MIT OR Apache-2.0"
-readme = "README.md"
+readme = false
 homepage = "https://github.com/snapview/tungstenite-rs"
 documentation = "https://docs.rs/tungstenite/0.27.0"
 repository = "https://github.com/openai-oss-forks/tungstenite-rs"
@@ -16,12 +16,16 @@ rust-version = "1.75"
 autotests = false
 autobenches = false
 autoexamples = false
-include = ["src/**/*", "LICENSE-*", "README.md"]
+include = ["src/**/*", "LICENSE-*"]
 
 [lib]
 test = false
 doctest = false
 bench = false
+
+[package.metadata.kd4.vendor]
+upstream-revision = "4fffad30fe373adbdcffab9545e9e9bf4f2fc19f"
+upstream-client-handshake-sha256 = "9b7b6180e5203e44b58efcb66c8540e2599b305eb9a924c21c240ab2e7a28dfd"
 
 [package.metadata.docs.rs]
 all-features = true

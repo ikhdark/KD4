@@ -1,3 +1,48 @@
+<#
+.SYNOPSIS
+Build, inspect, or publish a local KD4 CLI and matching Code Mode host.
+.DESCRIPTION
+Publishing can replace binaries, change Desktop routing, and restart Desktop.
+Use just publish-local-codex-rebuild for regular rebuilds or
+just publish-local-codex-final for the final release profile. Both recipes
+select the editable Codex-Fork frontend. Direct calls without frontend
+selection retain backend-only publishing and ordinary Desktop discovery.
+.PARAMETER Profile
+Defaults to release. Rebuild uses release settings except for LTO and codegen
+parallelism. The pgo profile needs exactly one instrumentation or profile-data
+input; use publish-local-codex-pgo.ps1 for the staged workflow.
+.PARAMETER DryRun
+Preview without building, staging, activating, or restarting.
+.PARAMETER BuildOnly
+Prepare only the backend bundle. With no -SkipBuild, invokes Cargo instead of
+reusing the publisher's content-bound stamp, which includes the selected
+Rusty V8 archive.
+.PARAMETER SourceBundleManifest
+Requires -SkipBuild. Use the external package's verified target, version and
+digests instead of the local Cargo stamp. An authenticated inventory receipt
+follows a replaced bundle. An already-current pair and its receipt stay put.
+.PARAMETER RustyV8Archive
+Use an existing archive. The publisher also checks the Cargo cache and
+RUSTY_V8_ARCHIVE; it does not download a missing archive by default.
+.PARAMETER PublishForkFrontend
+Use the editable frontend and its executable, not the Store app. Frontend
+deployment uses its own release-history and rollback safeguards. Close the
+fork before deployment. A later backend failure does not undo frontend installation.
+.PARAMETER ForkRoot
+Override the default sibling Codex-Fork checkout.
+.PARAMETER LocalCodexHome
+Desktop routing uses this fork home (CODEX_LOCAL_CODEX_HOME or Desktop LOCAL-KD
+by default), not the upstream profile. No profiles or user data are migrated.
+.PARAMETER Force
+Can interrupt processes across all homes sharing the executable paths. Does not
+bypass the frontend installer guard. Normally close affected bundle processes
+and, if restarting, Desktop before publishing.
+.PARAMETER AllowRunningTarget
+Skips bundle-process shutdown; does not authorize stopping Desktop or bypass file locks.
+.NOTES
+If a previous installation's rollback bundle is missing, restore it through
+manual recovery. Do not delete the retained transaction journal.
+#>
 [CmdletBinding()]
 param(
     [switch]$DryRun,
@@ -90,7 +135,7 @@ function Get-FileSha256 {
 $script:LocalPublishContentHashCache = @{}
 # Git pathspec of the tracked publish inputs; the build fingerprint and the
 # embedded dirty flag must describe the same files.
-$script:LocalPublishBuildInputPathspec = @("codex-rs", "third_party/notify", "third_party/tungstenite", "third_party/reqwest", "third_party/hyper-util", "third_party/hyper-rustls", "scripts/install/publish-local-codex.ps1", "scripts/install/publish-local-codex-pgo.ps1", "scripts/build/common-rust-env.ps1", "justfile")
+$script:LocalPublishBuildInputPathspec = @("codex-rs", "third_party/notify", "third_party/tungstenite", "third_party/reqwest", "third_party/hyper-util", "third_party/hyper-rustls", "third_party/v8/rusty_v8_*.sha256", "scripts/install/publish-local-codex.ps1", "scripts/install/publish-local-codex-pgo.ps1", "scripts/build/common-rust-env.ps1", "justfile")
 $script:LocalPublishBuildTargetCache = @{}
 
 function Get-TextSha256 {
@@ -1788,8 +1833,18 @@ function Invoke-ForkFrontendPublish {
     # Never copy app.asar here or close the fork to bypass its running-app guard.
     $arguments = @("-B", (Join-Path $ForkRoot "patches\deployment.py"), "publish")
     if ($DryRun) { $arguments += "--dry-run" }
-    $output = @(& python @arguments)
-    if ($LASTEXITCODE -ne 0) {
+    $releaseRuntime = Join-Path $PSScriptRoot "..\..\..\KDR\tools\frontend_release.py"
+    $previousReleaseRuntime = $env:KDR_FRONTEND_RELEASE_RUNTIME
+    try {
+        if (Test-Path -LiteralPath $releaseRuntime -PathType Leaf) {
+            $env:KDR_FRONTEND_RELEASE_RUNTIME = (Resolve-Path -LiteralPath $releaseRuntime).Path
+        }
+        $output = @(& python @arguments)
+        $frontendExit = $LASTEXITCODE
+    } finally {
+        $env:KDR_FRONTEND_RELEASE_RUNTIME = $previousReleaseRuntime
+    }
+    if ($frontendExit -ne 0) {
         throw "Fork frontend publish failed; no Desktop restart attempted. $($output -join [Environment]::NewLine)"
     }
     $result = $output[-1] | ConvertFrom-Json
@@ -3012,7 +3067,7 @@ function Get-RustyV8ExpectedChecksum {
     $checksumFileName = "rusty_v8_$($Version -replace '\.', '_').sha256"
     $checksumPath = Join-Path $RepoRoot (Join-Path "third_party\v8" $checksumFileName)
     if (-not (Test-Path -LiteralPath $checksumPath -PathType Leaf)) {
-        return $null
+        throw "Rusty V8 v$Version requires the checksum manifest $checksumPath for $ArchiveName."
     }
 
     $archiveNamePattern = [regex]::Escape($ArchiveName)
@@ -3022,20 +3077,14 @@ function Get-RustyV8ExpectedChecksum {
         }
     }
 
-    return $null
+    throw "Rusty V8 v$Version requires a valid SHA-256 entry for $ArchiveName in $checksumPath."
 }
 
 function Assert-RustyV8ArchiveChecksum {
     param(
         [string]$Path,
-        [AllowNull()]
         [string]$ExpectedChecksum
     )
-
-    if ([string]::IsNullOrWhiteSpace($ExpectedChecksum)) {
-        Write-ProofLine "v8ArchiveChecksumStatus" "<skipped: checksum metadata missing>"
-        return
-    }
 
     $actualChecksum = Get-FileSha256 -Path $Path
     Write-ProofLine "v8ArchiveChecksum" $actualChecksum
@@ -3142,7 +3191,6 @@ function Assert-RustyV8ArchiveReadyForPublish {
         }
 
         Assert-RustyV8ArchiveChecksum -Path $resolvedArchivePath -ExpectedChecksum $expectedChecksum
-        $verifiedChecksum = if ([string]::IsNullOrWhiteSpace($expectedChecksum)) { Get-FileSha256 -Path $resolvedArchivePath } else { $expectedChecksum }
         if ($DryRun) {
             if (Test-Path -LiteralPath $cachePath -PathType Leaf) {
                 Write-ProofLine "v8ArchiveStatus" "cached"
@@ -3159,11 +3207,11 @@ function Assert-RustyV8ArchiveReadyForPublish {
         }
 
         Copy-Item -LiteralPath $resolvedArchivePath -Destination $cachePath -Force
-        Assert-RustyV8ArchiveChecksum -Path $cachePath -ExpectedChecksum $verifiedChecksum
+        Assert-RustyV8ArchiveChecksum -Path $cachePath -ExpectedChecksum $expectedChecksum
         Write-ProofLine "v8ArchiveCacheAction" "seeded from $resolvedArchivePath"
         Write-ProofLine "v8ArchiveStatus" "cached"
         $Selection.Path = $cachePath
-        $Selection.Sha256 = $verifiedChecksum
+        $Selection.Sha256 = $expectedChecksum
         return
     }
 
@@ -3175,7 +3223,7 @@ function Assert-RustyV8ArchiveReadyForPublish {
             Assert-RustyV8ArchiveChecksum -Path $archiveOverride -ExpectedChecksum $expectedChecksum
             Write-ProofLine "v8ArchiveStatus" "override-present"
             $Selection.Path = $archiveOverride
-            $Selection.Sha256 = if ([string]::IsNullOrWhiteSpace($expectedChecksum)) { Get-FileSha256 -Path $archiveOverride } else { $expectedChecksum }
+            $Selection.Sha256 = $expectedChecksum
             return
         }
 
@@ -3190,7 +3238,7 @@ function Assert-RustyV8ArchiveReadyForPublish {
         Assert-RustyV8ArchiveChecksum -Path $cachePath -ExpectedChecksum $expectedChecksum
         Write-ProofLine "v8ArchiveStatus" "cached"
         $Selection.Path = $cachePath
-        $Selection.Sha256 = if ([string]::IsNullOrWhiteSpace($expectedChecksum)) { Get-FileSha256 -Path $cachePath } else { $expectedChecksum }
+        $Selection.Sha256 = $expectedChecksum
         return
     }
 
@@ -3412,7 +3460,8 @@ function Invoke-CodexBuild {
             }
         }
         $publishPackages = @("-p", "codex-cli", "-p", "codex-code-mode-host")
-        $buildArgs = $cargoConfigArgs + @("build") + $publishPackages + @("--profile", $Profile, "--message-format=json-render-diagnostics")
+        # The V8 archive is selected from Cargo.lock; Cargo must use that same resolve.
+        $buildArgs = $cargoConfigArgs + @("build", "--locked") + $publishPackages + @("--profile", $Profile, "--message-format=json-render-diagnostics")
         if ($null -ne $pgo) { $buildArgs += @("--target", $pgo.target) }
 
         $codexRs = Join-Path $RepoRoot "codex-rs"

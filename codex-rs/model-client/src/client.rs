@@ -23,6 +23,7 @@
 //! WebSocket prewarm is treated as the first websocket connection attempt for a turn. If it
 //! fails, normal stream retry/fallback logic handles recovery on the same turn.
 
+mod logical_context_hash;
 mod request_measurements;
 
 use request_measurements::MATCHED_TASK_CACHE_COVERAGE_BASELINE_BPS;
@@ -763,6 +764,55 @@ struct ModelStreamDelivery {
     saturated: bool,
 }
 
+impl ModelStreamDelivery {
+    fn bounded_json(&mut self) -> String {
+        let json = serde_json::to_string(self).unwrap_or_default();
+        let limit = TurnTimingState::MAX_MODEL_STREAM_DELIVERY_BYTES;
+        if json.len() <= limit {
+            return json;
+        }
+        let Some(transformations) = self
+            .provider_observations
+            .as_mut()
+            .and_then(|observations| observations.reasoning_input.as_mut())
+            .and_then(|input| input.get_mut("transformations"))
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            return json;
+        };
+
+        // Keep the attempt timing and other receipts. Trim only the suffix of
+        // the optional transformations, accounting for the delimiter and the
+        // change from "reported" to "truncated" in the compact wire encoding.
+        let mut excess = json.len() - limit
+            + usize::from(transformations.get("status").and_then(serde_json::Value::as_str)
+                == Some("reported"));
+        let Some(items) = transformations.get_mut("items").and_then(serde_json::Value::as_array_mut)
+        else {
+            return json;
+        };
+        if items.is_empty() {
+            return json;
+        }
+        let mut keep = items.len();
+        for (index, item) in items.iter().enumerate().rev() {
+            let Ok(encoded) = serde_json::to_string(item) else {
+                return json;
+            };
+            excess = excess.saturating_sub(encoded.len() + usize::from(index > 0));
+            keep = index;
+            if excess == 0 {
+                break;
+            }
+        }
+        items.truncate(keep);
+        if let Some(status) = transformations.get_mut("status") {
+            *status = serde_json::Value::String("truncated".into());
+        }
+        serde_json::to_string(self).unwrap_or(json)
+    }
+}
+
 struct ModelStreamDeliveryObserver {
     identity: Option<ResponseAttemptIdentity>,
     clock: Option<ModelAttemptClock>,
@@ -872,7 +922,7 @@ impl ModelStreamDeliveryObserver {
             receipts
         });
         self.summary.physical_attempt_id = identity.physical_attempt_id.clone();
-        let json = serde_json::to_string(&self.summary).unwrap_or_default();
+        let json = self.summary.bounded_json();
         offsets.stream_delivery_json = Some(json.clone());
         drop(offsets);
         // Never hold the clock mutex while acquiring turn state. This reuses
@@ -1724,40 +1774,7 @@ pub fn validate_reasoning_effort(
 fn session_telemetry_for_request(
     session_telemetry: &SessionTelemetry,
     request: &ResponsesApiRequest,
-    turn_timing: Option<&Arc<TurnTimingState>>,
 ) -> SessionTelemetry {
-    if let Some(timing) = turn_timing {
-        // Full logical input, before WS incremental normalization. Stream into
-        // SHA256: no extra full-prompt allocation/tokenization.
-        // Optional heavy diagnostics may be cancelled after a fast response.
-        let measured = tracing::enabled!(target: "codex.prompt_measurement", tracing::Level::DEBUG);
-        let started = measured.then(Instant::now);
-        struct ContextWriter { hash: Sha256, bytes: Option<u64> }
-        impl std::io::Write for ContextWriter {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.hash.update(bytes);
-                if let Some(count) = self.bytes.as_mut() {
-                    *count = count.saturating_add(bytes.len() as u64);
-                }
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
-        }
-        let mut context = ContextWriter { hash: Sha256::new(), bytes: measured.then_some(0) };
-        if serde_json::to_writer(&mut context,
-            &(&request.instructions, &request.input, &request.tools)).is_ok() {
-            let hash = hex::encode(context.hash.finalize());
-            let elapsed_ns = started.map(|started| started.elapsed().as_nanos());
-            if let Some(elapsed_ns) = elapsed_ns {
-                tracing::debug!(target: "codex.prompt_measurement",
-                    measurement_phase = "logical_context_hash",
-                    elapsed_ns = u64::try_from(elapsed_ns).unwrap_or(u64::MAX),
-                    serialized_bytes = context.bytes.unwrap_or_default(), logical_sha256 = hash.as_str(),
-                    "logical prompt measurement");
-            }
-            timing.record_model_context_sha256(hash);
-        }
-    }
     session_telemetry.clone().with_inference_request(
         request
             .reasoning
@@ -1843,6 +1860,7 @@ struct ModelClientState {
     http_clients: RouteAwareClientPool,
     cached_websocket_transport: StdMutex<WebsocketTransportCache>,
     request_schema_cache: StdMutex<RequestSchemaSerializationCache>,
+    responses_lite_prefix: StdMutex<ResponsesLitePrefixCache>,
     /// Prompt-context diagnostics ordered by request readiness across all thread sessions.
     ///
     /// Every turn-scoped [`ModelClientSession`] shares this cell, so a turn's first request is
@@ -2021,6 +2039,69 @@ impl RequestSchemaSerializationCache {
     }
 }
 
+/// The last immutable Lite envelope. Never holds conversation history or
+/// request settings. A different policy, tool artifact or ordering is a miss.
+#[derive(Debug, Default)]
+struct ResponsesLitePrefixCache(Arc<[ResponseItem]>);
+
+impl ResponsesLitePrefixCache {
+    fn matches(&self, instructions: &str, tools: &Arc<[serde_json::Value]>, tools_first: bool) -> bool {
+        let (policy, catalog) = match (tools_first, self.0.as_ref()) {
+            (true, [catalog, policy]) => (Some(policy), catalog),
+            (false, [policy, catalog]) => (Some(policy), catalog),
+            (false, [catalog]) => (None, catalog),
+            _ => return false,
+        };
+        matches!(catalog, ResponseItem::AdditionalTools { tools: previous, .. }
+            if Arc::ptr_eq(previous, tools))
+            && match policy {
+                None => instructions.is_empty(),
+                Some(ResponseItem::Message { content, .. }) => {
+                    matches!(content.as_slice(), [ContentItem::InputText { text }]
+                        if text == instructions)
+                }
+                Some(_) => false,
+            }
+    }
+
+    fn get_or_build(
+        &mut self,
+        instructions: &str,
+        tools: Arc<[serde_json::Value]>,
+        named_openai: bool,
+    ) -> (Arc<[ResponseItem]>, bool) {
+        // This is the existing named-exec exception. The base policy still
+        // precedes all conversation messages on both paths.
+        let tools_first = named_openai && !tools.is_empty() && !instructions.is_empty();
+        if self.matches(instructions, &tools, tools_first) {
+            return (Arc::clone(&self.0), true);
+        }
+
+        let mut items = Vec::with_capacity(if instructions.is_empty() { 1 } else { 2 });
+        if !instructions.is_empty() {
+            items.push(ResponseItem::Message {
+                id: None,
+                role: "developer".to_string(),
+                content: vec![ContentItem::InputText {
+                    text: instructions.to_owned(),
+                }],
+                phase: None,
+                internal_chat_message_metadata_passthrough: None,
+            });
+        }
+        items.push(ResponseItem::AdditionalTools {
+            id: None,
+            role: "developer".to_string(),
+            tools,
+        });
+        if tools_first {
+            items.swap(0, 1);
+        }
+        self.0 = items.into();
+        (Arc::clone(&self.0), false)
+    }
+}
+
 /// Resolved API client setup for a single request attempt.
 ///
 /// Keeping this as a single bundle ensures prewarm and normal request paths
@@ -2034,6 +2115,52 @@ struct CurrentClientSetup {
 }
 
 impl CurrentClientSetup {
+    fn shared_prompt_cache_key(
+        &self,
+        model: &str,
+        metadata: &CodexResponsesMetadata,
+    ) -> Option<String> {
+        use crate::responses_metadata::CodexResponsesRequestKind;
+
+        // Only the built-in Codex route with a known, directly authenticated
+        // user/workspace uses shared default accounting. Do not infer support
+        // from a compatible proxy, a model alias or delegated credentials.
+        if self.api_provider.base_url.trim_end_matches('/')
+            != codex_model_provider_info::CHATGPT_CODEX_BASE_URL
+            || self.agent_identity_telemetry.is_some()
+            || !matches!(
+                metadata.request_kind,
+                Some(CodexResponsesRequestKind::Turn | CodexResponsesRequestKind::Compaction(_))
+            )
+        {
+            return None;
+        }
+        self.auth_policy_epoch?;
+        let auth = self.auth.as_ref()?;
+        if !matches!(auth, CodexAuth::Chatgpt(_) | CodexAuth::ChatgptAuthTokens(_)) {
+            return None;
+        }
+        // On GPT-5.6 and later the provider handles prefix placement; the key
+        // only needs to separate cache accounting, not individual sessions.
+        let version = model.strip_prefix("gpt-")?.split('-').next()?;
+        let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+        if (major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?) < (5, 6) {
+            return None;
+        }
+
+        let installation = Uuid::parse_str(&metadata.installation_id).ok()?;
+        let account = auth.get_account_id().filter(|id| !id.is_empty())?;
+        let user = auth.get_chatgpt_user_id().filter(|id| !id.is_empty())?;
+        // Length-frame the account before the user and domain-separate this
+        // key from named exec groups. Neither identity is sent in the key.
+        let name = format!(
+            "codex:shared-prompt-cache:v1:{}:{}:{account}{user}",
+            u8::from(auth.is_fedramp_account()),
+            account.len(),
+        );
+        Some(Uuid::new_v5(&installation, name.as_bytes()).to_string())
+    }
+
     fn cache_comparison_scope(&self) -> Option<[u8; 32]> {
         let auth = self.auth.as_ref()?;
         // Only a managed resolution supplies a request-bound lifecycle. An
@@ -2219,6 +2346,7 @@ pub struct ModelClientSession {
     /// Whether the latest dispatch advanced `logical_sampling_request_count`, so an outer
     /// replay of that same request can reuse its Initial/Continuation kind.
     last_logical_request_counted: bool,
+    logical_context_hash: logical_context_hash::LogicalContextHash,
     /// Baseline publication and pending predecessor ownership are thread-scoped together.
     /// A new turn can follow a completed response whose optional diagnostics are still pending.
     prompt_context_measurements: Arc<StdMutex<PromptContextMeasurements>>,
@@ -2233,6 +2361,13 @@ pub struct ModelClientSession {
     /// keep sending it unchanged between turn requests (e.g., for retries, incremental
     /// appends, or continuation requests), and must not send it between different turns.
     turn_state: Arc<OnceLock<String>>,
+    predecessor_repair_affinity: Option<PredecessorRepairAffinity>,
+}
+
+struct PredecessorRepairAffinity {
+    setup: WebsocketSetupFingerprint,
+    model: String,
+    turn_state: String,
 }
 
 #[derive(Debug, Clone)]
@@ -2376,7 +2511,6 @@ struct WebsocketSession {
     routing_hint: Option<HeaderValue>,
     setup_fingerprint: Option<WebsocketSetupFingerprint>,
     last_request: Option<ResponsesApiRequest>,
-    last_request_used_tool_history_fallback: bool,
     /// Set only for ancestry admitted to the shared cache after a completed turn.
     cached_accepted_ancestry: bool,
     last_request_history: Option<WebsocketHistoryBaseline>,
@@ -2420,8 +2554,7 @@ pub enum StartupPrewarmClaim {
 // affect previous_response_id reuse. Keep this destructuring exhaustive so new
 // fields require an explicit reuse decision.
 // Both equality and fingerprinting use this same ordered projection. Tool
-// choice is checked separately: only an OpenAI Responses Lite continuation
-// may tighten it without invalidating an otherwise exact input prefix.
+// choice is checked separately for generation-local changes on OpenAI Responses Lite.
 fn responses_request_reuse_properties(
     request: &ResponsesApiRequest,
 ) -> impl serde::Serialize + PartialEq + '_ {
@@ -2511,6 +2644,7 @@ fn responses_request_properties_match(
     current: &ResponsesApiRequest,
 ) -> bool {
     responses_request_reuse_properties(previous) == responses_request_reuse_properties(current)
+        && responses_request_json_serialization_matches(previous, current)
 }
 
 // Value equality ignores object insertion order, while the reuse fingerprint
@@ -2521,11 +2655,7 @@ fn responses_request_json_serialization_matches(
 ) -> bool {
     let tools_match = match (&previous.tools, &current.tools) {
         (Some(previous), Some(current)) => {
-            Arc::ptr_eq(previous, current)
-                || (previous.len() == current.len()
-                    && previous.iter().zip(current.iter()).all(|(previous, current)| {
-                        ordered_json_values_match(previous, current)
-                    }))
+            Arc::ptr_eq(previous, current) || ordered_json_slices_match(previous, current)
         }
         (None, None) => true,
         _ => false,
@@ -2555,16 +2685,50 @@ fn ordered_json_values_match(previous: &serde_json::Value, current: &serde_json:
                 })
         }
         (serde_json::Value::Array(previous), serde_json::Value::Array(current)) => {
-            previous.len() == current.len()
-                && previous.iter().zip(current.iter()).all(|(previous, current)| {
-                    ordered_json_values_match(previous, current)
-                })
+            ordered_json_slices_match(previous, current)
         }
         // The workspace enables arbitrary_precision, retaining the exact lexeme.
         (serde_json::Value::Number(previous), serde_json::Value::Number(current)) => {
             previous.as_str() == current.as_str()
         }
         _ => previous == current,
+    }
+}
+
+fn ordered_json_slices_match(previous: &[serde_json::Value], current: &[serde_json::Value]) -> bool {
+    previous.len() == current.len()
+        && previous
+            .iter()
+            .zip(current)
+            .all(|(previous, current)| ordered_json_values_match(previous, current))
+}
+
+// Keep opaque history unchanged on the wire. Value equality alone does not
+// prove that the provider saw the same declaration, arguments or error.
+fn response_item_json_matches(previous: &ResponseItem, current: &ResponseItem) -> bool {
+    match (previous, current) {
+        (
+            ResponseItem::AdditionalTools { tools: previous, .. },
+            ResponseItem::AdditionalTools { tools: current, .. },
+        ) => Arc::ptr_eq(previous, current) || ordered_json_slices_match(previous, current),
+        (
+            ResponseItem::ToolSearchOutput { tools: previous, .. },
+            ResponseItem::ToolSearchOutput { tools: current, .. },
+        ) => ordered_json_slices_match(previous, current),
+        (
+            ResponseItem::ToolSearchCall { arguments: previous, .. },
+            ResponseItem::ToolSearchCall { arguments: current, .. },
+        ) => ordered_json_values_match(previous, current),
+        (
+            ResponseItem::ImageGenerationCall { error: previous, .. },
+            ResponseItem::ImageGenerationCall { error: current, .. },
+        ) => match (previous, current) {
+            (Some(previous), Some(current)) => ordered_json_values_match(previous, current),
+            (None, None) => true,
+            _ => false,
+        },
+        // The caller has already checked the item variant and non-JSON fields.
+        _ => true,
     }
 }
 
@@ -2655,7 +2819,6 @@ impl WebsocketSession {
 
     fn into_transport_only(mut self) -> Self {
         self.last_request = None;
-        self.last_request_used_tool_history_fallback = false;
         self.cached_accepted_ancestry = false;
         self.last_request_history = None;
         self.next_history_generation = 0;
@@ -2746,6 +2909,7 @@ impl ModelClient {
                 http_clients,
                 cached_websocket_transport: StdMutex::new(WebsocketTransportCache::default()),
                 request_schema_cache: StdMutex::new(RequestSchemaSerializationCache::default()),
+                responses_lite_prefix: StdMutex::default(),
                 prompt_context_measurements: Arc::default(),
                 startup_timing: None,
                 retained_capture: StdMutex::default(),
@@ -2891,8 +3055,10 @@ impl ModelClient {
             startup_timing: self.state.startup_timing.clone(),
             logical_sampling_request_count: 0,
             last_logical_request_counted: false,
+            logical_context_hash: logical_context_hash::LogicalContextHash::default(),
             prompt_context_measurements: Arc::clone(&self.state.prompt_context_measurements),
             turn_state: Arc::new(OnceLock::new()),
+            predecessor_repair_affinity: None,
         }
     }
 
@@ -2923,8 +3089,10 @@ impl ModelClient {
             startup_timing: None,
             logical_sampling_request_count: 0,
             last_logical_request_counted: false,
+            logical_context_hash: logical_context_hash::LogicalContextHash::default(),
             prompt_context_measurements: Arc::clone(&self.state.prompt_context_measurements),
             turn_state: Arc::new(OnceLock::new()),
+            predecessor_repair_affinity: None,
         }
     }
 
@@ -3091,7 +3259,7 @@ impl ModelClient {
 
     fn request_schema_cache_key(
         prompt: &Prompt,
-        verbosity: Option<VerbosityConfig>,
+        text: &Option<TextControls>,
     ) -> serde_json::Result<RequestSchemaCacheKey> {
         let artifact_digest = prompt.tools.digest();
         let tool_identity = prompt
@@ -3099,14 +3267,11 @@ impl ModelClient {
             .tools
             .filter(|digest| *digest == artifact_digest)
             .unwrap_or(artifact_digest);
-        let serialized = serde_json::to_vec(&(
-            tool_identity,
-            &prompt.output_schema,
-            prompt.output_schema_strict,
-            verbosity,
-        ))?;
+        // Cache the representation the provider actually receives. Using
+        // Value equality here would also merge differently ordered properties.
+        let serialized = serde_json::to_vec(&(tool_identity, text))?;
         let mut hasher = Sha256::new();
-        hasher.update(b"codex.request-schema-cache.v1");
+        hasher.update(b"codex.request-schema-cache.v2");
         hasher.update((serialized.len() as u64).to_be_bytes());
         hasher.update(serialized);
         Ok(RequestSchemaCacheKey(hasher.finalize().into()))
@@ -3117,7 +3282,12 @@ impl ModelClient {
         prompt: &Prompt,
         verbosity: Option<VerbosityConfig>,
     ) -> Result<RequestSchemaCacheValue> {
-        let key = Self::request_schema_cache_key(prompt, verbosity)?;
+        let text = create_text_param_for_request(
+            verbosity,
+            &prompt.output_schema,
+            prompt.output_schema_strict,
+        );
+        let key = Self::request_schema_cache_key(prompt, &text)?;
         {
             let mut cache = self
                 .state
@@ -3132,11 +3302,7 @@ impl ModelClient {
 
         let value = RequestSchemaCacheValue {
             tools: create_tools_json_for_responses_api(prompt.tools.specs())?.into(),
-            text: create_text_param_for_request(
-                verbosity,
-                &prompt.output_schema,
-                prompt.output_schema_strict,
-            ),
+            text,
         };
         let mut cache = self
             .state
@@ -3155,7 +3321,7 @@ impl ModelClient {
     #[allow(clippy::too_many_arguments)]
     fn build_responses_request(
         &self,
-        provider: &codex_api::Provider,
+        setup: &CurrentClientSetup,
         prompt: &Prompt,
         model_info: &ModelInfo,
         effort: Option<ReasoningEffortConfig>,
@@ -3164,7 +3330,7 @@ impl ModelClient {
         responses_metadata: &CodexResponsesMetadata,
     ) -> Result<ResponsesApiRequest> {
         self.build_responses_request_with_input(
-            provider,
+            setup,
             prompt,
             model_info,
             effort,
@@ -3178,7 +3344,7 @@ impl ModelClient {
     #[allow(clippy::too_many_arguments)]
     fn build_responses_request_with_input(
         &self,
-        provider: &codex_api::Provider,
+        setup: &CurrentClientSetup,
         prompt: &Prompt,
         model_info: &ModelInfo,
         effort: Option<ReasoningEffortConfig>,
@@ -3188,7 +3354,7 @@ impl ModelClient {
         use_stable_context_fallback: bool,
     ) -> Result<ResponsesApiRequest> {
         self.build_responses_request_with_fallbacks(
-            provider,
+            setup,
             prompt,
             model_info,
             effort,
@@ -3203,7 +3369,7 @@ impl ModelClient {
     #[allow(clippy::too_many_arguments)]
     fn build_responses_request_with_fallbacks(
         &self,
-        provider: &codex_api::Provider,
+        setup: &CurrentClientSetup,
         prompt: &Prompt,
         model_info: &ModelInfo,
         effort: Option<ReasoningEffortConfig>,
@@ -3296,33 +3462,25 @@ impl ModelClient {
         let RequestSchemaCacheValue { tools, text } =
             self.request_schema_components(prompt, verbosity)?;
         let named_cache_key = self.named_exec_cache_key(responses_metadata);
-        let mut prefix = Vec::new();
-        let (instructions, tools) = if model_info.use_responses_lite {
-            if !prompt.base_instructions.text.is_empty() {
-                prefix.push(ResponseItem::Message {
-                    id: None,
-                    role: "developer".to_string(),
-                    content: vec![ContentItem::InputText {
-                        text: prompt.base_instructions.text.clone(),
-                    }],
-                    phase: None,
-                    internal_chat_message_metadata_passthrough: None,
-                });
-            }
-            let tools_first = is_openai && named_cache_key.is_some() && !tools.is_empty() && !prefix.is_empty();
-            prefix.push(ResponseItem::AdditionalTools {
-                id: None,
-                role: "developer".to_string(),
-                tools,
-            });
-            // Named exec batches may share a tool surface across policy revisions.
-            // Move only the schema envelope, never policy or history relative to messages.
-            if tools_first {
-                prefix.swap(0, 1);
-            }
-            (String::new(), None)
+        let (instructions, input, tools) = if model_info.use_responses_lite {
+            let (prefix, reused) = self
+                .state
+                .responses_lite_prefix
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_or_build(
+                    &prompt.base_instructions,
+                    tools,
+                    is_openai && named_cache_key.is_some(),
+                );
+            trace!(target: "codex_core::client", reused, "assembled Responses Lite prefix");
+            (
+                Arc::<str>::default(),
+                codex_api::ResponsesInput::with_shared_prefix(prefix, input),
+                None,
+            )
         } else {
-            (prompt.base_instructions.text.clone(), Some(tools))
+            (Arc::clone(&prompt.base_instructions), input.into(), Some(tools))
         };
         let reasoning = Self::build_reasoning(model_info, effort, summary);
         let mut include = if reasoning.is_some() {
@@ -3333,12 +3491,22 @@ impl ModelClient {
         if self.state.provider.info().request_output_logprobs == Some(true) && !model_info.use_responses_lite {
             include.push("message.output_text.logprobs".to_string());
         }
-        let prompt_cache_key = Some(named_cache_key.unwrap_or_else(|| responses_metadata.prompt_cache_routing_id()));
+        let prompt_cache_key = Some(
+            named_cache_key
+                .or_else(|| {
+                    if is_openai {
+                        setup.shared_prompt_cache_key(&model_info.slug, responses_metadata)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| responses_metadata.prompt_cache_routing_id()),
+        );
         let service_tier = model_info.service_tier_for_request(service_tier);
         let request = ResponsesApiRequest {
             model: model_info.slug.clone(),
             instructions,
-            input: codex_api::ResponsesInput::with_prefix(prefix, input),
+            input,
             tools,
             tool_choice: if prompt.tool_calls_disabled {
                 "none"
@@ -3351,7 +3519,7 @@ impl ModelClient {
             // HTTP and WebSocket requests, including fallback requests.
             parallel_tool_calls: prompt.parallel_tool_calls && !model_info.use_responses_lite,
             reasoning,
-            store: provider.is_azure_responses_endpoint(),
+            store: setup.api_provider.is_azure_responses_endpoint(),
             stream: true,
             include,
             service_tier,
@@ -3617,9 +3785,9 @@ impl Drop for ModelClientSession {
         let Some(permit) = self.websocket_cache_publication.take() else {
             return;
         };
-        // Planning can exit without selecting a stream. Return the previous
-        // accepted chain intact unless this session invalidated or used it.
-        let unused_ancestry = self.last_stream_transport.is_none()
+        // Local preparation can exit even after selecting a transport. Return
+        // the prior accepted chain only if it survived until transport handoff.
+        let unused_ancestry = !self.request_entered_transport
             && self.websocket_session.cached_accepted_ancestry;
         let newly_accepted_ancestry = self.accepted_websocket_ancestry
             && self.client.state.provider.info().is_openai()
@@ -3635,8 +3803,7 @@ impl Drop for ModelClientSession {
                 self.last_stream_transport,
                 Some(ModelAttemptTransport::ResponsesWebsocket)
             )
-            && (!self.tool_history_fail_open_pending
-                || self.websocket_session.last_request_used_tool_history_fallback)
+            && !self.tool_history_fail_open_pending
             && !self.websocket_session.last_response_from_untraced_warmup
             && self.websocket_session.setup_fingerprint.is_some()
             && self.get_last_response().is_some_and(|response| !response.response_id.is_empty());
@@ -3711,7 +3878,7 @@ impl ModelClientSession {
             .as_ref()
             .map(|timing| timing.begin_local_phase(TurnLocalPhase::RequestTransformation));
         let request = self.client.build_responses_request(
-            &client_setup.api_provider,
+            &client_setup,
             prompt,
             model_info,
             effort,
@@ -3798,6 +3965,31 @@ impl ModelClientSession {
     pub fn replace_websocket_for_recovery(&mut self) {
         self.reset_websocket_session();
         self.turn_state = Arc::new(OnceLock::new());
+        self.predecessor_repair_affinity = None;
+    }
+
+    /// A missing predecessor invalidates response history, not the turn's route.
+    /// Replay the routing token only if the next WebSocket uses the same setup and model.
+    pub fn replace_websocket_after_predecessor_eviction(&mut self) {
+        let affinity = self
+            .websocket_session
+            .setup_fingerprint
+            .zip(self.websocket_session.last_request.as_ref())
+            .and_then(|(setup, request)| {
+                let turn_state = self.turn_state.get().or_else(|| {
+                    self.predecessor_repair_affinity
+                        .as_ref()
+                        .filter(|affinity| affinity.setup == setup && affinity.model == request.model)
+                        .map(|affinity| &affinity.turn_state)
+                })?;
+                Some(PredecessorRepairAffinity {
+                    setup,
+                    model: request.model.clone(),
+                    turn_state: turn_state.clone(),
+                })
+            });
+        self.replace_websocket_for_recovery();
+        self.predecessor_repair_affinity = affinity;
     }
 
     /// Invalidates request-prefix reuse without discarding a healthy transport.
@@ -3815,7 +4007,6 @@ impl ModelClientSession {
             );
         }
         self.websocket_session.last_request = None;
-        self.websocket_session.last_request_used_tool_history_fallback = false;
         self.websocket_session.cached_accepted_ancestry = false;
         self.websocket_session.last_request_history = None;
         self.websocket_session.last_response_rx = None;
@@ -3930,14 +4121,21 @@ impl ModelClientSession {
     ) -> Option<(Vec<ResponseItem>, Option<VerifiedRequestHistory>)> {
         let previous_request = self.websocket_session.last_request.as_ref()?;
         // Responses Lite carries the catalog in input, where the prefix check
-        // still protects it. The current frame's force-none choice gates this
-        // generation; it does not change any previously processed input.
-        let terminal_lite_continuation = self.client.state.provider.info().is_openai()
+        // still protects it. Tool choice gates the current frame, not the
+        // previously processed input. Restore tools only after a completed,
+        // accepted turn that actually supplied a catalog.
+        let lite_tool_choice_transition = self.client.state.provider.info().is_openai()
             && request.tools.is_none()
-            && previous_request.tool_choice == "auto"
-            && request.tool_choice == "none";
+            && match (previous_request.tool_choice.as_str(), request.tool_choice.as_str()) {
+                ("auto", "none") => true,
+                ("none", "auto") => self.websocket_session.cached_accepted_ancestry
+                    && previous_request.input.prepended_items().iter().any(|item| {
+                        matches!(item, ResponseItem::AdditionalTools { tools, .. } if !tools.is_empty())
+                    }),
+                _ => false,
+            };
         if !responses_request_properties_match(previous_request, request)
-            || (previous_request.tool_choice != request.tool_choice && !terminal_lite_continuation)
+            || (previous_request.tool_choice != request.tool_choice && !lite_tool_choice_transition)
         {
             trace!(target: "codex_core::client", "incremental request failed, websocket reuse properties didn't match");
             return None;
@@ -3947,10 +4145,6 @@ impl ModelClientSession {
             && baseline.normalization_policy_version
                 == WEBSOCKET_HISTORY_NORMALIZATION_POLICY_VERSION
         {
-            if !responses_request_json_serialization_matches(previous_request, request) {
-                trace!(target: "codex_core::client", "incremental request failed, request-property serialization changed");
-                return None;
-            }
             // Exact equality above covers the same exhaustive property projection
             // as this fingerprint. The baseline and previous request are installed
             // together, so reserializing the unchanged properties proves nothing new.
@@ -4031,9 +4225,10 @@ impl ModelClientSession {
             .chain(response_items)
             .zip(request.input.iter().take(previous_len))
             .all(|(previous, current)| {
-                previous == current
+                (previous == current
                     || normalized_websocket_history_item(previous, strip_ids)
-                        == normalized_websocket_history_item(current, strip_ids)
+                        == normalized_websocket_history_item(current, strip_ids))
+                    && response_item_json_matches(previous, current)
             })
         {
             trace!(target: "codex_core::client", "incremental request failed, items didn't match");
@@ -4136,21 +4331,26 @@ impl ModelClientSession {
             let envelope_len = request.input.prepended_items().len();
             let mut removed_updates = Vec::new();
             if request.input.len() - envelope_len < prompt.input.len() {
-                removed_updates.extend(prompt.input.iter().enumerate().filter_map(|(index, item)| {
-                    matches!(item, ResponseItem::ConfigurationUpdate { .. }).then_some(index)
-                }));
+                removed_updates.extend(
+                    prompt.input.iter().enumerate().filter_map(|(index, item)| {
+                        matches!(item, ResponseItem::ConfigurationUpdate { .. }).then_some(index)
+                    }),
+                );
             }
-            let wire_index =
-                |index| envelope_len + (index - removed_updates.partition_point(|&update| update < index));
+            let wire_index = |index| {
+                envelope_len + (index - removed_updates.partition_point(|&update| update < index))
+            };
             if !codex_conversation::tool_history::substitutions_match_items(
                 tool_history_substitutions,
                 |index| request.input.get_item(wire_index(index)),
             ) {
                 trace!(target: "codex_core::client", "completed-tool substitution metadata did not match request input");
             }
-            if self
-                .substitutions_overlap_provider_history(tool_history_substitutions, &last_response, wire_index)
-            {
+            if self.substitutions_overlap_provider_history(
+                tool_history_substitutions,
+                &last_response,
+                wire_index,
+            ) {
                 let build_fallback_request =
                     build_tool_history_fail_open_request.take().ok_or_else(|| {
                         CodexErr::Fatal(
@@ -4187,14 +4387,7 @@ impl ModelClientSession {
                         verified_history,
                     ));
                 }
-                let inherited_fallback = self.websocket_session.cached_accepted_ancestry
-                    && self.websocket_session.last_request_used_tool_history_fallback;
                 trace!(target: "codex_core::client", "completed-tool fallback did not match inherited history");
-                if inherited_fallback {
-                    // Across turns the fallback is useful only as an exact
-                    // continuation. A fresh request keeps the normal projection.
-                    return Ok((ResponsesWsRequest::ResponseCreate(payload), None, None));
-                }
                 payload.previous_response_id = None;
                 payload.input = fallback_request.input.clone();
                 return Ok((
@@ -4847,6 +5040,8 @@ impl ModelClientSession {
         attempt_prepared: Option<AttemptPreparedCallback>,
     ) -> impl std::future::Future<Output = Result<ResponseStream>> + 'a {
         Box::pin(async move {
+            // A predecessor repair's affinity is scoped to its WebSocket route.
+            self.predecessor_repair_affinity = None;
             let span = tracing::info_span!(target: "codex_core::client",
                 "model_client.stream_responses_api",
                 model = %model_info.slug,
@@ -4904,14 +5099,30 @@ impl ModelClientSession {
                         .turn_timing
                         .as_ref()
                         .map(|timing| timing.begin_local_phase(TurnLocalPhase::RequestTransformation));
-                    let mut request = self.client.build_responses_request(
-                        &client_setup.api_provider,
+                    // A transport fallback discards WebSocket ancestry, not the
+                    // in-turn input representation already sent to the provider.
+                    let selected_representation = if self.tool_history_fail_open_pending
+                        && !prompt
+                            .tool_history_substitutions_for_request(/*use_stable_context_fallback*/ false)
+                            .is_empty()
+                    {
+                        SelectedInputRepresentation {
+                            stable_context_fallback: true,
+                            tool_history_fallback: true,
+                        }
+                    } else {
+                        SelectedInputRepresentation::default()
+                    };
+                    let mut request = self.client.build_responses_request_with_fallbacks(
+                        &client_setup,
                         prompt,
                         model_info,
                         effort.clone(),
                         summary,
                         service_tier.clone(),
                         responses_metadata,
+                        selected_representation.stable_context_fallback,
+                        selected_representation.tool_history_fallback,
                     )?;
                     let cache_comparison = self.client.attach_cache_comparison(
                         &client_setup,
@@ -4939,7 +5150,11 @@ impl ModelClientSession {
                     }
                     attempt_clock.record_request_projection(&request, model_info.use_responses_lite);
                     drop(request_transformation_guard);
-                    let request_session_telemetry = session_telemetry_for_request(session_telemetry, &request, self.turn_timing.as_ref());
+                    if let Some(timing) = self.turn_timing.as_ref() {
+                        self.logical_context_hash.record(&request, timing);
+                    }
+                    let request_session_telemetry =
+                        session_telemetry_for_request(session_telemetry, &request);
                     let attempt_identity = new_attempt_identity(sampling_request_id);
                     let mut essential_attempt = ModelAttemptGuard::new(
                         request_session_telemetry.clone(), attempt_identity.clone(), retry_index,
@@ -4991,7 +5206,11 @@ impl ModelClientSession {
                                 attempt: attempt_identity.clone(),
                                 turn_id: responses_metadata.turn_id.clone(),
                                 transport: "responses_http",
-                                selected_representation: "http_selected",
+                                selected_representation: if selected_representation.tool_history_fallback {
+                                    selected_representation.as_str()
+                                } else {
+                                    "http_selected"
+                                },
                                 has_sampling_boundary: attempt_prepared.is_some(),
                             },
                             logical_request: request.clone(),
@@ -5019,6 +5238,7 @@ impl ModelClientSession {
                     let measurement_dispatch_for_callback = Arc::clone(&measurement_dispatch);
                     let measurement_owner = Arc::clone(&self.prompt_context_measurements);
                     self.request_entered_transport = true;
+                    self.websocket_session.cached_accepted_ancestry = false;
                     let stream_result = client
                         .stream_request_with_dispatch_ready(&request, options, {
                             let dispatched_identity = attempt_identity.clone();
@@ -5053,9 +5273,15 @@ impl ModelClientSession {
                         }
                     }
                     self.effective_input = Some(Arc::clone(&request.input));
-                    self.effective_consumption_input = Some(Arc::clone(&prompt.input));
+                    self.effective_consumption_input = Some(selected_representation.source_input(prompt));
                     let prompt_cache_key = request.prompt_cache_key.clone();
                     let dispatched_request = dispatched_request.get().cloned();
+                    // The HTTP body callback only observes encoding, before
+                    // auth and the actual transport entry. Failed preparation
+                    // must not retire the prior selected representation.
+                    if stream_result.is_ok() || self.stream_retry_source.is_some() {
+                        self.tool_history_fail_open_pending = selected_representation.tool_history_fallback;
+                    }
                     let logical_request_bytes = dispatched_request
                         .as_ref()
                         .map(|request| u64::try_from(request.len()).unwrap_or(u64::MAX));
@@ -5065,8 +5291,7 @@ impl ModelClientSession {
                             AbortOnDropHandle::new(measure_responses_request_after_dispatch(
                                 request,
                                 prompt.clone(),
-                                // The HTTP path always dispatches the logical projection.
-                                SelectedInputRepresentation::default(),
+                                selected_representation,
                                 measurement_cancellation.clone(),
                                 logical_request_bytes,
                                 dispatched_request,
@@ -5295,7 +5520,7 @@ impl ModelClientSession {
                     }) => {
                         // Setup is reusable; request inputs may have changed since the claim.
                         let request = self.client.build_responses_request(
-                            &client_setup.api_provider,
+                            &client_setup,
                             prompt,
                             model_info,
                             effort.clone(),
@@ -5320,7 +5545,7 @@ impl ModelClientSession {
                                 timing.begin_local_phase(TurnLocalPhase::RequestTransformation)
                             });
                         let request = self.client.build_responses_request(
-                            &client_setup.api_provider,
+                            &client_setup,
                             prompt,
                             model_info,
                             effort.clone(),
@@ -5361,14 +5586,11 @@ impl ModelClientSession {
                 // `generate=false` prewarm is connection setup, not an inference request.
                 session_telemetry.clone()
             } else {
-                session_telemetry_for_request(session_telemetry, &request, self.turn_timing.as_ref())
+                session_telemetry_for_request(session_telemetry, &request)
             };
-            let mut client_metadata = self
+            let client_metadata = self
                 .client
                 .build_ws_client_metadata(responses_metadata, model_info.use_responses_lite);
-            if let Some(turn_state) = self.turn_state.get() {
-                client_metadata.insert(X_CODEX_TURN_STATE_HEADER.to_string(), turn_state.clone());
-            }
             let mut ws_payload = ResponseCreateWsRequest {
                 client_metadata: response_create_client_metadata(
                     Some(client_metadata),
@@ -5401,7 +5623,7 @@ impl ModelClientSession {
                         request.service_tier.as_deref(),
                     ),
                     api_provider: client_setup.api_provider.clone(),
-                    api_auth: client_setup.api_auth,
+                    api_auth: Arc::clone(&client_setup.api_auth),
                     responses_metadata,
                     auth_context: request_auth_context.clone(),
                     request_route_telemetry: RequestRouteTelemetry::for_endpoint(
@@ -5469,6 +5691,24 @@ impl ModelClientSession {
                 Err(err) => return Err(self.client.state.provider.map_api_error(err)),
             }
 
+            // Keep inherited affinity separate from freshly issued turn state:
+            // a later pre-send retry can resolve to a different setup.
+            if self.predecessor_repair_affinity.as_ref().is_some_and(|affinity| {
+                self.websocket_session.setup_fingerprint != Some(affinity.setup)
+                    || request.model != affinity.model
+            }) {
+                self.predecessor_repair_affinity = None;
+            }
+            let turn_state = self.turn_state.get().or_else(|| {
+                self.predecessor_repair_affinity.as_ref().map(|affinity| &affinity.turn_state)
+            });
+            if let Some(turn_state) = turn_state {
+                ws_payload
+                    .client_metadata
+                    .get_or_insert_with(HashMap::new)
+                    .insert(X_CODEX_TURN_STATE_HEADER.to_string(), turn_state.clone());
+            }
+
             let request_transformation_guard = self
                 .turn_timing
                 .as_ref()
@@ -5482,13 +5722,13 @@ impl ModelClientSession {
                 None
             } else {
                 let client = self.client.clone();
-                let api_provider = client_setup.api_provider.clone();
+                let fallback_setup = &client_setup;
                 let fallback_effort = effort.clone();
                 let fallback_service_tier = service_tier.clone();
                 let comparison_options = request.prompt_cache_options.clone();
                 Some(Box::new(move || {
                     let mut fallback_request = client.build_responses_request_with_fallbacks(
-                        &api_provider,
+                        fallback_setup,
                         prompt,
                         model_info,
                         fallback_effort,
@@ -5499,6 +5739,7 @@ impl ModelClientSession {
                         /* use_tool_history_fallback */ true,
                     )?;
                     fallback_request.prompt_cache_options = comparison_options;
+                    client.prepare_response_items_for_request(&mut fallback_request.input);
                     Ok(fallback_request)
                 }))
             };
@@ -5534,7 +5775,7 @@ impl ModelClientSession {
                 trace!(target: "codex_core::client", "discarding unproven provider inheritance before stable-context dispatch");
                 final_payload.previous_response_id = None;
                 let mut fallback_request = self.client.build_responses_request_with_input(
-                    &client_setup.api_provider,
+                    &client_setup,
                     prompt,
                     model_info,
                     effort.clone(),
@@ -5544,6 +5785,8 @@ impl ModelClientSession {
                     /* use_stable_context_fallback */ true,
                 )?;
                 fallback_request.prompt_cache_options = request.prompt_cache_options.clone();
+                self.client
+                    .prepare_response_items_for_request(&mut fallback_request.input);
                 final_payload.input = fallback_request.input.clone();
                 request = fallback_request;
                 verified_history = None;
@@ -5583,6 +5826,13 @@ impl ModelClientSession {
                 Some(logical_request)
             };
             drop(request_transformation_guard);
+            if let (Some(timing), Some(logical_request)) =
+                (self.turn_timing.as_ref(), logical_request_for_measurement.as_ref())
+            {
+                // Attribute cache usage to the selected full input, not the
+                // discarded projection or the transport's incremental suffix.
+                self.logical_context_hash.record(logical_request, timing);
+            }
             let websocket_connection =
                 self.websocket_session.connection.as_ref().ok_or_else(|| {
                     self.client.state.provider.map_api_error(ApiError::Stream(
@@ -5793,6 +6043,9 @@ impl ModelClientSession {
             // owner runs this callback after queue/auth checks and before sending.
             let may_have_sent = dispatched_request.get().is_some();
             self.request_entered_transport = may_have_sent;
+            if may_have_sent {
+                self.websocket_session.cached_accepted_ancestry = false;
+            }
             if stream_result.is_err()
                 && let Some(clock) = attempt_clock.as_ref()
             {
@@ -5953,9 +6206,6 @@ impl ModelClientSession {
                 );
                 self.tool_history_fail_open_pending = selected_representation.tool_history_fallback;
                 self.websocket_session.last_request = Some(request);
-                self.websocket_session.last_request_used_tool_history_fallback =
-                    selected_representation.tool_history_fallback;
-                self.websocket_session.cached_accepted_ancestry = false;
                 self.websocket_session.last_response_from_untraced_warmup = warmup;
                 self.websocket_session.last_response = None;
             }
@@ -6108,11 +6358,16 @@ impl ModelClientSession {
         service_tier: Option<String>,
         responses_metadata: &CodexResponsesMetadata,
     ) -> Result<ResponseStream> {
-        // Standalone callers have no turn retry owner. Preserve their ordinary
-        // connection attempt after transport-only speculation, including when
-        // stream retries are disabled. Turn dispatch calls the prepared path
-        // directly and accounts for the speculative failure in its retry budget.
-        if let Err(error) = self.finish_websocket_preconnect().await {
+        // Compaction shares the retry owner and may consume a turn's startup
+        // dial before sampling. Other callers retain their ordinary connection
+        // attempt after speculation, even when retries are disabled.
+        let compaction_owns_retry = matches!(
+            responses_metadata.request_kind,
+            Some(crate::responses_metadata::CodexResponsesRequestKind::Compaction(_))
+        );
+        if !compaction_owns_retry
+            && let Err(error) = self.finish_websocket_preconnect().await
+        {
             warn!(target: "codex_core::client", "standalone websocket preconnect failed; connecting at dispatch: {error:#}");
         }
         self.stream_with_attempt_prepared_inner(
@@ -6125,6 +6380,7 @@ impl ModelClientSession {
             responses_metadata,
             None,
             false,
+            compaction_owns_retry,
         )
         .await
     }
@@ -6151,6 +6407,7 @@ impl ModelClientSession {
             responses_metadata,
             attempt_prepared,
             true,
+            false,
         )
     }
 
@@ -6166,6 +6423,7 @@ impl ModelClientSession {
         responses_metadata: &'a CodexResponsesMetadata,
         attempt_prepared: Option<AttemptPreparedCallback>,
         turn_scoped: bool,
+        compaction_owns_retry: bool,
     ) -> impl std::future::Future<Output = Result<ResponseStream>> + 'a {
         // A pending steer can win the biased select before the request is polled.
         self.request_entered_transport = false;
@@ -6198,7 +6456,12 @@ impl ModelClientSession {
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .take()
                     });
-                    if turn_scoped && !self.http_for_turn
+                    let honor_preconnect_failure = if turn_scoped {
+                        !self.http_for_turn
+                    } else {
+                        compaction_owns_retry && Self::has_pending_websocket_retry_advice(&error)
+                    };
+                    if honor_preconnect_failure
                         && let Some(failed_setup) = failed_setup
                     {
                         let current = self.client.current_client_setup().await?;
@@ -6210,7 +6473,9 @@ impl ModelClientSession {
                             return Err(error);
                         }
                     }
-                    failed_setup
+                    // Only sampling credited ordinary speculative failures.
+                    // Without live advice compaction still just redials.
+                    if turn_scoped { failed_setup } else { None }
                 } else {
                     self.preconnect_failure_setup.take();
                     None
@@ -6368,6 +6633,7 @@ impl ModelClientSession {
         // HTTP must route afresh too: the failed socket's sticky token can
         // otherwise send the fallback straight back to the restarting backend.
         self.turn_state = Arc::new(OnceLock::new());
+        self.predecessor_repair_affinity = None;
         self.last_stream_transport = Some(ModelAttemptTransport::ResponsesHttp);
         self.http_for_turn = true;
         activated || failed_stream_was_websocket
@@ -7635,12 +7901,15 @@ impl SseTelemetry for ApiTelemetry {
     }
 
     fn on_sse_phase(&self, phase: SsePollPhase, ordinal: u64, duration: Duration) {
-        let identity = self.model_request.as_ref().map(|request| &request.identity);
+        let attempt = self.last_attempt.load(Ordering::Relaxed);
+        let identity = (ordinal == 0)
+            .then(|| self.physical_transport_identity(attempt))
+            .flatten();
         let response_start = (ordinal == 0).then(|| {
             codex_otel::ResponseStartTelemetry::from_transport_timing(
                 &codex_http_client::current_transport_timing(),
-                identity.map(|identity| identity.sampling_request_id.as_str()),
-                identity.map(|identity| identity.physical_attempt_id.as_str()),
+                identity.as_ref().map(|identity| identity.sampling_request_id.as_str()),
+                identity.as_ref().map(|identity| identity.physical_attempt_id.as_str()),
                 None,
             )
         });
@@ -7649,7 +7918,7 @@ impl SseTelemetry for ApiTelemetry {
         }
         self.session_telemetry.record_sse_phase_with_response_start(
             &self.logical_request_id,
-            self.last_attempt.load(Ordering::Relaxed),
+            attempt,
             phase.as_str(),
             Some(ordinal),
             duration,
@@ -7671,6 +7940,13 @@ impl SseTelemetry for ApiTelemetry {
 impl WebsocketTelemetry for ApiTelemetry {
     fn on_provider_observation(&self, observation: codex_api::ProviderObservation) {
         if let Some((_, clock)) = &self.websocket_response {
+            // Admitted control frames need not produce a relayed ResponseEvent.
+            // Do not treat replayable item observations as fresh ingress.
+            if matches!(observation.phase,
+                "queued" | "in_progress" | "scoped_output_tokens" | "server_timing" | "failed" | "incomplete"
+            ) {
+                self.on_response_event();
+            }
             clock.record_provider_observation(observation);
         }
     }

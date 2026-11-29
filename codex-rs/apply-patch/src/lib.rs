@@ -2635,7 +2635,28 @@ impl<'a> ChunkMatcher<'a> {
                 excerpt(),
             ));
         }
-        cursor.push(start - 1, end - start + 1, chunk.new_lines.clone(), start - 1);
+        // A range selects the full preimage, but explicit context lines still
+        // identify the site rather than replace bytes. Emitting them as part of
+        // a whole-range replacement can borrow a different line ending after
+        // an insertion or removal shifts their position.
+        if chunk.line_kinds.iter().any(|kind| {
+            matches!(
+                kind,
+                parser::UpdateLineKind::Context | parser::UpdateLineKind::BareBlank
+            )
+        }) {
+            for operation in chunk_edit_operations(chunk, &chunk.old_lines)? {
+                let old_range = operation.old_range();
+                cursor.push(
+                    start - 1 + old_range.start,
+                    old_range.len(),
+                    chunk.new_lines[operation.new_range()].to_vec(),
+                    start - 1,
+                );
+            }
+        } else {
+            cursor.push(start - 1, end - start + 1, chunk.new_lines.clone(), start - 1);
+        }
         cursor.claimed.push(ClaimedSpan {
             start: start - 1,
             end,

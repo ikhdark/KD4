@@ -1245,12 +1245,14 @@ fn rg_glob_option_after_separator(argv: &[String]) -> Option<(&str, Option<Vec<S
             Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
             _ => (arg, None),
         };
-        // A stdin `-` or the end of the arguments is not a value.
+        // A separate dash-prefixed operand may be a literal path or
+        // another option, not a glob value. Inline values are unambiguous.
         let value = inline.or_else(|| {
             paths
                 .get(position)
                 .filter(|&&next| next == index + 1)
                 .map(|&next| argv[next].as_str())
+                .filter(|value| !value.starts_with('-'))
         });
         let movable = match (flag, value) {
             ("-g" | "--glob" | "--iglob", Some(value)) => {

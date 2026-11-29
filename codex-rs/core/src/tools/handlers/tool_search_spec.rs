@@ -64,8 +64,13 @@ pub(crate) fn render_tool_search_sources<'a>(
             source_descriptions
                 .entry(name)
                 .and_modify(|existing| {
-                    if existing.is_none() {
-                        *existing = description;
+                    // A display name can span multiple canonical sources.
+                    // Choose a representative description independently of
+                    // which callable is encountered first.
+                    if let Some(candidate) = description
+                        && existing.is_none_or(|current| candidate < current)
+                    {
+                        *existing = Some(candidate);
                     }
                 })
                 .or_insert(description);

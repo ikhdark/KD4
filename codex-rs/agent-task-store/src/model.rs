@@ -16,6 +16,10 @@ use crate::WakeEventId;
 use crate::normalize_repo_scopes;
 use crate::scope::repository_identity;
 
+mod compact_handoff;
+pub use compact_handoff::CompactHandoff;
+pub use compact_handoff::CompactHandoffContract;
+
 pub const DEFAULT_OBSERVATION_LIMIT: usize = 20;
 pub const MAX_OBSERVATION_LIMIT: usize = 100;
 pub const MAX_WAKE_EVENTS_PER_ROOT: usize = 256;
@@ -47,13 +51,15 @@ pub enum CapabilityProfile {
     IntegratorSourceWrite,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum AssignmentAdmissionOrigin {
     #[default]
     Typed,
     LegacyMessage {
         parent_assignment_id: Option<AssignmentId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compact_handoff: Option<CompactHandoffContract>,
     },
 }
 
@@ -490,7 +496,7 @@ impl AssignmentDraft {
             assignment_id: AssignmentId::new(),
             root_session_id: self.root_session_id,
             independent_verification: self.independent_verification,
-            admission_origin: self.admission_origin,
+            admission_origin: self.admission_origin.clone(),
             repository_id: repository_identity(repo_root)?.id,
             role: self.role,
             capability_profile: self.capability_profile,

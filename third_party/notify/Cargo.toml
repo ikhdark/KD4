@@ -28,7 +28,7 @@ autobenches = false
 description = "Cross-platform filesystem notification library"
 homepage = "https://github.com/notify-rs/notify"
 documentation = "https://docs.rs/notify"
-readme = "README.md"
+readme = false
 keywords = [
     "events",
     "filesystem",

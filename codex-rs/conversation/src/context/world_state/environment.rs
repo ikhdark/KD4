@@ -77,7 +77,8 @@ impl WorldStateSection for EnvironmentsState {
                     (
                         id.clone(),
                         EnvironmentSnapshot {
-                            owner_id: environment.owner_id.clone(),
+                            owner_id: visible_owner_id(environment.owner_id.as_deref())
+                                .map(str::to_owned),
                             cwd: environment.cwd.inferred_native_path_string(),
                             status: environment.status,
                             shell: environment.shell.clone(),
@@ -394,14 +395,11 @@ fn push_environment_values(
     rendered.push_str("<cwd>");
     push_xml_escaped_text(rendered, &environment.cwd.inferred_native_path_string());
     rendered.push_str("</cwd>\n");
-    // Emit owner changes without replacing the compact legacy local layout.
-    if environment
-        .owner_id
-        .as_deref()
-        .is_some_and(|owner| !owner.ends_with(":local"))
-    {
-        push_optional_element(rendered, "owner_id", environment.owner_id.as_deref());
-    }
+    push_optional_element(
+        rendered,
+        "owner_id",
+        visible_owner_id(environment.owner_id.as_deref()),
+    );
     if let Some(os) = &environment.os {
         rendered.push_str(indent);
         rendered.push_str("<os>");
@@ -424,6 +422,12 @@ fn push_environment_values(
         push_xml_escaped_text(rendered, shell);
         rendered.push_str("</shell>\n");
     }
+}
+
+// The local approval-scope ID is process metadata; remote owner incarnations
+// are visible execution facts and must still trigger updates.
+fn visible_owner_id(owner_id: Option<&str>) -> Option<&str> {
+    owner_id.filter(|owner| !owner.ends_with(":local"))
 }
 
 fn push_optional_element(rendered: &mut String, name: &str, value: Option<&str>) {
@@ -471,7 +475,9 @@ struct EnvironmentSnapshot {
 impl EnvironmentSnapshot {
     fn has_same_diff_value(&self, other: &Self) -> bool {
         self.cwd == other.cwd
-            && self.owner_id == other.owner_id
+            // Older rollouts store the invisible local approval-scope ID.
+            && visible_owner_id(self.owner_id.as_deref())
+                == visible_owner_id(other.owner_id.as_deref())
             && self.status == other.status
             && self.shell == other.shell
             && self.os == other.os
@@ -487,10 +493,12 @@ pub enum EnvironmentStatus {
 }
 
 fn is_legacy_single(environments: &BTreeMap<String, EnvironmentState>) -> bool {
+    // The legacy layout implies the reserved built-in local environment.
+    // A sole nonlocal execution target still needs its selectable ID.
     environments.len() == 1
         && environments
-            .values()
-            .all(|environment| environment.status == EnvironmentStatus::Available)
+            .get("local")
+            .is_some_and(|environment| environment.status == EnvironmentStatus::Available)
 }
 
 fn environment_context_markers() -> (&'static str, &'static str) {

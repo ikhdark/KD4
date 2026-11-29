@@ -40,6 +40,7 @@ use codex_login::default_client::originator;
 use codex_model_provider::create_model_provider;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_models_manager::manager::SharedModelsManager;
+use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
 use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::error::CodexErr;
@@ -55,6 +56,7 @@ use codex_protocol::protocol::McpServerRefreshConfig;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ResumedHistory;
+use codex_protocol::protocol::RolloutItem;
 use codex_protocol::protocol::SessionConfiguredEvent;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
@@ -1966,6 +1968,43 @@ impl ThreadManagerState {
             .map_err(|err| stored_thread_read_error(thread_id, err))
     }
 
+    /// Recover an existing routing identity from stored ancestry, not the
+    /// immediate parent's thread ID (which can itself be a legacy child).
+    async fn legacy_worker_session_id(&self, mut thread: StoredThread) -> Option<SessionId> {
+        let mut visited = HashSet::new();
+        // This is a compatibility read, not a reason for unbounded startup
+        // traversals or for joining an unproven session when metadata is missing.
+        for _ in 0..32 {
+            if !visited.insert(thread.thread_id) {
+                return None;
+            }
+            let own_id = SessionId::from(thread.thread_id);
+            let parent = thread
+                .parent_thread_id
+                .or_else(|| thread.source.parent_thread_id());
+            if let Some(id) = thread.session_id
+                && id != own_id
+            {
+                return Some(id);
+            }
+            let Some(parent) = parent else {
+                return (!thread.source.is_non_root_agent()).then_some(own_id);
+            };
+            thread = self
+                .read_stored_thread(ReadThreadParams {
+                    thread_id: parent,
+                    include_archived: true,
+                    include_history: false,
+                })
+                .await
+                .ok()?;
+            if thread.thread_id != parent {
+                return None;
+            }
+        }
+        None
+    }
+
     pub(crate) async fn send_op_with_instance(
         &self,
         thread_id: ThreadId,
@@ -2379,12 +2418,19 @@ impl ThreadManagerState {
             });
         }
 
-        let inherited_thread_id = match session_source {
-            SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
-                parent_thread_id, ..
-            }) => Some(*parent_thread_id),
-            _ => parent_thread_id.or(forked_from_thread_id),
-        };
+        // On legacy resumes without a durable snapshot, prefer the creation
+        // owner from rollout history. The current routing parent may have
+        // changed since the child first inherited its instructions.
+        let inherited_thread_id = initial_history
+            .get_resumed_session_sources()
+            .and_then(|(source, _)| source.parent_thread_id())
+            .or_else(|| initial_history.get_resumed_parent_thread_id())
+            .or_else(|| {
+                session_source
+                    .parent_thread_id()
+                    .or(parent_thread_id)
+                    .or(forked_from_thread_id)
+            });
         let instructions = match inherited_thread_id {
             // The spawn path retains only thread IDs, so look up the live
             // runtime again here to inherit its user instructions.
@@ -2788,7 +2834,7 @@ impl ThreadManagerState {
         history_mode: Option<ThreadHistoryMode>,
         allow_provider_model_fallback: bool,
         auth_manager: Arc<AuthManager>,
-        agent_control: AgentControl,
+        mut agent_control: AgentControl,
         mut session_source: SessionSource,
         mut parent_thread_id: Option<ThreadId>,
         forked_from_thread_id: Option<ThreadId>,
@@ -2868,14 +2914,29 @@ impl ThreadManagerState {
                     include_history: false,
                 })
                 .await
-            && let Some(current_parent) = stored.parent_thread_id
         {
-            parent_thread_id = Some(current_parent);
-            if let SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
-                parent_thread_id, ..
-            }) = &mut session_source
+            if let Some(current_parent) = stored.parent_thread_id {
+                parent_thread_id = Some(current_parent);
+                if let SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                    parent_thread_id, ..
+                }) = &mut session_source
+                {
+                    *parent_thread_id = current_parent;
+                }
+            }
+            // A legacy child header decodes a missing session ID as its own
+            // thread ID. A directly resumed child has no root-bound controller
+            // to supply the fallback that the root-mediated loader uses.
+            if matches!(
+                session_source,
+                SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. })
+            ) && !resumed.history.iter().find_map(|item| match item {
+                RolloutItem::SessionMeta(line) => Some(line.meta.session_id),
+                _ => None,
+            }).is_some_and(|id| id != SessionId::from(resumed.conversation_id))
+                && let Some(session_id) = self.legacy_worker_session_id(stored).await
             {
-                *parent_thread_id = current_parent;
+                agent_control.restore_session_id(session_id);
             }
         }
         let user_instructions = self

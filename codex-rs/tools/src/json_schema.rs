@@ -152,20 +152,9 @@ fn deserialize_default_annotation<'de, D: serde::Deserializer<'de>>(
     JsonValue::deserialize(deserializer).map(Some)
 }
 
-pub(crate) fn canonical_json(value: JsonValue) -> JsonValue {
-    match value {
-        JsonValue::Object(map) => JsonValue::Object(
-            map.into_iter()
-                .map(|(key, value)| (key, canonical_json(value)))
-                .collect::<BTreeMap<_, _>>()
-                .into_iter()
-                .collect(),
-        ),
-        JsonValue::Array(values) => {
-            JsonValue::Array(values.into_iter().map(canonical_json).collect())
-        }
-        other => other,
-    }
+pub(crate) fn canonical_json(mut value: JsonValue) -> JsonValue {
+    value.sort_all_objects();
+    value
 }
 
 fn serialize_canonical_literal<T: Serialize, S: serde::Serializer>(
@@ -212,7 +201,14 @@ fn normalize_set_keyword(value: &mut JsonValue, is_type: bool) {
                     .iter()
                     .all(|name| schema_type_from_str(name).is_some()))
         {
-            values.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+            if is_type && values.len() == 1 {
+                // A one-element type union asserts exactly the scalar type.
+                if let Some(single) = values.pop() {
+                    *value = single;
+                }
+            } else {
+                values.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+            }
         }
     }
 }
@@ -220,7 +216,13 @@ fn normalize_set_keyword(value: &mut JsonValue, is_type: bool) {
 /// Normalize schema keywords only at schema positions. Literal arrays and
 /// composition branch order remain authoritative.
 pub(crate) fn canonical_schema(mut value: JsonValue) -> JsonValue {
-    if let JsonValue::Object(map) = &mut value {
+    normalize_schema_keywords(&mut value);
+    // Sort the complete tree once instead of rebuilding every subtree at each ancestor.
+    canonical_json(value)
+}
+
+fn normalize_schema_keywords(value: &mut JsonValue) {
+    if let JsonValue::Object(map) = value {
         for keyword in ["required", "type"] {
             if let Some(value) = map.get_mut(keyword) {
                 normalize_set_keyword(value, keyword == "type");
@@ -238,7 +240,7 @@ pub(crate) fn canonical_schema(mut value: JsonValue) -> JsonValue {
                 match dependency {
                     JsonValue::Array(_) => normalize_set_keyword(dependency, /*is_type*/ false),
                     JsonValue::Object(_) => {
-                        *dependency = canonical_schema(std::mem::take(dependency));
+                        normalize_schema_keywords(dependency);
                     }
                     _ => {}
                 }
@@ -253,7 +255,7 @@ pub(crate) fn canonical_schema(mut value: JsonValue) -> JsonValue {
         ] {
             if let Some(JsonValue::Object(children)) = map.get_mut(keyword) {
                 for child in children.values_mut() {
-                    *child = canonical_schema(std::mem::take(child));
+                    normalize_schema_keywords(child);
                 }
             }
         }
@@ -277,15 +279,14 @@ pub(crate) fn canonical_schema(mut value: JsonValue) -> JsonValue {
             if let Some(child) = map.get_mut(keyword) {
                 if let JsonValue::Array(children) = child {
                     for child in children {
-                        *child = canonical_schema(std::mem::take(child));
+                        normalize_schema_keywords(child);
                     }
                 } else {
-                    *child = canonical_schema(std::mem::take(child));
+                    normalize_schema_keywords(child);
                 }
             }
         }
     }
-    canonical_json(value)
 }
 
 impl JsonSchema {

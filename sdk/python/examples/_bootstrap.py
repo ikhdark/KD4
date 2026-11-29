@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import argparse
 import base64
 import contextlib
+from functools import cache
 import importlib.util
 import sys
 import tempfile
@@ -14,7 +16,29 @@ _SDK_PYTHON_STR = str(_SDK_PYTHON_DIR)
 if _SDK_PYTHON_STR not in sys.path:
     sys.path.insert(0, _SDK_PYTHON_STR)
 
-from _runtime_setup import ensure_runtime_package_installed
+
+@cache
+def _example_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        allow_abbrev=False,
+        description="Run this example against the checkout's SDK source.",
+        epilog=(
+            "Running the example may authenticate or make live model requests. "
+            "Without --codex-bin, the bootstrap may download and install the pinned "
+            "release runtime in this Python environment."
+        ),
+    )
+    parser.add_argument(
+        "--codex-bin",
+        type=Path,
+        help="Use an existing local KD4 executable instead of the pinned release package.",
+    )
+    args = parser.parse_args()
+    if args.codex_bin is not None:
+        args.codex_bin = args.codex_bin.expanduser().resolve()
+        if not args.codex_bin.is_file():
+            parser.error(f"Codex executable not found: {args.codex_bin}")
+    return args
 
 
 def _ensure_runtime_dependencies(sdk_python_dir: Path) -> None:
@@ -26,13 +50,14 @@ def _ensure_runtime_dependencies(sdk_python_dir: Path) -> None:
         "Missing required dependency: pydantic.\n"
         f"Interpreter: {python}\n"
         "Install dependencies with the same interpreter used to run this example:\n"
-        f"  cd {sdk_python_dir} && uv sync\n"
+        f"  cd {sdk_python_dir} && uv sync --group dev\n"
         "Then activate `.venv`, or reinstall with the Python interpreter above."
     )
 
 
 def ensure_local_sdk_src() -> Path:
     """Add sdk/python/src to sys.path so examples run without installing the package."""
+    _example_args()  # Help and argument errors must exit before dependency checks.
     sdk_python_dir = _SDK_PYTHON_DIR
     src_dir = sdk_python_dir / "src"
     package_dir = src_dir / "openai_codex"
@@ -50,6 +75,12 @@ def ensure_local_sdk_src() -> Path:
 def runtime_config():
     """Return an example-friendly CodexConfig for repo-source SDK usage."""
     from openai_codex import CodexConfig
+
+    args = _example_args()
+    if args.codex_bin is not None:
+        return CodexConfig(codex_bin=str(args.codex_bin))
+
+    from _runtime_setup import ensure_runtime_package_installed
 
     ensure_runtime_package_installed(sys.executable, _SDK_PYTHON_DIR)
     return CodexConfig()

@@ -13,6 +13,9 @@ use codex_protocol::protocol::AgentMessageContentDeltaEvent;
 use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ItemCompletedEvent;
+use codex_protocol::protocol::ReviewCodeLocation;
+use codex_protocol::protocol::ReviewFinding;
+use codex_protocol::protocol::ReviewLineRange;
 use codex_protocol::protocol::ReviewOutputEvent;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::TurnStartedEvent;
@@ -31,21 +34,53 @@ use codex_protocol::user_input::UserInput;
 use super::SessionTask;
 use super::SessionTaskResult;
 
-#[derive(serde::Deserialize)]
+// Enforce the exact model-facing schema without tightening the public wire
+// types used to deserialize previously saved reviews.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, remote = "ReviewOutputEvent")]
 struct CompletedReviewResponse {
-    #[serde(default, deserialize_with = "deserialize_review_status")]
-    status: Option<String>,
-    #[serde(flatten)]
-    output: ReviewOutputEvent,
+    #[serde(deserialize_with = "deserialize_review_findings")]
+    findings: Vec<ReviewFinding>,
+    overall_correctness: String,
+    overall_explanation: String,
+    overall_confidence_score: f32,
 }
 
-// An absent discriminator is the legacy completed shape; explicit null
-// must not be interpreted as absence by Option's default deserializer.
-fn deserialize_review_status<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, remote = "ReviewFinding")]
+struct StrictReviewFinding {
+    title: String,
+    body: String,
+    confidence_score: f32,
+    priority: i32,
+    #[serde(with = "StrictReviewLocation")]
+    code_location: ReviewCodeLocation,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, remote = "ReviewCodeLocation")]
+struct StrictReviewLocation {
+    absolute_file_path: std::path::PathBuf,
+    #[serde(with = "StrictReviewLineRange")]
+    line_range: ReviewLineRange,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, remote = "ReviewLineRange")]
+struct StrictReviewLineRange {
+    start: u32,
+    end: u32,
+}
+
+fn deserialize_review_findings<'de, D>(deserializer: D) -> Result<Vec<ReviewFinding>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    String::deserialize(deserializer).map(Some)
+    #[derive(Deserialize)]
+    struct ExactFinding(#[serde(with = "StrictReviewFinding")] ReviewFinding);
+
+    Vec::<ExactFinding>::deserialize(deserializer)
+        .map(|findings| findings.into_iter().map(|ExactFinding(finding)| finding).collect())
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -337,60 +372,59 @@ async fn process_review_events(
                     }
                     return None;
                 }
-                // Parse review output from the last agent message (if present).
-                let out = task_complete
+                let blocked = match task_complete
                     .last_agent_message
                     .as_deref()
-                    .and_then(parse_review_output_event);
-                if out.is_none() {
-                    // Keep blocked outcomes machine-readable without treating them as
-                    // successful reviews or changing the persisted completed wire type.
-                    let blocked = task_complete
-                        .last_agent_message
-                        .as_deref()
-                        .and_then(parse_blocked_review_output)
-                        .and_then(|blocked| serde_json::to_string(&blocked).ok());
-                    if let Some(blocked) = &blocked {
-                        // Error events reach the UI but are not replayed as model
-                        // input. Retain the exact recovery scope for follow-up and
-                        // resume without inventing a completed review verdict.
-                        let item = ResponseItem::Message {
-                            id: Some(ResponseItemId::new("review-blocked")),
-                            role: "assistant".to_string(),
-                            content: vec![ContentItem::OutputText {
-                                text: format!("Review blocked; no completed verdict.\n{blocked}"),
-                            }],
-                            phase: None,
-                            internal_chat_message_metadata_passthrough: None,
-                        };
-                        if let Err(error) = session.record_conversation_items(&ctx, &[item]).await {
-                            session
-                                .send_event(
-                                    ctx.as_ref(),
-                                    EventMsg::Error(codex_protocol::protocol::ErrorEvent {
-                                        message: format!(
-                                            "Could not retain blocked-review recovery context: {error}"
-                                        ),
-                                        codex_error_info: None,
-                                    }),
-                                )
-                                .await;
-                        }
+                    .map(parse_model_review_response)
+                {
+                    Some(ModelReviewResponse::Completed(output)) => return Some(output),
+                    Some(ModelReviewResponse::Blocked(output)) => {
+                        serde_json::to_string(&output).ok()
                     }
-                    let message = blocked.unwrap_or_else(|| {
-                        "Review did not return a valid structured result. Re-run /review; this is not a clean review verdict.".to_string()
-                    });
-                    session
-                        .send_event(
-                            ctx.as_ref(),
-                            EventMsg::Error(codex_protocol::protocol::ErrorEvent {
-                                message,
-                                codex_error_info: None,
-                            }),
-                        )
-                        .await;
+                    Some(ModelReviewResponse::Invalid) | None => None,
+                };
+                // A blocked result retains machine-readable recovery context;
+                // neither blocked nor invalid results are a completed verdict.
+                if let Some(blocked) = &blocked {
+                    // Error events reach the UI but are not replayed as model
+                    // input. Retain the exact recovery scope for follow-up and
+                    // resume without inventing a completed review verdict.
+                    let item = ResponseItem::Message {
+                        id: Some(ResponseItemId::new("review-blocked")),
+                        role: "assistant".to_string(),
+                        content: vec![ContentItem::OutputText {
+                            text: format!("Review blocked; no completed verdict.\n{blocked}"),
+                        }],
+                        phase: None,
+                        internal_chat_message_metadata_passthrough: None,
+                    };
+                    if let Err(error) = session.record_conversation_items(&ctx, &[item]).await {
+                        session
+                            .send_event(
+                                ctx.as_ref(),
+                                EventMsg::Error(codex_protocol::protocol::ErrorEvent {
+                                    message: format!(
+                                        "Could not retain blocked-review recovery context: {error}"
+                                    ),
+                                    codex_error_info: None,
+                                }),
+                            )
+                            .await;
+                    }
                 }
-                return out;
+                let message = blocked.unwrap_or_else(|| {
+                    "Review did not return a valid structured result. Re-run /review; this is not a clean review verdict.".to_string()
+                });
+                session
+                    .send_event(
+                        ctx.as_ref(),
+                        EventMsg::Error(codex_protocol::protocol::ErrorEvent {
+                            message,
+                            codex_error_info: None,
+                        }),
+                    )
+                    .await;
+                return None;
             }
             EventMsg::TurnAborted(_) => {
                 // Cancellation or abort: consumer will finalize with None.
@@ -589,31 +623,63 @@ fn namespace_review_item(item: &mut TurnItem, turn_id: &str) {
 
 fn review_output_json(text: &str) -> Option<&str> {
     let text = text.trim();
-    if let Some(fenced) = text.strip_prefix("```") {
+    let json = if let Some(fenced) = text.strip_prefix("```") {
         let (language, body) = fenced.split_once('\n')?;
         if !matches!(language.trim(), "" | "json") {
             return None;
         }
-        Some(body.strip_suffix("```")?.trim())
+        body.strip_suffix("```")?.trim()
     } else {
-        Some(text)
-    }
+        text
+    };
+    json.starts_with('{').then_some(json)
 }
 
-/// Parse a ReviewOutputEvent from a text blob returned by the reviewer model.
-/// Accept only results satisfying the review contract. Keep the wire types
-/// compatible with saved reviews; validate new model output at this boundary.
-/// Accept one complete JSON document, optionally enclosed in one Markdown fence.
-/// Examples, wrappers and trailing prose are not authoritative review results.
-fn parse_review_output_event(text: &str) -> Option<ReviewOutputEvent> {
-    let response: CompletedReviewResponse =
-        serde_json::from_str(review_output_json(text)?).ok()?;
-    // A tagged blocked/unknown outcome must not fall through to a completed
-    // verdict merely because it also contains the legacy completed fields.
-    if response.status.is_some() {
+enum ModelReviewResponse {
+    Completed(ReviewOutputEvent),
+    Blocked(BlockedReviewResponse),
+    Invalid,
+}
+
+/// Accept one complete JSON object, optionally enclosed in one Markdown fence.
+/// Keep saved review wire types unchanged; validate new output at this boundary.
+fn parse_model_review_response(text: &str) -> ModelReviewResponse {
+    let Some(json) = review_output_json(text) else {
+        return ModelReviewResponse::Invalid;
+    };
+    let Ok(shape) = serde_json::from_str::<serde_json::Value>(json) else {
+        return ModelReviewResponse::Invalid;
+    };
+    // Only the blocked shape has a discriminator. An explicit null, unknown
+    // status or mixed object must not fall through to a completed verdict.
+    if shape.get("status").is_some() {
+        return parse_blocked_review_response(json)
+            .map_or(ModelReviewResponse::Invalid, ModelReviewResponse::Blocked);
+    }
+    parse_completed_review_response(json, &shape)
+        .map_or(ModelReviewResponse::Invalid, ModelReviewResponse::Completed)
+}
+
+fn parse_completed_review_response(
+    json: &str,
+    shape: &serde_json::Value,
+) -> Option<ReviewOutputEvent> {
+    // Ordinary Serde structs can also deserialize positional JSON arrays.
+    // Require objects in every location the review response declares as an object.
+    if shape.get("findings")?.as_array()?.iter().any(|finding| {
+        !finding.is_object()
+            || !finding
+                .get("code_location")
+                .is_some_and(serde_json::Value::is_object)
+            || !finding
+                .pointer("/code_location/line_range")
+                .is_some_and(serde_json::Value::is_object)
+    }) {
         return None;
     }
-    let mut output = response.output;
+    let mut deserializer = serde_json::Deserializer::from_str(json);
+    let mut output = CompletedReviewResponse::deserialize(&mut deserializer).ok()?;
+    deserializer.end().ok()?;
     if !matches!(
         output.overall_correctness.as_str(),
         "patch is correct" | "patch is incorrect"
@@ -654,9 +720,8 @@ fn parse_review_output_event(text: &str) -> Option<ReviewOutputEvent> {
     Some(output)
 }
 
-fn parse_blocked_review_output(text: &str) -> Option<BlockedReviewResponse> {
-    let output: BlockedReviewResponse =
-        serde_json::from_str(review_output_json(text)?).ok()?;
+fn parse_blocked_review_response(json: &str) -> Option<BlockedReviewResponse> {
+    let output: BlockedReviewResponse = serde_json::from_str(json).ok()?;
     (output.status == "blocked"
         && !output.reason.trim().is_empty()
         && !output.unreviewed_scope.is_empty()

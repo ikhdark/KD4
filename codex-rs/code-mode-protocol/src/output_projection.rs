@@ -515,6 +515,9 @@ pub fn printed_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> {
     if let (Some(routine), Some(object)) = (routine, projected.as_object_mut()) {
         routine.compact(raw, object);
     }
+    if tool.namespace.is_none() && tool.name == "apply_patch" {
+        reference_printed_patch_conflict_duplicates(raw, &mut projected);
+    }
     if tool.namespace.is_none()
         && matches!(tool.name.as_str(), "read_file" | "read_tool_output")
         && let Some(object) = projected.as_object_mut()
@@ -1155,6 +1158,76 @@ fn patch_without_repeated_summary(raw: &Value) -> Option<Value> {
     // Register even when nothing can be removed: fallback display must not
     // replace a partial delta or custom diagnostic with a generic success.
     Some(Value::Object(projected))
+}
+
+/// Display each typed conflict body once without hiding unique repair notes
+/// or changing the native patch receipt.
+fn reference_printed_patch_conflict_duplicates(raw: &Value, projected: &mut Value) {
+    if raw["success"] != false
+        || raw["tool_failure"]["execution_state"] != "not_started"
+        || raw["tool_failure"]["effects"] != "none"
+    {
+        return;
+    }
+    let guard_report_path = "/tool_failure/details/revision_guard_diagnostic";
+    if let Some(report) = raw.pointer(guard_report_path).and_then(Value::as_str)
+        && projected.pointer(guard_report_path).and_then(Value::as_str) == Some(report)
+        && let Some(text) = projected["text"].as_str()
+        && let Some(suffix) = text
+            .strip_prefix("apply_patch verification failed: ")
+            .and_then(|body| body.strip_prefix(report))
+    {
+        let reference = serde_json::json!({
+            "prefix": "apply_patch verification failed: ",
+            "same_as": "tool_failure.details.revision_guard_diagnostic",
+            "suffix": suffix,
+        });
+        if reference.to_string().len() < text.len() {
+            projected["text"] = reference;
+        }
+    }
+    let conflict_path = "/tool_failure/details/conflicts/0";
+    let Some(conflict) = raw.pointer(conflict_path) else {
+        return;
+    };
+    if projected.pointer(conflict_path) != Some(conflict) {
+        return;
+    }
+    let Some(diagnostics) = projected.get_mut("diagnostics").and_then(Value::as_array_mut) else {
+        return;
+    };
+    const IDENTITY: [(&str, &str); 7] = [
+        ("canonical_path", "path"),
+        ("hunk_ordinal", "hunk"),
+        ("chunk_ordinal", "chunk"),
+        ("kind", "kind"),
+        ("current_content_sha256", "current_content_sha256"),
+        ("current_line_start", "current_line_start"),
+        ("current_line_end", "current_line_end"),
+    ];
+    for diagnostic in diagnostics {
+        if !IDENTITY.iter().all(|(diagnostic_key, conflict_key)| {
+            conflict.get(*conflict_key).is_some_and(|value| {
+                !value.is_null() && diagnostic.get(*diagnostic_key) == Some(value)
+            })
+        }) || diagnostic.get("edits_result_of_hunk").filter(|v| !v.is_null())
+            != conflict.get("edits_result_of_hunk").filter(|v| !v.is_null())
+        {
+            continue;
+        }
+        for field in ["current_excerpt", "expected_excerpt"] {
+            if let Some(excerpt) = conflict[field].as_str()
+                && diagnostic[field].as_str() == Some(excerpt)
+            {
+                let reference = serde_json::json!({
+                    "same_as": format!("tool_failure.details.conflicts[0].{field}"),
+                });
+                if reference.to_string().len() < excerpt.len() {
+                    diagnostic[field] = reference;
+                }
+            }
+        }
+    }
 }
 
 /// The generic summary names each file as the patch wrote it, while the delta

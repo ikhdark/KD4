@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 
 pub const CODEX_THREAD_ID_ENV_VAR: &str = "CODEX_THREAD_ID";
+pub const EXEC_SERVER_AUTH_TOKEN_ENV_VAR: &str = "CODEX_EXEC_SERVER_AUTH_TOKEN";
 
 /// Apply an explicit overlay after an earlier environment layer.
 ///
@@ -74,6 +75,10 @@ where
             .collect(),
     };
 
+    // The loopback capability belongs to the launcher and authorized peers,
+    // not commands spawned by those peers. Scope this to inheritance: a
+    // launcher can still explicitly grant a fresh capability to its child.
+    env_map.retain(|key, _| !key.eq_ignore_ascii_case(EXEC_SERVER_AUTH_TOKEN_ENV_VAR));
     apply_env_overlay(&mut env_map, HashMap::new());
 
     // Windows command lookup needs PATHEXT, but the policy's explicit exclude

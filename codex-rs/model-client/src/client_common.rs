@@ -6,7 +6,6 @@ use codex_conversation::tool_history::ToolHistorySubstitution;
 pub use codex_api::ResponseEvent;
 use codex_api::response_event_channel::ResponseEventReceiver;
 use codex_protocol::error::Result;
-use codex_protocol::models::BaseInstructions;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::ResponseItem;
@@ -161,7 +160,7 @@ pub struct Prompt {
     /// One explicitly selected soft-limit deferral; never bypasses the hard window.
     pub soft_limit_waiver: bool,
 
-    pub base_instructions: BaseInstructions,
+    pub base_instructions: Arc<str>,
 
     /// Optional the output schema for the model's response.
     pub output_schema: Option<Value>,
@@ -193,7 +192,7 @@ impl Default for Prompt {
             parallel_tool_calls: false,
             tool_calls_disabled: false,
             soft_limit_waiver: false,
-            base_instructions: BaseInstructions::default(),
+            base_instructions: codex_protocol::models::default_base_instructions_shared(),
             output_schema: None,
             output_schema_strict: true,
             stream_progress_timeout: None,
@@ -205,21 +204,25 @@ impl Prompt {
     /// One content-based recipe for admission and calibration. Images use the
     /// shared modality estimator, never the size of their wire base64 strings.
     pub fn budget_tokens_for_input(&self, input: &[ResponseItem]) -> i64 {
+        self.budget_tokens_without_output_schema(input)
+            .saturating_add(output_schema_tokens(
+                self.output_schema.as_ref(),
+                self.output_schema_strict,
+            ))
+    }
+
+    fn budget_tokens_without_output_schema(&self, input: &[ResponseItem]) -> i64 {
         let history = input
             .iter()
             .map(codex_conversation::context_manager::estimate_item_token_count)
             .fold(0i64, i64::saturating_add);
         history
             .saturating_add(
-                i64::try_from(self.base_instructions.text.len().div_ceil(4)).unwrap_or(i64::MAX),
+                i64::try_from(self.base_instructions.len().div_ceil(4)).unwrap_or(i64::MAX),
             )
             .saturating_add(
                 i64::try_from(self.tools.serialized().len().div_ceil(4)).unwrap_or(i64::MAX),
             )
-            .saturating_add(output_schema_tokens(
-                self.output_schema.as_ref(),
-                self.output_schema_strict,
-            ))
     }
 
     pub fn calibration_basis(&self, input: Arc<[ResponseItem]>) -> PromptCalibrationBasis {
@@ -257,13 +260,18 @@ impl Prompt {
         input_start: usize,
     ) -> PromptCalibrationBasis {
         let input_start = input_start.min(input.len());
+        let output_schema_wire =
+            serialize_output_schema(self.output_schema.as_ref(), self.output_schema_strict).ok();
+        let local_tokens = self
+            .budget_tokens_without_output_schema(&input[input_start..])
+            .saturating_add(schema_wire_tokens(output_schema_wire.as_deref()));
         PromptCalibrationBasis {
-            local_tokens: self.budget_tokens_for_input(&input[input_start..]),
+            local_tokens,
             input,
             input_start,
             tools: self.tools.digest(),
-            base_instructions: self.base_instructions.clone(),
-            output_schema: self.output_schema.clone(),
+            base_instructions: Arc::clone(&self.base_instructions),
+            output_schema_wire,
             strict: self.output_schema_strict,
         }
     }
@@ -387,11 +395,20 @@ impl Prompt {
 
 /// Final response format is prompt input, unlike internal tool output metadata.
 pub fn output_schema_tokens(schema: Option<&Value>, strict: bool) -> i64 {
-    let text = codex_api::create_text_param_for_request(None, &schema.cloned(), strict);
-    text.and_then(|text| serde_json::to_vec(&text).ok())
-        .map_or(0, |bytes| {
-            i64::try_from(bytes.len().div_ceil(4)).unwrap_or(i64::MAX)
-        })
+    schema_wire_tokens(serialize_output_schema(schema, strict).ok().as_deref())
+}
+
+fn serialize_output_schema(schema: Option<&Value>, strict: bool) -> serde_json::Result<Vec<u8>> {
+    match codex_api::create_text_param_for_request(None, &schema.cloned(), strict) {
+        Some(text) => serde_json::to_vec(&text),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn schema_wire_tokens(wire: Option<&[u8]>) -> i64 {
+    wire.map_or(0, |bytes| {
+        i64::try_from(bytes.len().div_ceil(4)).unwrap_or(i64::MAX)
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -400,18 +417,22 @@ pub struct PromptCalibrationBasis {
     input: Arc<[ResponseItem]>,
     input_start: usize,
     tools: [u8; 32],
-    base_instructions: BaseInstructions,
-    output_schema: Option<Value>,
+    base_instructions: Arc<str>,
+    output_schema_wire: Option<Vec<u8>>,
     strict: bool,
 }
 
 impl PromptCalibrationBasis {
     pub fn extends(&self, previous: &Self) -> bool {
+        // Equivalent schema syntax uses one basis, but a changed output
+        // property order is provider-visible. Unknown wire state cannot match.
+        let schema_matches = self.output_schema_wire.is_some()
+            && self.output_schema_wire == previous.output_schema_wire;
         if std::env::var_os("CODEX_KDR_COMPACTION_BUDGET_OBSERVE").as_deref() == Some(std::ffi::OsStr::new("1")) {
             eprintln!("kdr_compaction_budget {}", serde_json::json!({
                 "phase": "calibration_extension", "tools": self.tools == previous.tools,
                 "instructions": self.base_instructions == previous.base_instructions,
-                "schema": self.output_schema == previous.output_schema, "strict": self.strict == previous.strict,
+                "schema": schema_matches, "strict": self.strict == previous.strict,
                 "prefix": self.input[self.input_start..].starts_with(&previous.input[previous.input_start..]),
                 "input_items": self.input.len() - self.input_start,
                 "previous_items": previous.input.len() - previous.input_start,
@@ -419,7 +440,7 @@ impl PromptCalibrationBasis {
         }
         self.tools == previous.tools
             && self.base_instructions == previous.base_instructions
-            && self.output_schema == previous.output_schema
+            && schema_matches
             && self.strict == previous.strict
             && self.input[self.input_start..].starts_with(&previous.input[previous.input_start..])
     }

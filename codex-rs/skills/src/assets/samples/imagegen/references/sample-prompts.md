@@ -8,12 +8,12 @@ Use these as starting points. They are intentionally complete prompt recipes, no
 
 When adapting a user's prompt:
 - keep user-provided requirements
-- only add detail according to the specificity policy in `SKILL.md`
+- only add detail according to the [specificity policy](prompting.md#specificity-policy)
 - do not treat every example below as permission to invent extra story elements
 
 The labeled lines are prompt scaffolding, not a closed schema. `Asset type` and `Input images` are prompt-only scaffolding; the CLI does not expose them as dedicated flags.
 
-Use [SKILL.md](../SKILL.md#execution-mode) for built-in-first routing and CLI fallback consent. Read [prompting.md](prompting.md) for prompt shaping and the complete [transparent-image procedure](prompting.md#transparent-images). For an authorized CLI route, execution controls and model limits belong to [cli.md](cli.md) and [image-api.md](image-api.md), not these recipes.
+The harness runtime owns built-in-first routing and CLI fallback consent. Read [prompting.md](prompting.md) for prompt shaping and the complete [transparent-image procedure](prompting.md#transparent-images). For an authorized CLI route, execution controls and model limits belong to [cli.md](cli.md) and [image-api.md](image-api.md), not these recipes.
 
 ## Generate
 

@@ -270,6 +270,12 @@ enum V2AgentLoadCompletion {
     Cancelled,
 }
 
+pub(crate) enum AgentReferenceError {
+    InvalidPath(String),
+    NotFound(AgentPath),
+    Rehydration(CodexErr),
+}
+
 /// Control-plane handle for multi-agent operations.
 /// `AgentControl` is held by each session (via `SessionServices`). It provides capability to
 /// spawn new agents and the inter-agent communication layer.
@@ -456,6 +462,12 @@ impl AgentControl {
         self.task_coordinator
             .initialize_metric_capacity(max_threads);
         self
+    }
+
+    /// Supply the proven legacy resume fallback without sharing control or
+    /// resource custody. Session initialization binds the routing tier later.
+    pub(crate) fn restore_session_id(&mut self, session_id: SessionId) {
+        self.session_id = session_id;
     }
 
     pub(crate) fn session_id(&self) -> SessionId {
@@ -1269,13 +1281,13 @@ impl AgentControl {
         &self,
         current_session_source: &SessionSource,
         agent_reference: &str,
-    ) -> CodexResult<ThreadId> {
+    ) -> Result<ThreadId, AgentReferenceError> {
         let current_agent_path = current_session_source
             .get_agent_path()
             .unwrap_or_else(AgentPath::root);
         let agent_path = current_agent_path
             .resolve(agent_reference)
-            .map_err(CodexErr::UnsupportedOperation)?;
+            .map_err(AgentReferenceError::InvalidPath)?;
         if let Some(thread_id) = self.state.agent_id_for_path(&agent_path) {
             return Ok(thread_id);
         }
@@ -1285,13 +1297,12 @@ impl AgentControl {
                 .as_deref()
                 .and_then(|id| ThreadId::from_string(id).ok())
         {
-            self.rehydrate_bound_agent(thread_id).await?;
+            self.rehydrate_bound_agent(thread_id)
+                .await
+                .map_err(AgentReferenceError::Rehydration)?;
             return Ok(thread_id);
         }
-        Err(CodexErr::UnsupportedOperation(format!(
-            "live agent path `{}` not found",
-            agent_path.as_str()
-        )))
+        Err(AgentReferenceError::NotFound(agent_path))
     }
 
     /// Rebuild the open graph's identities without opening any descendant runtime.
@@ -2012,10 +2023,6 @@ impl AgentControl {
                     else {
                         return;
                     };
-                    let receipt = watched_binding.as_ref().map(|binding| format!(
-                    "Receipt: get_agent_task({{\"assignment_id\":\"{}\"}})\nProducer attempt: {}",
-                    binding.assignment_id, binding.attempt_id,
-                ));
                     let artifact_owner = match child_thread.as_ref() {
                         Some(child) => Some(Arc::clone(child)),
                         None => state.get_thread(parent_thread_id).await.ok(),
@@ -2035,7 +2042,7 @@ impl AgentControl {
                         child_thread_id,
                         &status,
                         handoff,
-                        receipt.as_deref(),
+                        watched_binding.as_ref(),
                         protected_host_summary.as_deref(),
                     ).await;
                     let communication = match communication {

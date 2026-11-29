@@ -11,6 +11,8 @@ const SHELL_SCRIPT_DESCRIPTION: &str = "Explicit source for the selected shell (
 const EXECUTABLE_DESCRIPTION: &str = "Executable to launch directly through the existing process owner with `args`; shell builtins and Windows batch files require explicit shell source instead. Prefer this for executables. Normal approval and policy checks still apply.";
 const ARGUMENTS_DESCRIPTION: &str = "Literal arguments for `program`, excluding the program name. Pass each argument separately without shell quoting; the process owner handles Windows argument serialization. Shell operators and expansions remain literal data unless a shell is explicitly invoked.";
 
+const DEPENDENT_LAUNCH_GUIDANCE: &str = "For dependent launches, require successful prerequisite receipts (Code Mode: declare run_graph deps or check receipts before calling). A failed required patch, build or configuration change blocks its workload. Verify the selected entrypoint or executable contains the safeguard. Resolve explicit config path/home overrides and the selected process's effective environment before probing default homes. Model access, offline operation and disposable homes do not authorize provisioning or account, firewall, ACL, proxy or trust changes. If setup is prohibited, stop the dependent launch; do not change routes.";
+
 fn shell_parameter() -> JsonSchema {
     JsonSchema::string(Some("Shell executable for this command only (pwsh.exe, powershell.exe, or cmd.exe, including an explicit path). Omit to use the session default. No session or machine configuration is changed. Invalid selections fail without falling back; not valid with program/args.".into()))
 }
@@ -190,7 +192,7 @@ pub(crate) fn create_exec_command_tool_for_policy(
             "Runs an executable through `program`/`args`, or explicit shell source through `cmd` or `script_body`, returning output or a session ID for ongoing interaction. Resume a returned session_id with write_stdin; do not restart the command while it is live or its effects are uncertain.\n\n{}\n\n{}\n\n{}",
             rg_search_admission_guidance(),
             filesystem_safety_guidance(),
-            include_str!("../../../templates/command_admission_checkpoint.md").trim(),
+            DEPENDENT_LAUNCH_GUIDANCE,
         ),
         strict: false,
         defer_loading: None,
@@ -289,6 +291,10 @@ pub(crate) fn create_write_stdin_tool_with_max_timeout(max_timeout_ms: u64) -> T
     let properties = BTreeMap::from([
         ("quiet_on_success".to_string(), quiet_on_success_schema()),
         (
+            "__codex_record_build_wait_timeout".to_string(),
+            JsonSchema::boolean(Some("Internal Code Mode acknowledgement of an expired managed-build wait; not a process observation or input operation.".into())),
+        ),
+        (
             "status_only".to_string(),
             JsonSchema::boolean(Some("Read the current owner's lifecycle snapshot or retained terminal evidence without collecting output, acknowledging bytes, advancing recovery/event cursors, or retiring the handle. Requires the originating incarnation. Expired owners reuse the original durable receipt and output reference, not a dead process handle. Omit input, termination, wait, output-budget and event_filter options. Returns running, exited, uncertain or unavailable; unavailable is not evidence of exit, and exited is not success or complete output delivery. This is not a command receipt for await_command; use ordinary write_stdin to collect output.".into())),
         ),
@@ -374,7 +380,20 @@ pub(crate) fn create_write_stdin_tool_with_max_timeout(max_timeout_ms: u64) -> T
             Some(vec!["session_id".to_string(), "incarnation".to_string()]),
             Some(false.into()),
         ),
-        output_schema: Some(json!({"anyOf":[unified_exec_output_schema(), process_event_output_schema(), process_status_output_schema()]}).into()),
+        output_schema: Some(json!({"anyOf":[
+            unified_exec_output_schema(),
+            process_event_output_schema(),
+            process_status_output_schema(),
+            {
+                "type":"object",
+                "properties":{
+                    "status_only":{"const":true},
+                    "build_wait_timeout_recorded":{"type":"boolean"}
+                },
+                "required":["status_only","build_wait_timeout_recorded"],
+                "additionalProperties":false
+            }
+        ]}).into()),
     })
 }
 
@@ -935,7 +954,7 @@ pub(crate) fn eager_exec_command_description(windows_environment: bool) -> Strin
         ""
     };
     format!(
-        "Runs an executable through `program`/`args`, or explicit shell source through `cmd` or `script_body`, and returns when it finishes; one that outlives its wait returns a live session_id, which can remain after process exit while output is unread. A silence observation can return earlier: ordinary commands default to 60000 ms without stdout/stderr; recognized validation commands disable that default. This observation does not terminate the process. Do not restart a command while it is live or its effects are uncertain.\nWith a live session_id: `await await_command(r)` collects it to completion. To interact with the same live handle, use `await tools.write_stdin({{session_id:r.session_id, incarnation:r.session_capabilities.incarnation, ...}})`: chars sends input, empty chars with yield_time_ms polls, terminate:true requests owned cancellation (shutdown_confirmed is the owner disposition, not proof of descendant cleanup; see write_stdin section `shutdown`), and event_filter:{{contains:[\"READY\"],timeout_ms:5000}} waits for a literal. In event_filter mode omit input, yield and output-budget options; inspect subscription_end, exit_status, events, history_complete and output_cursor, not output/exit_code. A subscription timeout does not settle the command. Collect final output with ordinary write_stdin. Stop ordinary polling when a result has no session_id.\nSearch: read a known path directly. Find unknown filenames with `rg --files <literal-root> --glob '<pattern>'`, then use the returned paths; `rg -l` lists matching files and scoped `rg -n` shows matches. rg skips hidden and ignored files unless told otherwise; exit 1 means no matches, 2 a failed search. Prefer read_file selectors over shell paging.\nFilesystem safety: keep destructive operations in one shell, resolve recursive delete or move targets inside the intended directory first, and avoid unresolved variables or globs.{windows}\nThis covers launches, polling, readiness, cancellation and resume with no contract lookup; for piped input launch with pipe_stdin:true and a short yield, send chars with stdin capability (use acknowledge_only:true if output requires EOF), then close separately with close_stdin:true and empty chars on the same close-capable handle (details: exec_command `piped_input`; write_stdin `stdin_acknowledgement` and `pipe_eof`). For exact stdout/stderr and completeness fields, ask either tool for `separate_streams`. For observation-only waits or status, see write_stdin sections `event_filter` / `event_result` and `status_only` / `status_result`; retained-output identity, capture and delivery: `resolve_tool(\"exec_command\").section(\"output_custody\")`. For tty, login and stall_timeout_ms use `section(\"arguments\")`."
+        "Runs an executable through `program`/`args`, or explicit shell source through `cmd` or `script_body`, and returns when it finishes; one that outlives its wait returns a live session_id, which can remain after process exit while output is unread. A silence observation can return earlier: ordinary commands default to 60000 ms without stdout/stderr; recognized validation commands disable that default. This observation does not terminate the process. Do not restart a command while it is live or its effects are uncertain.\nWith a live session_id: `await await_command(r)` collects it to completion. To interact with the same live handle, use `await tools.write_stdin({{session_id:r.session_id, incarnation:r.session_capabilities.incarnation, ...}})`: chars sends input, empty chars with yield_time_ms polls, terminate:true requests owned cancellation (shutdown_confirmed is the owner disposition, not proof of descendant cleanup; see write_stdin section `shutdown`), and event_filter:{{contains:[\"READY\"],timeout_ms:5000}} waits for a literal. In event_filter mode omit input, yield and output-budget options; inspect subscription_end, exit_status, events, history_complete and output_cursor, not output/exit_code. A subscription timeout does not settle the command. Collect final output with ordinary write_stdin. Stop ordinary polling when a result has no session_id.\nSearch: read a known path directly. Find unknown filenames with `rg --files <literal-root> --glob '<pattern>'`, then use the returned paths; `rg -l` lists matching files and scoped `rg -n` shows matches. rg skips hidden and ignored files unless told otherwise; exit 1 means no matches, 2 a failed search. Prefer read_file selectors over shell paging.\nFilesystem safety: keep destructive operations in one shell, resolve recursive delete or move targets inside the intended directory first, and avoid unresolved variables or globs.{windows}\n{DEPENDENT_LAUNCH_GUIDANCE}\nThis covers launches, polling, readiness, cancellation and resume with no contract lookup; for piped input launch with pipe_stdin:true and a short yield, send chars with stdin capability (use acknowledge_only:true if output requires EOF), then close separately with close_stdin:true and empty chars on the same close-capable handle (details: exec_command `piped_input`; write_stdin `stdin_acknowledgement` and `pipe_eof`). For exact stdout/stderr and completeness fields, ask either tool for `separate_streams`. For observation-only waits or status, see write_stdin sections `event_filter` / `event_result` and `status_only` / `status_result`; retained-output identity, capture and delivery: `resolve_tool(\"exec_command\").section(\"output_custody\")`. For tty, login and stall_timeout_ms use `section(\"arguments\")`."
     )
 }
 

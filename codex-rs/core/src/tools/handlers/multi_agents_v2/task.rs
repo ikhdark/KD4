@@ -14,6 +14,7 @@ use codex_agent_task_store::AssignmentId;
 use codex_agent_task_store::Attempt;
 use codex_agent_task_store::AttemptAmendment;
 use codex_agent_task_store::AttemptId;
+use codex_agent_task_store::CompactHandoff;
 use codex_agent_task_store::CriterionEvidenceKind;
 use codex_agent_task_store::CriterionEvidenceRef;
 use codex_agent_task_store::CriterionEvidenceRequirement;
@@ -154,6 +155,15 @@ async fn handle_get_agent_task(
     let arguments = function_arguments(payload)?;
     let args: GetAgentTaskArgs = parse_arguments(&arguments)?;
     let assignment_id = parse_assignment_id(GET_AGENT_TASK_TOOL, &args.assignment_id)?;
+    if args.compact_handoff && args.attempt_id.is_none() {
+        return Err(FunctionCallError::structured(
+            codex_protocol::tool_failure::ToolFailure::handler_refusal(
+                codex_protocol::tool_failure::ToolFailureCode::InvalidInput,
+                "get_agent_task: compact_handoff requires the exact attempt_id",
+                "get_agent_task_lookup",
+            ),
+        ));
+    }
     let observation_limit = args
         .observation_limit
         .unwrap_or(DEFAULT_OBSERVATION_LIMIT)
@@ -180,6 +190,29 @@ async fn handle_get_agent_task(
                 ),
                 error => task_store_error(GET_AGENT_TASK_TOOL, error),
             })?;
+        if args.compact_handoff
+            && let Some(contract) = task.assignment.admission_origin.compact_handoff_for(&attempt)
+            && let Some(receipt) = &receipt
+            && receipt.status == AgentStatusClaim::Completed
+            && receipt.blockers.is_empty()
+            && let Ok(compact_handoff) = contract.parse_report(&receipt.summary)
+        {
+            return Ok(boxed_tool_output(CompactAgentAttemptResult {
+                attempt,
+                receipt: json!({
+                    "assignment_id": receipt.assignment_id,
+                    "attempt_id": receipt.attempt_id,
+                    "status": receipt.status,
+                    "blockers": [],
+                }),
+                compact_handoff,
+                full_receipt_recovery: json!({
+                    "tool": GET_AGENT_TASK_TOOL,
+                    "arguments": { "assignment_id": assignment_id, "attempt_id": attempt_id },
+                }),
+                acceptance: "not_evaluated",
+            }));
+        }
         return Ok(boxed_tool_output(AgentAttemptResult { attempt, receipt, acceptance: "not_evaluated" }));
     }
     let (cold_review_context, receipt_handoffs) = if caller_binding
@@ -247,7 +280,9 @@ async fn handle_get_agent_task(
             "tool": "read_tool_output",
             "selector_kind": "json_pointer",
         }));
-    } else if caller_binding.as_ref().is_some_and(|binding| binding.assignment_id == assignment_id)
+    } else if caller_binding
+        .as_ref()
+        .is_some_and(|binding| binding.assignment_id == assignment_id)
         && result.task.assignment.admission_origin == AssignmentAdmissionOrigin::Typed
         && let Some(capsule) = result.task.assignment.task_capsule.as_ref()
     {
@@ -261,10 +296,17 @@ async fn handle_get_agent_task(
         if let Some(artifact_id) = artifact.artifact_id().filter(|_| {
             artifact.complete && artifact.retained_bytes == canonical.exact_bytes
                 && artifact.unavailable_ranges.is_empty()
-        }) {
-            session.register_tool_artifact_origin(
-                artifact_id.clone(), call_id, canonical.exact_bytes, canonical.sha256.clone(),
-            ).await;
+        })
+            && session
+                .try_register_tool_artifact_origin(
+                    artifact_id.clone(),
+                    call_id,
+                    canonical.exact_bytes,
+                    canonical.sha256.clone(),
+                )
+                .await
+                .is_ok()
+        {
             result.bootstrap_recovery = Some(json!({
                 "artifact_id": artifact_id,
                 "canonical_sha256": canonical.sha256,
@@ -742,6 +784,8 @@ async fn handle_abandon_agent_task(
     let arguments = function_arguments(payload)?;
     let args: AbandonAgentTaskArgs = parse_arguments(&arguments)?;
     let assignment_id = parse_assignment_id(ABANDON_AGENT_TASK_TOOL, &args.assignment_id)?;
+    let expected_attempt_id = args.expected_attempt_id.as_deref().map(AttemptId::parse)
+        .transpose().map_err(|error| task_store_error(ABANDON_AGENT_TASK_TOOL, error))?;
     let coordinator = session.services.agent_control.task_coordinator();
     let store = coordinator.store().ok_or_else(|| {
         FunctionCallError::RespondToModel(format!(
@@ -749,11 +793,12 @@ async fn handle_abandon_agent_task(
         ))
     })?;
     let receipt = store
-        .abandon_agent_task(
+        .abandon_agent_task_checked(
             coordinator
                 .root_actor()
                 .map_err(|error| task_store_error(ABANDON_AGENT_TASK_TOOL, error))?,
             assignment_id,
+            expected_attempt_id,
             args.reason,
         )
         .await
@@ -881,6 +926,8 @@ fn receipt_store_error(error: StoreError) -> FunctionCallError {
 struct GetAgentTaskArgs {
     assignment_id: String,
     attempt_id: Option<String>,
+    #[serde(default)]
+    compact_handoff: bool,
     observation_limit: Option<usize>,
 }
 
@@ -1171,6 +1218,7 @@ struct WaiveAgentGateArgs {
 #[serde(deny_unknown_fields)]
 struct AbandonAgentTaskArgs {
     assignment_id: String,
+    expected_attempt_id: Option<String>,
     reason: String,
 }
 
@@ -1912,6 +1960,15 @@ struct AgentAttemptResult {
 }
 
 #[derive(Debug, Serialize)]
+struct CompactAgentAttemptResult {
+    attempt: Attempt,
+    receipt: JsonValue,
+    compact_handoff: CompactHandoff,
+    full_receipt_recovery: JsonValue,
+    acceptance: &'static str,
+}
+
+#[derive(Debug, Serialize)]
 struct WaiveAgentGateResult {
     gate: AgentGate,
 }
@@ -2049,6 +2106,7 @@ impl ToolOutput for SubmitAgentReceiptResult {
 impl_json_output!(SetAgentGateResult, SET_AGENT_GATE_TOOL);
 impl_json_output!(AmendAgentTaskResult, AMEND_AGENT_TASK_TOOL);
 impl_json_output!(AgentAttemptResult, GET_AGENT_TASK_TOOL);
+impl_json_output!(CompactAgentAttemptResult, GET_AGENT_TASK_TOOL);
 impl_json_output!(WaiveAgentGateResult, WAIVE_AGENT_GATE_TOOL);
 impl_json_output!(AbandonAgentTaskResult, ABANDON_AGENT_TASK_TOOL);
 
@@ -2056,7 +2114,8 @@ fn get_agent_task_spec() -> ToolSpec {
     function_spec(
         GET_AGENT_TASK_TOOL,
         "Read a durable task. In the full result, use result.task.current_attempt.state, result.task.receipt, and result.task for gates, evidence and recent observations. \
-         With attempt_id, recover only that exact result.attempt and its sealed result.receipt at the top level, even after a follow-up; this historical result is not acceptance or current gate state. \
+         With attempt_id, recover that exact result.attempt and its sealed result.receipt at the top level, even after a follow-up; this historical result is not acceptance or current gate state. \
+         Set compact_handoff:true with that attempt_id to decode a completed, unblocked opt-in message-only V1 handoff instead of repeating the receipt summary. Otherwise the exact full receipt is returned. \
          Bound Reviewers, Verifiers and Integrators use their OWN assignment_id for compact \
          target/dependency handoffs. Recover only needed contract, receipt or evidence fields \
          with read_tool_output using canonical_recovery.artifact_id and the supplied JSON pointers. \
@@ -2083,7 +2142,11 @@ fn get_agent_task_spec() -> ToolSpec {
                 ),
                 (
                     "attempt_id",
-                    JsonSchema::string(Some("Optional exact producer attempt from a completion result_recovery reference; returns attempt and receipt only.".into())),
+                    JsonSchema::string(Some("Optional exact producer attempt from a completion result_recovery reference.".into())),
+                ),
+                (
+                    "compact_handoff",
+                    JsonSchema::boolean(Some("Default false. With exact attempt_id, request structured findings from a valid, completed, unblocked compact-handoff opt-in. Includes full_receipt_recovery; not acceptance or evidence verification.".into())),
                 ),
             ],
             &["assignment_id"],
@@ -2451,10 +2514,15 @@ fn abandon_agent_task_spec() -> ToolSpec {
     function_spec(
         ABANDON_AGENT_TASK_TOOL,
         "Seal the assignment's current active attempt as abandoned and release its \
-         task lease.",
+         task lease. When settling redundant work, supply expected_attempt_id to avoid abandoning a replacement attempt. \
+         The decision that work is redundant belongs to the caller; no evidence is accepted.",
         object_schema(
             [
                 ("assignment_id", assignment_id_schema()),
+                (
+                    "expected_attempt_id",
+                    JsonSchema::string(Some("Optional exact attempt ID the caller intends to abandon; a changed attempt is refused without abandonment.".to_string())),
+                ),
                 (
                     "reason",
                     JsonSchema::string(Some("Why the active task is being abandoned.".to_string())),

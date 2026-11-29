@@ -51,6 +51,7 @@ use codex_analytics::CompactionReason;
 use codex_analytics::CompactionStatus;
 use codex_analytics::CompactionStrategy;
 use codex_analytics::CompactionTrigger;
+use codex_analytics::SkillInvocation;
 use codex_analytics::now_unix_seconds;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
@@ -77,28 +78,20 @@ use tokio_util::sync::CancellationToken;
 
 use codex_model_provider_info::ModelProviderInfo;
 
+use codex_prompts::COMPACT_TASK_STATE_MAX_TOKENS;
+use codex_prompts::COMPACTION_SECTIONS;
+use codex_prompts::CURRENT_STATE_HEADING;
+use codex_prompts::EVIDENCE_HEADING;
+use codex_prompts::GOAL_HEADING;
+use codex_prompts::NEXT_ACTION_HEADING;
+use codex_prompts::UNRESOLVED_WORK_HEADING;
 pub use codex_prompts::COMPACTION_BASE_INSTRUCTIONS;
 pub use codex_prompts::INCREMENTAL_SUMMARIZATION_PROMPT;
 pub use codex_prompts::SUMMARIZATION_PROMPT;
 pub use codex_prompts::SUMMARY_PREFIX;
-const COMPACT_TASK_STATE_MAX_TOKENS: usize = 2_400;
 const COMPACT_UNSTRUCTURED_UPDATE_MAX_TOKENS: usize = 1_000;
 // Keep introductory prose subordinate to the structured task-state sections.
 const COMPACT_PREAMBLE_MAX_TOKENS: usize = 300;
-const GOAL_HEADING: &str = "## Goal";
-const CURRENT_STATE_HEADING: &str = "## Current state";
-const COMPLETED_WORK_HEADING: &str = "## Completed work";
-const UNRESOLVED_WORK_HEADING: &str = "## Unresolved work";
-const EVIDENCE_HEADING: &str = "## Evidence";
-const NEXT_ACTION_HEADING: &str = "## Next action";
-const COMPACTION_SECTIONS: [(&str, usize); 6] = [
-    (GOAL_HEADING, 250),
-    (CURRENT_STATE_HEADING, 350),
-    (COMPLETED_WORK_HEADING, 250),
-    (UNRESOLVED_WORK_HEADING, 350),
-    (EVIDENCE_HEADING, 500),
-    (NEXT_ACTION_HEADING, 250),
-];
 
 fn local_compaction_output_schema(
     openai: bool, custom_prompt: bool, rebase: bool,
@@ -223,7 +216,7 @@ fn select_compaction_input(
                 let remaining = COMPACT_TASK_STATE_MAX_TOKENS
                     .saturating_sub(approx_token_count(SUMMARY_PREFIX) + 1);
                 format!(
-                    "{SUMMARIZATION_PROMPT}\nFirst-request output budget: at most {remaining} tokens for this response, including headings. The harness adds the checkpoint prefix separately; the 2,400-token target includes that prefix. Preserve obligations and qualifications."
+                    "{SUMMARIZATION_PROMPT}\nFirst-request output budget: at most {remaining} tokens for this response, including headings. The harness adds the checkpoint prefix separately; the {COMPACT_TASK_STATE_MAX_TOKENS}-token target includes that prefix. Preserve obligations and qualifications."
                 )
             }
         };
@@ -263,7 +256,7 @@ fn compaction_rebase_prompt(sections: &[usize]) -> String {
         return String::new();
     }
     format!(
-        "\nRebase these sections instead of appending deltas: {}. Return each as a complete refreshed state, retaining unresolved obligations, constraints, live handles, and indispensable evidence from ALL earlier updates. Keep each previous Goal and Unresolved work line verbatim in its section. Only after the existing update_plan requirement owner records completion or authorized supersession may you account for it on one Completed work line: `Resolved: <exact line> Evidence: <receipt>` or `Superseded: <exact line> User instruction: <accepted instruction>`. Preserve existing requirement IDs as `[ID] <original requirement text>`; do not invent a second ledger. Summary prose never performs a transition. Replace the previous bodies. Keep the combined checkpoint within 2,400 tokens; do not omit obligations to fit.",
+        "\nRebase these sections instead of appending deltas: {}. Return each as a complete refreshed state, retaining unresolved obligations, constraints, live handles, and indispensable evidence from ALL earlier updates. Keep each previous Goal and Unresolved work line verbatim in its section. Only after the existing update_plan requirement owner records completion or authorized supersession may you account for it on one Completed work line: `Resolved: <exact line> Evidence: <receipt>` or `Superseded: <exact line> User instruction: <accepted instruction>`. Preserve existing requirement IDs as `[ID] <original requirement text>`; do not invent a second ledger. Summary prose never performs a transition. Replace the previous bodies. Keep the combined checkpoint within {COMPACT_TASK_STATE_MAX_TOKENS} tokens; do not omit obligations to fit.",
         sections
             .iter()
             .map(|&index| COMPACTION_SECTIONS[index].0)
@@ -291,7 +284,7 @@ fn compaction_update_budget_prompt(previous: &str, rebased: &[usize]) -> String 
     let remaining = COMPACT_TASK_STATE_MAX_TOKENS
         .saturating_sub(retained_tokens.saturating_add(approx_token_count("\n\n")));
     format!(
-        "\nFirst-request output budget: at most {remaining} tokens for this response, including headings and refreshed sections. The runtime retains approximately {retained_tokens} tokens of the earlier checkpoint. The 2,400-token target applies to the combined checkpoint, NOT to this update alone. Preserve obligations and qualifications; do not fill the allowance with unchanged prose."
+        "\nFirst-request output budget: at most {remaining} tokens for this response, including headings and refreshed sections. The runtime retains approximately {retained_tokens} tokens of the earlier checkpoint. The {COMPACT_TASK_STATE_MAX_TOKENS}-token target applies to the combined checkpoint, NOT to this update alone. Preserve obligations and qualifications; do not fill the allowance with unchanged prose."
     )
 }
 
@@ -335,7 +328,7 @@ fn rebased_compaction_summary(
     bound_overflow: bool,
     lineage: Option<&crate::plan_store::PlanLineage>,
 ) -> CodexResult<String> {
-    validate_generated_compaction_summary(Some(previous), suffix)?;
+    validate_new_compaction_summary(Some(previous), suffix)?;
     let populated = compaction_section_bodies(suffix);
     if rebased.iter().any(|&index| !populated[index]) {
         return Err(CodexErr::Fatal(
@@ -412,6 +405,7 @@ fn rebased_compaction_summary(
 
 pub(crate) struct InlineAutoCompactReuse<'a> {
     pub(crate) client_session: &'a mut ModelClientSession,
+    pub(crate) selected_skill_invocations: &'a [SkillInvocation],
     pub(crate) prefetched_workspace_identity:
         Option<&'a Option<crate::git_workspace::WorkspaceEvidenceIdentity>>,
 }
@@ -434,6 +428,7 @@ pub(crate) async fn run_inline_auto_compact_task(
 ) -> CodexResult<()> {
     let InlineAutoCompactReuse {
         client_session,
+        selected_skill_invocations,
         prefetched_workspace_identity,
     } = reuse;
     let prompt = turn_context
@@ -452,6 +447,7 @@ pub(crate) async fn run_inline_auto_compact_task(
         sess,
         turn_context,
         Some(client_session),
+        selected_skill_invocations,
         prefetched_workspace_identity,
         input,
         initial_context_injection,
@@ -515,6 +511,7 @@ pub(crate) async fn run_compact_task_with_initial_context(
         // A standalone compaction turn has no in-flight sampling session to inherit.
         /*client_session*/
         None,
+        /*selected_skill_invocations*/ &[],
         /*prefetched_workspace_identity*/ None,
         input,
         initial_context_injection,
@@ -535,6 +532,7 @@ async fn run_compact_task_inner(
     sess: Arc<Session>,
     turn_context: Arc<TurnContext>,
     client_session: Option<&mut ModelClientSession>,
+    selected_skill_invocations: &[SkillInvocation],
     prefetched_workspace_identity: Option<&Option<crate::git_workspace::WorkspaceEvidenceIdentity>>,
     input: Vec<UserInput>,
     initial_context_injection: InitialContextInjection,
@@ -579,6 +577,7 @@ async fn run_compact_task_inner(
         Arc::clone(&sess),
         Arc::clone(&turn_context),
         client_session,
+        selected_skill_invocations,
         prefetched_workspace_identity,
         input,
         initial_context_injection,
@@ -625,6 +624,7 @@ async fn run_compact_task_inner_impl(
     sess: Arc<Session>,
     turn_context: Arc<TurnContext>,
     client_session: Option<&mut ModelClientSession>,
+    selected_skill_invocations: &[SkillInvocation],
     prefetched_workspace_identity: Option<&Option<crate::git_workspace::WorkspaceEvidenceIdentity>>,
     mut input: Vec<UserInput>,
     initial_context_injection: InitialContextInjection,
@@ -659,6 +659,28 @@ async fn run_compact_task_inner_impl(
     let previous_summary = latest_summary_message(history.raw_items()).map(str::to_string);
     let reuse_previous_summary = previous_summary.is_some()
         && can_reuse_previous_summary(history.raw_items(), omitted_user_text);
+    let image_omission_notice = if omitted_image_count > 0 {
+        Some(compaction_image_omission_marker(omitted_image_count))
+    } else if reuse_previous_summary {
+        // A model-free reuse still carries the last summary's separate warning.
+        summary_items
+            .iter()
+            .rev()
+            .find(|item| is_compaction_summary_item(item))
+            .and_then(|item| match item {
+                ResponseItem::Message { content, .. } => content.iter().find_map(|part| match part {
+                    ContentItem::InputText { text }
+                        if text.starts_with(COMPACT_IMAGE_OMISSION_MARKER) =>
+                    {
+                        Some(text.clone())
+                    }
+                    _ => None,
+                }),
+                _ => None,
+            })
+    } else {
+        None
+    };
     let mut compaction_mode = if reuse_previous_summary {
         CompactionMode::Reuse
     } else if turn_context.config.compact_prompt.is_some() {
@@ -768,7 +790,7 @@ async fn run_compact_task_inner_impl(
                 let tool_router = crate::session::turn::built_tools(
                     sess.as_ref(),
                     &step_context,
-                    &[],
+                    selected_skill_invocations,
                     cancellation_token,
                 )
                 .await?;
@@ -801,10 +823,12 @@ async fn run_compact_task_inner_impl(
                     tools: tool_router.model_visible_schemas_for_turn(turn_context.as_ref()),
                     parallel_tool_calls: turn_context.model_info.supports_parallel_tool_calls,
                     tool_calls_disabled: true,
-                    base_instructions: crate::session::turn::validation_mode_base_instructions(&turn_context)
-                        .await
-                        .as_ref()
-                        .clone(),
+                    base_instructions: Arc::from(
+                        crate::session::turn::validation_mode_base_instructions(&turn_context)
+                            .await
+                            .text
+                            .as_str(),
+                    ),
                     output_schema: local_compaction_output_schema(
                         turn_context.provider.info().is_openai(),
                         turn_context.config.compact_prompt.is_some(), rebase_enabled,
@@ -1023,13 +1047,15 @@ async fn run_compact_task_inner_impl(
     };
     // A generated summary does not expire original constraints. Keep the bounded
     // exact task input and unconsumed tail in source order alongside the handoff.
-    let mut summary_for_history = summary_text.clone();
-    if omitted_image_count > 0 {
-        summary_for_history.push_str("\n\n");
-        summary_for_history.push_str(&compaction_image_omission_marker(omitted_image_count));
-    }
     let mut summary_item =
-        compaction_summary_item_with_artifact_pins(summary_for_history, artifact_pin_payload);
+        compaction_summary_item_with_artifact_pins(summary_text.clone(), artifact_pin_payload);
+    // The notice describes retained inputs, not a checkpoint section or part
+    // of its budget. Keep it visible on the same message as other sidecars.
+    if let Some(text) = image_omission_notice
+        && let ResponseItem::Message { content, .. } = &mut summary_item
+    {
+        content.push(ContentItem::InputText { text });
+    }
     if let Some(text) = text_recovery_sidecar {
         bind_omission_receipts_to_recovery(&mut retained_history, &text, &omission_receipt_ids);
         // Source custody is separate from the generated summary, including
@@ -1209,6 +1235,45 @@ fn checkpoint_lines_with_structure(
     })
 }
 
+// Check only fresh default-model output. Older persisted checkpoints, runtime
+// excerpt markers, additive sections, and custom prompts keep their protocols.
+fn validate_new_compaction_summary(
+    previous_summary: Option<&str>,
+    summary_suffix: &str,
+) -> CodexResult<()> {
+    validate_generated_compaction_summary(previous_summary, summary_suffix)?;
+    let mut section_count = 0;
+    let mut next_actions = 0;
+    for (line, section, outer) in checkpoint_lines_with_structure(summary_suffix.trim()) {
+        if let Some(index) = section {
+            if previous_summary.is_none() && index != section_count {
+                return Err(CodexErr::Fatal(
+                    "full compaction requires each checkpoint heading once in standard order".into(),
+                ));
+            }
+            section_count += 1;
+            next_actions += usize::from(COMPACTION_SECTIONS[index].0 == NEXT_ACTION_HEADING);
+        } else if outer && line.trim_start().starts_with("## ") {
+            return Err(CodexErr::Fatal(
+                "compaction returned an unrecognized outer checkpoint heading".into(),
+            ));
+        }
+    }
+    if previous_summary.is_some() && next_actions != 1 {
+        return Err(CodexErr::Fatal(
+            "incremental compaction requires exactly one Next action heading".into(),
+        ));
+    }
+    if previous_summary.is_some()
+        && !compaction_section_bodies(summary_suffix.trim())[COMPACTION_SECTIONS.len() - 1]
+    {
+        return Err(CodexErr::Fatal(
+            "incremental compaction requires a non-empty Next action body".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_generated_compaction_summary(
     previous_summary: Option<&str>,
     summary_suffix: &str,
@@ -1303,7 +1368,7 @@ fn validated_compaction_summary(
         ));
     }
     if validate_suffix && !allow_custom_freeform {
-        validate_generated_compaction_summary(previous_summary, summary_suffix)?;
+        validate_new_compaction_summary(previous_summary, summary_suffix)?;
     }
     let summary_text = bounded_task_state_summary(previous_summary, summary_suffix);
     // Locally bounded excerpts are explicitly incomplete, with exact originals

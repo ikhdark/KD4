@@ -1,4 +1,4 @@
-// KD4: production-only 4fffad30 vendor; test/doc examples omitted, handshake log redacted. See README.md.
+// KD4: production-only 4fffad30 vendor; test/doc examples omitted, handshake log redacted.
 //! Proxy support for blocking client connections.
 //!
 //! Async users can reuse `ProxyConfig::from_env` to resolve proxy settings and then

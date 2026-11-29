@@ -411,7 +411,10 @@ pub(crate) async fn run_workspace_hook_with_receipt<T: Send + 'static>(
     let user_intent = HOOK_USER_INTENT.try_with(Clone::clone).ok().flatten();
     let commit = session.retain_tool_dispatch_commit();
     let terminal_tasks = session.terminal_tasks.clone();
-    terminal_tasks.spawn(async move {
+    // Tool hooks cross a task boundary. Carry only blocking attribution into
+    // their retained owner; hook subprocesses are not tool process evidence.
+    let blocking_timing = crate::tools::tool_dispatch_trace::active_tool_dispatch_timing();
+    let run_hook = Box::pin(async move {
         let _commit = commit;
         let coordinator = &turn.workspace_execution_coordinator;
         let mut permit = None;
@@ -462,7 +465,10 @@ pub(crate) async fn run_workspace_hook_with_receipt<T: Send + 'static>(
             std::task::Poll::Pending => hook.await,
         };
         let mutation_receipt = if entered.load(std::sync::atomic::Ordering::Acquire) {
-            let mut tracker = tracker.lock().await;
+            let mut tracker = crate::tools::tool_dispatch_trace::observe_resource_wait(
+                "resource:diff_tracker",
+                tracker.lock(),
+            ).await;
             let before_revision = tracker.current_mutation_revision();
             tracker.record_unknown_mutation();
             let receipt = Some(WorkspaceHookMutationReceipt {
@@ -482,7 +488,14 @@ pub(crate) async fn run_workspace_hook_with_receipt<T: Send + 'static>(
                 Err(FunctionCallError::Fatal("workspace hook owner panicked".into()))
             }
         }
-    }).await.map_err(|error| FunctionCallError::Fatal(format!("hook owner failed: {error}")))?
+    });
+    let owned_hook = if let Some(timing) = blocking_timing {
+        Either::Left(crate::tools::tool_dispatch_trace::scope_tool_blocking_timing(timing, run_hook))
+    } else {
+        Either::Right(run_hook)
+    };
+    terminal_tasks.spawn(owned_hook).await
+        .map_err(|error| FunctionCallError::Fatal(format!("hook owner failed: {error}")))?
 }
 
 fn workspace_tool_may_use_parallel_gate(supports_parallel: bool, workspace_capable: bool) -> bool {
@@ -895,45 +908,49 @@ async fn acquire_read_cohort(
     timing: &Arc<TurnTimingState>,
     holders: &WorkspaceGlobalHolders,
 ) -> Arc<WorkspaceReadCohort> {
-    let cohort = {
+    let mut active_admission = None;
+    let mut selected_cohort = None;
+    observe_global_workspace_wait(timing, std::future::poll_fn(|cx| {
+        if let Some(admission) = active_admission.as_mut() {
+            return std::future::Future::poll(std::pin::Pin::new(admission), cx);
+        }
         let mut state = holders
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // A finite cohort cannot be extended indefinitely by a read stream.
-        if !state.cohort_closed
+        let cohort = if !state.cohort_closed
             && state.cohort_arrivals < 16
             && let Some(cohort) = state.read_cohort.upgrade()
         {
             state.cohort_arrivals += 1;
+            drop(state);
             cohort
         } else {
-            // Publish the shared acquisition BEFORE waiting so readers already
-            // queued behind a writer (or a full cohort) share the next lease.
-            // Retain an exclusive barrier: known-root writers use shared global
-            // admission and must not overlap these unknown-root reads.
+            // Readers queued behind a writer (or a full cohort) share the
+            // next lease. Use an exclusive barrier because known-root writers
+            // take a shared global lease after their scoped lease.
+            let gate = Arc::clone(&gate);
             let cohort = Arc::new(WorkspaceReadCohort {
                 admission: async move { Arc::new(gate.write_owned().await) }
                     .boxed()
                     .shared(),
             });
-            // Poll once under the admission mutex to establish its FIFO queue
-            // position before another cohort/writer can close or replace it.
-            // This never waits or spawns a task. All cancelled members dropping
-            // the shared future also cancel its queued acquisition/held guard.
-            let _ = cohort.admission.clone().now_or_never();
+            // Register the acquisition under the admission mutex before any
+            // writer can close the cohort. Keep this caller's real waker, and
+            // let the resulting Pending reach the wait observer after unlock.
+            let admission = active_admission.insert(cohort.admission.clone());
+            let outcome = std::future::Future::poll(std::pin::Pin::new(admission), cx);
             state.read_cohort = Arc::downgrade(&cohort);
             state.cohort_closed = false;
             state.cohort_arrivals = 1;
-            cohort
-        }
-    };
-    if cohort.admission.peek().is_none() {
-        let _waiter = LifecycleCounterGuard::increment(timing, LifecycleCounter::ParallelGateWaiter);
-        crate::tools::tool_dispatch_trace::observe_resource_wait(
-            "resource:workspace_global", cohort.admission.clone(),
-        ).await;
-    }
-    cohort
+            selected_cohort = Some(cohort);
+            return outcome;
+        };
+        let admission = active_admission.insert(cohort.admission.clone());
+        selected_cohort = Some(cohort);
+        std::future::Future::poll(std::pin::Pin::new(admission), cx)
+    })).await;
+    selected_cohort.expect("completed admission must have a selected cohort")
 }
 
 struct WorkspaceGlobalHolder {
@@ -977,29 +994,41 @@ async fn acquire_non_cohort_workspace_gate<T>(
     holders: &WorkspaceGlobalHolders,
 ) -> T {
     let mut acquire = std::pin::pin!(acquire);
-    let first_poll = std::future::poll_fn(|cx| {
+    let mut first = true;
+    observe_global_workspace_wait(turn_timing_state, std::future::poll_fn(|cx| {
+        if !std::mem::take(&mut first) {
+            return std::future::Future::poll(acquire.as_mut(), cx);
+        }
         let mut state = holders
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.cohort_closed = true;
         // Close the old cohort and register with Tokio under the same guard
-        // that publishes new cohorts. Only the first poll is inside the mutex;
-        // a pending acquisition keeps its queue position as it waits below.
-        std::task::Poll::Ready(std::future::Future::poll(acquire.as_mut(), cx))
-    })
-    .await;
-    match first_poll {
-        std::task::Poll::Ready(guard) => guard,
-        std::task::Poll::Pending => {
-            let _waiter = LifecycleCounterGuard::increment(
-                turn_timing_state,
-                LifecycleCounter::ParallelGateWaiter,
-            );
-            crate::tools::tool_dispatch_trace::observe_resource_wait(
-                "resource:workspace_global", acquire,
-            ).await
-        }
-    }
+        // that publishes new cohorts. Return Pending, rather than re-polling
+        // here, so even a one-poll suspension reaches the wait observer.
+        std::future::Future::poll(acquire.as_mut(), cx)
+    })).await
+}
+
+async fn observe_global_workspace_wait<T>(
+    timing: &Arc<TurnTimingState>,
+    acquire: impl std::future::Future<Output = T>,
+) -> T {
+    let mut acquire = std::pin::pin!(acquire);
+    let mut waiter = None;
+    crate::tools::tool_dispatch_trace::observe_resource_wait(
+        "resource:workspace_global",
+        std::future::poll_fn(|cx| {
+            let outcome = std::future::Future::poll(acquire.as_mut(), cx);
+            if outcome.is_pending() && waiter.is_none() {
+                waiter = Some(LifecycleCounterGuard::increment(
+                    timing,
+                    LifecycleCounter::ParallelGateWaiter,
+                ));
+            }
+            outcome
+        }),
+    ).await
 }
 
 
@@ -1445,7 +1474,11 @@ impl ToolCallRuntime {
         } else if baseline.is_none() || mutation_advanced {
             Some(
                 WorkspaceGateGuard::Shared {
-                    _guard: Arc::clone(&self.parallel_execution).read_owned().await,
+                    _guard: acquire_non_cohort_workspace_gate(
+                        Arc::clone(&self.parallel_execution).read_owned(),
+                        &self.step_context.turn.turn_timing_state,
+                        &self.global_gate_holders,
+                    ).await,
                 }
                 .attributed(&self.global_gate_holders, true),
             )
@@ -1811,7 +1844,7 @@ impl ToolCallRuntime {
             tool_name: call.tool_name.to_string(),
             call_id: call.call_id.clone(),
         };
-        Either::Right(WORKSPACE_GATE_CALL.scope(gate_call, async move {
+        Either::Right(WORKSPACE_GATE_CALL.scope(gate_call, crate::tools::tool_dispatch_trace::scope_tool_blocking_timing(Arc::clone(&timing), async move {
             self.ensure_execution_allowed().map_err(|error| CodexErr::Fatal(error.to_string()))?;
             timing.mark_first_poll();
             let _tool_call_timing_guard = tool_call_timing_guard;
@@ -1946,7 +1979,10 @@ impl ToolCallRuntime {
                 Ok(mut response) => {
                     let captured_current = !response.workspace_source_invalidated;
                     let mutation_advanced = if let Some(before) = mutation_revision_before {
-                        mutation_tracker.lock().await.current_mutation_revision() > before
+                        crate::tools::tool_dispatch_trace::observe_resource_wait(
+                            "resource:diff_tracker",
+                            mutation_tracker.lock(),
+                        ).await.current_mutation_revision() > before
                     } else {
                         false
                     };
@@ -2154,7 +2190,10 @@ impl ToolCallRuntime {
                 Err(other) => {
                     let terminal_cause = required_tool_error_terminal_cause(&other);
                     let mutation_advanced = if let Some(before) = mutation_revision_before {
-                        mutation_tracker.lock().await.current_mutation_revision() > before
+                        crate::tools::tool_dispatch_trace::observe_resource_wait(
+                            "resource:diff_tracker",
+                            mutation_tracker.lock(),
+                        ).await.current_mutation_revision() > before
                     } else {
                         false
                     };
@@ -2209,7 +2248,7 @@ impl ToolCallRuntime {
                     })
                 }
             }
-        })
+        }))
         .in_current_span())
     }
 

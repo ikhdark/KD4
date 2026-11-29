@@ -187,7 +187,8 @@ pub enum ShellEnvironmentPolicyInherit {
 pub type EnvironmentVariablePattern = WildMatchPattern<'*', '?'>;
 
 /// Deriving the `env` based on this policy works as follows:
-/// 1. Create an initial map based on the `inherit` policy.
+/// 1. Create an initial map based on `inherit`, excluding the process-scoped
+///    exec-server capability from inheritance.
 /// 2. If `ignore_default_excludes` is false, filter the map using the default
 ///    exclude pattern(s), which are: `"*KEY*"`, `"*SECRET*"`, and `"*TOKEN*"`.
 /// 3. If `exclude` is not empty, filter the map using the provided patterns.

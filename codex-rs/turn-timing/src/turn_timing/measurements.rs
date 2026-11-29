@@ -21,6 +21,7 @@ pub(super) struct Capture {
     annotations: BTreeMap<String, Value>,
     dependency_annotations: BTreeMap<String, Value>,
     nested_dependencies: BTreeMap<String, Value>,
+    nested_cell_parents: BTreeMap<String, ToolExecutionId>,
     causal_agents: Vec<Value>,
     dropped_causal_records: u64,
     recovery_evidence: Option<Value>,
@@ -30,7 +31,7 @@ pub(super) struct Capture {
     nested_results: BTreeMap<String, Value>,
     dropped_nested_results: u64,
     actual_artifact_recoveries: u64,
-    artifact_recoveries: BTreeMap<String, Value>,
+    artifact_recoveries: BTreeMap<(String, u64), Value>,
     dropped_artifact_recoveries: u64,
     actual_context_retirements: u64,
     // Frozen snapshots share immutable rows; terminal serialization still includes every fact.
@@ -310,7 +311,13 @@ impl Capture {
             "schemaVersion":1,
             "dependencyNodes":self.dependency_annotations.values().collect::<Vec<_>>(),
             "nestedDependencies":{"complete":self.dropped_causal_records == 0,
-                "rows":self.nested_dependencies.values().collect::<Vec<_>>()},
+                "rows":self.nested_dependencies.values().map(|row| {
+                    let mut row = row.clone();
+                    if let Some(parent) = row["cellId"].as_str().and_then(|id| self.nested_cell_parents.get(id)) {
+                        row["parentExecutionId"] = json!(parent.0);
+                    }
+                    row
+                }).collect::<Vec<_>>()},
             "causalAgents":{"complete":self.dropped_causal_records == 0,
                 "rows":self.causal_agents},
             "requests":{"complete":annotations.len() as u64 == self.actual_logical_requests,
@@ -396,6 +403,19 @@ impl TurnTimingState {
             drop(state);
             self.observe_runtime("model_owner_unidentified", "", json!({"generation":generation}));
         }
+    }
+
+    /// Binds a new cell to the native execution that started it. A later
+    /// observation or reused model call ID must never replace that owner.
+    pub fn record_nested_cell_parent(&self, cell: &str, parent: ToolExecutionId) {
+        let mut state = self.state();
+        if state.completed_snapshot.is_some() { return; }
+        let capture = &mut state.measurements;
+        if capture.nested_cell_parents.len() >= LIMIT || capture.nested_cell_parents.contains_key(cell) {
+            capture.dropped_causal_records = capture.dropped_causal_records.saturating_add(1);
+            return;
+        }
+        capture.nested_cell_parents.insert(cell.to_owned(), parent);
     }
 
     /// Runtime-owned async provenance, independent of model arguments or text.
@@ -618,26 +638,44 @@ impl TurnTimingState {
 
     /// The owner supplies an observed Instant, not a duration subtracted from a
     /// later timestamp. A foreign/pre-turn clock observation stays unavailable.
-    pub fn record_artifact_recovery(&self, call: &str, started: std::time::Instant, facts: Value) {
+    pub fn record_artifact_recovery(
+        &self,
+        call: &str,
+        started: std::time::Instant,
+        ended: std::time::Instant,
+        facts: Value,
+    ) {
         let mut state = self.state();
         if state.completed_snapshot.is_some() { return; }
-        let start_ns = codex_protocol::timing::process_monotonic_ns_at(started)
-            .filter(|_| self.clock.domain_id() == Some(codex_protocol::timing::process_clock_domain_id()))
-            .and_then(|at| at.checked_sub(state.started_sample?.time.monotonic_ns));
-        let end_ms = state.started_sample.and_then(|start| self.clock.sample().time.monotonic_ns
-            .checked_sub(start.time.monotonic_ns)).map(u128_to_u64_ms);
+        let elapsed_at = |instant| {
+            let start = state.started_sample?;
+            (self.clock.domain_id() == Some(codex_protocol::timing::process_clock_domain_id()))
+                .then(|| codex_protocol::timing::process_monotonic_ns_at(instant))
+                .flatten()?
+                .checked_sub(start.time.monotonic_ns)
+        };
+        let start_ns = elapsed_at(started);
+        let end_ms = (ended >= started).then(|| elapsed_at(ended)).flatten().map(u128_to_u64_ms);
         let preceding = start_ns.and_then(|at| state.model_requests.iter().rev()
             .find(|request| request.dispatch_ns.is_some_and(|dispatch| dispatch <= at)))
             .and_then(|request| request.sampling_request_id.clone());
         let capture = &mut state.measurements;
         capture.enabled = true;
         capture.actual_artifact_recoveries = capture.actual_artifact_recoveries.saturating_add(1);
-        if capture.artifact_recoveries.len() >= LIMIT || capture.artifact_recoveries.contains_key(call) {
+        if capture.artifact_recoveries.len() >= LIMIT {
             capture.dropped_artifact_recoveries = capture.dropped_artifact_recoveries.saturating_add(1);
             return;
         }
-        capture.artifact_recoveries.insert(call.to_owned(), json!({
-            "event_id":format!("artifact:{call}"), "call_id":call,
+        // A later generation can reuse a provider wire call ID. This owner
+        // records one row per handler attempt, rather than a deduplicated call.
+        let mut key = (call.to_owned(), 0);
+        let mut event_id = format!("artifact:{call}");
+        if capture.artifact_recoveries.contains_key(&key) {
+            key.1 = capture.actual_artifact_recoveries;
+            event_id = format!("artifact-attempt:{}:{call}", key.1);
+        }
+        capture.artifact_recoveries.insert(key, json!({
+            "event_id":event_id, "call_id":call,
             "after_request_id":preceding,
             "mechanism":"artifact_retrieval", "start_ms":start_ns.map(u128_to_u64_ms), "end_ms":end_ms,
             "clock_id":self.clock.domain_id(), "facts":facts,
@@ -805,6 +843,22 @@ impl TurnTimingState {
             }
         }
         Ok(resolved)
+    }
+
+    /// Recheck stateful admission under PlanStore's publication gate. Values
+    /// such as "current" were already resolved on initial tool entry.
+    pub fn validate_dependency_annotation_capacity(&self, packet: &Value) -> Result<(), String> {
+        let Some(rows) = packet.get("dependencyNodes").and_then(Value::as_array) else {
+            return Ok(());
+        };
+        let state = self.state();
+        let annotations = &state.measurements.dependency_annotations;
+        let new_ids = rows.iter().filter_map(|row| row["id"].as_str())
+            .filter(|id| !annotations.contains_key(*id)).count();
+        if annotations.len() + new_ids > LIMIT {
+            return Err("dependency annotation retention is full".into());
+        }
+        Ok(())
     }
 
     pub fn record_measurement_annotations(&self, packet: Value) {

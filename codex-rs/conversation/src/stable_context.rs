@@ -4,7 +4,6 @@ use crate::context::world_state::EnvironmentTimeState;
 use crate::context::PersonalitySpecInstructions;
 use crate::context::UserInstructions;
 use crate::context::world_state::AgentsMdState;
-use codex_context_fragments::ContextualUserFragment;
 use codex_protocol::ResponseItemId;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
@@ -246,6 +245,62 @@ pub struct StableContextComponent {
     pub local_reused: bool,
 }
 
+/// Measured base policy and tool declarations, independent of mutable history.
+/// These components describe the prompt; they do not supply instructions.
+#[derive(Debug)]
+pub struct RequestScaffoldPrefix(Vec<StableContextComponent>);
+
+impl RequestScaffoldPrefix {
+    pub fn new(
+        model_slug: &str,
+        base_instructions: &str,
+        tool_schemas: &[u8],
+        has_request_user_input: bool,
+        has_wait: bool,
+    ) -> Self {
+        let mut components = Vec::with_capacity(4);
+        components.push(base_component(model_slug, base_instructions));
+        components.push(component_from_bytes(
+            StableContextKind::ToolSchemas,
+            "tool_schemas",
+            tool_schemas,
+            true,
+            StableContextDisposition::Unchanged,
+            None,
+        ));
+        static REQUEST_USER_INPUT: std::sync::OnceLock<StableContextComponent> =
+            std::sync::OnceLock::new();
+        static WAIT: std::sync::OnceLock<StableContextComponent> = std::sync::OnceLock::new();
+        if has_request_user_input {
+            let marker = REQUEST_USER_INPUT.get_or_init(|| {
+                component_from_bytes(
+                    StableContextKind::RequestUserInput,
+                    "request_user_input_available",
+                    b"request_user_input",
+                    true,
+                    StableContextDisposition::Unchanged,
+                    Some((0, 0)),
+                )
+            });
+            components.push(marker.clone());
+        }
+        if has_wait {
+            let marker = WAIT.get_or_init(|| {
+                component_from_bytes(
+                    StableContextKind::Wait,
+                    "wait_available",
+                    b"wait",
+                    true,
+                    StableContextDisposition::Unchanged,
+                    Some((0, 0)),
+                )
+            });
+            components.push(marker.clone());
+        }
+        Self(components)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StableContextManifest {
     components: Arc<[StableContextComponent]>,
@@ -269,6 +324,12 @@ impl StableContextManifest {
     pub fn with_filtering_receipts(mut self, receipts: Arc<[StableContextComponent]>) -> Self {
         self.filtering_receipts = receipts;
         self
+    }
+
+    /// Attach request-specific transformation receipts without copying them or
+    /// making them part of the reusable scaffold identity.
+    pub fn with_filtering_receipts_from(self, source: &Self) -> Self {
+        self.with_filtering_receipts(Arc::clone(&source.filtering_receipts))
     }
 
     pub fn fingerprint(&self) -> [u8; 32] {
@@ -329,17 +390,13 @@ impl StableContextManifest {
         }
     }
 
-    /// Build the invariant part of a sampling request's manifest in a single pass.
-    /// The returned measurements count only incoming history components, not
-    /// the base model, tool schemas, or availability markers.
+    /// Combine the invariant measurements with current context. The returned
+    /// counts cover incoming history only. Its receipts attach at dispatch.
     pub fn with_request_scaffold(
         &self,
         repository: Option<([u8; 32], bool, bool)>,
-        model_slug: &str,
-        base_instructions: &str,
-        tool_schemas: &[u8],
-        has_request_user_input: bool,
-        has_wait: bool,
+        prefix: &RequestScaffoldPrefix,
+        prefix_reused: bool,
     ) -> (Self, u64, i64) {
         let (history_bytes, history_tokens, signed_repository_tokens) = self
             .components
@@ -361,53 +418,17 @@ impl StableContextManifest {
         } else {
             history_tokens
         };
-        let mut components = Vec::with_capacity(self.components.len() + 4);
+        let mut components = Vec::with_capacity(self.components.len() + prefix.0.len());
         components.extend(self.components.iter().cloned());
         if let Some(repository) = repository {
             apply_repository_identity(&mut components, repository);
         }
-        components.push(base_component(model_slug, base_instructions));
-        components.push(component_from_bytes(
-            StableContextKind::ToolSchemas,
-            "tool_schemas",
-            tool_schemas,
-            true,
-            StableContextDisposition::Unchanged,
-            None,
-        ));
-        static REQUEST_USER_INPUT: std::sync::OnceLock<StableContextComponent> =
-            std::sync::OnceLock::new();
-        static WAIT: std::sync::OnceLock<StableContextComponent> = std::sync::OnceLock::new();
-        if has_request_user_input {
-            let marker = REQUEST_USER_INPUT.get_or_init(|| {
-                component_from_bytes(
-                    StableContextKind::RequestUserInput,
-                    "request_user_input_available",
-                    b"request_user_input",
-                    true,
-                    StableContextDisposition::Unchanged,
-                    Some((0, 0)),
-                )
-            });
-            components.push(marker.clone());
-        }
-        if has_wait {
-            let marker = WAIT.get_or_init(|| {
-                component_from_bytes(
-                    StableContextKind::Wait,
-                    "wait_available",
-                    b"wait",
-                    true,
-                    StableContextDisposition::Unchanged,
-                    Some((0, 0)),
-                )
-            });
-            components.push(marker.clone());
-        }
-
+        components.extend(prefix.0.iter().cloned().map(|mut component| {
+            component.local_reused = prefix_reused;
+            component
+        }));
         (
-            Self::from_components(components, self.projection_enabled, self.fail_open)
-                .with_filtering_receipts(Arc::clone(&self.filtering_receipts)),
+            Self::from_components(components, self.projection_enabled, self.fail_open),
             history_bytes,
             history_tokens,
         )
@@ -924,6 +945,13 @@ fn equivalent_verification_ledger_notices(previous: &str, candidate: &str) -> bo
     normalize(previous).is_some_and(|previous| normalize(candidate) == Some(previous))
 }
 
+fn has_trusted_repository_diff(item: &ResponseItem) -> bool {
+    matches!(item, ResponseItem::Message { role, content, .. }
+        if role == "user" && is_trusted_stable_context_item(item)
+            && content.iter().any(|part| matches!(part, ContentItem::InputText { text }
+                if AgentsMdState::is_update_text(text))))
+}
+
 fn filter_unchanged_sections(
     history: &[ResponseItem],
     candidates: Vec<ResponseItem>,
@@ -946,18 +974,26 @@ fn filter_unchanged_sections(
                 latest.insert(section.entry.slot, section.entry);
             }
         }
+        if has_trusted_repository_diff(item) {
+            // A diff changes the effective value without replacing the complete
+            // body it depends on. Equality with that old body is no longer a no-op.
+            latest.remove(&StableContextSlot::Repository);
+        }
     }
 
     let removed_content = candidates
         .iter()
         .map(|item| {
             let mut removed = Vec::new();
+            let has_repository_diff = has_trusted_repository_diff(item);
             if let Some(signature) = stable_item_signature(item) {
                 removed.extend(
                     signature
                         .iter()
                         .filter(|section| {
                             filterable(section.entry.slot)
+                                && !(has_repository_diff
+                                    && section.entry.slot == StableContextSlot::Repository)
                                 && latest.get(&section.entry.slot) == Some(&section.entry)
                         })
                         .map(|section| section.content.clone()),
@@ -965,6 +1001,9 @@ fn filter_unchanged_sections(
                 for section in signature {
                     latest.insert(section.entry.slot, section.entry);
                 }
+            }
+            if has_repository_diff {
+                latest.remove(&StableContextSlot::Repository);
             }
             for (index, notice) in verification_ledger_updates(item) {
                 let duplicate = latest_ledger.zip(notice).is_some_and(|(previous, current)| {
@@ -1018,11 +1057,9 @@ pub fn project_compaction_context(items: Arc<[ResponseItem]>) -> Vec<ResponseIte
         .to_vec()
 }
 
-/// Sampling history retires superseded slots like compaction, except
-/// task-state snapshots. Every plan update emits a full snapshot, and retiring
-/// one the model already received rewrites the request at its position, so
-/// the provider re-bills everything after it uncached. Each snapshot states
-/// that it replaces earlier ones; compaction keeps only the latest.
+/// Keep sent replacements and retractions in place until compaction. Only
+/// duplicate selected skills are filtered here, including in the active turn:
+/// deleting a duplicate only after the next user message rewrites a sent prefix.
 pub(crate) fn project_sampling_history_with_receipt(items: Arc<[ResponseItem]>) -> StableContextProjection {
     project_stable_context_inner(items, StableContextTarget::Sampling, true, true, true)
 }
@@ -1311,13 +1348,17 @@ fn project_items(
                 let ResponseItem::Message { content, .. } = item else {
                     return Some(item.clone());
                 };
+                let keep_part = |content_index| {
+                    let key = (item_index, content_index);
+                    !occurrence_content.contains(&key) || retained_content.contains(&key)
+                };
+                if retain_task_state_history && (0..content.len()).all(keep_part) {
+                    return Some(item.clone());
+                }
                 let content = content
                     .iter()
                     .enumerate()
-                    .filter(|(content_index, _)| {
-                        let key = (item_index, *content_index);
-                        !occurrence_content.contains(&key) || retained_content.contains(&key)
-                    })
+                    .filter(|(content_index, _)| keep_part(*content_index))
                     .map(|(_, part)| part.clone())
                     .collect::<Vec<_>>();
                 (!content.is_empty())

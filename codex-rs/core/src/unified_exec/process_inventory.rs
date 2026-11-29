@@ -1,7 +1,11 @@
 //! Read-only observations of the existing process owner.
+use super::ManagedBuildWaitKey;
 use super::UnifiedExecProcessManager;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::tool_failure::ToolFailure;
+use codex_protocol::tool_failure::ToolFailureCode;
+use codex_protocol::tool_failure::ToolOperationHandle;
 use serde_json::Value;
 
 const INVENTORY_ID: &str = "msg_sctx_process_inventory";
@@ -27,6 +31,65 @@ pub(crate) fn recorded_inventory(item: &ResponseItem) -> Option<Value> {
 }
 
 impl UnifiedExecProcessManager {
+    /// Arm only a handle issued to this request by its thread's process
+    /// manager. A later cell can arm it without polling or draining it.
+    pub(crate) async fn record_managed_build_wait_timeout(
+        &self,
+        request_id: &str,
+        process_id: u32,
+        incarnation: uuid::Uuid,
+    ) -> bool {
+        let mut store = self.process_store.lock().await;
+        let Some(entry) = store.processes.get_mut(&process_id) else {
+            return false;
+        };
+        if entry.process.incarnation() != incarnation || entry.initial_exec_command_active.load(
+            std::sync::atomic::Ordering::Acquire,
+        ) {
+            return false;
+        }
+        match &mut entry.managed_build_wait {
+            Some((key, timed_out)) if key.request_id == request_id => {
+                *timed_out = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) async fn managed_build_wait_refusal(
+        &self,
+        key: &ManagedBuildWaitKey,
+    ) -> Option<ToolFailure> {
+        let store = self.process_store.lock().await;
+        let mut handles = store.processes.values().filter_map(|entry| {
+            let (owner_key, timed_out) = entry.managed_build_wait.as_ref()?;
+            // The store retains the handle after OS exit until the ordinary
+            // collector has consumed the unread output. Never use exit alone.
+            (*timed_out && owner_key == key)
+                .then(|| (entry.process_id, entry.process.incarnation()))
+        }).collect::<Vec<_>>();
+        drop(store);
+        if handles.is_empty() {
+            return None;
+        }
+        handles.sort_unstable_by_key(|(id, _)| *id);
+        let mut failure = ToolFailure::no_effects(
+            ToolFailureCode::RequiredOperationBlocked,
+            "This request already owns a matching managed build whose collection wait expired. No replacement was started; collect the original handle.",
+        );
+        failure.live_operations = handles.into_iter().map(|(session_id, incarnation)| {
+            ToolOperationHandle {
+                tool: "write_stdin".into(),
+                arguments: serde_json::json!({ "session_id": session_id, "incarnation": incarnation, "chars": "" }),
+            }
+        }).collect();
+        failure.safe_next_actions = vec![
+            "Resume the original await_command observations or use the owner-issued write_stdin handle; do not restart the build.".into(),
+        ];
+        Some(failure)
+    }
+
     /// Pre-launch observation only: release both owners before any launch,
     /// without polling output, taking an interaction gate, or reserving work.
     pub(crate) async fn duplicate_running_command_notice(

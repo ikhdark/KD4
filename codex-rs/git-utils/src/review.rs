@@ -5,35 +5,31 @@ use std::io::Read;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::Arc;
 use std::sync::Mutex;
 
 use crate::historical::disabled_filter_config;
+use crate::historical::read_git;
+use crate::historical::read_git_command;
 use crate::historical::read_git_command_with;
+use crate::historical::resolve_read_revision;
+use crate::historical::valid_oid;
 use crate::inspection::private_index_copy;
 use crate::merge_base_with_head;
 use crate::operations::GitCommandControl;
 use crate::operations::resolve_head;
 use crate::operations::resolve_repository_root;
-use crate::operations::run_git_for_stdout_exact_limited;
-use crate::operations::run_git_output;
-use crate::resolve_commit;
 use codex_protocol::protocol::ReviewOutputEvent;
 use codex_protocol::protocol::ReviewTarget;
 
-fn run_git_for_stdout<I, S>(root: &Path, args: I, env: Option<&[(std::ffi::OsString, std::ffi::OsString)]>)
-    -> Result<String, crate::GitToolingError>
-where I: IntoIterator<Item = S>, S: AsRef<std::ffi::OsStr>,
-{
-    run_git_for_stdout_exact_limited(root, args, env, 8 * 1024 * 1024)
-}
+const MAX_GIT_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReviewSourceScope {
     root: PathBuf,
     head: Option<String>,
     comparison: Vec<String>,
+    commit_base: Option<String>,
     diff: String,
     staged_diff: Option<String>,
     untracked: Vec<String>,
@@ -98,33 +94,68 @@ impl ReviewSourceScope {
 
     /// Safelisted immutable comparison without `show`'s configurable helpers.
     pub fn commit_diff_command(&self) -> Result<String, String> {
-        if self.comparison.first().map(String::as_str) != Some("show") {
-            return Err("review scope is not an immutable commit".into());
-        }
-        let revision = self.comparison.last().ok_or("missing review commit")?;
-        let parents = run_git_for_stdout(
-            &self.root,
-            ["rev-list", "--parents", "--max-count=1", revision],
-            None,
-        )
-        .map_err(|error| error.to_string())?;
-        let mut commits = parents.split_whitespace();
-        if commits.next() != Some(revision.as_str()) {
-            return Err("review commit parents could not be resolved".into());
-        }
-        let base = if let Some(parent) = commits.next() {
-            parent.to_string()
-        } else {
-            // With no -w, this computes the repository-format empty tree ID
-            // without writing an object. Command::output supplies empty stdin.
-            run_git_for_stdout(&self.root, ["hash-object", "-t", "tree", "--stdin"], None)
-                .map_err(|error| error.to_string())?
-                .trim()
-                .to_string()
-        };
+        let base = self
+            .commit_base
+            .as_deref()
+            .ok_or("review scope is not an immutable commit")?;
+        let revision = self.comparison_revision().ok_or("missing review commit")?;
         Ok(format!(
-            "git -c core.fsmonitor=false diff --no-ext-diff --no-textconv --no-color --no-renames {base} {revision} --"
+            "git --no-replace-objects --no-optional-locks -c core.fsmonitor=false diff --no-ext-diff --no-textconv --no-color --no-renames --no-relative {base} {revision} --"
         ))
+    }
+
+    fn read_commit_base(
+        root: &Path,
+        revision: &str,
+        control: &GitCommandControl,
+    ) -> Result<String, String> {
+        // Read the physical header. Traversal views suppress shallow parents
+        // and can apply local grafts, neither of which makes a commit a root.
+        let output = read_git_command(
+            root,
+            &["cat-file", "commit", revision],
+            MAX_GIT_BYTES,
+            control,
+        )?;
+        if !output.status.success() {
+            return Err(format!(
+                "Git review commit header read failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        for header in output.stdout.split(|&byte| byte == b'\n') {
+            if header.is_empty() {
+                break;
+            }
+            if let Some(parent) = header.strip_prefix(b"parent ") {
+                let parent = std::str::from_utf8(parent).map_err(|error| error.to_string())?;
+                if !valid_oid(parent) {
+                    return Err("Git review commit has an invalid first parent".into());
+                }
+                return Ok(parent.to_owned());
+            }
+        }
+
+        // Without -w, this computes the repository-format empty tree ID
+        // without writing an object. The read owner supplies empty stdin.
+        let base = read_git(root, &["hash-object", "-t", "tree", "--stdin"], 1024, control)?;
+        let base = base.trim();
+        if !valid_oid(base) {
+            return Err("Git did not return a valid empty tree for the root commit".into());
+        }
+        Ok(base.to_owned())
+    }
+
+    fn read_untracked(root: &Path, control: &GitCommandControl) -> Result<Vec<String>, String> {
+        Ok(read_git(
+            root,
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+            MAX_GIT_BYTES,
+            control,
+        )?
+        .split_terminator('\0')
+        .map(str::to_owned)
+        .collect())
     }
 
     pub fn capture(cwd: &Path, target: &ReviewTarget) -> Result<Self, String> {
@@ -140,6 +171,7 @@ impl ReviewSourceScope {
         } else {
             resolve_head(&root).map_err(|error| error.to_string())?
         };
+        let mut commit_base = None;
         let comparison = match target {
             ReviewTarget::UncommittedChanges => std::iter::once("diff".into())
                 .chain(head.clone()).collect(),
@@ -149,30 +181,26 @@ impl ReviewSourceScope {
                     .map_err(|error| error.to_string())?
                     .ok_or("review base could not be resolved")?,
             ],
-            ReviewTarget::Commit { sha, .. } => vec![
-                "show".into(),
-                "--format=".into(),
-                "--diff-merges=first-parent".into(),
-                resolve_commit(&root, sha).map_err(|error| error.to_string())?,
-            ],
+            ReviewTarget::Commit { sha, .. } => {
+                let revision = resolve_read_revision(&root, sha, &GitCommandControl::new())?;
+                let base = Self::read_commit_base(&root, &revision, &GitCommandControl::new())?;
+                commit_base = Some(base.clone());
+                vec!["diff".into(), base, revision]
+            }
             ReviewTarget::Custom { .. } => Vec::new(),
         };
         let diff = if custom {
             String::new()
         } else {
-            Self::read_diff(&root, &comparison, &GitCommandControl::new())?
+            Self::read_diff(
+                &root,
+                &comparison,
+                /*worktree*/ commit_base.is_none(),
+                &GitCommandControl::new(),
+            )?
         };
         let untracked = if matches!(target, ReviewTarget::UncommittedChanges) {
-            run_git_for_stdout(
-                &root,
-                ["ls-files", "--others", "--exclude-standard", "-z"],
-                None,
-            )
-            .map_err(|error| error.to_string())?
-            .split('\0')
-            .filter(|path| !path.is_empty())
-            .map(str::to_string)
-            .collect()
+            Self::read_untracked(&root, &GitCommandControl::new())?
         } else {
             Vec::new()
         };
@@ -180,6 +208,7 @@ impl ReviewSourceScope {
             Some(Self::read_diff(
                 &root,
                 &["diff".into(), "--cached".into()],
+                /*worktree*/ false,
                 &GitCommandControl::new(),
             )?)
         } else { None };
@@ -187,6 +216,7 @@ impl ReviewSourceScope {
             root,
             head,
             comparison,
+            commit_base,
             diff,
             staged_diff,
             untracked,
@@ -197,10 +227,9 @@ impl ReviewSourceScope {
     fn read_diff(
         root: &Path,
         comparison: &[String],
+        worktree: bool,
         control: &GitCommandControl,
     ) -> Result<String, String> {
-        let worktree = comparison.first().is_some_and(|command| command == "diff")
-            && !comparison.iter().any(|arg| arg == "--cached");
         let filters = if worktree {
             disabled_filter_config(root, control)?
         } else {
@@ -221,6 +250,7 @@ impl ReviewSourceScope {
             "--no-textconv",
             "--no-color",
             "--no-renames",
+            "--no-relative",
             "--unified=0",
             "--src-prefix=a/",
             "--dst-prefix=b/",
@@ -231,7 +261,7 @@ impl ReviewSourceScope {
             &args,
             index.as_ref().map(|(_, path)| path.as_path()),
             &filters,
-            8 * 1024 * 1024,
+            MAX_GIT_BYTES,
             control,
         )?;
         if !output.status.success() {
@@ -271,24 +301,8 @@ impl ReviewSourceScope {
         control: &ReviewValidationControl,
     ) -> Result<(), String> {
         control.check()?;
-        let historical = self
-            .comparison
-            .first()
-            .is_some_and(|command| command == "show");
-        if !self.custom
-            && !historical
-            && (self.read_validation_head(control)? != self.head
-                || Self::read_diff(&self.root, &self.comparison, &control.start_git()?)? != self.diff
-                || self.staged_diff.as_ref().is_some_and(|diff| {
-                    control
-                        .start_git()
-                        .and_then(|git| {
-                            Self::read_diff(&self.root, &["diff".into(), "--cached".into()], &git)
-                        })
-                        .as_ref()
-                        != Ok(diff)
-                }))
-        {
+        let historical = self.commit_base.is_some();
+        if !self.custom && !historical && self.current_scope_changed(control)? {
             return Err(
                 "review source changed after admission; no current-source verdict was published"
                     .into(),
@@ -413,15 +427,8 @@ impl ReviewSourceScope {
                 ));
             }
             let revision = if deleted {
-                let revision = if self
-                    .comparison
-                    .first()
-                    .is_some_and(|command| command == "show")
-                {
-                    format!(
-                        "{}^",
-                        self.comparison.last().ok_or("missing review commit")?
-                    )
+                let revision = if let Some(base) = &self.commit_base {
+                    base.clone()
                 } else if self.staged_diff.is_some() {
                     self.head.clone().unwrap_or_default()
                 } else {
@@ -438,11 +445,7 @@ impl ReviewSourceScope {
             } else if staged {
                 finding.body = format!("Index-side location (staged source, not workspace lines). {}", finding.body);
                 Some(String::new())
-            } else if self
-                .comparison
-                .first()
-                .is_some_and(|command| command == "show")
-            {
+            } else if historical {
                 Some(self.comparison.last().ok_or("missing review commit")?.clone())
             } else {
                 None
@@ -450,11 +453,9 @@ impl ReviewSourceScope {
             let (empty, mut lines) = source_lines(path, &name, revision.as_deref())?;
             // A retained file can become empty through deletions alone. With
             // no surviving line, line 1 explicitly refers to its removed base.
-            let empty_base = if historical {
-                self.comparison.last().map(|commit| format!("{commit}^"))
-            } else { self.head.clone() };
+            let empty_base = self.commit_base.as_deref().or(self.head.as_deref());
             if empty && range.start == 1 && range.end == 1
-                && !untracked && let Some(base) = empty_base.as_deref() {
+                && !untracked && let Some(base) = empty_base {
                 (_, lines) = source_lines(path, &name, Some(base))?;
                 finding.body = format!("Base-side location at {base} (file is now empty). {}", finding.body);
             }
@@ -487,6 +488,29 @@ impl ReviewSourceScope {
         Ok(())
     }
 
+    fn current_scope_changed(&self, control: &ReviewValidationControl) -> Result<bool, String> {
+        if self.read_validation_head(control)? != self.head
+            || Self::read_diff(
+                &self.root,
+                &self.comparison,
+                /*worktree*/ true,
+                &control.start_git()?,
+            )? != self.diff
+        {
+            return Ok(true);
+        }
+        let Some(staged_diff) = &self.staged_diff else {
+            return Ok(false);
+        };
+        Ok(Self::read_diff(
+            &self.root,
+            &["diff".into(), "--cached".into()],
+            /*worktree*/ false,
+            &control.start_git()?,
+        )? != *staged_diff
+            || Self::read_untracked(&self.root, &control.start_git()?)? != self.untracked)
+    }
+
     fn read_validation_head(
         &self,
         control: &ReviewValidationControl,
@@ -511,17 +535,9 @@ impl ReviewSourceScope {
         args: &[&str],
         control: &ReviewValidationControl,
     ) -> Result<std::process::Output, String> {
-        // Retain the regular Git environment for HEAD and blob reads. The
-        // admission diff already requires a trusted repository; do not retry
-        // with a safe.directory override if that trust changes mid-review.
-        let git = control.start_git()?;
-        let mut command = Command::new(crate::git_executable());
-        command
-            .current_dir(&self.root)
-            .arg("-c")
-            .arg(format!("core.hooksPath={}", crate::DISABLED_HOOKS_PATH))
-            .args(args);
-        run_git_output(command, 8 * 1024 * 1024, &git).map_err(|error| error.to_string())
+        // Match admission's immutable and repository-trust boundaries for
+        // supporting blob reads, and preserve cancellation and exact bytes.
+        read_git_command(&self.root, args, MAX_GIT_BYTES, &control.start_git()?)
     }
 }
 

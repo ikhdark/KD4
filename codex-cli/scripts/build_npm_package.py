@@ -65,7 +65,19 @@ PACKAGE_CHOICES = tuple(PACKAGE_NATIVE_COMPONENTS)
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Build or stage the Codex CLI npm package."
+        description="Stage one Codex npm package; this command never publishes.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "For a no-install diagnostic of the launcher or a prehydrated native package,\n"
+            "use --staging-dir without --pack-output. To inspect a diagnostic tarball, run\n"
+            "npm pack --ignore-scripts inside the staged directory. This does not qualify\n"
+            "the smoke install; do not use a startup hook to suppress installation.\n\n"
+            "Use scripts/codex_package/stage_npm_packages.py for a matching package set.\n"
+            "For a standalone SDK pack, pass both local tarballs to use that pair in the\n"
+            "smoke install. Without the pair, the smoke install resolves dependencies normally.\n"
+            "The SDK build always installs pnpm dependencies (including lifecycle scripts),\n"
+            "even without --pack-output."
+        ),
     )
     parser.add_argument(
         "--package",
@@ -98,7 +110,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--pack-output",
         type=Path,
-        help="Path where the generated npm tarball should be written.",
+        help="Write an npm tarball after packing and running its smoke install.",
     )
     parser.add_argument("--cli-tarball", type=Path, help="Local launcher tarball for the SDK smoke install.")
     parser.add_argument("--native-tarball", type=Path, help="Matching host native tarball for the SDK smoke install.")
@@ -169,7 +181,9 @@ def main() -> int:
         if package == "codex":
             print(
                 f"Staged version {version} for release in {staging_dir_str}\n\n"
-                "Verify the CLI after installing the matching wrapper and native packages (see codex-cli/README.npm.md):\n"
+                "Install the matching local KD4 launcher and Windows native tarballs together (Node.js 16+).\n"
+                "Pass the native tarball to npm as <native-dependency>@file:<path-to-tarball>.\n"
+                "Verify the local CLI:\n"
                 "    codex --version\n"
                 "    codex --help\n\n"
             )
@@ -229,19 +243,11 @@ def stage_sources(staging_dir: Path, version: str, package: str) -> None:
         bin_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(CODEX_CLI_ROOT / "bin" / "codex.js", bin_dir / "codex.js")
 
-        readme_src = CODEX_CLI_ROOT / "README.npm.md"
-        if readme_src.exists():
-            shutil.copy2(readme_src, staging_dir / "README.md")
-
         package_json = build_codex_package_json(version)
     elif package in CODEX_PLATFORM_PACKAGES:
         platform_package = CODEX_PLATFORM_PACKAGES[package]
         platform_npm_tag = platform_package["npm_tag"]
         platform_version = compute_platform_package_version(version, platform_npm_tag)
-
-        readme_src = CODEX_CLI_ROOT / "README.npm.md"
-        if readme_src.exists():
-            shutil.copy2(readme_src, staging_dir / "README.md")
 
         package_json = build_platform_package_json(platform_version, platform_package)
     elif package == "codex-sdk":
@@ -349,6 +355,12 @@ def run_command(
 def stage_codex_sdk_sources(staging_dir: Path) -> None:
     package_root = CODEX_SDK_ROOT
 
+    print(
+        "SDK staging runs pnpm install --frozen-lockfile (including dependency "
+        "lifecycle scripts) and builds the SDK; local inputs do not prevent downloads.",
+        file=sys.stderr,
+        flush=True,
+    )
     # Keep dependency lifecycle scripts, but give the explicit build below sole
     # ownership of SDK output even when install's prepare lifecycle is enabled.
     run_command(

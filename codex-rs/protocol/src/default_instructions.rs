@@ -8,16 +8,18 @@ use std::sync::OnceLock;
 
 use crate::models::BASE_INSTRUCTIONS_DEFAULT;
 
-const DEFAULT_PATH: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/src/prompts/base_instructions/default.md"
-);
 const MAX_BYTES: u64 = 1024 * 1024;
+
+enum Source {
+    Embedded(Arc<str>),
+    Override(Mutex<Snapshot>),
+}
 
 struct Snapshot {
     path: PathBuf,
     text: Arc<str>,
     read_buffer: String,
+    normalized_buffer: String,
     last_error: Option<String>,
 }
 
@@ -35,6 +37,20 @@ impl Snapshot {
                     "default instructions must be nonempty UTF-8, at most 1 MiB",
                 ));
             }
+            // Transport the same Markdown policy on CRLF and LF checkouts.
+            // Keep interior whitespace, including lone CR bytes, unchanged.
+            let text = if text.contains("\r\n") {
+                self.normalized_buffer.clear();
+                for (index, part) in text.split("\r\n").enumerate() {
+                    if index > 0 {
+                        self.normalized_buffer.push('\n');
+                    }
+                    self.normalized_buffer.push_str(part);
+                }
+                self.normalized_buffer.as_str()
+            } else {
+                text
+            };
             if self.text.as_ref() != text {
                 self.text = Arc::from(text);
             }
@@ -58,29 +74,34 @@ pub fn default_base_instructions() -> String {
     default_base_instructions_shared().to_string()
 }
 
-/// Read the trusted default policy afresh, retaining the last valid text on failure.
-/// Reuse the shared text only when the observed trimmed bytes match. Never discover
-/// policy relative to a task's cwd. Packaged binaries without the build checkout
-/// retain the embedded fallback; relocated builds may select an absolute source
-/// with CODEX_DEFAULT_INSTRUCTIONS_FILE before process startup.
+/// Return the compiled default unless an absolute policy override was explicitly
+/// configured before startup. The override retains its last valid text on read
+/// failure; the default never consults the checkout or the task's cwd.
 pub fn default_base_instructions_shared() -> Arc<str> {
-    static SNAPSHOT: OnceLock<Mutex<Snapshot>> = OnceLock::new();
-    let snapshot = SNAPSHOT.get_or_init(|| {
-        let path = std::env::var_os("CODEX_DEFAULT_INSTRUCTIONS_FILE")
+    static SOURCE: OnceLock<Source> = OnceLock::new();
+    let source = SOURCE.get_or_init(|| {
+        let embedded = Arc::from(BASE_INSTRUCTIONS_DEFAULT.trim().replace("\r\n", "\n"));
+        let override_path = std::env::var_os("CODEX_DEFAULT_INSTRUCTIONS_FILE")
             .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_PATH));
-        Mutex::new(Snapshot {
-            path,
-            text: Arc::from(BASE_INSTRUCTIONS_DEFAULT.trim()),
-            read_buffer: String::new(),
-            last_error: None,
-        })
+            .filter(|path| path.is_absolute());
+        match override_path {
+            Some(path) => Source::Override(Mutex::new(Snapshot {
+                path,
+                text: embedded,
+                read_buffer: String::new(),
+                normalized_buffer: String::new(),
+                last_error: None,
+            })),
+            None => Source::Embedded(embedded),
+        }
     });
-    // Serialize bounded reads so an older concurrent acquisition cannot replace
-    // a newer snapshot. This lock never spans an await or calls another owner.
-    snapshot
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .refresh()
+    match source {
+        Source::Embedded(text) => Arc::clone(text),
+        // Serialize override reads so an older concurrent acquisition cannot
+        // replace a newer snapshot. The lock never spans an await.
+        Source::Override(snapshot) => snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .refresh(),
+    }
 }

@@ -136,6 +136,7 @@ pub(crate) struct ExecCommandRequest {
     pub command: Vec<String>,
     pub command_for_safety: Vec<String>,
     pub attempt_key: CommandAttemptKey,
+    pub managed_build_wait_key: Option<ManagedBuildWaitKey>,
     pub raw_output_artifact: RawOutputArtifact,
     pub shell_type: ShellType,
     pub shell_wrapper_is_owned: bool,
@@ -512,6 +513,15 @@ impl Default for UnifiedExecProcessManager {
     }
 }
 
+// The process manager supplies thread ownership; the turn's request id
+// remains stable across its Code Mode cells without joining unrelated turns.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ManagedBuildWaitKey {
+    pub request_id: String,
+    pub environment_owner: String,
+    pub fingerprint: String,
+}
+
 #[derive(Clone)]
 struct ProcessEntry {
     process: Arc<UnifiedExecProcess>,
@@ -533,6 +543,7 @@ struct ProcessEntry {
     /// A quiet period would end an empty poll at the first gap and bill another
     /// model round trip, so later polls keep waiting for the requested yield.
     validation_launch: bool,
+    managed_build_wait: Option<(ManagedBuildWaitKey, bool)>,
     session: Weak<Session>,
     last_used: tokio::time::Instant,
 }

@@ -496,9 +496,10 @@ struct ExecServerCommand {
     #[arg(long = "strict-config", default_value_t = false)]
     strict_config: bool,
 
-    /// Transport endpoint URL. `ws://IP:PORT` (default) requires a private per-launch
-    /// CODEX_EXEC_SERVER_AUTH_TOKEN (at least 32 URL-safe ASCII characters).
-    /// `stdio` and `stdio://` use the private parent-child channel without a token.
+    /// Prefer `stdio` (also `stdio://`) for a private parent-child channel without a token.
+    /// The default `ws://127.0.0.1:0` requires a loopback IP and a private per-launch
+    /// CODEX_EXEC_SERVER_AUTH_TOKEN. Generate at least 256 random bits and pass the
+    /// URL-safe token in the environment of only the server and authorized clients.
     #[arg(long = "listen", value_name = "URL", conflicts_with = "remote")]
     listen: Option<String>,
 

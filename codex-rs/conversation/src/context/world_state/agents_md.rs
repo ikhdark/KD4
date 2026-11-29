@@ -253,6 +253,22 @@ impl WorldStateSection for AgentsMdState {
         true
     }
 
+    fn needs_full_history_retraction(&self, items: &[ResponseItem]) -> bool {
+        if self.freshness != AgentsMdFreshness::Refreshed || self.instructions.is_some() {
+            return false;
+        }
+        retained_deliveries(items)
+            .rfind(|(index, _)| crate::stable_context::is_trusted_stable_context_item(&items[*index]))
+            .is_some_and(|(_, text)| {
+                parse_update(text).is_some()
+                    || text.split_once("<INSTRUCTIONS>\n").is_some_and(|(_, body)| {
+                        body.trim_end()
+                            .strip_suffix("</INSTRUCTIONS>")
+                            .is_some_and(|body| body.trim() != Self::REMOVAL_NOTICE)
+                    })
+            })
+    }
+
     fn retained_state_supported(
         previous: &Self::Snapshot,
         items: &[codex_protocol::models::ResponseItem],
@@ -548,9 +564,9 @@ fn retained_deliveries(items: &[ResponseItem]) -> impl DoubleEndedIterator<Item 
 }
 
 /// Whether retained line diffs lead from a retained complete body to
-/// `previous`. They stand only within the turn that sent them: after a later
-/// real user message (a new turn, or steering) the complete body is sent
-/// again, as it is once the diffs outgrow half of that body.
+/// `previous`. Sampling preserves native bodies and their bounded diff chains
+/// in place, including across user turns and steering. Legacy deliveries
+/// without trusted identities retain the same-turn restriction.
 fn update_chain_supported<'a>(
     previous: &AgentsMdSnapshot,
     items: &[ResponseItem],
@@ -562,12 +578,14 @@ fn update_chain_supported<'a>(
     let mut expected = state_digest(previous.directory.as_deref(), body);
     let mut first_update: Option<usize> = None;
     let mut update_bytes = 0_usize;
+    let mut native_chain = true;
     for (index, text) in deliveries {
+        native_chain &= crate::stable_context::is_trusted_stable_context_item(&items[index]);
         let Some((base, result)) = parse_update(text) else {
             return first_update.is_some_and(|first| {
                 rendered_digest(&without_replacement_notice(text)) == expected
                     && update_bytes.saturating_mul(2) <= text.len()
-                    && !items[first + 1..].iter().any(is_real_user_message)
+                    && (native_chain || !items[first + 1..].iter().any(is_real_user_message))
             });
         };
         if result != expected {

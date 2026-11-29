@@ -1,8 +1,6 @@
 #!/usr/bin/env node
 
 // Stage the context-meter fix for Desktop 26.924.2738.0 without installing it.
-// Usage: node scripts/install/prepare-desktop-context-patch.mjs --asar PATH --out NEW_DIR
-// Optional diagnostic: --usage-rollout SAVED_JSONL --usage-line LINE
 import { createHash } from "node:crypto";
 import {
   closeSync,
@@ -127,12 +125,21 @@ function capturedUsage(rollout, lineNumber, originalFunction, patchedFunction) {
 function main() {
   const { values } = parseArgs({
     options: {
+      help: { type: "boolean" },
       "asar": { type: "string" },
       "out": { type: "string" },
       "usage-rollout": { type: "string" },
       "usage-line": { type: "string" },
     },
   });
+  if (values.help) {
+    console.log(
+      "Stage the context-meter fix for Desktop 26.924.2738.0 without installing it.\n" +
+        "Usage: prepare-desktop-context-patch.mjs --asar PATH --out NEW_DIR\n" +
+        "Optional diagnostic: --usage-rollout SAVED_JSONL --usage-line LINE",
+    );
+    return;
+  }
   if (!values.asar || !values.out)
     throw new Error("Required: --asar PATH --out NEW_DIR");
   if (Boolean(values["usage-rollout"]) !== Boolean(values["usage-line"])) {

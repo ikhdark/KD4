@@ -499,8 +499,8 @@ impl OutboundConnectionState {
 
 impl Drop for OutboundConnectionState {
     fn drop(&mut self) {
-        // The router owns connection retirement even when its control receiver
-        // disappears before it can consume an explicit DisconnectAll event.
+        // The router owns connection retirement even when it exits without
+        // explicitly disconnecting the peer.
         self.request_disconnect();
     }
 }

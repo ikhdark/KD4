@@ -382,6 +382,10 @@ impl CodeModeExecuteHandler {
         code: String,
         cancellation_token: tokio_util::sync::CancellationToken,
     ) -> Result<FunctionToolOutput, FunctionCallError> {
+        // The active dispatch owns a native ID even when a later sampling
+        // generation reuses the model's wire call ID.
+        let parent_execution = crate::tools::tool_dispatch_trace::active_tool_dispatch_timing()
+            .map(|timing| timing.execution_id().clone());
         let args =
             codex_code_mode::parse_exec_source(&code).map_err(FunctionCallError::RespondToModel)?;
         if args.deliver
@@ -495,6 +499,9 @@ impl CodeModeExecuteHandler {
             .await
             .map_err(FunctionCallError::RespondToModel)?;
         let cell_id = started_cell.cell_id.clone();
+        if let Some(execution) = parent_execution {
+            exec.turn.turn_timing_state.record_nested_cell_parent(cell_id.as_str(), execution);
+        }
         exec.session
             .services
             .code_mode_service

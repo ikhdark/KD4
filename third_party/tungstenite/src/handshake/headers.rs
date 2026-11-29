@@ -1,4 +1,4 @@
-// KD4: production-only 4fffad30 vendor; test/doc examples omitted, handshake log redacted. See README.md.
+// KD4: production-only 4fffad30 vendor; test/doc examples omitted, handshake log redacted.
 //! HTTP Request and response header handling.
 
 use http::header::{HeaderMap, HeaderName, HeaderValue};

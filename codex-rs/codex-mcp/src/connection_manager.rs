@@ -1428,6 +1428,7 @@ impl McpConnectionManager {
             .await
             .context("failed to get client")?;
 
+        let catalog_refresh = managed_client.catalog_refresh_lock.lock().await;
         let list_start = Instant::now();
         let catalog = managed_client
             .current_catalog()
@@ -1460,8 +1461,8 @@ impl McpConnectionManager {
             fetch_ticket,
         ) {
             (Some(cache_context), Some(fetch_ticket)) => {
-                // The check above precedes the publication queue. Re-check inside
-                // it so a session replaced while waiting cannot publish its tools.
+                // Recheck inside the publication queue. Its return remains
+                // the transport-owned list even when a different fetch wins.
                 let publication_client = Arc::clone(&managed_client.client);
                 let generation = catalog.generation;
                 cache_context
@@ -1480,9 +1481,8 @@ impl McpConnectionManager {
             &[("cache", "miss")],
         );
         let tools = filter_tools(tools, &managed_client.tool_filter);
-        if managed_client.codex_apps_tools_cache_context.is_none() {
-            managed_client.commit_tools(catalog.generation, tools, &self.tool_catalog_revision)?;
-        }
+        managed_client.commit_tools(catalog.generation, tools, &self.tool_catalog_revision)?;
+        drop(catalog_refresh);
         let tools = self
             .list_all_tools_snapshot()
             .await

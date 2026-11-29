@@ -31,9 +31,6 @@ pub fn install_builtin_extensions(
     codex_mcp_extension::install(builder);
     codex_mcp_extension::install_executor_plugins(builder, Arc::clone(&environment_manager));
     codex_web_search_extension::install(builder, Arc::clone(&auth_manager));
-    codex_image_generation_extension::install(builder, auth_manager, |config: &Config| {
-        Some(config.codex_home.clone())
-    });
 
     let executor_skill_provider: Arc<dyn codex_skills_extension::SkillProvider> = Arc::new(
         codex_skills_extension::ExecutorSkillProvider::new_with_restriction_product(
@@ -53,5 +50,11 @@ pub fn install_builtin_extensions(
             bundled_skills_enabled: config.bundled_skills_enabled(),
             orchestrator_skills_enabled: config.orchestrator_skills_enabled,
         }
+    });
+
+    // Append the new context contributor without shifting the skills contributor's
+    // position in retained context provenance.
+    codex_image_generation_extension::install(builder, auth_manager, |config: &Config| {
+        Some(config.codex_home.clone())
     });
 }

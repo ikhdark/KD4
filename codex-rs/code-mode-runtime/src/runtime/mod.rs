@@ -1059,12 +1059,23 @@ impl RuntimeState {
     }
 
     pub(super) fn emit_output(&self, item: FunctionCallOutputContentItem) {
-        if self.exit_requested {
-            return;
-        }
-        if let Some(event) = self.output_admission.admit(item) {
-            let _ = self.event_tx.send(event);
-        }
+        self.try_emit_output(item);
+    }
+
+    fn try_emit_output(&self, item: FunctionCallOutputContentItem) -> bool {
+        !self.exit_requested
+            && self
+                .output_admission
+                .admit(item)
+                .is_some_and(|event| {
+                    // A zero-charge content event announces overflow; it
+                    // does not carry the submitted item.
+                    let admitted = matches!(
+                        &event,
+                        RuntimeEvent::ContentItem { admitted_bytes, .. } if *admitted_bytes != 0
+                    );
+                    self.event_tx.send(event).is_ok() && admitted
+                })
     }
 
     pub(super) fn stored_value_completion(&mut self) -> HashMap<String, StoredValue> {
@@ -1300,6 +1311,18 @@ fn unawaited_tool_error(scope: &v8::PinScope<'_, '_>) -> Option<String> {
     })
 }
 
+// Drop the oversized backing buffer before notification drain.
+fn clip_runtime_error(text: &str) -> String {
+    let mut end = MAX_ERROR_TEXT_BYTES - ERROR_TRUNCATION_SUFFIX.len();
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut bounded = String::with_capacity(MAX_ERROR_TEXT_BYTES);
+    bounded.push_str(&text[..end]);
+    bounded.push_str(ERROR_TRUNCATION_SUFFIX);
+    bounded
+}
+
 fn send_result(
     scope: &v8::PinScope<'_, '_>,
     event_tx: &mpsc::UnboundedSender<RuntimeEvent>,
@@ -1381,6 +1404,21 @@ fn send_result(
             }).to_string();
         }
         if text.len() > MAX_ERROR_TEXT_BYTES {
+            if let Some(split) = text.find("\nHelper evidence:\n")
+                && split <= MAX_ERROR_TEXT_BYTES
+                && let Some(state) = scope.get_slot::<RuntimeState>()
+            {
+                // Emit the attachment once. Preserve the ordinary bounded
+                // diagnostic if the output owner could not admit it.
+                let attachment = FunctionCallOutputContentItem::InputText {
+                    text: text[split..].trim_start_matches('\n').to_owned(),
+                };
+                return if state.try_emit_output(attachment) {
+                    text[..split].to_owned()
+                } else {
+                    clip_runtime_error(&text)
+                };
+            }
             // Error frames stay small, but settled helper evidence belongs
             // in the existing bounded content/artifact path before clipping.
             if text.contains("\nHelper ")
@@ -1388,15 +1426,7 @@ fn send_result(
             {
                 state.emit_output(FunctionCallOutputContentItem::InputText { text: text.clone() });
             }
-            let mut end = MAX_ERROR_TEXT_BYTES - ERROR_TRUNCATION_SUFFIX.len();
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            // Drop the oversized backing buffer before notification drain.
-            let mut bounded = String::with_capacity(MAX_ERROR_TEXT_BYTES);
-            bounded.push_str(&text[..end]);
-            bounded.push_str(ERROR_TRUNCATION_SUFFIX);
-            return bounded;
+            return clip_runtime_error(&text);
         }
         text
     });

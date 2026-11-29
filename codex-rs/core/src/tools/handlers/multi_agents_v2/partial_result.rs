@@ -1,6 +1,8 @@
 //! Nonterminal evidence uses the task store, not ancestor progress mail or a
 //! worker-private artifact. Reads retain the existing team boundary.
 
+use std::collections::BTreeMap;
+
 use super::*;
 use codex_agent_task_store::AgentPartialResult;
 use codex_agent_task_store::PartialResultDraft;
@@ -150,6 +152,87 @@ struct GetArgs {
     assignment_id: String,
     attempt_id: Option<String>,
     version: Option<u32>,
+    #[serde(default)]
+    reconstruct_statuses: bool,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum FindingStatus {
+    Pass,
+    Fail,
+    Unknown,
+}
+
+type StatusMap = BTreeMap<String, FindingStatus>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StatusDelta {
+    base: u32,
+    set: StatusMap,
+    remove: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct ReconstructedStatuses {
+    base_version: u32,
+    version: u32,
+    statuses: StatusMap,
+}
+
+fn valid_status_ids(statuses: &StatusMap) -> bool {
+    statuses.keys().all(|id| {
+        matches!(id.as_bytes(), [b'F', b'0'..=b'9', b'0'..=b'9'])
+    })
+}
+
+fn reconstruct_statuses(
+    base: &AgentPartialResult,
+    next: &AgentPartialResult,
+) -> Result<ReconstructedStatuses, &'static str> {
+    if base.assignment_id != next.assignment_id
+        || base.attempt_id != next.attempt_id
+        || base.version != 1
+        || next.version != 2
+    {
+        return Err("expected exact versions 1 and 2 of the same attempt");
+    }
+    let mut statuses: StatusMap =
+        serde_json::from_str(&base.result.evidence).map_err(|_| "invalid base snapshot")?;
+    if !valid_status_ids(&statuses) {
+        return Err("invalid base snapshot");
+    }
+    let wire: JsonValue =
+        serde_json::from_str(&next.result.evidence).map_err(|_| "invalid status publication")?;
+    if wire.get("base").is_some() {
+        let delta: StatusDelta =
+            serde_json::from_value(wire).map_err(|_| "invalid status delta")?;
+        let removals: BTreeSet<_> = delta.remove.iter().collect();
+        if delta.base != base.version
+            || !valid_status_ids(&delta.set)
+            || removals.len() != delta.remove.len()
+            || removals
+                .iter()
+                .any(|id| !statuses.contains_key(*id) || delta.set.contains_key(*id))
+        {
+            return Err("invalid status delta");
+        }
+        for id in &delta.remove {
+            statuses.remove(id);
+        }
+        statuses.extend(delta.set);
+    } else {
+        statuses = serde_json::from_value(wire).map_err(|_| "invalid full snapshot")?;
+        if !valid_status_ids(&statuses) {
+            return Err("invalid full snapshot");
+        }
+    }
+    Ok(ReconstructedStatuses {
+        base_version: base.version,
+        version: next.version,
+        statuses,
+    })
 }
 
 #[derive(Serialize)]
@@ -158,6 +241,8 @@ struct PartialResultOutput {
     acceptance: &'static str,
     completes_assignment: bool,
     retrieval: JsonValue,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reconstructed_statuses: Option<ReconstructedStatuses>,
 }
 
 // Use the existing complete JSON retention/projection path for both direct
@@ -207,6 +292,7 @@ fn output(assignment_id: AssignmentId, result: Option<AgentPartialResult>) -> Pa
         acceptance: "not_evaluated",
         completes_assignment: false,
         retrieval,
+        reconstructed_statuses: None,
     }
 }
 
@@ -269,6 +355,9 @@ async fn get(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Function
         .map(AttemptId::parse)
         .transpose()
         .map_err(|error| task_store_error(GET_TOOL, error))?;
+    if args.reconstruct_statuses && (attempt_id.is_none() || args.version != Some(2)) {
+        return Err(status_recovery_error("supply an exact attempt_id and version 2"));
+    }
     let store = coordinator.store().ok_or_else(|| {
         FunctionCallError::RespondToModel(format!("{GET_TOOL}: task store is unavailable"))
     })?;
@@ -277,13 +366,30 @@ async fn get(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Function
         .get_agent_partial_result(root.clone(), assignment_id, attempt_id, args.version)
         .await
         .map_err(|error| task_store_error(GET_TOOL, error))?;
-    let response = output(assignment_id, result);
+    let mut response = output(assignment_id, result);
+    if args.reconstruct_statuses {
+        let next = response
+            .partial_result
+            .as_ref()
+            .ok_or_else(|| status_recovery_error("version 2 is unavailable"))?;
+        let base = store
+            .get_agent_partial_result(root.clone(), assignment_id, attempt_id, Some(1))
+            .await
+            .map_err(|error| task_store_error(GET_TOOL, error))?
+            .ok_or_else(|| status_recovery_error("version 1 is unavailable"))?;
+        response.reconstructed_statuses =
+            Some(reconstruct_statuses(&base, next).map_err(status_recovery_error)?);
+    }
     if let Some(result) = &response.partial_result
         && crate::tools::context::ensure_exact_model_delivery(&response, &invocation).is_ok()
     {
         record_result_consumption(&invocation, &store, &root, std::slice::from_ref(result)).await;
     }
     Ok(boxed_tool_output(response))
+}
+
+fn status_recovery_error(message: &str) -> FunctionCallError {
+    FunctionCallError::RespondToModel(format!("{GET_TOOL}: provisional status recovery: {message}"))
 }
 
 // The native tool acquisition itself is the consumer boundary (including
@@ -346,6 +452,7 @@ fn get_spec() -> ToolSpec {
             ("assignment_id", assignment_id_schema()),
             ("attempt_id", JsonSchema::string(Some("Optional exact producer attempt; omitted selects the current attempt.".into()))),
             ("version", JsonSchema::integer(Some("Optional exact version (>=1); omitted selects the latest publication for the selected attempt.".into()))),
+            ("reconstruct_statuses", JsonSchema::boolean(Some("With an exact attempt_id and version 2, return reconstructed_statuses beside the unchanged version-2 report. Reads the same attempt's immutable version-1 evidence as the F00–F99 pass/fail/unknown baseline. Version-2 evidence must be a full map or {base:1,set:{...},remove:[...]}. Missing or malformed inputs are refused; the result is provisional. The original baseline remains available by exact version-1 lookup.".into()))),
         ], &["assignment_id"]),
     )
 }

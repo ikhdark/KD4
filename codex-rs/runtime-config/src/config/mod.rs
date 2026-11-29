@@ -181,8 +181,7 @@ pub const DEFAULT_AGENT_MAX_THREADS: Option<usize> = Some(6);
 /// permits up to two concurrently resident child agents.
 // Compose role guidance here, including the execution templates;
 // shared audit policy belongs to
-// protocol/src/prompts/base_instructions/default.md. See core/instruction-architecture.md
-// for ownership.
+// protocol/src/prompts/base_instructions/default.md.
 const DEFAULT_MULTI_AGENT_V2_ROOT_AGENT_USAGE_HINT_TEXT: &str = concat!(
     include_str!("../../templates/agents/root_execution.md"),
     "\n",
@@ -1583,6 +1582,9 @@ pub async fn load_config_toml_with_layer_stack(
     cli_overrides: Vec<(String, TomlValue)>,
     options: impl Into<ConfigLoadOptions>,
 ) -> std::io::Result<ConfigTomlLoadResult> {
+    let mut options = options.into();
+    let candidate = options.cloud_config_bundle.for_load();
+    options.cloud_config_bundle = candidate.clone();
     let config_layer_stack = load_config_layers_state(
         LOCAL_FS.as_ref(),
         codex_home,
@@ -1591,12 +1593,13 @@ pub async fn load_config_toml_with_layer_stack(
         options,
         &codex_config::NoopThreadConfigLoader,
     )
-    .await?;
+    .await
+    .inspect_err(|_| candidate.reject_loaded_candidate())?;
 
     let merged_toml = config_layer_stack.effective_config();
-    let cfg = deserialize_config_toml_with_base(merged_toml, codex_home).map_err(|e| {
-        tracing::error!(target: "codex_core::config", "Failed to deserialize overridden config: {e}");
-        e
+    let cfg = deserialize_config_toml_with_base(merged_toml, codex_home).inspect_err(|err| {
+        candidate.reject_loaded_candidate();
+        tracing::error!(target: "codex_core::config", "Failed to deserialize overridden config: {err}");
     })?;
 
     Ok(ConfigTomlLoadResult {

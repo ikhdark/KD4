@@ -357,20 +357,66 @@
 
   const nextLf = Function.prototype.call.bind(String.prototype.indexOf);
   const sliceText = Function.prototype.call.bind(String.prototype.slice);
+  // Index the exact delivered text without normalizing CRLF, Unicode, empty
+  // lines or a final line without LF. A clipped or missing line is not a span.
+  function exactLineSpan(row) {
+    const { kind, start, end } = row?.selector ?? {};
+    const text = row?.text;
+    if (!isLineWindow(kind, start, end) || typeof text !== "string") return null;
+    const offsets = [0];
+    for (let lf = nextLf(text, "\n", 0); lf !== -1; lf = nextLf(text, "\n", lf + 1))
+      arrayPush(offsets, lf + 1);
+    if (offsets[offsets.length - 1] !== text.length) arrayPush(offsets, text.length);
+    return offsets.length - 1 === end - start + 1 ? { start, end, text, offsets } : null;
+  }
+
+  Object.defineProperty(globalThis, "bindSourceLines", {
+    value: function bindSourceLines(read, index = 0) {
+      const row = read?.results?.[index];
+      if (read?.complete !== true || row?.complete !== true || row.status !== "ok" ||
+          typeof read.path !== "string" || !read.path ||
+          typeof read.environment_id !== "string" || !read.environment_id ||
+          typeof read.source_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(read.source_sha256))
+        return null;
+      const span = exactLineSpan(row);
+      if (!span) return null;
+      const { start, end, text, offsets } = span;
+      const source = { path: read.path, environment_id: read.environment_id, sha256: read.source_sha256 };
+      if (read.retained_artifact_complete === true && typeof read.artifact_id === "string" &&
+          read.artifact_id && typeof read.canonical_sha256 === "string" &&
+          /^[a-f0-9]{64}$/.test(read.canonical_sha256) &&
+          Number.isSafeInteger(read.canonical_bytes) && read.canonical_bytes >= 0) {
+        Object.assign(source, { artifact_id: read.artifact_id,
+          canonical_sha256: read.canonical_sha256, canonical_bytes: read.canonical_bytes });
+      }
+      const rows = [];
+      for (let i = 0; i < end - start + 1; i++)
+        arrayPush(rows, [start + i, sliceText(text, offsets[i], offsets[i + 1])]);
+      return { source, rows };
+    },
+  });
+
+  // The compact text-only action is for an explicit local range. Callers can
+  // prebind an alias; it never replaces read_file or returns incomplete text.
+  Object.defineProperty(globalThis, "read_source_lines", {
+    value: async function read_source_lines(path, start, end) {
+      if (typeof path !== "string" || !path || !isLineWindow("lines", start, end))
+        throw new TypeError("expected a file path and positive inclusive line bounds");
+      const read = await capability("read_file")({ path, selectors: [{ kind: "lines", start, end }] });
+      const row = read?.results?.[0];
+      if (read?.complete !== true || read.results?.length !== 1 ||
+          row?.complete !== true || row.status !== "ok" ||
+          row.selector?.start !== start || row.selector?.end !== end || !exactLineSpan(row))
+        fail("exact line selection unavailable", read);
+      return row.text;
+    },
+  });
+
   function restoreLineWindows(requested, results, reject) {
     const spans = arrayMap(results, (row) => {
-      const { kind, start, end } = row.selector ?? {};
-      const { text } = row;
-      if (!isLineWindow(kind, start, end) || typeof text !== "string")
-        reject("native line span is malformed");
-      // Index each delivered span once. Slice the original string, preserving
-      // CRLF, Unicode, empty lines and a final line without LF.
-      const offsets = [0];
-      for (let lf = nextLf(text, "\n", 0); lf !== -1; lf = nextLf(text, "\n", lf + 1))
-        arrayPush(offsets, lf + 1);
-      if (offsets[offsets.length - 1] !== text.length) arrayPush(offsets, text.length);
-      if (offsets.length - 1 !== end - start + 1) reject("native line span cannot be sliced exactly");
-      return { start, end, text, offsets };
+      const span = exactLineSpan(row);
+      if (!span) reject("native line span cannot be sliced exactly");
+      return span;
     });
     const cached = new Map();
     return arrayMap(requested, ({ start, end }) => {
@@ -517,6 +563,28 @@
     return evidence;
   }
 
+  // Coalesce only explicitly authenticated line-window requests while native
+  // I/O is in flight. No live-file read, settled error, or result is cached.
+  const pendingLineSelections = new Map();
+  async function readLineSelection(read, args, expectedSha, expectedBytes) {
+    if (args.max_bytes !== undefined && !Number.isSafeInteger(args.max_bytes)) return read(args);
+    const { artifact_id, source_thread_id, selectors, max_bytes } = args;
+    // Length-prefix identity strings; no caller-controlled JSON hooks in the key.
+    let key = artifact_id.length + ":" + artifact_id;
+    key += source_thread_id === undefined ? "-" : source_thread_id.length + ":" + source_thread_id;
+    key += ":" + expectedSha + ":" + expectedBytes + ":" + max_bytes;
+    for (const { start, end } of selectors) key += ":" + start + "-" + end;
+    const existing = pendingLineSelections.get(key);
+    if (existing) return existing;
+    const pending = read(args);
+    pendingLineSelections.set(key, pending);
+    try {
+      return await pending;
+    } finally {
+      pendingLineSelections.delete(key);
+    }
+  }
+
   // Route one explicit native selection before yielding to the caller. Keep
   // raw read_tool_output and the checkpoint-based helper unchanged.
   Object.defineProperty(globalThis, "select_output", {
@@ -557,9 +625,10 @@
 
       const window = contiguousCommandWindow(requested);
       const read = capability("read_tool_output");
-      const initial = await read({
-        artifact_id, source_thread_id, selectors: requested, max_bytes: initial_max_bytes,
-      });
+      const args = { artifact_id, source_thread_id, selectors: requested, max_bytes: initial_max_bytes };
+      const initial = preserve_line_windows
+        ? await readLineSelection(read, args, expected_sha256, expected_bytes)
+        : await read(args);
       const evidence = { initial, pages: [], selection_complete: false };
       const reject = (message) => fail(`select_output: ${message}`, evidence);
       if (initial?.artifact_id !== artifact_id || initial.source_thread_id !== source_thread_id ||
@@ -611,15 +680,124 @@
     },
   });
 
+  // Project one caller-selected edit window; the native reader owns the full
+  // snapshot. A saved locator selects only the old snapshot, never a live path.
+  Object.defineProperty(globalThis, "read_edit_evidence", {
+    value: async function read_edit_evidence(pathOrSnapshot, start, end) {
+      if (!isLineWindow("lines", start, end))
+        throw new TypeError("read_edit_evidence requires positive inclusive line bounds");
+      const selectors = [{ kind: "lines", start, end }];
+      if (pathOrSnapshot && typeof pathOrSnapshot === "object") {
+        const { artifact_id, sha256, bytes } = pathOrSnapshot;
+        if (typeof artifact_id !== "string" || !artifact_id ||
+            typeof sha256 !== "string" || !/^[a-f0-9]{64}$/.test(sha256) ||
+            !Number.isSafeInteger(bytes) || bytes < 1)
+          throw new TypeError("read_edit_evidence requires a complete snapshot locator");
+        const selected = await globalThis.select_output({ artifact_id, selectors }, {
+          expected_sha256: sha256, expected_bytes: bytes, preserve_line_windows: true,
+        });
+        return { artifact_id, sha256, bytes, ...selected.line_windows[0] };
+      }
+      if (typeof pathOrSnapshot !== "string" || !pathOrSnapshot.trim() ||
+          /^(?:context|skill):/.test(pathOrSnapshot))
+        throw new TypeError("read_edit_evidence requires a source path or snapshot locator");
+      const receipt = await capability("read_file")({ path: pathOrSnapshot, selectors });
+      const reject = message => fail("read_edit_evidence: " + message, receipt);
+      const artifact_id = receipt?.artifact_id;
+      const sha256 = receipt?.canonical_sha256 ?? receipt?.source_sha256;
+      const bytes = receipt?.canonical_bytes;
+      const row = receipt?.results?.[0];
+      if (receipt?.complete !== true || receipt.retained_artifact_complete !== true ||
+          typeof artifact_id !== "string" || !artifact_id ||
+          typeof sha256 !== "string" || !/^[a-f0-9]{64}$/.test(sha256) ||
+          !Number.isSafeInteger(bytes) || bytes < 1 ||
+          receipt.results?.length !== 1 || row?.status !== "ok" || row.complete !== true ||
+          row.selector?.kind !== "lines" || row.selector.start !== start || row.selector.end !== end)
+        reject("complete selection and retained source snapshot required");
+      return { artifact_id, sha256, bytes, ...restoreLineWindows(selectors, [row], reject)[0] };
+    },
+  });
+
+  // Select and filter at the native producer, then follow only its advancing
+  // row cursor on the same snapshot. Parser failures remain distinct from no
+  // matching rows. The result keeps the underlying receipts for recovery.
+  Object.defineProperty(globalThis, "read_structured_rows", {
+    value: async function read_structured_rows(path, selector, { max_pages = 32 } = {}) {
+      if (typeof path !== "string" || !path || selector?.kind !== "structured")
+        throw new TypeError("expected a file path and a structured selector");
+      integer(max_pages, 1, 64, "max_pages");
+      const initial = await capability("read_file")({
+        path, selectors: [{ malformed_rows: "report", ...selector }],
+      });
+      const { artifact_id, canonical_sha256, canonical_bytes } = initial;
+      const evidence = { initial, pages: [], rows: [], errors: [], rows_scanned: 0,
+        malformed_rows: 0, rows_exhausted: false, diagnosis_complete: false };
+      const reject = message => fail("read_structured_rows: " + message, evidence);
+      let page = initial;
+      let start;
+      let request;
+      for (;;) {
+        const part = page.results?.[0];
+        const { selector: echoed, value, continuation } = part ?? {};
+        if (page.complete !== true || page.results?.length !== 1 || part?.status !== "ok" ||
+            part.complete !== true || echoed?.kind !== "structured" ||
+            !Number.isSafeInteger(echoed.start_row) || echoed.start_row < 1 ||
+            (start !== undefined && start !== echoed.start_row) ||
+            value?.coverage_complete !== true || !nativeIsArray(value.rows) ||
+            !nativeIsArray(value.errors) || typeof value.rows_exhausted !== "boolean" ||
+            !Number.isSafeInteger(value.rows_scanned) || value.rows_scanned < 0 ||
+            !Number.isSafeInteger(value.malformed_rows) || value.malformed_rows < value.errors.length ||
+            value.rows.length + value.malformed_rows > value.rows_scanned ||
+            !Number.isSafeInteger(evidence.rows_scanned + value.rows_scanned))
+          reject("incomplete structured page");
+        request ??= echoed;
+        evidence.rows_scanned += value.rows_scanned;
+        evidence.malformed_rows += value.malformed_rows;
+        for (const row of value.rows) arrayPush(evidence.rows, row);
+        for (const error of value.errors) arrayPush(evidence.errors, error);
+        if (value.rows_exhausted === true && continuation == null) {
+          evidence.rows_exhausted = true;
+          evidence.diagnosis_complete = evidence.malformed_rows === 0;
+          return evidence;
+        }
+        start = continuation?.start_row;
+        if (value.rows_exhausted !== false || continuation?.kind !== "structured" ||
+            !Number.isSafeInteger(start) || start <= echoed.start_row ||
+            start !== echoed.start_row + value.rows_scanned ||
+            (request.end_row != null && start > request.end_row))
+          reject("missing or non-advancing structured continuation");
+        if (initial.retained_artifact_complete !== true || typeof artifact_id !== "string" ||
+            !artifact_id || typeof canonical_sha256 !== "string" ||
+            !/^[a-f0-9]{64}$/.test(canonical_sha256) || !Number.isSafeInteger(canonical_bytes) ||
+            canonical_bytes < 0)
+          reject("continuation has no authenticated retained snapshot");
+        if (evidence.pages.length + 1 >= max_pages) reject("structured page limit reached");
+        try {
+          page = await capability("read_tool_output")({
+            artifact_id, selectors: [{ ...request, start_row: start }], max_bytes: 1024 * 1024,
+          });
+        } catch (cause) {
+          evidence.cause = cause;
+          reject("retained continuation failed");
+        }
+        arrayPush(evidence.pages, page);
+        if (page.artifact_id !== artifact_id || page.canonical_sha256 !== canonical_sha256 ||
+            page.canonical_bytes !== canonical_bytes || page.historical_authenticity !== "authenticated" ||
+            page.retained_artifact_complete !== true || page.delivered_selection_complete !== true)
+          reject("retained page identity or coverage changed");
+      }
+    },
+  });
+
   Object.defineProperty(globalThis, "read_files", {
     value: (() => {
       const implementation = async function read_files(
       paths,
-      { concurrency = 4, full = false, revision, source_hashes, refresh_hashes, environment_id } = {},
+      { concurrency = 4, full = false, revision, source_hashes, refresh_hashes, environment_id, line_ranges } = {},
       helper,
     ) {
-      // Strings deliberately exclude ambiguous selector merges and environment
-      // aliases. Repeated exact paths share one observation only within this batch.
+      // Repeated exact paths share one observation within this batch; paths
+      // are not canonicalized across aliases or environments.
       if (
         !Array.isArray(paths) ||
         paths.length < 1 ||
@@ -631,9 +809,31 @@
       integer(concurrency, 1, 16, "concurrency");
       if (typeof full !== "boolean")
         throw new TypeError("full must be boolean");
-      const read = capability("read_file");
       const requested = [...paths];
       const unique = [...new Set(requested)];
+      const selected = new Map();
+      if (line_ranges !== undefined) {
+        if (full || refresh_hashes !== undefined)
+          throw new TypeError("line_ranges cannot combine with full or refresh_hashes");
+        if (!line_ranges || typeof line_ranges !== "object" || nativeIsArray(line_ranges))
+          throw new TypeError("line_ranges must declare ranges for every requested path");
+        let count = 0;
+        for (const path of unique) {
+          const ranges = ownDescriptor(line_ranges, path)?.value;
+          if (!nativeIsArray(ranges) || !ranges.length || ranges.length > 64 - count)
+            throw new TypeError(`line_ranges requires ranges for every path and at most 64 total: ${path}`);
+          const selectors = [];
+          for (const range of ranges) {
+            const start = range?.[0], end = range?.[1];
+            if (!nativeIsArray(range) || range.length !== 2 || !isLineWindow("lines", start, end))
+              throw new TypeError(`line_ranges requires [start, end] inclusive line pairs: ${path}`);
+            arrayPush(selectors, { kind: "lines", start, end });
+          }
+          count += selectors.length;
+          selected.set(path, selectors);
+        }
+      }
+      const read = capability("read_file");
       // Accept only an immutable declared commit, never resolve a mutable ref
       // independently for each file. Native reads retain their normal gates.
       if (revision !== undefined &&
@@ -705,14 +905,16 @@
       const settled = await Promise.allSettled(
         unique.map(async (path, branch) => {
           const prior = refresh.get(path);
+          const selectors = selected.get(path);
           const initial = await schedule(() => read({
             path, revision, environment_id, ...(scriptSizedFirstPage ? { full_snapshot: true } : {}),
+            ...(selectors ? { selectors } : {}),
             ...(prior === undefined ? {} : { if_source_hash: prior }),
           }), branch);
           const evidence = {
             initial,
             pages: [],
-            file_complete: initial.file_complete === true,
+            file_complete: selectors === undefined && initial.file_complete === true,
             consistency: {
               kind: revision !== undefined ? "git_commit" : expected.size ? "declared_identities" : "independent",
               status: "unknown",
@@ -767,6 +969,14 @@
             )
           ) {
             fail("incomplete file read", evidence);
+          }
+          if (selectors) {
+            const reject = message => fail("incomplete file selection: " + message, evidence);
+            if (typeof initial.source_sha256 !== "string" || !/^[a-f0-9]{64}$/i.test(initial.source_sha256))
+              reject("missing source identity");
+            evidence.line_windows = restoreLineWindows(selectors, initial.results, reject);
+            evidence.selection_complete = true;
+            return evidence;
           }
           if (!full) return evidence;
           const size = initial.canonical_bytes;
@@ -1919,13 +2129,30 @@
           if (on_progress && (await on_progress(current)) !== true)
             reject("command progress needs review", evidence);
           const remaining = Math.floor(deadline - now());
-          if (remaining <= 0)
+          if (remaining <= 0) {
+            // Record the expired collection budget with the native owner.
+            // This acknowledgement does not poll, drain, or touch the process.
+            try {
+              const acknowledgement = await capability("write_stdin")({
+                session_id: session,
+                incarnation,
+                status_only: true,
+                __codex_record_build_wait_timeout: true,
+              }, { timeout_ms: 2_000 });
+              if (acknowledgement?.build_wait_timeout_recorded === true)
+                evidence.managed_build_wait_timeout_recorded = true;
+            } catch (cause) {
+              // Keep the real timeout and the original observations even if
+              // the owner could not acknowledge the guard.
+              evidence.wait_timeout_acknowledgement_error = cause?.tool_failure ?? String(cause);
+            }
             reject(
               silent
                 ? "command wait budget reached with no output observed; inspect and resume the retained handle"
                 : "command wait budget reached; inspect and resume the retained handle",
               evidence, "timed_out",
             );
+          }
           // The nested deadline caps observation even when native write_stdin
           // floors the requested yield at five seconds. Its NESTED_POLL_MARGIN
           // (2 seconds) is reserved for returning the receipt, not polling.
@@ -1946,6 +2173,20 @@
         }
       }
   }
+
+  // Own a single noninteractive launch through terminal collection. Leave
+  // interactive input, readiness-driven work and explicitly split lifecycles
+  // on their existing exec_command/write_stdin handles.
+  Object.defineProperty(globalThis, "run_command", {
+    value: async function run_command(args) {
+      if (!args || typeof args !== "object" || nativeIsArray(args))
+        throw new TypeError("run_command requires exec_command arguments");
+      const launch = { ...args };
+      if (launch.pipe_stdin === true || launch.tty === true)
+        throw new TypeError("run_command requires a noninteractive command; use exec_command for stdin or a TTY");
+      return collectCommand(await capability("exec_command")(launch));
+    },
+  });
 
   Object.defineProperty(globalThis, "await_command", {
     value: async function await_command(initial, options) {

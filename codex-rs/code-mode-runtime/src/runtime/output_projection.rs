@@ -1176,13 +1176,14 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
         }
         observations.push({same_as: 'terminal'});
         const display = {...item, observations};
-        // A one-receipt collection can expose the exact stdout again in its
-        // terminal display. Alias only identical text in both representations:
-        // lossy projections, stderr and multi-observation streams are distinct.
-        if (command.count === 1 && display.streams_complete === true &&
+        // A polled command can also deliver all exact stdout at settlement.
+        // Alias only when the literal terminal display is that entire stream;
+        // split stdout, stderr, hidden fields and lossy displays keep their independent data.
+        const terminalOutput = descriptor(command.terminal, 'output');
+        if (display.streams_complete === true &&
             typeof display.stdout === 'string' && display.stdout.length >= 64 &&
             display.stderr === '' &&
-            descriptor(command.terminal, 'output')?.value === display.stdout &&
+            terminalOutput?.enumerable && terminalOutput.value === display.stdout &&
             get(command.terminal)?.projected?.output === display.stdout) {
           display.stdout = {same_as: 'terminal.output'};
         }

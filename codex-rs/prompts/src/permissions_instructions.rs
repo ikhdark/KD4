@@ -8,16 +8,49 @@ use codex_protocol::protocol::GranularApprovalConfig;
 use std::path::Path;
 
 const APPROVAL_POLICY_NEVER: &str =
-    include_str!("../templates/permissions/approval_policy/never.md");
+    r#"Approval policy is `never`: nothing can prompt the user for approval.
+If an operation is blocked by policy or the operating system, continue permitted independent work and report the blocker. Do not evade the restriction through another tool.
+"#;
 const APPROVAL_POLICY_UNLESS_TRUSTED: &str =
-    include_str!("../templates/permissions/approval_policy/unless_trusted.md");
+    r#"`approval_policy` is `untrusted`: the harness asks the user before most shell commands except a limited allowlist of safe read commands.
+"#;
 const APPROVAL_POLICY_ON_REQUEST: &str =
-    include_str!("../templates/permissions/approval_policy/on_request.md");
+    r#"# Approval requests
+
+Approval policy is `on-request`. The harness asks the user before a command that matches a prompting exec-policy rule or is flagged as potentially destructive; other commands start without a prompt, so a command that ran has not necessarily been approved by the user.
+
+Obtain consent for destructive actions not covered by the user's request by asking in a message before taking them. Do not evade the approval flow by switching tools or techniques, or by delegating to another agent.
+"#;
 const COMMAND_APPROVAL_REQUESTS: &str =
-    include_str!("../templates/permissions/approval_policy/command_approval_requests.md");
+    r#"## Command approval details
+
+- For a command that may require approval, put a short user-facing question in `justification`, for example: "Do you want to delete the generated build directory?" It is shown only when approval is requested.
+- Optionally propose a reusable `prefix_rule` when a reasonably scoped rule would help with similar future commands.
+
+If a command is rejected or fails, retry the whole command only when safe to repeat; otherwise resume the failed portion with its required inputs and working directory. Use the returned result to avoid replaying completed effects; inspect state only when uncertainty about those effects matters.
+
+## Command segmentation
+
+Segmentation follows the active shell. Simple pipelines and command lists can be evaluated independently. PowerShell `&` invokes a command, `-and`/`-or` are expression operators, and cmd.exe `^` escapes characters; do not interpret them as POSIX separators. Unsupported syntax may require approval for the whole invocation.
+
+Commands using redirection, substitutions, environment assignments, or wildcard patterns are not matched against reusable rules because those features can broaden what a rule authorizes.
+
+## Prefix rules
+
+Choose the narrowest categorical prefix that covers similar intended commands. Simple PowerShell `-NoProfile` commands can match the invoked command's prefix. Never propose a bare interpreter or a script switch such as `["pwsh", "-Command"]`, `["cmd", "/c"]`, or `["python", "-"]`; these authorize arbitrary code.
+
+Never provide `prefix_rule` for destructive commands, heredocs, or herestrings. Usually do not pass the entire command as the prefix.
+
+Good examples:
+
+- `["npm", "run", "dev"]`
+- `["gh", "pr", "check"]`
+- `["cargo", "check"]`
+"#;
 /// KD4 executes commands and file tools without a sandbox; legacy permission
 /// profiles never restrict access, so the access statement is fixed.
-const FULL_ACCESS: &str = include_str!("../templates/permissions/full_access.md");
+const FULL_ACCESS: &str = r#"Commands and file tools run with full filesystem and network access.
+"#;
 const MAX_APPROVAL_MESSAGE_BYTES: usize = 12_000;
 const OVERSIZED_APPROVAL_MESSAGE: &str = "The mandatory custom approval policy exceeds the supported size and could not be loaded in full. No tool execution, permission request, or other action is authorized. Stop and report this configuration error; do not infer permission from a partial policy.";
 

@@ -35,7 +35,6 @@ pub(super) struct TurnOutputState {
     pub(super) answer: AnswerDelivery,
     pub(super) last_visible: Option<(String, Option<MessagePhase>, [u8; 32])>,
     pub(super) missing_answer_repair_attempted: bool,
-    pub(super) no_prose_authorized: bool,
 }
 
 impl TurnOutputState {
@@ -73,7 +72,6 @@ impl TurnOutputState {
         } else if let Some(candidate) = candidate {
             self.answer = AnswerDelivery::Message(candidate);
         } else if allow_no_prose
-            && self.no_prose_authorized
             && output.as_ref().is_some_and(|output| {
                 output.phase == Some(MessagePhase::FinalAnswer) && output.text.is_empty()
             })

@@ -50,6 +50,32 @@ pub(crate) async fn projected_context_window_token_status(
     .await
 }
 
+/// Compare an already prepared request without estimating a second, live history.
+pub(crate) fn prepared_context_window_limits_reached(
+    turn_context: &TurnContext,
+    projected_context_tokens: i64,
+    projected_auto_compact_scope_tokens: i64,
+) -> (bool, bool) {
+    context_window_limits_reached(
+        projected_context_tokens.max(0),
+        projected_auto_compact_scope_tokens.max(0),
+        turn_context.model_context_window(),
+        turn_context.model_info.auto_compact_token_limit(),
+    )
+}
+
+/// Returns (physical-window limit reached, either limit reached).
+fn context_window_limits_reached(
+    total_tokens: i64,
+    scope_tokens: i64,
+    full_context_window_limit: Option<i64>,
+    auto_compact_scope_limit: Option<i64>,
+) -> (bool, bool) {
+    let full = full_context_window_limit.is_some_and(|limit| total_tokens >= limit);
+    let soft = auto_compact_scope_limit.is_some_and(|limit| scope_tokens >= limit);
+    (full, full || soft)
+}
+
 async fn context_window_token_status_for_pressure(
     sess: &Session,
     turn_context: &TurnContext,
@@ -86,11 +112,12 @@ async fn context_window_token_status_for_pressure(
     let auto_compact_window_prefill_tokens = body_window
         .as_ref()
         .and_then(|window| window.auto_compact_window_prefill_tokens);
-    let full_context_window_limit_reached =
-        full_context_window_limit.is_some_and(|limit| pressure_context_tokens >= limit);
-    let soft_limit_reached =
-        auto_compact_scope_limit.is_some_and(|limit| auto_compact_scope_tokens >= limit);
-    let token_limit_reached = soft_limit_reached || full_context_window_limit_reached;
+    let (full_context_window_limit_reached, token_limit_reached) = context_window_limits_reached(
+        pressure_context_tokens,
+        auto_compact_scope_tokens,
+        full_context_window_limit,
+        auto_compact_scope_limit,
+    );
 
     ContextWindowTokenStatus {
         active_context_tokens,

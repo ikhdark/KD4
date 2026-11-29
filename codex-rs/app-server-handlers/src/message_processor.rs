@@ -614,7 +614,7 @@ impl MessageProcessor {
                     "file_path_facts":(remote_observation && request_method == "fs/readFile").then(|| {
                         let params = request.params.as_ref();
                         let path = params.and_then(|params| params.get("path"));
-                        let mut facts = FsRequestProcessor::directory_path_facts(
+                        let mut facts = FsRequestProcessor::file_path_facts(
                             path.and_then(serde_json::Value::as_str));
                         facts["params_is_object"] = serde_json::json!(params.is_some_and(serde_json::Value::is_object));
                         facts["path_present"] = serde_json::json!(path.is_some());

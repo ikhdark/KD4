@@ -224,9 +224,12 @@ pub struct ResponsesApiWebSearchFilters {
 
 impl From<ConfigWebSearchFilters> for ResponsesApiWebSearchFilters {
     fn from(filters: ConfigWebSearchFilters) -> Self {
-        Self {
-            allowed_domains: filters.allowed_domains,
+        let mut allowed_domains = filters.allowed_domains;
+        if let Some(domains) = &mut allowed_domains {
+            // This is an allowlist, not a ranking. Preserve entries as authored.
+            domains.sort_unstable();
         }
+        Self { allowed_domains }
     }
 }
 

@@ -312,5 +312,8 @@
         "type": "object"
       }
     ]
+  },
+  "provenance": {
+    "experimental_bundle_sha256": "b9d4c8d4ce2358b72f5288b0eeba0115db26cf3b0450d80f997a8ef3636b909d"
   }
 }

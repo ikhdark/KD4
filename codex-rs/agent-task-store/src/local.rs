@@ -1128,7 +1128,7 @@ LIMIT 1
 
         Ok(AgentTaskAuthorization {
             root_session_id: assignment.root_session_id.clone(),
-            admission_origin: assignment.admission_origin,
+            admission_origin: assignment.admission_origin.clone(),
             assignment,
             repo_root: row.get("repo_root"),
             current_attempt: attempt_from_row(attempt_id, &row)?,
@@ -1748,6 +1748,13 @@ LIMIT 1
                 return Err(StoreError::DependencyBlocked { blockers });
             }
         }
+        let compact_handoff_error =
+            if draft.status == AgentStatusClaim::Completed && draft.blockers.is_empty() {
+                assignment.admission_origin.compact_handoff_for(&attempt)
+                    .and_then(|contract| contract.parse_report(&draft.summary).err())
+            } else {
+                None
+            };
         if host_legacy_outcome {
             if !matches!(
                 assignment.admission_origin,
@@ -1756,6 +1763,16 @@ LIMIT 1
                 return Err(StoreError::InvalidAssignment(
                     "host turn outcomes require a plain-message assignment".to_string(),
                 ));
+            }
+            if let Some(error) = compact_handoff_error {
+                // Seal the exact authored text for recovery, but do not present
+                // an invalid opt-in report as a successful handoff.
+                draft.status = AgentStatusClaim::NeedsMain;
+                draft.blockers.push(format!("Invalid compact handoff: {error}"));
+                draft.next_action = Some(
+                    "Inspect the original report and reconcile its unresolved scope; no findings were accepted."
+                        .to_string(),
+                );
             }
             // A final response establishes turn completion, not acceptance or validation.
             // This also handles persisted legacy assignments whose synthetic required_evidence
@@ -1770,6 +1787,11 @@ LIMIT 1
                 })
                 .collect();
         } else {
+            // Authored receipts must not bypass compact handoff validation.
+            // Refuse an invalid claim without sealing the live attempt.
+            if let Some(error) = compact_handoff_error {
+                return Err(StoreError::InvalidAssignment(format!("Invalid compact handoff: {error}")));
+            }
             crate::require_write_contract(&assignment, attempt.amendment.as_ref())?;
             validate_criterion_results(&assignment, attempt.amendment.as_ref(), &draft)?;
             let assessments = source_inspection::assess_tx(
@@ -2044,6 +2066,7 @@ LIMIT 1
         &self,
         actor: TaskActor,
         assignment_id: AssignmentId,
+        expected_attempt_id: Option<AttemptId>,
         reason: String,
     ) -> StoreResult<AgentReceipt> {
         actor.require_root()?;
@@ -2057,6 +2080,11 @@ LIMIT 1
         let assignment = load_assignment_tx(&mut transaction, assignment_id).await?;
         actor.require_root_for(&assignment.root_session_id)?;
         let attempt = load_current_attempt_tx(&mut transaction, assignment_id).await?;
+        if let Some(expected_attempt_id) = expected_attempt_id
+            && attempt.attempt_id != expected_attempt_id
+        {
+            return Err(StoreError::AttemptNotActive(expected_attempt_id));
+        }
         if attempt.state.is_terminal() || attempt.sealed_at.is_some() {
             return Err(StoreError::AttemptSealed(attempt.attempt_id));
         }
@@ -3922,9 +3950,19 @@ impl LocalAgentTaskStore {
         assignment_id: AssignmentId,
         reason: String,
     ) -> TaskStoreFuture<'_, AgentReceipt> {
+        self.abandon_agent_task_checked(actor, assignment_id, None, reason)
+    }
+
+    pub fn abandon_agent_task_checked(
+        &self,
+        actor: TaskActor,
+        assignment_id: AssignmentId,
+        expected_attempt_id: Option<AttemptId>,
+        reason: String,
+    ) -> TaskStoreFuture<'_, AgentReceipt> {
         Box::pin(async move {
             let result = self
-                .abandon_agent_task_impl(actor, assignment_id, reason)
+                .abandon_agent_task_impl(actor, assignment_id, expected_attempt_id, reason)
                 .await;
             if result.is_ok() {
                 self.notify_wake_waiters();

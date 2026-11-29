@@ -1,7 +1,10 @@
 use crate::FunctionCallError;
+use crate::agent::control::AgentReferenceError;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use codex_protocol::ThreadId;
+use codex_protocol::tool_failure::ToolFailure;
+use codex_protocol::tool_failure::ToolFailureCode;
 use std::sync::Arc;
 
 /// Resolves a single tool-facing agent target to a thread id.
@@ -46,7 +49,7 @@ pub(crate) async fn resolve_agent_target(
             return control
                 .resolve_agent_reference(&turn.session_source, target)
                 .await
-                .map_err(|error| FunctionCallError::RespondToModel(error.to_string()));
+                .map_err(reference_error);
         }
     }
     if let Ok(thread_id) = ThreadId::from_string(target) {
@@ -71,12 +74,22 @@ pub(crate) async fn resolve_agent_target(
         .agent_control
         .resolve_agent_reference(&turn.session_source, target)
         .await
-        .map_err(|err| match err {
-            codex_protocol::error::CodexErr::UnsupportedOperation(message) => {
-                FunctionCallError::RespondToModel(message)
-            }
-            other => FunctionCallError::RespondToModel(other.to_string()),
-        })
+        .map_err(reference_error)
+}
+
+fn reference_error(error: AgentReferenceError) -> FunctionCallError {
+    let message = match error {
+        AgentReferenceError::InvalidPath(message) => message,
+        AgentReferenceError::NotFound(path) => format!("live agent path `{}` not found", path.as_str()),
+        AgentReferenceError::Rehydration(error) => {
+            return FunctionCallError::RespondToModel(error.to_string());
+        }
+    };
+    FunctionCallError::structured(ToolFailure::handler_refusal(
+        ToolFailureCode::Failed,
+        message,
+        "agent_target",
+    ))
 }
 
 fn register_session_root(session: &Arc<Session>, turn: &Arc<TurnContext>) {

@@ -1112,6 +1112,7 @@ impl OutgoingMessageSender {
                 .request_id_to_callback
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let publication_stopped = self.request_publication_stopped.is_cancelled();
             let orphaned_request_ids = request_id_to_callback
                 .iter_mut()
                 .filter_map(|(request_id, entry)| {
@@ -1119,7 +1120,8 @@ impl OutgoingMessageSender {
                     let was_authorized = entry.connection_ids.remove(&connection_id);
                     (was_authorized
                         && entry.connection_ids.is_empty()
-                        && entry.artifact_picker_deadline.is_none())
+                        // Once publication is frozen, even a picker can no longer reattach.
+                        && (entry.artifact_picker_deadline.is_none() || publication_stopped))
                     .then_some(request_id.clone())
                 })
                 .collect::<Vec<_>>();

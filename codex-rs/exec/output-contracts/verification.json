@@ -1,9 +1,18 @@
 {
   "type": "object",
   "properties": {
-    "check": { "type": "string" },
-    "next_step": { "type": "string" },
-    "provider_effect": { "type": ["string", "null"] }
+    "check": {
+      "type": "string",
+      "description": "The caller's check code for this verification phase only. Compilation alone does not verify a native consumer."
+    },
+    "next_step": {
+      "type": "string",
+      "description": "The next action supported by the observed result and any remaining evidence gap."
+    },
+    "provider_effect": {
+      "type": ["string", "null"],
+      "description": "The observed provider effect. Use null when no provider observation is available; use the string \"none\" only when an observation explicitly records no effect."
+    }
   },
   "required": ["check", "next_step", "provider_effect"],
   "additionalProperties": false

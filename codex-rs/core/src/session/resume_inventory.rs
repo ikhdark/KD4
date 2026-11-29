@@ -63,6 +63,8 @@ pub(crate) struct ResumeInventoryFilter {
     pub parent_cell_id: Option<String>,
     pub call_id: Option<String>,
     pub artifact_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<u32>,
     #[serde(default)]
     pub unresolved_only: bool,
 }
@@ -79,6 +81,7 @@ impl ResumeInventoryFilter {
 
     fn has_identity(&self) -> bool {
         self.parent_cell_id.is_some() || self.call_id.is_some() || self.artifact_id.is_some()
+            || self.session_id.is_some()
     }
 
     fn matches(&self, record: &Value) -> bool {
@@ -86,6 +89,7 @@ impl ResumeInventoryFilter {
             && self.call_id.as_deref().is_none_or(|id| record["call_id"].as_str() == Some(id)
                 || record["parent_call_id"].as_str() == Some(id))
             && self.artifact_id.as_deref().is_none_or(|id| record["raw_output_artifact_id"].as_str() == Some(id))
+            && self.session_id.is_none_or(|id| record["session_id"].as_u64() == Some(u64::from(id)))
             && (!self.unresolved_only || (!record["terminal_receipt"].is_object()
                 && record["current_status"] != "exited" && record["status"] != "exited"))
     }
@@ -216,7 +220,9 @@ fn recorded_call_arguments(
     // A bare call ID is the exact recovery path even without an inventory row.
     // Additional selectors require a surviving operation or invocation to bind
     // each argument occurrence, rather than revealing every reuse of the ID.
-    if filter.parent_cell_id.is_some() || filter.artifact_id.is_some() || filter.unresolved_only {
+    if filter.parent_cell_id.is_some() || filter.artifact_id.is_some()
+        || filter.session_id.is_some() || filter.unresolved_only
+    {
         let rollout_index = |record: &Value| {
             usize::try_from(record["rollout_item_index"].as_u64()?).ok()
         };
@@ -534,8 +540,8 @@ impl Session {
             references.retain(|id, _| {
                 filter.artifact_id.as_deref().is_none_or(|expected| id == expected)
                     && (filter.artifact_id.is_some() && filter.parent_cell_id.is_none()
-                        && filter.call_id.is_none() && !filter.unresolved_only
-                        || filter.parent_cell_id.is_none() && !filter.unresolved_only
+                        && filter.call_id.is_none() && filter.session_id.is_none() && !filter.unresolved_only
+                        || filter.parent_cell_id.is_none() && filter.session_id.is_none() && !filter.unresolved_only
                             && filter.call_id.as_deref().is_some_and(|call|
                                 history.tool_history_state_ref().retention_recovery_obligation(id)
                                     ["origin_call_id"].as_str() == Some(call))

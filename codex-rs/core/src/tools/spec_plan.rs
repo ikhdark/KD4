@@ -256,7 +256,12 @@ pub(crate) fn build_tool_router(
 }
 
 /// Model-visible specs, their registry, build warnings, and prepared search sources.
-type ToolSpecsAndRegistry = (Vec<ToolSpec>, ToolRegistry, Vec<String>, Option<String>);
+type ToolSpecsAndRegistry = (
+    Vec<ToolSpec>,
+    ToolRegistry,
+    Vec<String>,
+    Option<(String, Arc<ToolSearchHandler>)>,
+);
 
 #[instrument(level = "trace", skip_all)]
 fn build_tool_specs_and_registry(
@@ -346,12 +351,14 @@ fn build_tool_specs_and_registry(
                     .map(|info| (info, tool.authorization_class().native_capability_group()))
             })
             .collect::<Vec<_>>();
-        if infos.is_empty() {
-            return String::new();
-        }
-        crate::tools::handlers::tool_search_spec::render_tool_search_sources(
-            infos.iter().copied(),
-        )
+        let sources = if infos.is_empty() {
+            String::new()
+        } else {
+            crate::tools::handlers::tool_search_spec::render_tool_search_sources(
+                infos.iter().copied(),
+            )
+        };
+        (sources, handler)
     });
     phases.mark("search_sources");
     Ok((specs, registry, warnings, search_sources))
@@ -1030,7 +1037,8 @@ fn build_code_mode_executors(
     if !has_nested_apply_patch {
         eager_nested_tool_descriptions.push("Nested apply_patch is unavailable in this session; use its direct interface only if advertised.".to_string());
     }
-    if has_nested_list_files {
+    // The standalone listing guide is also an eager contract.
+    if has_nested_list_files && !read_task_eager_only {
         let guide = "- `await tools.list_files({path, include?, exclude?, exclude_directories?, include_hidden?, include_ignored?, include_metadata?, summary_only?, max_depth?, max_entries?})`: include/exclude/exclude_directories are arrays of case-sensitive basename patterns, never booleans. Default depth 8 and 2000 entries; respects .gitignore inside Git repositories and skips hidden directories unless include_ignored/include_hidden. Returns `{entries:[{path,kind}], truncated, complete}`; check completeness and per-path errors. summary_only:true aggregates counts and bytes. For root-relative patterns or other options, resolve_tool(\"list_files\") gives only this operation's full contract; do not dump the whole inspect_files union.".to_string();
         let guide = if has_nested_file_inspection {
             guide
@@ -2065,19 +2073,7 @@ fn append_tool_search_executor(
         return None;
     }
 
-    // Inventory equality alone does not identify a catalog generation or access scope.
-    let cache_context = serde_json::json!({
-        "enumeration_complete": context.step_context.mcp_discovery_complete(),
-        "mcp_generation": context.step_context.mcp.generation(),
-        "exposure": context.exposure_identity,
-        "permissions": turn_context.permission_profile,
-        "approval": turn_context.approval_policy.value(),
-        "environment_generation": context.step_context.environments.generation,
-        "environments": context.step_context.environments.to_selections(),
-        "roots": context.step_context.selected_capability_roots.iter()
-            .map(codex_exec_server::ResolvedSelectedCapabilityRoot::selected_root)
-            .collect::<Vec<_>>(),
-    });
+    let cache_context = tool_search_cache_context(context.step_context, context.exposure_identity);
     let handler = context
         .tool_search_handler_cache
         .get_or_build(search_infos, cache_context);
@@ -2093,6 +2089,26 @@ fn append_tool_search_executor(
             .map(|(index, name)| (name, index))
             .collect(),
     ))
+}
+
+/// Inventory equality does not prove discovery completeness or access scope.
+pub(crate) fn tool_search_cache_context(
+    step_context: &StepContext,
+    exposure_identity: &ToolExposureIdentity,
+) -> serde_json::Value {
+    let turn_context = step_context.turn.as_ref();
+    serde_json::json!({
+        "enumeration_complete": step_context.mcp_discovery_complete(),
+        "mcp_generation": step_context.mcp.generation(),
+        "exposure": exposure_identity,
+        "permissions": turn_context.permission_profile,
+        "approval": turn_context.approval_policy.value(),
+        "environment_generation": step_context.environments.generation,
+        "environments": step_context.environments.to_selections(),
+        "roots": step_context.selected_capability_roots.iter()
+            .map(codex_exec_server::ResolvedSelectedCapabilityRoot::selected_root)
+            .collect::<Vec<_>>(),
+    })
 }
 
 fn prepend_code_mode_executors(

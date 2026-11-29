@@ -35,11 +35,15 @@ pub(crate) fn ensure_call_outputs_present(items: &mut Vec<ResponseItem>) {
 
 /// For a hypothetical prompt: a call still executing legitimately has no output yet,
 /// which is only an invariant violation in a prompt that will actually be sent.
-pub(crate) fn pair_in_flight_calls_for_estimate(items: &mut std::sync::Arc<Vec<ResponseItem>>) {
+pub(crate) fn pair_in_flight_calls_for_estimate(
+    items: &mut std::sync::Arc<Vec<ResponseItem>>,
+) -> bool {
     let missing_outputs_to_insert = collect_missing_call_outputs(items, MissingOutputUse::Estimate);
-    if !missing_outputs_to_insert.is_empty() {
-        insert_items_after(std::sync::Arc::make_mut(items), missing_outputs_to_insert);
+    if missing_outputs_to_insert.is_empty() {
+        return false;
     }
+    insert_items_after(std::sync::Arc::make_mut(items), missing_outputs_to_insert);
+    true
 }
 
 /// Insert after original indexes in ascending order, without repeatedly moving

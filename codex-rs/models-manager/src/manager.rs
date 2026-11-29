@@ -1812,8 +1812,8 @@ async fn construct_model_info_from_selected(
         tracing::warn!(%model, "using explicit fallback for quarantined model metadata");
         None
     });
-    // Fallback and default-backed descriptors read the live policy file. The
-    // worker receives only the selected model, never the catalog or its guard.
+    // Fallback and default-backed descriptors may read an explicit policy file
+    // override. The worker receives only the selected model, not the catalog guard.
     let mut info = match remote {
         Some(mut remote) if !remote.uses_default_base_instructions => {
             remote.slug = model.to_string();
@@ -1822,12 +1822,16 @@ async fn construct_model_info_from_selected(
         remote => {
             let model = model.to_string();
             tokio::task::spawn_blocking(move || {
-                let mut info = remote.unwrap_or_else(|| model_info::model_info_from_slug(&model));
-                info.slug = model;
-                if info.uses_default_base_instructions {
+                if let Some(mut info) = remote {
+                    info.slug = model;
                     info.base_instructions = codex_protocol::models::default_base_instructions();
+                    info
+                } else {
+                    // Fallback builds the base and any mirrored personality
+                    // template from one live snapshot. A second refresh here
+                    // could leave an older template overriding the new base.
+                    model_info::model_info_from_slug(&model)
                 }
-                info
             })
             .await
             .unwrap_or_else(|error| {

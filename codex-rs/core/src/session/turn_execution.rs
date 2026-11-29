@@ -17,6 +17,7 @@ use codex_protocol::protocol::TurnTimingDeterministicContinuationReceipt;
 use codex_protocol::protocol::TurnTimingGenerationPurpose;
 use codex_protocol::protocol::TurnTimingProgressKind;
 use codex_tools::ToolName;
+use codex_tools::ToolOutput;
 use codex_tools::ToolOutputOutcome;
 use codex_tools::ToolOutputOutcomeContext;
 use codex_tools::ToolOutputSkipDisposition;
@@ -4405,13 +4406,31 @@ impl TurnExecutionControl {
     pub(crate) fn settle(
         &mut self,
         collector: &SamplingRequestSignalCollector,
+        background_completions: &[(u32, crate::tools::context::ExecCommandToolOutput)],
     ) {
+        // Do not turn automatic collection into a sampled call, wait result,
+        // or a validation launch. Its owner signal is eligible only for an
+        // already tracked process, after ordered history accepted the receipt.
+        let background_outcomes = background_completions.iter()
+            .filter_map(|(id, output)| {
+                let mut signal = output.sampling_request_signal()?;
+                signal["collected_command_passed"].as_bool()?;
+                signal["observed_process_id"] = serde_json::json!(id);
+                Some(SamplingToolOutcome::from_signal(
+                    u64::MAX,
+                    output.outcome_context(),
+                    None,
+                    Some(&signal),
+                ))
+            })
+            .collect::<Vec<_>>();
         // Keep only the latest terminal observation for each check in this turn.
         {
             let state = collector.state.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut outcomes = state.outcomes.iter().collect::<Vec<_>>();
             outcomes.sort_by_key(|outcome| outcome.ordinal);
+            outcomes.extend(background_outcomes.iter());
             for outcome in outcomes {
                 let pending = outcome.observed_process_id
                     .and_then(|id| self.pending_validation_processes.get(&id).cloned());

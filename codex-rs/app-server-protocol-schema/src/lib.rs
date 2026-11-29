@@ -1,4 +1,4 @@
-//! App-server schema and TypeScript generation; see the [source map](../README.md).
+//! App-server schema and TypeScript generation.
 
 mod export;
 mod schema_fixtures;

@@ -1,4 +1,4 @@
-// KD4: production-only 4fffad30 vendor; test/doc examples omitted, handshake log redacted. See README.md.
+// KD4: production-only 4fffad30 vendor; test/doc examples omitted, handshake log redacted.
 use std::{borrow::Cow, fmt::Debug, iter::FromIterator, str::FromStr};
 
 use bytes::BytesMut;

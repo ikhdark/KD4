@@ -161,12 +161,14 @@ class _NotificationQueue:
                 # Empty-check and subscription share the producer's lock.
                 self._async_waiters.add(registration)
             try:
-                await asyncio.wait_for(waiter, remaining)
-            except asyncio.TimeoutError:
-                pass  # Recheck sticky failure, queued data and route deadline.
+                # On Python 3.10 wait_for can swallow cancellation if its
+                # inner future completes concurrently. Wait only for the
+                # wakeup, then recheck the queue without consuming on cancel.
+                await asyncio.wait((waiter,), timeout=remaining)
             finally:
                 with self._condition:
                     self._async_waiters.discard(registration)
+                waiter.cancel()
 
     def fail(self, exc: BaseException, *, drain: bool = False) -> None:
         with self._condition:

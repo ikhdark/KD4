@@ -1,4 +1,4 @@
-// KD4: production-only 4fffad30 vendor; test/doc examples omitted, handshake log redacted. See README.md.
+// KD4: production-only 4fffad30 vendor; test/doc examples omitted, handshake log redacted.
 //! Implements "permessage-deflate" PMCE defined in [RFC 7692 Section 7]
 //!
 //! [RFC 7692 Section 7]: https://tools.ietf.org/html/rfc7692#section-7

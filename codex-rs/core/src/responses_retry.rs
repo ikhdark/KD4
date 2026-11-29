@@ -18,6 +18,7 @@ use codex_model_client::client_common::ResponseAttemptIdentity;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::UsageLimitReachedError;
+use codex_protocol::error::WebsocketRecoveryReason;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
@@ -238,7 +239,7 @@ pub(crate) async fn handle_retryable_response_stream_error(
         retry_after.is_some(),
     )?;
 
-    if matches!(&err, CodexErr::WebsocketRejected { .. }) {
+    if let CodexErr::WebsocketRejected { reason, .. } = &err {
         if err.requires_http_fallback() {
             if !client_session.try_switch_fallback_transport(&turn_context.session_telemetry) {
                 return Err(err);
@@ -266,8 +267,13 @@ pub(crate) async fn handle_retryable_response_stream_error(
             retry_state.repaired_explicit_rejection = true;
             record_decision(&err, RetryAction::WebsocketRepair,
                 Some(retry_after.map_or(Duration::ZERO, |advice| advice.remaining_delay())));
-            // Retire the chain/socket so the next request carries full authoritative input.
-            client_session.replace_websocket_for_recovery();
+            // Reconnect and replay full input in either case. A missing ID alone
+            // does not require abandoning the provider's same-turn affinity.
+            if *reason == WebsocketRecoveryReason::PreviousResponseNotFound {
+                client_session.replace_websocket_after_predecessor_eviction();
+            } else {
+                client_session.replace_websocket_for_recovery();
+            }
         }
         retry_state.emit_budget(turn_context, request);
         if let Some(advice) = retry_after {

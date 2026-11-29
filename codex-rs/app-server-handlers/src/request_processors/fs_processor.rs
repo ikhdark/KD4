@@ -283,27 +283,32 @@ impl FsRequestProcessor {
                 "relative_or_other"
             }
         });
-        // A path this host will refuse cannot be recovered from its digest. Keep
-        // its layout only: every letter, digit and non-ASCII character becomes a
-        // class mark and the separators and punctuation stay, so the form a
-        // caller sent is visible without any name it contains.
+        serde_json::json!({"is_string":path.is_some(), "syntax":syntax,
+            "bytes":path.map(str::len),
+            "sha256":path.map(|path| hex::encode(sha2::Sha256::digest(path.as_bytes())))})
+    }
+
+    pub(crate) fn file_path_facts(path: Option<&str>) -> serde_json::Value {
+        let mut facts = Self::directory_path_facts(path);
+        // The refused-file diagnostic needs only separator layout and character
+        // classes. Never copy other punctuation or control characters from a name.
         let shape = path
             .filter(|path| !std::path::Path::new(path).is_absolute())
             .map(|path| {
                 path.chars()
                     .take(512)
                     .map(|character| match character {
+                        '/' => '/',
+                        '\\' => '\\',
                         character if character.is_ascii_alphabetic() => 'a',
                         character if character.is_ascii_digit() => '9',
-                        character if character.is_ascii() => character,
+                        character if character.is_ascii() => '?',
                         _ => 'u',
                     })
                     .collect::<String>()
             });
-        serde_json::json!({"is_string":path.is_some(), "syntax":syntax,
-            "bytes":path.map(str::len),
-            "sha256":path.map(|path| hex::encode(sha2::Sha256::digest(path.as_bytes()))),
-            "refused_shape":shape})
+        facts["refused_shape"] = serde_json::json!(shape);
+        facts
     }
 
     pub(crate) async fn remove(

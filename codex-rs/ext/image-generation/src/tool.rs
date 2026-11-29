@@ -63,7 +63,6 @@ use crate::backend::CodexImagesBackend;
 
 const IMAGE_MODEL: &str = "gpt-image-2";
 const MAX_EDIT_IMAGES: usize = 5;
-const IMAGEGEN_DESCRIPTION: &str = include_str!("../imagegen_description.md");
 const IMAGE_GENERATION_CANCELLED_MESSAGE: &str = "image generation cancelled";
 const IMAGE_OPERATION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const DROPPED_IMAGE_COMPLETION_GRACE: Duration = Duration::from_secs(30);
@@ -96,6 +95,41 @@ struct ImagegenArgs {
     prompt: String,
     referenced_image_paths: Option<Vec<String>>,
     num_last_images_to_include: Option<usize>,
+}
+
+enum ImageReferences<'a> {
+    None,
+    Paths(&'a [String]),
+    Recent(usize),
+}
+
+impl ImagegenArgs {
+    fn references(&self) -> Result<ImageReferences<'_>, FunctionCallError> {
+        // Keep null and empty path arrays equivalent to an omitted selector.
+        let paths = self.referenced_image_paths.as_deref().unwrap_or_default();
+        if paths.len() > MAX_EDIT_IMAGES {
+            return Err(FunctionCallError::RespondToModel(format!(
+                "`referenced_image_paths` must contain at most {MAX_EDIT_IMAGES} paths. \
+                 Ask the user to select fewer images or agree to split the request."
+            )));
+        }
+        match (paths.is_empty(), self.num_last_images_to_include) {
+            (true, None) => Ok(ImageReferences::None),
+            (false, None) => Ok(ImageReferences::Paths(paths)),
+            (true, Some(count)) if (1..=MAX_EDIT_IMAGES).contains(&count) => {
+                Ok(ImageReferences::Recent(count))
+            }
+            (true, Some(_)) => Err(FunctionCallError::RespondToModel(format!(
+                "`num_last_images_to_include` must be between 1 and {MAX_EDIT_IMAGES}. \
+                 Use readable paths for all targets or ask the user to reattach, select fewer, \
+                 or agree to split the request."
+            ))),
+            (false, Some(_)) => Err(FunctionCallError::RespondToModel(
+                "provide only one of `referenced_image_paths` or `num_last_images_to_include`"
+                    .to_string(),
+            )),
+        }
+    }
 }
 
 fn legacy_end_event(item: &ImageGenerationItem) -> EventMsg {
@@ -387,20 +421,12 @@ fn image_history_requirement(payload: &ToolPayload) -> ConversationHistoryRequir
     let ToolPayload::Function { arguments } = payload else {
         return ConversationHistoryRequirement::None;
     };
-    match serde_json::from_str::<ImagegenArgs>(arguments) {
-        Ok(args)
-            if args
-                .referenced_image_paths
-                .as_deref()
-                .unwrap_or_default()
-                .is_empty()
-                && args
-                    .num_last_images_to_include
-                    .is_some_and(|count| (1..=MAX_EDIT_IMAGES).contains(&count)) =>
-        {
-            ConversationHistoryRequirement::Full
-        }
-        Ok(_) | Err(_) => ConversationHistoryRequirement::None,
+    if serde_json::from_str::<ImagegenArgs>(arguments)
+        .is_ok_and(|args| matches!(args.references(), Ok(ImageReferences::Recent(_))))
+    {
+        ConversationHistoryRequirement::Full
+    } else {
+        ConversationHistoryRequirement::None
     }
 }
 
@@ -491,14 +517,8 @@ async fn request_for_call_args(
     primary_environment_id: Option<&str>,
     environments: &[ToolEnvironment],
 ) -> Result<ImageRequest, FunctionCallError> {
-    let paths = args.referenced_image_paths.as_deref().unwrap_or_default();
-    if paths.len() > MAX_EDIT_IMAGES {
-        return Err(FunctionCallError::RespondToModel(format!(
-            "`referenced_image_paths` must contain at most {MAX_EDIT_IMAGES} paths"
-        )));
-    }
-    let images = match (paths.is_empty(), args.num_last_images_to_include) {
-        (true, None) => {
+    let images = match args.references()? {
+        ImageReferences::None => {
             return Ok(ImageRequest::Generate(ImageGenerationRequest {
                 prompt: args.prompt.clone(),
                 background: Some(ImageBackground::Auto),
@@ -508,7 +528,7 @@ async fn request_for_call_args(
                 size: Some("auto".to_string()),
             }));
         }
-        (false, None) => {
+        ImageReferences::Paths(paths) => {
             let Some(primary_environment_id) = primary_environment_id else {
                 return Err(FunctionCallError::RespondToModel(
                     "referenced image paths are unavailable in this session".to_string(),
@@ -529,30 +549,20 @@ async fn request_for_call_args(
             }
             images
         }
-        (true, Some(count)) => {
-            if !(1..=MAX_EDIT_IMAGES).contains(&count) {
-                return Err(FunctionCallError::RespondToModel(format!(
-                    "`num_last_images_to_include` must be between 1 and {MAX_EDIT_IMAGES}"
-                )));
-            }
+        ImageReferences::Recent(count) => {
             // An ordinal must never fall back to an older surviving image when
             // compaction may have evicted a newer one. Only the post-checkpoint
             // suffix has known chronology; unavailable references require reattachment.
             let images = recent_images(history, count);
             if images.len() != count {
                 return Err(FunctionCallError::RespondToModel(format!(
-                    "requested the last {count} conversation images, but only {} were available",
+                    "requested the last {count} conversation images, but only {} were available \
+                     since the latest compaction checkpoint (or session start). Use readable \
+                     paths for all targets or ask the user to reattach the missing images.",
                     images.len()
                 )));
             }
             images
-        }
-        (false, Some(_)) => {
-            return Err(FunctionCallError::RespondToModel(
-                "provide only one of `referenced_image_paths` or \
-                 `num_last_images_to_include`"
-                    .to_string(),
-            ));
         }
     };
 
@@ -755,7 +765,21 @@ fn imagegen_tool_spec() -> ToolSpec {
         description: default_namespace_description(IMAGE_GEN_NAMESPACE),
         tools: vec![ResponsesApiNamespaceTool::Function(ResponsesApiTool {
             name: IMAGEGEN_TOOL_NAME.to_string(),
-            description: IMAGEGEN_DESCRIPTION.to_string(),
+            description: format!(
+                "Generate or edit images directly unless the user requests another workflow. \
+                 Do not reconfirm unless required inputs are unavailable. Omit both selectors for \
+                 text-only generation; references for a new composition also use the edit endpoint. \
+                 Inspect unseen local images with `view_image`. Use `referenced_image_paths` when \
+                 all targets have paths readable in the primary environment (relative to its cwd). \
+                 Otherwise use the smallest `num_last_images_to_include` covering all targets since \
+                 the latest compaction checkpoint, or since session start if there is no checkpoint. \
+                 Use one selector, up to {MAX_EDIT_IMAGES} images, without dropping targets. \
+                 If no selector fits, explain why and ask to reattach, narrow, or agree to split. \
+                 In Code Mode use `generatedImage(result)`. For image-only requests, let the image \
+                 stand alone; otherwise finish saving, integration, and verification and report \
+                 final paths. Authorized local post-processing, including chroma-key removal for \
+                 transparency, is allowed; preserve the generated original."
+            ),
             strict: false,
             parameters: parse_tool_input_schema(&input_schema)
                 .unwrap_or_else(|err| panic!("imagegen input schema should parse: {err}")),

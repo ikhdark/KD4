@@ -95,7 +95,9 @@ class _Operation:
 
 @dataclass(slots=True)
 class _Write:
-    line: str
+    line: bytes
+    deadline: float | None
+    operation_cancelled: threading.Event
     done: threading.Event = field(default_factory=threading.Event)
     error: BaseException | None = None
     lock: LockType = field(default_factory=threading.Lock)
@@ -339,6 +341,7 @@ class CodexClient:
     def _operation(
         self, cancelled: threading.Event | None = None, *, control: bool = False,
         rpc_control: bool = False, expected_epoch: int | None = None,
+        deadline: float | None = None,
     ) -> Iterator[_Operation]:
         current = getattr(self._operation_local, "current", None)
         if current is not None:
@@ -356,7 +359,7 @@ class CodexClient:
                 ):
                     raise TransportClosedError("turn handle belongs to a closed Codex process")
                 operation = _Operation(
-                    time.monotonic() + self.config.operation_timeout_s,
+                    time.monotonic() + self.config.operation_timeout_s if deadline is None else deadline,
                     cancelled if cancelled is not None else threading.Event(),
                     self._proc,
                     self._router,
@@ -420,13 +423,22 @@ class CodexClient:
         self.close()
 
     def start(self) -> None:
+        self._start_process()
+
+    def _start_process(self) -> bool:
+        """Start the process and indicate whether this caller created it."""
         with self._lifecycle_lock:
+            operation = getattr(self._operation_local, "current", None)
+            if operation is not None:
+                self._check_operation(operation)
+                if operation.generation_bound and operation.proc is not self._proc:
+                    raise TransportClosedError("operation belongs to a previous transport")
             if self._closing:
                 raise TransportClosedError("Codex process is closing")
             if self._proc is not None:
                 if self._stopped.is_set():
                     raise TransportClosedError("failed transport must be closed before restart")
-                return
+                return False
             if any(
                 thread is not None and thread.is_alive()
                 for thread in (
@@ -486,14 +498,14 @@ class CodexClient:
                 daemon=True,
             )
             self._writer_thread.start()
-            operation = getattr(self._operation_local, "current", None)
-            if operation is not None and operation.proc is None:
+            if operation is not None:
                 operation.proc, operation.router = proc, router
                 operation.epoch = self._process_epoch
             self._start_stderr_drain_thread(proc)
             delivery_lock = threading.Lock()
             self._start_reader_thread(proc, router, delivery_lock)
             self._start_exit_observer(proc, router, self._reader_thread, delivery_lock)
+            return True
 
     def close(self) -> None:
         with self._lifecycle_lock:
@@ -515,14 +527,21 @@ class CodexClient:
                 self._reader_thread,
                 self._exit_thread,
             )
-            stopped.set()
         deadline = time.monotonic() + self.config.shutdown_timeout_s
         try:
+            # Signal before waking a writer that will close/flush stdin on exit.
+            # Neither termination nor joining the pipe owner requires its lock.
+            try:
+                proc.terminate()
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            stopped.set()
             router.fail_all(
                 TransportClosedError("Codex process was closed"), discard_completed=True
             )
-            # The writer owns stdin, including close/flush. Terminate first so a
-            # full pipe cannot keep shutdown behind a blocked write or flush.
             while True:
                 try:
                     pending = writes.get_nowait()
@@ -533,7 +552,6 @@ class CodexClient:
                     pending.done.set()
             writes.put_nowait(None)
             try:
-                proc.terminate()
                 proc.wait(timeout=max(0.0, (deadline - time.monotonic()) / 2))
             except (OSError, subprocess.TimeoutExpired):
                 try:
@@ -659,11 +677,13 @@ class CodexClient:
     def register_login_notifications(self, login_id: str) -> None:
         """Start routing notifications for one interactive login attempt."""
         operation = getattr(self._operation_local, "current", None)
-        self._router.register_login(login_id, deadline=operation.deadline if operation else None)
+        router = operation.router if operation is not None else self._router
+        router.register_login(login_id, deadline=operation.deadline if operation else None)
 
     def unregister_login_notifications(self, login_id: str) -> None:
         """Stop routing notifications for one interactive login attempt."""
-        self._router.unregister_login(login_id)
+        operation = getattr(self._operation_local, "current", None)
+        (operation.router if operation is not None else self._router).unregister_login(login_id)
 
     def next_login_notification(
         self, login_id: str, timeout_s: float | None = None
@@ -929,7 +949,7 @@ class CodexClient:
                 timeout = min(self._check_operation(operation), deadline - time.monotonic())
                 turn_id = state.wait_for_start(max(0.0, timeout))
             if turn_id is None:
-                raise CodexError(
+                raise TimeoutError(
                     "timed out waiting for goal turn to start after "
                     f"{int(_GOAL_START_TIMEOUT_S)} seconds"
                 )
@@ -1335,7 +1355,7 @@ class CodexClient:
 
         def reply(
             payload: JsonObject, *, wait_for_write: bool = True,
-            serialized_result: str | None = None,
+            serialized_line: bytes | None = None,
         ) -> None:
             # Never send an old approval onto a replacement transport. Recheck
             # at the write owner as well, since restart can race this snapshot.
@@ -1355,20 +1375,22 @@ class CodexClient:
                     operation.deadline = time.monotonic() + self.config.operation_timeout_s
                 self._write_message(
                     payload, proc=proc, wait_for_write=wait_for_write,
-                    serialized_result=serialized_result,
+                    serialized_line=serialized_line,
                 )
 
+        def error_reply(message: str) -> tuple[JsonObject, bytes]:
+            payload: JsonObject = {"id": msg["id"], "error": {"code": -32603, "message": message}}
+            line = self._encode_message(payload)
+            if len(line) > self.config.max_message_bytes:
+                # Do not turn an oversized exception description into a failed
+                # transport when the request ID and a short error still fit.
+                payload = {"id": msg["id"], "error": {"code": -32603, "message": "callback failed"}}
+                line = self._encode_message(payload)
+            return payload, line
+
         if not self._server_request_slots.acquire(blocking=False):
-            reply(
-                {
-                    "id": msg["id"],
-                    "error": {
-                        "code": -32603,
-                        "message": "server-request callback capacity exhausted",
-                    },
-                },
-                wait_for_write=False,
-            )
+            payload, line = error_reply("server-request callback capacity exhausted")
+            reply(payload, wait_for_write=False, serialized_line=line)
             return
 
         def run() -> None:
@@ -1387,30 +1409,25 @@ class CodexClient:
                             or self._closing
                         ):
                             return
-                    serialized_result = None
                     try:
                         response = self._handle_server_request(msg)
                         if not isinstance(response, dict):
                             raise TypeError("server-request callback must return a JSON object")
-                        # Reject malformed callback output before any bytes are
-                        # admitted to the transport, so an error reply is safe.
-                        encoded = json.dumps(response, allow_nan=False)
-                        # Default ensure_ascii=True makes this an exact byte count.
-                        if len(encoded) + 128 > self.config.max_message_bytes:
+                        # Validate the whole reply, including its echoed ID,
+                        # before admission so a per-request error remains safe.
+                        payload: JsonObject = {"id": msg["id"], "result": response}
+                        line = self._encode_message(payload, allow_nan=False)
+                        if len(line) > self.config.max_message_bytes:
                             raise ValueError(
                                 "server-request callback response exceeds message limit"
                             )
-                        payload = {"id": msg["id"], "result": response}
-                        serialized_result = encoded
                     except BaseException as error:
-                        payload = {
-                            "id": msg["id"],
-                            "error": {
-                                "code": -32603,
-                                "message": f"server-request callback failed: {error}"[:1024],
-                            },
-                        }
-                    reply(payload, serialized_result=serialized_result)
+                        try:
+                            description = f"server-request callback failed: {error}"[:1024]
+                        except BaseException:
+                            description = "server-request callback failed"
+                        payload, line = error_reply(description)
+                    reply(payload, serialized_line=line)
             except BaseException as error:
                 if proc is not None:
                     self._abort_transport(proc, router, error)
@@ -1449,15 +1466,19 @@ class CodexClient:
                 if pending is None:
                     break
                 with pending.lock:
-                    if pending.cancelled:
+                    if pending.cancelled or pending.operation_cancelled.is_set():
+                        pending.error = TransportClosedError("operation cancelled before write")
+                    elif pending.deadline is not None and time.monotonic() >= pending.deadline:
+                        pending.error = TimeoutError("operation deadline exceeded before write")
+                    if pending.error is not None:
                         pending.done.set()
                         continue
                     pending.started = True
                 try:
                     if stopped.is_set() or proc.stdin is None:
                         raise TransportClosedError("Codex process was closed")
-                    proc.stdin.write(pending.line)
-                    proc.stdin.flush()
+                    proc.stdin.buffer.write(pending.line)
+                    proc.stdin.buffer.flush()
                 except BaseException as exc:
                     pending.error = exc
                     self._abort_transport(proc, router, exc)
@@ -1472,21 +1493,22 @@ class CodexClient:
                 except OSError:
                     pass
 
+    @staticmethod
+    def _encode_message(payload: JsonObject, *, allow_nan: bool = True) -> bytes:
+        return json.dumps(payload, allow_nan=allow_nan).encode("utf-8") + b"\n"
+
     def _write_message(
         self, payload: JsonObject, *, proc: subprocess.Popen[str] | None = None,
         wait_for_write: bool = True,
-        serialized_result: str | None = None,
+        serialized_line: bytes | None = None,
     ) -> None:
         with self._operation() as operation:
-            if serialized_result is None:
-                line = json.dumps(payload) + "\n"
-            else:
-                # Only callback success replies supply their strictly validated
-                # result. Keep envelope encoding, admission and delivery here.
-                line = '{"id": ' + json.dumps(payload["id"]) + ', "result": ' + serialized_result + '}\n'
-            if len(line.encode("utf-8")) > self.config.max_message_bytes:
+            line = self._encode_message(payload) if serialized_line is None else serialized_line
+            if len(line) > self.config.max_message_bytes:
                 raise CodexError("outbound message size limit exceeded")
-            pending = _Write(line)
+            pending = _Write(
+                line, operation.deadline if wait_for_write else None, operation.cancelled
+            )
             with self._lifecycle_lock:
                 target = proc or self._proc
                 if (
@@ -1563,9 +1585,10 @@ class CodexClient:
         if target is None or target.stdout is None:
             raise TransportClosedError("Codex process is not running")
 
-        line = target.stdout.readline(self.config.max_message_bytes + 1)
+        # Measure the wire bytes before UTF-8 decoding or newline translation.
+        line = target.stdout.buffer.readline(self.config.max_message_bytes + 1)
         with delivery_lock if delivery_lock is not None else nullcontext():
-            if len(line.encode("utf-8")) > self.config.max_message_bytes:
+            if len(line) > self.config.max_message_bytes:
                 raise CodexError("inbound message size limit exceeded")
             if not line:
                 stderr_thread = self._stderr_thread
@@ -1576,8 +1599,8 @@ class CodexClient:
                 )
 
             try:
-                message = json.loads(line)
-            except json.JSONDecodeError as exc:
+                message = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 raise CodexError(f"Invalid JSON-RPC line: {line!r}") from exc
 
             if not isinstance(message, dict):

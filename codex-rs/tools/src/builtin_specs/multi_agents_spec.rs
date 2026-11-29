@@ -80,6 +80,39 @@ impl WaitAgentTimeoutOptions {
 
 pub fn create_spawn_agent_tool_v2(options: SpawnAgentToolOptions) -> ToolSpec {
     let mut properties = spawn_agent_common_properties_v2();
+    let handoff_label = JsonSchema {
+        pattern: Some(r"^[A-Za-z0-9_.:-]+$".to_string()),
+        min_length: Some(1),
+        max_length: Some(128),
+        ..JsonSchema::string(None)
+    };
+    properties.insert(
+        "compact_handoff".to_string(),
+        JsonSchema {
+            description: Some("For the initial message-only attempt, request one V1 JSON finding handoff with a declared scope and disposition vocabulary. Recover it with the exact assignment and attempt IDs. The handoff is a worker claim, not verification or acceptance.".into()),
+            ..JsonSchema::object(
+                BTreeMap::from([
+                    (
+                        "finding_ids".to_string(),
+                        JsonSchema {
+                            max_items: Some(128),
+                            ..JsonSchema::array(handoff_label.clone(), Some("Unique finding IDs; may be empty.".into()))
+                        },
+                    ),
+                    (
+                        "dispositions".to_string(),
+                        JsonSchema {
+                            min_items: Some(1),
+                            max_items: Some(32),
+                            ..JsonSchema::array(handoff_label, Some("Unique allowed disposition labels.".into()))
+                        },
+                    ),
+                ]),
+                Some(vec!["finding_ids".into(), "dispositions".into()]),
+                Some(crate::AdditionalProperties::Boolean(false)),
+            )
+        },
+    );
     // Service tier is an operational override, not agent identity metadata.
     properties.insert(
         "task_name".to_string(),
@@ -751,8 +784,7 @@ fn writable_assignment_schema() -> JsonSchema {
 
 
 // Keep tool/assignment mechanics here; audit policy belongs to the base instructions,
-// and role guidance belongs to config/mod.rs. See core/instruction-architecture.md for
-// ownership.
+// and role guidance belongs to runtime-config/src/config/mod.rs.
 fn spawn_agent_tool_description_v2(
     usage_hint_text: Option<String>,
 ) -> String {

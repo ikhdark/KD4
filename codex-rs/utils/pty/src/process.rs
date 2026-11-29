@@ -528,27 +528,31 @@ impl ProcessHandle {
 
     /// Close pipe input after queued bytes. PTYs return Unsupported without
     /// closing or synthesizing terminal-control bytes. Driver-backed callers
-    /// must release their sender clones before awaiting this receipt.
+    /// must release their sender clones before awaiting this receipt. Without
+    /// a backend receipt this requests close but returns Unsupported.
     pub async fn close_stdin_ordered(&self) -> io::Result<()> {
         if self.has_pty || self.resizer.lock().map_or(true, |resizer| resizer.is_some()) {
             return Err(io::Error::new(io::ErrorKind::Unsupported,
                 "terminal input cannot be half-closed; pipe EOF is not Ctrl-D"));
         }
         self.close_stdin();
-        if let Some(mut receipt) = self.stdin_close_receipt.clone() {
-            let result = receipt.wait_for(Option::is_some).await.map_err(|_| {
-                io::Error::other("stdin writer stopped before reporting ordered input close")
-            })?;
-            return match result.as_ref() {
-                Some(Ok(())) => Ok(()),
-                Some(Err((kind, message))) => Err(io::Error::new(*kind, message.clone())),
-                // `wait_for(Option::is_some)` never yields an empty result.
-                None => Err(io::Error::other(
-                    "stdin writer stopped before reporting ordered input close",
-                )),
-            };
+        let Some(mut receipt) = self.stdin_close_receipt.clone() else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "stdin close requested, but the process driver cannot confirm EOF",
+            ));
+        };
+        let result = receipt.wait_for(Option::is_some).await.map_err(|_| {
+            io::Error::other("stdin writer stopped before reporting ordered input close")
+        })?;
+        match result.as_ref() {
+            Some(Ok(())) => Ok(()),
+            Some(Err((kind, message))) => Err(io::Error::new(*kind, message.clone())),
+            // `wait_for(Option::is_some)` never yields an empty result.
+            None => Err(io::Error::other(
+                "stdin writer stopped before reporting ordered input close",
+            )),
         }
-        Ok(())
     }
 
     /// Closes stdin and releases the pseudoconsole after

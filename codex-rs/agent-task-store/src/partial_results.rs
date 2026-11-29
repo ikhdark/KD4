@@ -66,7 +66,7 @@ pub struct AgentPartialResult {
 }
 
 impl PartialResultDraft {
-    fn validate(&self) -> StoreResult<()> {
+    fn validate(&self, source_required: bool) -> StoreResult<()> {
         let mut ids = HashSet::new();
         for finding in &self.findings {
             if [&finding.id, &finding.defect, &finding.trigger, &finding.remedy]
@@ -80,7 +80,7 @@ impl PartialResultDraft {
         }
         if self.summary.trim().is_empty()
             || self.evidence.trim().is_empty()
-            || self.sources.is_empty()
+            || (source_required && self.sources.is_empty())
             || self.sources.len() > 128
             || self.limitations.iter().any(|value| value.trim().is_empty())
             || self.sources.iter().any(|source| {
@@ -91,7 +91,7 @@ impl PartialResultDraft {
             || serde_json::to_vec(self)?.len() > MAX_PARTIAL_RESULT_BYTES
         {
             return Err(StoreError::InvalidAssignment(
-                "partial result requires nonempty summary/evidence, 1-128 source identities with SHA-256 hashes, explicit limitations (empty allowed), and at most 64 KiB of JSON".into(),
+                format!("partial result requires nonempty summary/evidence, {}-128 source identities with SHA-256 hashes, explicit limitations (empty allowed), and at most 64 KiB of JSON", usize::from(source_required)),
             ));
         }
         Ok(())
@@ -111,7 +111,7 @@ impl LocalAgentTaskStore {
         expected_version: u32,
         draft: PartialResultDraft,
     ) -> StoreResult<AgentPartialResult> {
-        draft.validate()?;
+        draft.validate(/*source_required*/ true)?;
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let attempt = require_active_current_attempt_tx(&mut transaction, attempt_id).await?;
         let assignment = load_assignment_tx(&mut transaction, attempt.assignment_id).await?;
@@ -187,7 +187,8 @@ impl LocalAgentTaskStore {
         attempt_id: AttemptId,
         draft: PartialResultDraft,
     ) -> StoreResult<Option<AgentPartialResult>> {
-        draft.validate()?;
+        // A host checkpoint still records its generation when no tool has run.
+        draft.validate(/*source_required*/ false)?;
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let attempt = require_active_current_attempt_tx(&mut transaction, attempt_id).await?;
         let assignment = load_assignment_tx(&mut transaction, attempt.assignment_id).await?;

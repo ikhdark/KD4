@@ -51,7 +51,15 @@ impl Session {
             String::new()
         };
 
-        let previous_world_state = self.state.lock().await.history.world_state_baseline();
+        // Capture uses the same local baseline as rendering. A staged context
+        // is already in history even when no provider attempt has accepted it.
+        let previous_world_state = {
+            let state = self.state.lock().await;
+            state
+                .pending_context_baseline_ref()
+                .map(|candidate| candidate.world_state_snapshot.clone())
+                .or_else(|| state.history.world_state_baseline())
+        };
         let recovered_agents =
             if step_context.agents_md_freshness != crate::agents_md::AgentsMdFreshness::Refreshed {
                 self.services.agents_md_manager.recovered_snapshot().await
@@ -76,6 +84,17 @@ impl Session {
             } else {
                 world_state.add_extension_section_with_previous(section, rendering);
             }
+        } else if let Some(rendering) = previous_world_state.as_ref().and_then(|previous| {
+            previous.rendered_extension(
+                crate::tools::handlers::evidence_memory::VERIFICATION_LEDGER_SECTION_ID,
+            )
+        }) {
+            // Confirmed absence withdraws the old queue; an unavailable capture above
+            // continues to preserve it instead.
+            world_state.add_removed_extension_section(
+                crate::tools::handlers::evidence_memory::VERIFICATION_LEDGER_SECTION_ID,
+                rendering,
+            );
         }
         world_state.add_section(
             agents_md_state(

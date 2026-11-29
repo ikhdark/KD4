@@ -818,18 +818,16 @@ fn classify_argv_at_depth(
         && let Some(index) = node_command_index(&binary, args)
         && args[index] == "exec"
     {
-        let mut nested = &args[index + 1..];
-        if nested.first().is_some_and(|arg| arg == "--") {
-            nested = &nested[1..];
-        }
-        let Some((program, arguments)) = nested.split_first() else {
-            return ValidationClassification::Opaque;
+        // Package selection can change the child's working directory.
+        return match node_exec_child(&binary, &args[index + 1..]) {
+            Some(NodeExecChild::Command(program, args)) => {
+                classify_argv_at_depth(program, args, depth + 1, &[])
+            }
+            Some(NodeExecChild::Shell(script)) => {
+                classify_simple_script(script, depth + 1, &[], false)
+            }
+            None => ValidationClassification::Opaque,
         };
-        // Do not mistake package/launcher option values for executables.
-        if program.starts_with('-') {
-            return ValidationClassification::Opaque;
-        }
-        return classify_argv_at_depth(program, arguments, depth + 1, runners);
     }
 
     if binary == "uv" && args.first().is_some_and(|arg| arg == "run") {
@@ -1603,10 +1601,7 @@ fn node_command_index(binary: &str, args: &[String]) -> Option<usize> {
         if argument == "--" {
             return args.get(index + 1).map(|_| index + 1);
         }
-        let takes_value = matches!(
-            (binary, argument.as_str()),
-            ("npm", "--prefix") | ("pnpm", "--filter") | ("yarn", "--cwd")
-        );
+        let takes_value = node_project_option_takes_value(binary, argument);
         if takes_value {
             index += 2;
         } else if argument.starts_with('-') {
@@ -1616,6 +1611,61 @@ fn node_command_index(binary: &str, args: &[String]) -> Option<usize> {
         }
     }
     None
+}
+
+fn node_project_option_takes_value(binary: &str, option: &str) -> bool {
+    matches!(
+        (binary, option),
+        ("npm" | "npx", "--prefix" | "--workspace" | "-w")
+            | ("pnpm", "--dir" | "-C" | "--filter" | "-F" | "--filter-prod")
+            | ("yarn", "--cwd")
+    )
+}
+
+enum NodeExecChild<'a> {
+    Command(&'a str, &'a [String]),
+    Shell(&'a str),
+}
+
+/// npm recognizes package and workspace selectors and a literal shell call
+/// after `exec`. Do not interpret their option values as positional children.
+fn node_exec_child<'a>(binary: &str, mut args: &'a [String]) -> Option<NodeExecChild<'a>> {
+    let mut call = None;
+    while let Some((head, tail)) = args.split_first() {
+        if head == "--" {
+            args = tail;
+            break;
+        }
+        if !head.starts_with('-') {
+            break;
+        }
+        if binary != "npm" {
+            return None;
+        }
+        let (option, inline_value) = head
+            .split_once('=')
+            .map_or((head.as_str(), None), |(option, value)| (option, Some(value)));
+        let is_call = matches!(option, "--call" | "-c");
+        if !(is_call || node_project_option_takes_value(binary, option) || option == "--package") {
+            return None;
+        }
+        let (value, remaining) = if let Some(value) = inline_value {
+            (value, tail)
+        } else {
+            let (value, remaining) = tail.split_first()?;
+            (value.as_str(), remaining)
+        };
+        if is_call {
+            call = Some(value);
+        }
+        args = remaining;
+    }
+    if let Some(script) = call {
+        // npm rejects --call together with positional arguments.
+        return args.is_empty().then_some(NodeExecChild::Shell(script));
+    }
+    let (program, args) = args.split_first()?;
+    (!program.starts_with('-')).then_some(NodeExecChild::Command(program.as_str(), args))
 }
 
 fn wrapper_operations(binary: &str, args: &[String]) -> (Vec<ValidationOperation>, bool) {
@@ -2010,6 +2060,25 @@ pub fn validation_resource_cwd_is_unambiguous(program: &str, args: &[String]) ->
             return policy.is_validation() && leaves.len() == 1
                 && leaves[0].split_first().is_some_and(|(program, args)| argv(program, args, depth + 1));
         }
+        if matches!(binary.as_str(), "npx" | "bunx")
+            || (matches!(binary.as_str(), "npm" | "pnpm" | "yarn")
+                && node_command_index(&binary, args).is_some_and(|index| args[index] == "exec"))
+        {
+            return false;
+        }
+        if binary == "just" {
+            let mut index = 0;
+            while let Some(arg) = args.get(index) {
+                if matches!(arg.as_str(), "--command" | "-c" | "--shell-command") {
+                    // Just selects the working directory of its command.
+                    return false;
+                }
+                if !arg.starts_with('-') && !is_shell_assignment(arg) {
+                    break;
+                }
+                index += 1 + if arg.contains('=') { 0 } else { just_option_value_count(arg) };
+            }
+        }
         if binary == "uv" && args.first().is_some_and(|arg| arg == "run") {
             return args.get(1).filter(|arg| !arg.starts_with('-'))
                 .is_some_and(|program| argv(program, &args[2..], depth + 1));
@@ -2191,15 +2260,18 @@ fn policy_argv_inner(
     if matches!(binary.as_str(), "npx" | "bunx") {
         let mut index = 0;
         while let Some(arg) = args.get(index) {
-            if matches!(arg.as_str(), "--package" | "-p") { index += 2; }
-            else if matches!(arg.as_str(), "--call" | "-c") {
+            if matches!(arg.as_str(), "--package" | "-p")
+                || node_project_option_takes_value(&binary, arg)
+            {
+                index += 2;
+            } else if matches!(arg.as_str(), "--call" | "-c") {
                 return args.get(index + 1).map_or(Policy::Opaque, |script| {
-                    policy_script(script, runners, false, depth + 1, leaves)
+                    policy_script(script, &[], false, depth + 1, leaves)
                 });
             } else if arg.starts_with('-') { index += 1; }
             else {
                 let program = arg.split_once('@').filter(|(name, _)| !name.is_empty()).map_or(arg.as_str(), |(name, _)| name);
-                return policy_argv(program, &args[index + 1..], runners, depth + 1, leaves);
+                return policy_argv(program, &args[index + 1..], &[], depth + 1, leaves);
             }
         }
         return Policy::Opaque;
@@ -2208,11 +2280,15 @@ fn policy_argv_inner(
         && let Some(index) = node_command_index(&binary, args)
         && args[index] == "exec"
     {
-        let mut child = &args[index + 1..];
-        if child.first().is_some_and(|arg| arg == "--") { child = &child[1..]; }
-        return child.split_first().map_or(Policy::Opaque, |(program, args)| {
-            policy_argv(program, args, runners, depth + 1, leaves)
-        });
+        return match node_exec_child(&binary, &args[index + 1..]) {
+            Some(NodeExecChild::Command(program, args)) => {
+                policy_argv(program, args, &[], depth + 1, leaves)
+            }
+            Some(NodeExecChild::Shell(script)) => {
+                policy_script(script, &[], false, depth + 1, leaves)
+            }
+            None => Policy::Opaque,
+        };
     }
     if binary == "uv" && args.first().is_some_and(|arg| arg == "run") {
         return args.get(1).filter(|arg| !arg.starts_with('-')).map_or(Policy::Opaque, |program| {
@@ -2706,13 +2782,14 @@ fn policy_just(args: &[String], runners: &[RepositoryRunner], depth: usize, leav
     let mut changed_owner = false;
     while let Some(arg) = args.get(index) {
         if arg == "--command" || arg == "-c" {
+            // Just can select a different recipe cwd even without a flag.
+            // Keep visible child restrictions, but not the launcher's owner.
             return args[index + 1..].split_first().map_or(Policy::Opaque, |(program, args)| {
-                    policy_argv(program, args, runners, depth + 1, leaves)
-                });
+                policy_argv(program, args, &[], depth + 1, leaves)
+            });
         }
         if arg == "--shell-command" {
-            return policy_script(&args[index + 1..].join(" "), runners, false, depth + 1, leaves,
-            );
+            return policy_script(&args[index + 1..].join(" "), &[], false, depth + 1, leaves);
         }
         if matches!(arg.as_str(), "--help" | "-h" | "--version" | "-V" | "--list" | "-l" | "--summary" | "--show" | "-s" | "--dump" | "--usage" | "--groups" | "--variables" | "--dry-run" | "-n") {
             return Policy::ReadOnly;

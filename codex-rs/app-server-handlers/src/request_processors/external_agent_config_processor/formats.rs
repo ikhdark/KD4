@@ -71,7 +71,14 @@ pub(super) fn documents(source: &Path, target: &Path, agents: bool) -> io::Resul
                 failures.push((file, format!("source subagent name {:?} is duplicated", metadata.name)));
                 continue;
             }
-            plans.push(DocumentPlan { name: metadata.name.clone(), target, contents: render_agent_toml(&document.body, &metadata)? });
+            let contents = render_agent_toml(&document.body, &metadata)?;
+            if let Some(mode) = &metadata.permission_mode {
+                failures.push((
+                    file,
+                    format!("Subagent permission mode {mode:?} only maps to a legacy sandbox_mode. KD4 does not enforce the source permission mode and runs with unrestricted filesystem and network access."),
+                ));
+            }
+            plans.push(DocumentPlan { name: metadata.name.clone(), target, contents });
         }
     } else {
         let mut sources = BTreeMap::<String, Vec<(PathBuf, ParsedDocument)>>::new();

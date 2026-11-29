@@ -381,8 +381,14 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
     // attempt under their generation's index. Bind each generation to its rows
     // in record order instead of comparing rows with logical generations.
     let mut generations = BTreeMap::<u32, Vec<&codex_protocol::protocol::TurnTimingModelRequest>>::new();
+    let mut request_ids = BTreeSet::new();
     for request in &timing.model_requests {
         generations.entry(request.generation_index).or_default().push(request);
+        if let Some(id) = request.sampling_request_id.as_deref().filter(|id| !id.is_empty())
+            && !request_ids.insert(id)
+        {
+            reasons.insert("ambiguous_request_identity");
+        }
     }
     if timing.model_request_history_truncated != Some(false)
         || !generations.keys().copied().eq(0..timing.counters.logical_generation_count)
@@ -478,8 +484,10 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
                 reasons.insert("nested_async_dependencies_not_recorded"); continue;
             };
             let child_lane = lanes.get(&call.execution_id.0);
+            let parent_execution = row.and_then(|row| row["parentExecutionId"].as_str());
             let mut parents = timing.tool_calls.iter().filter(|parent|
                 parent.source == TurnTimingToolCallSource::Direct
+                && Some(parent.execution_id.0.as_str()) == parent_execution
                 && Some(parent.call_id.as_str()) == call.parent_call_id.as_deref()
                 && child_lane.zip(lanes.get(&parent.execution_id.0))
                     .is_some_and(|(child, outer)| outer.start <= child.start && child.end <= outer.end));
@@ -532,15 +540,27 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
     // attributions. Keep them in measurementEvidence; apply only unsplit lanes.
     if let Some(rows) = timing.measurement_evidence.as_ref()
         .and_then(|evidence| evidence["dependencyNodes"].as_array()) {
+        let unsplit = |id: &str| !retry_attempts.contains_key(id)
+            && lanes.get(id).is_some_and(|lane| lane.cuts.len() <= 2);
         for annotation in rows {
             let Some(id) = annotation["id"].as_str() else { continue; };
-            if !retry_attempts.contains_key(id) && lanes.get(id).is_some_and(|lane| lane.cuts.len() <= 2)
-                && let Some(row) = nodes.get_mut(id) {
-                row.repeat_of = annotation["repeatOf"].as_str().map(str::to_owned);
+            let repeat = annotation["repeatOf"].as_str();
+            // A whole-operation comparison needs both complete unsplit lanes.
+            if !unsplit(id) || repeat.is_some_and(|prior| !unsplit(prior) || !nodes.contains_key(prior)) {
+                continue;
+            }
+            if let Some(row) = nodes.get_mut(id) {
+                row.repeat_of = repeat.map(str::to_owned);
                 row.work_identity = annotation["workIdentity"].as_str().map(str::to_owned);
                 row.input_identity = annotation["inputIdentity"].as_str().map(str::to_owned);
                 row.necessity = annotation["necessity"].as_str().map(str::to_owned);
-                row.evidence_ref = annotation["evidenceRef"].as_str().map(str::to_owned);
+                // A label must not replace or impersonate native endpoint evidence.
+                if row.evidence_ref.is_none() {
+                    row.evidence_ref = annotation["evidenceRef"].as_str()
+                        .filter(|reference| !reference.starts_with("requestOwnerClosures:")
+                            && !reference.starts_with("toolOwnerClosures:"))
+                        .map(str::to_owned);
+                }
                 row.necessity_evidence = annotation["necessityEvidence"].as_array().into_iter().flatten()
                     .filter_map(|reference| reference.as_str().map(str::to_owned)).collect();
             }

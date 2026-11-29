@@ -148,6 +148,8 @@ pub fn prefer_largest_last_level_cache() -> std::io::Result<LastLevelCachePrefer
 mod windows_cache_preference {
     use super::LastLevelCachePreference;
     use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::SystemInformation::CACHE_RELATIONSHIP;
     use windows_sys::Win32::System::SystemInformation::CpuSetInformation;
     use windows_sys::Win32::System::SystemInformation::GetLogicalProcessorInformationEx;
     use windows_sys::Win32::System::SystemInformation::GetSystemCpuSetInformation;
@@ -208,7 +210,7 @@ mod windows_cache_preference {
             return Ok(LastLevelCachePreference::NotApplicable);
         }
 
-        let ids = cpu_set_ids_for(chosen)?;
+        let ids = cpu_set_ids_for(process, chosen)?;
         if ids.is_empty() {
             return Ok(LastLevelCachePreference::NotApplicable);
         }
@@ -227,28 +229,39 @@ mod windows_cache_preference {
         let mut length = 0u32;
         // SAFETY: A null buffer only reports the required length.
         unsafe { GetLogicalProcessorInformationEx(RelationCache, std::ptr::null_mut(), &mut length) };
-        let buffer = query_buffer(length, |buffer, length| {
+        let (buffer, bytes) = query_buffer(length, |buffer, length| {
             // SAFETY: `buffer` is writable for `length` bytes and 8-byte aligned.
             unsafe { GetLogicalProcessorInformationEx(RelationCache, buffer.cast(), length) }
         })?;
-        let bytes = buffer.len() * std::mem::size_of::<u64>();
         let base = buffer.as_ptr().cast::<u8>();
+        let header_size = std::mem::offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Anonymous);
+        let cache_record_size = header_size + std::mem::size_of::<CACHE_RELATIONSHIP>();
         let mut caches = Vec::new();
         let mut offset = 0usize;
-        while offset + std::mem::size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>() <= bytes {
-            // SAFETY: The record starts inside the returned buffer; read it
-            // without assuming alignment.
-            let record = unsafe {
-                std::ptr::read_unaligned(
-                    base.add(offset).cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(),
+        while bytes - offset >= header_size {
+            // Windows packs variable record sizes, not instances of the largest
+            // union variant. Read only the header, then the reported variant.
+            // SAFETY: The two header fields are within the returned bytes.
+            let (relationship, size) = unsafe {
+                let record = base.add(offset).cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>();
+                (
+                    (&raw const (*record).Relationship).read_unaligned(),
+                    (&raw const (*record).Size).read_unaligned() as usize,
                 )
             };
-            if record.Size == 0 {
-                break;
+            if size < header_size || size > bytes - offset {
+                return Err(std::io::ErrorKind::InvalidData.into());
             }
-            if record.Relationship == RelationCache {
-                // SAFETY: RelationCache records hold the cache variant.
-                let cache = unsafe { record.Anonymous.Cache };
+            if relationship == RelationCache {
+                if size < cache_record_size {
+                    return Err(std::io::ErrorKind::InvalidData.into());
+                }
+                // SAFETY: The cache payload fits within the reported record.
+                let cache = unsafe {
+                    base.add(offset + header_size)
+                        .cast::<CACHE_RELATIONSHIP>()
+                        .read_unaligned()
+                };
                 if cache.Level == 3 {
                     // A cache spanning several groups is outside the supported
                     // single-group topology; report it so the caller declines.
@@ -265,24 +278,25 @@ mod windows_cache_preference {
                     });
                 }
             }
-            offset += record.Size as usize;
+            offset += size;
+        }
+        if offset != bytes {
+            return Err(std::io::ErrorKind::InvalidData.into());
         }
         Ok(caches)
     }
 
-    fn cpu_set_ids_for(cache: &LastLevelCache) -> std::io::Result<Vec<u32>> {
+    fn cpu_set_ids_for(process: HANDLE, cache: &LastLevelCache) -> std::io::Result<Vec<u32>> {
         let mut length = 0u32;
         // SAFETY: A null buffer only reports the required length.
         unsafe {
-            GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut length, std::ptr::null_mut(), 0)
+            GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut length, process, 0)
         };
-        let buffer = query_buffer(length, |buffer, length| {
+        let (buffer, bytes) = query_buffer(length, |buffer, length| {
+            // Pass our handle so Windows distinguishes CPU Sets allocated to us.
             // SAFETY: `buffer` is writable for `*length` bytes and 8-byte aligned.
-            unsafe {
-                GetSystemCpuSetInformation(buffer.cast(), *length, length, std::ptr::null_mut(), 0)
-            }
+            unsafe { GetSystemCpuSetInformation(buffer.cast(), *length, length, process, 0) }
         })?;
-        let bytes = buffer.len() * std::mem::size_of::<u64>();
         let base = buffer.as_ptr().cast::<u8>();
         let mut ids = Vec::new();
         let mut offset = 0usize;
@@ -320,7 +334,7 @@ mod windows_cache_preference {
     fn query_buffer(
         length: u32,
         query: impl FnOnce(*mut u64, &mut u32) -> windows_sys::core::BOOL,
-    ) -> std::io::Result<Vec<u64>> {
+    ) -> std::io::Result<(Vec<u64>, usize)> {
         if length == 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -329,8 +343,10 @@ mod windows_cache_preference {
         if query(buffer.as_mut_ptr(), &mut length) == 0 {
             return Err(std::io::Error::last_os_error());
         }
-        buffer.truncate((length as usize).div_ceil(std::mem::size_of::<u64>()));
-        Ok(buffer)
+        if length as usize > buffer.len() * std::mem::size_of::<u64>() {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        Ok((buffer, length as usize))
     }
 }
 

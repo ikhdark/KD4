@@ -1,8 +1,0 @@
-<user_action>
-  <context>User initiated a review task, but it produced no completed verdict (blocked, interrupted, failed, or invalid output). Resolve any reported blocker before re-initiating `/review` and waiting for it to complete.</context>
-  <action>review</action>
-  <results>
-  None.
-  </results>
-</user_action>
-

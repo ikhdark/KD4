@@ -12,6 +12,7 @@ mod hook_additional_context;
 mod image_generation_instructions;
 mod inter_agent_completion_message;
 mod internal_model_context;
+pub mod mcp_catalog_notice;
 mod model_switch_instructions;
 mod multi_agent_mode_instructions;
 mod personality_spec_instructions;

@@ -878,6 +878,17 @@ impl ConfigManager {
         &self,
         cwd: Option<AbsolutePathBuf>,
     ) -> std::io::Result<ConfigLayerStack> {
+        self.load_config_layers_with_candidate(cwd)
+            .await
+            .map(|(layers, _candidate)| layers)
+    }
+
+    // A consumer that validates the effective config can reject the exact
+    // candidate it used, without clearing a concurrently loaded replacement.
+    pub(crate) async fn load_config_layers_with_candidate(
+        &self,
+        cwd: Option<AbsolutePathBuf>,
+    ) -> std::io::Result<(ConfigLayerStack, CloudConfigBundleLoader)> {
         let generation = self.policy_generation();
         self.validate_policy_generation(generation)?;
         let thread_config_loader = self.current_thread_config_loader();
@@ -896,7 +907,7 @@ impl ConfigManager {
         )
         .await;
         match layers {
-            Ok(layers) => self.with_current_policy(generation, || layers),
+            Ok(layers) => self.with_current_policy(generation, || (layers, loader)),
             Err(err) => {
                 loader.reject_loaded_candidate();
                 Err(err)

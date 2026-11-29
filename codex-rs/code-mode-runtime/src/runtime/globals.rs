@@ -155,7 +155,7 @@ pub(super) fn install_globals(scope: &mut v8::PinScope<'_, '_>) -> Result<(), St
         .ok_or_else(|| "failed to install dependency graph helper".to_string())?;
     // Keep helper registration capabilities private to the owned closures.
     let helpers = format!(
-        "((registerSearchProjection, registerCommandEvidence, observeHelper, readFileFullSnapshot) => {{\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n}})",
+        "((registerSearchProjection, registerCommandEvidence, observeHelper, readFileFullSnapshot) => {{\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n}})",
         include_str!("search_pagination.js"),
         include_str!("orchestration.js"),
         include_str!("source_retrieval.js"),
@@ -165,6 +165,7 @@ pub(super) fn install_globals(scope: &mut v8::PinScope<'_, '_>) -> Result<(), St
         include_str!("command_workflows.js"),
         include_str!("engineering_diff.js"),
         include_str!("diagnostic_inputs.js"),
+        include_str!("evidence_values.js"),
     );
     let orchestration = v8::String::new(scope, &helpers)
         .ok_or_else(|| "failed to allocate orchestration helpers".to_string())?;
@@ -276,20 +277,31 @@ fn resolve_tool_callback(
     args: v8::FunctionCallbackArguments,
     mut retval: v8::ReturnValue<v8::Value>,
 ) {
-    let diagnostic = if args.length() > 1 && !args.get(1).is_undefined() {
+    let options = if args.length() > 1 && !args.get(1).is_undefined() {
         match super::value::v8_value_to_json(scope, args.get(1)) {
-            Ok(Some(options)) if options.is_object() => options["diagnostic"] == true,
+            Ok(Some(options)) if options.is_object() => options,
             _ => {
                 throw_type_error(
                     scope,
-                    "resolve_tool options must be { diagnostic?: boolean }",
+                    "resolve_tool options must be { diagnostic?: boolean, expect_section?: { name: string, text: string } }",
                 );
                 return;
             }
         }
     } else {
-        false
+        serde_json::Value::Null
     };
+    let expected_section = match options.get("expect_section") {
+        None => None,
+        Some(expected) => match (expected["name"].as_str(), expected["text"].as_str()) {
+            (Some(name), Some(text)) if !name.is_empty() => Some((name, text)),
+            _ => {
+                throw_type_error(scope, "expect_section requires a nonempty name and exact text");
+                return;
+            }
+        },
+    };
+    let diagnostic = options["diagnostic"] == true || expected_section.is_some();
     let requested_name = (args.length() > 0 && args.get(0).is_string())
         .then(|| args.get(0).to_rust_string_lossy(scope));
     let enabled_tools = scope
@@ -314,6 +326,28 @@ fn resolve_tool_callback(
         retval.set(v8::undefined(scope).into());
         return;
     };
+    if let Some((name, expected)) = expected_section {
+        let Some(tool) = enabled_tools.as_deref().and_then(|catalog| catalog.get(index)) else {
+            throw_type_error(scope, "missing enabled tool");
+            return;
+        };
+        // Compare the admitted entry, not the callable's mutable properties.
+        // In particular, the prose listing available sections is not a section.
+        let observed = codex_code_mode_protocol::contract_section(&tool.description, name);
+        if observed != Some(expected) {
+            let value = serde_json::json!({
+                "status": "contract_changed",
+                "name": requested_name,
+                "section": name,
+                "observed": observed,
+            });
+            match super::value::json_to_v8(scope, &value) {
+                Some(value) => retval.set(value),
+                None => throw_type_error(scope, "failed to create section diagnostic"),
+            }
+            return;
+        }
+    }
     match tool_function(scope, index) {
         Ok(function) => retval.set(function.into()),
         Err(error) => throw_type_error(scope, &error),

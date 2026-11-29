@@ -61,7 +61,7 @@ class MessageRouter:
         self._turn_notifications: dict[str, _NotificationQueue] = {}
         self._pending_turn_notifications: dict[str, deque[tuple[Notification, int]]] = {}
         self._abandoned_turns: set[str] = set()
-        self._terminal_turns: set[str] = set()
+        self._terminal_turns: dict[str, float] = {}
         # Retirement evidence only; never used to certify retained completion.
         self._observed_terminal_turns: set[str] = set()
         self._goal_operations: dict[str, _GoalOperationState] = {}
@@ -89,7 +89,7 @@ class MessageRouter:
             self._turn_notifications.keys()
             | self._pending_turn_notifications.keys()
             | self._abandoned_turns
-            | self._terminal_turns
+            | self._terminal_turns.keys()
         )
 
     def _allocated_route_count(self) -> int:
@@ -145,7 +145,7 @@ class MessageRouter:
             if kind == "turn":
                 self._discard_pending(self._pending_turn_notifications.pop(unclaimed, deque()))
                 route = self._turn_notifications.pop(unclaimed, None)
-                self._terminal_turns.discard(unclaimed)
+                self._terminal_turns.pop(unclaimed, None)
                 self._observed_terminal_turns.discard(unclaimed)
             else:
                 self._discard_pending(self._pending_login_notifications.pop(unclaimed, deque()))
@@ -349,10 +349,20 @@ class MessageRouter:
             turn_queue.deadline = time.monotonic() + self._turn_timeout_s
         with self._lock:
             self._promote_start("turn", turn_id, reservation)
+            if turn_id in self._turn_notifications:
+                if self._failure is not None and turn_id not in self._terminal_turns:
+                    raise self._failure
+                return
+            completed_at = self._terminal_turns.get(turn_id)
+            if completed_at is not None and turn_queue.deadline is not None:
+                if completed_at < turn_queue.deadline:
+                    # The terminal was already retained before route registration.
+                    turn_queue.deadline = None
+                else:
+                    self._terminal_turns.pop(turn_id)
+                    self._discard_pending(self._pending_turn_notifications.pop(turn_id, deque()))
             if self._failure is not None and turn_id not in self._terminal_turns:
                 raise self._failure
-            if turn_id in self._turn_notifications:
-                return
             if turn_id in self._abandoned_turns:
                 raise RuntimeError(f"turn {turn_id!r} was abandoned")
             # A turn can emit events immediately after turn/start, before the
@@ -375,7 +385,7 @@ class MessageRouter:
                 self._speculative_starts["turn"].pop(turn_id)
                 turn_queue = self._turn_notifications.pop(turn_id, None)
                 self._discard_pending(self._pending_turn_notifications.pop(turn_id, deque()))
-                self._terminal_turns.discard(turn_id)
+                self._terminal_turns.pop(turn_id, None)
                 self._observed_terminal_turns.discard(turn_id)
                 if turn_queue is not None:
                     turn_queue.fail(TransportClosedError("turn notifications unregistered"))
@@ -383,7 +393,7 @@ class MessageRouter:
             turn_queue = self._turn_notifications.pop(turn_id, None)
             self._discard_pending(self._pending_turn_notifications.pop(turn_id, deque()))
             if turn_id in self._observed_terminal_turns or turn_id in self._terminal_turns:
-                self._terminal_turns.discard(turn_id)
+                self._terminal_turns.pop(turn_id, None)
                 self._observed_terminal_turns.discard(turn_id)
             elif turn_id not in self._abandoned_turns:
                 self._check_route_capacity("turn", turn_id)
@@ -488,9 +498,14 @@ class MessageRouter:
                 with self._lock:
                     if self._failure is not None:
                         return
-                    victim = None if exc.oversized else self._largest_backlog(exc.item_limit)
-                    if victim is None:
+                    if exc.oversized:
                         victim = self._notification_route(notification)
+                    else:
+                        victim = self._largest_backlog(exc.item_limit)
+                        if victim is None:
+                            # A consumer drained the budget after reserve failed.
+                            # Retry rather than failing an uncongested sender.
+                            continue
                     # Do not retain a producer traceback (and its decoded frame)
                     # in every failed route outside the notification byte budget.
                     self._fail_notification_route(
@@ -563,7 +578,7 @@ class MessageRouter:
                 notifications = self._notification_queue(operation_deadline=False)
                 self._turn_notifications[key] = notifications
             self._discard_pending(self._pending_turn_notifications.pop(key, deque()))
-            self._terminal_turns.discard(key)
+            self._terminal_turns.pop(key, None)
             notifications.fail(exc)
         else:
             notifications = self._login_notifications.get(key) or self._detached_logins.get(key)
@@ -639,7 +654,9 @@ class MessageRouter:
                     self._abandoned_turns.remove(turn_id)
                 return
             turn_queue = self._turn_notifications.get(turn_id)
-            if notification.method == "turn/completed":
+            terminal = notification.method == "turn/completed"
+            completed_at = time.monotonic() if terminal else None
+            if terminal:
                 self._check_route_capacity("turn", turn_id, early=True)
                 self._observed_terminal_turns.add(turn_id)
             if turn_queue is None:
@@ -650,12 +667,12 @@ class MessageRouter:
                     (notification, size)
                 )
             else:
-                if not turn_queue.put(notification):
+                if not turn_queue.put(notification, terminal=terminal):
                     return
-            # Mark terminal only after successful bounded retention, atomically
-            # with failure. Overflow must never certify a missing completion.
-            if notification.method == "turn/completed":
-                self._terminal_turns.add(turn_id)
+            # Mark terminal only after timely bounded retention, atomically
+            # with failure. Timeout or overflow cannot certify completion.
+            if completed_at is not None:
+                self._terminal_turns.setdefault(turn_id, completed_at)
 
     def fail_all(self, exc: BaseException, *, discard_completed: bool = False) -> None:
         """Wake every blocked waiter when the reader thread exits."""

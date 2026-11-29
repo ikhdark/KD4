@@ -40,8 +40,8 @@ use windows_sys::Win32::System::Threading::{
     CreateSemaphoreW, INFINITE, ReleaseSemaphore, WaitForSingleObjectEx,
 };
 
-// KD4: 64 KiB (the network-path maximum) instead of upstream's 16 KiB, so a
-// burst of creates overflows into a rescan far less often (see KD4.md).
+// Use 64 KiB to reduce overflow-triggered rescans during bursts without
+// exceeding the buffer limit for network directories.
 const BUF_SIZE: u32 = 65536;
 
 #[derive(Clone, Copy)]

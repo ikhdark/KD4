@@ -40,6 +40,7 @@ use crate::tools::registry::PreToolUsePayload;
 use crate::tools::registry::ToolExecutionTiming;
 use crate::tools::registry::ToolExecutor;
 use crate::unified_exec::ExecCommandRequest;
+use crate::unified_exec::ManagedBuildWaitKey;
 use crate::unified_exec::UnifiedExecContext;
 use crate::unified_exec::UnifiedExecError;
 use crate::unified_exec::UnifiedExecProcessManager;
@@ -81,6 +82,45 @@ async fn get_command_async(
         command_not_started(format!("shell discovery worker failed: {error}"))
     })?
     .map_err(command_argument_refusal)
+}
+
+// Match an authenticated repository runner, never an executable/display
+// substring. Opaque shell sequences are not the same managed invocation.
+fn is_managed_build(
+    invocation: &CommandInvocation,
+    shell: Option<ShellType>,
+    cwd: &Path,
+) -> bool {
+    use codex_shell_command::validation::standalone_argv;
+    use codex_shell_command::validation::standalone_powershell_argv;
+
+    let argv;
+    let (program, args) = match invocation {
+        CommandInvocation::Argv { program, args } => (program, args.as_slice()),
+        CommandInvocation::Script(script) if shell == Some(ShellType::Cmd) => return false,
+        CommandInvocation::Script(script) => {
+            argv = if shell == Some(ShellType::PowerShell) {
+                standalone_powershell_argv(script)
+            } else {
+                standalone_argv(script)
+            };
+            let Some((program, args)) = argv.as_ref().and_then(|argv| argv.split_first()) else {
+                return false;
+            };
+            (program, args)
+        }
+        CommandInvocation::PowerShellScript(script) => {
+            argv = standalone_powershell_argv(script);
+            let Some((program, args)) = argv.as_ref().and_then(|argv| argv.split_first()) else {
+                return false;
+            };
+            (program, args)
+        }
+    };
+    crate::validation::repository_runners(cwd).iter().any(|runner| {
+        runner.admission_runner.as_deref() == Some("rust_build_status")
+            && runner.matches(program, args)
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -593,10 +633,27 @@ impl ExecCommandHandler {
                 command_not_started(format!("command search worker failed: {error}"))
             })
         };
+        let managed_build_analysis = async {
+            use crate::validation::ValidationPolicyClassification::{TargetedCompilation, Tooling};
+            let Some(cwd) = policy_cwd.filter(|_| {
+                nested && !args.tty && !args.pipe_stdin && !environment_is_remote
+                    && matches!(policy_classification, TargetedCompilation | Tooling)
+            }) else {
+                return false;
+            };
+            let cwd = cwd.to_path_buf();
+            let invocation = command_invocation.clone();
+            let shell = resolved_command.preflight_shell_type;
+            crate::tools::run_blocking_command_analysis(move || {
+                is_managed_build(&invocation, shell, &cwd)
+            })
+            .await
+            .unwrap_or(false)
+        };
         // Pure launch analyses share inputs but not results. Join them before
         // applying observation/approval policy; no process starts in this phase.
-        let (validation_result, search_no_match_eligible) =
-            tokio::join!(validation_analysis, search_analysis);
+        let (validation_result, search_no_match_eligible, managed_build) =
+            tokio::join!(validation_analysis, search_analysis, managed_build_analysis);
         let (mut validation, long_running) = validation_result
             .map_err(|error| command_not_started(format!("command validation worker failed: {error}")))?;
         args.apply_validation_observation_policy(
@@ -798,6 +855,16 @@ impl ExecCommandHandler {
             .with_search_no_match_eligibility(search_no_match_eligible)
             .with_search_environment(&effective_environment);
         drop(key_phase);
+        let managed_build_wait_key = managed_build.then(|| ManagedBuildWaitKey {
+            request_id: turn.sub_id.clone(),
+            environment_owner: turn_environment.owner_id(),
+            fingerprint: attempt_key.fingerprint(),
+        });
+        if let Some(key) = &managed_build_wait_key
+            && let Some(refusal) = manager.managed_build_wait_refusal(key).await
+        {
+            return Err(FunctionCallError::structured(refusal));
+        }
         let validation_attempt = validation_launch;
         let _suite_permit = match crate::validation_task::reserve_policy(
             &session, &turn, &call_id, policy_classification,
@@ -953,6 +1020,7 @@ impl ExecCommandHandler {
                     command,
                     command_for_safety: safety_command,
                     attempt_key: attempt_key.clone(),
+                    managed_build_wait_key,
                     raw_output_artifact: raw_output_artifact.clone(),
                     shell_type,
                     shell_wrapper_is_owned,

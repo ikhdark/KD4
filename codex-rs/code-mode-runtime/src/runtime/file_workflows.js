@@ -139,11 +139,11 @@
   const completeRawHex = (r, size) => r.file_bytes === size && coversRawHex(r, size);
   const rawIdentity = r => ({ path: r.path, environment_id: r.environment_id, bytes: r.file_bytes,
     file_revision: r.file_revision, readback_sha256: r.readback_sha256 });
-  const verifyBytes = async (path, bytes, helper, branch) => {
+  const verifyBytes = async (path, bytes, helper, branch, environment_id) => {
     // Capture the expectation before yielding; callers may mutate a Uint8Array.
     const size = bytes.length;
     const hex = Uint8Array.prototype.toHex.call(bytes);
-    const r = await nativeCall(helper, branch, () => readRawHex(path, Math.max(1, size)));
+    const r = await nativeCall(helper, branch, () => readRawHex(path, Math.max(1, size), environment_id));
     const end = Math.min(r.file_bytes, Math.max(1, size));
     if (!coversRawHex(r, end))
       throw Object.assign(new Error("complete file bytes did not match"), { evidence: r });
@@ -211,6 +211,109 @@
     value: owned(async (helper, path, expected) =>
       verifyBytes(path, smallBytes(expected), helper, 0), "verify_file_bytes"),
   });
+  // The committed change inventory uses resolved native paths. Do not infer a
+  // base for a relative path, match suffixes, case-fold names, or follow aliases.
+  const publishedPathKey = path => {
+    if (!patchPath(path) || !path.isWellFormed()) return undefined;
+    const windows = /^[a-z]:[/\\]/i.test(path) || path.startsWith("\\\\");
+    const normalized = windows ? path.replaceAll("\\", "/") : path;
+    const drive = windows && /^[a-z]:\//i.test(normalized);
+    const unc = windows && normalized.startsWith("//");
+    if (!windows && (!normalized.startsWith("/") || normalized.startsWith("//"))) return undefined;
+    const parts = normalized.slice(drive ? 3 : unc ? 2 : 1).split("/");
+    if ((unc && (parts.length < 3 || parts[0] === "?")) ||
+        parts.some(part => !part || part === "." || part === "..")) return undefined;
+    return drive ? normalized[0].toUpperCase() + normalized.slice(1) : normalized;
+  };
+  Object.defineProperty(globalThis, "verify_published_bytes", {
+    value: owned(async (helper, patch, expected) => {
+      const noReads = () => Array.isArray(expected) && expected.length <= 32
+        ? Array.from(expected, row => ({ path: Array.isArray(row) ? row[0] : undefined, status: "not_read" }))
+        : [];
+      const fail = (message, details, cause) => Object.assign(new Error(message, { cause }),
+        { evidence: { patch, ...details } });
+      // Checking native extraction identity also detects edits to the receipt.
+      let provenance;
+      try {
+        ({ provenance } = extract_result(patch, {
+          fields: [{ name: "operation_id", pointer: "/operation_id" }], format: "text",
+        }));
+      } catch (cause) {
+        throw fail("an unmodified native apply_patch receipt is required", { readbacks: noReads() }, cause);
+      }
+      if (provenance.tool?.name !== "apply_patch" || provenance.tool.namespace !== null ||
+          patch.historical_receipt === true || patch.success !== true || patch.changes_exact !== true ||
+          patch.outcome !== "committed" || !Array.isArray(patch.changes) ||
+          typeof patch.environment_id !== "string" || !patch.environment_id)
+        throw fail("publication was not confirmed by an exact committed patch; do not retry", {
+          provenance, readbacks: noReads(),
+        });
+
+      if (!Array.isArray(expected) || !expected.length || expected.length > 32)
+        throw fail("expected 1–32 [absolute path, text or bytes] declarations", { provenance });
+      const pathIssues = [];
+      const declared = new Set();
+      const files = Array.from(expected, (row, index) => {
+        const path = Array.isArray(row) ? row[0] : undefined;
+        const key = publishedPathKey(path);
+        if (!Array.isArray(row) || row.length !== 2 || key === undefined) {
+          pathIssues.push({ index, path, error: "expected a complete absolute native file path and bytes" });
+          return { path, key };
+        }
+        if (declared.has(key)) pathIssues.push({ index, path, error: "duplicate declared path" });
+        declared.add(key);
+        const file = { path, key };
+        try { file.bytes = smallBytes(row[1]); }
+        catch (cause) { pathIssues.push({ index, path, error: cause.message }); }
+        return file;
+      });
+
+      const changes = new Map();
+      for (const [index, change] of patch.changes.entries()) {
+        const path = change?.path;
+        const key = publishedPathKey(path);
+        const write = change?.write_receipt;
+        if (key === undefined || change.outcome !== "committed" || change.move_path !== null ||
+            (change.kind !== "add" && change.kind !== "update") || !patchHash(write?.sha256) ||
+            !Number.isSafeInteger(write.bytes) || write.bytes < 0) {
+          pathIssues.push({ index, path, error: "not an exact committed add or update with written bytes" });
+          continue;
+        }
+        if (changes.has(key)) pathIssues.push({ index, path, error: "duplicate native change path" });
+        if (!declared.has(key)) pathIssues.push({ index, path, error: "native change was not declared" });
+        changes.set(key, change);
+      }
+      for (const [index, file] of files.entries())
+        if (file.key !== undefined && !changes.has(file.key))
+          pathIssues.push({ index, path: file.path, error: "declared path has no matching native change" });
+      if (pathIssues.length)
+        throw fail("committed patch paths do not match the declared files; no readbacks attempted", {
+          provenance, pathIssues, readbacks: files.map(({ path }) => ({ path, status: "not_read" })),
+        });
+
+      // The caller awaited the patch. Each branch reads the matched native
+      // endpoint in that patch's environment, never a guessed lookup path.
+      const settled = await Promise.allSettled(files.map(async (file, branch) => {
+        const change = changes.get(file.key);
+        const readback = await verifyBytes(change.path, file.bytes, helper, branch, patch.environment_id);
+        if (readback.environment_id !== patch.environment_id || publishedPathKey(readback.path) !== file.key)
+          throw Object.assign(new Error("readback endpoint differs from the committed endpoint"), { evidence: readback });
+        if (readback.bytes !== change.write_receipt.bytes || readback.readback_sha256 !== change.write_receipt.sha256)
+          throw Object.assign(new Error("readback bytes differ from the committed write receipt"), { evidence: readback });
+        return readback;
+      }));
+      const readbacks = settled.map((result, i) => result.status === "fulfilled"
+        ? { path: files[i].path, status: "verified", readback_sha256: result.value.readback_sha256,
+            readback: result.value }
+        : { path: files[i].path, status: "unverified",
+            error: result.reason?.tool_failure?.message ?? result.reason?.message ?? String(result.reason),
+            ...(result.reason?.mismatch ? { mismatch: result.reason.mismatch } : {}),
+            evidence: result.reason?.evidence ?? result.reason?.tool_failure ?? result.reason });
+      if (readbacks.some(row => row.status !== "verified"))
+        throw fail("patch committed; publication readbacks incomplete; do not retry", { provenance, readbacks });
+      return { patch, readbacks };
+    }, "verify_published_bytes"),
+  });
   Object.defineProperty(globalThis, "create_verified_text", {
     value: owned(async (helper, path, content) => {
       if (!patchPath(path) || typeof content !== "string" || !content.isWellFormed())
@@ -226,6 +329,89 @@
           { evidence: { patch, readback: cause.evidence ?? cause } });
       }
     }, "create_verified_text"),
+  });
+
+  // Persist one already-selected exact log span without reacquiring the
+  // artifact or treating its canonical size as the span's byte length.
+  Object.defineProperty(globalThis, "save_selected_text", {
+    value: owned(async (helper, selection, path, index = 0) => {
+      if (!patchPath(path) || !path.isWellFormed() || !Number.isSafeInteger(index) || index < 0)
+        throw new TypeError("expected a patch-safe destination and a native result index");
+      const row = selection?.results?.[index];
+      const start = row?.canonical_range?.start;
+      const end = row?.canonical_range?.end;
+      const content = row?.text;
+      const fail = (message, cause, extra) => Object.assign(new Error(message, { cause }), {
+        evidence: { selection, ...extra },
+      });
+      if (selection?.retained_artifact_complete !== true || row?.status !== "ok" || row.complete !== true ||
+          !["lines", "bytes"].includes(row.selector?.kind) ||
+          !Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(end) || end < start ||
+          end > selection.canonical_bytes || typeof content !== "string" || !content.isWellFormed() ||
+          content.length > 1024 * 1024 || end - start > 1024 * 1024)
+        throw fail("one exact retained UTF-8 selection of at most 1 MiB is required");
+
+      let provenance;
+      try {
+        ({ provenance } = extract_result(selection, {
+          fields: [{ name: "artifact_id", pointer: "/artifact_id" }], format: "text",
+        }));
+      } catch (cause) {
+        throw fail("an unmodified native read_tool_output receipt is required", cause);
+      }
+      if (provenance.tool?.name !== "read_tool_output" || provenance.tool.namespace !== null)
+        throw fail("an unmodified native read_tool_output receipt is required");
+
+      const bytes = new TextEncoder().encode(content);
+      if (bytes.length !== end - start)
+        throw fail("selected text does not cover the declared byte span");
+
+      const patch = await nativeCall(helper, 0, () => apply(exactTextAdd(path, content)));
+      const change = patch.changes?.[0];
+      if (patch.success !== true || patch.changes_exact !== true || patch.outcome !== "committed" ||
+          patch.changes?.length !== 1 || change?.kind !== "add" || change.outcome !== "committed" ||
+          publishedPathKey(change.path) === undefined ||
+          typeof patch.environment_id !== "string" || !patch.environment_id ||
+          change.write_receipt?.bytes !== bytes.length || !patchHash(change.write_receipt.sha256))
+        throw fail("create was not confirmed by an exact native receipt; do not retry", undefined, { patch });
+
+      let revision, readback, verified_bytes = 0;
+      try {
+        do {
+          const offset = verified_bytes;
+          const limit = Math.min(offset + rawByteLimit, bytes.length);
+          const expected = Uint8Array.prototype.toHex.call(bytes.subarray(offset, limit));
+          readback = await nativeCall(helper, 0, () => tools.read_file({
+            path: change.path, environment_id: patch.environment_id, encoding: "hex",
+            ...(revision === undefined ? {} : { if_file_revision: revision }),
+            selectors: [{ kind: "bytes", start: offset, end: Math.max(1, limit) }],
+          }));
+          const page = readback.results?.[0];
+          if (readback.complete !== true || readback.read_mode !== "byte_ranges" ||
+              readback.selector_coordinate_space !== "source_bytes" ||
+              readback.environment_id !== patch.environment_id || readback.path !== change.path ||
+              readback.file_bytes !== bytes.length || typeof readback.file_revision !== "string" ||
+              !readback.file_revision || (revision !== undefined && revision !== readback.file_revision) ||
+              readback.results?.length !== 1 || page?.status !== "ok" || page.complete !== true ||
+              page.canonical_range?.start !== offset || page.canonical_range?.end !== limit ||
+              page.exact_bytes !== limit - offset || page.data_hex !== expected)
+            throw new Error("raw readback did not match the written span");
+          revision = readback.file_revision;
+          verified_bytes = limit;
+        } while (verified_bytes < bytes.length);
+        if (bytes.length <= rawByteLimit && readback.readback_sha256 !== change.write_receipt.sha256)
+          throw new Error("complete raw readback digest differs from the write receipt");
+      } catch (cause) {
+        throw fail("create committed; raw readback did not verify it; do not retry", cause, {
+          patch, readback, verified_bytes,
+        });
+      }
+      const source = {
+        artifact_id: selection.artifact_id, source_thread_id: selection.source_thread_id,
+        canonical_range: { start, end }, historical_authenticity: selection.historical_authenticity,
+      };
+      return { patch, source, readback: { ...rawIdentity(readback), bytes: verified_bytes } };
+    }, "save_selected_text"),
   });
 
   Object.defineProperty(globalThis, "create_verified_texts", {
@@ -263,6 +449,72 @@
         throw Object.assign(new Error("batch committed; readbacks incomplete"), { evidence: { patch, readbacks } });
       return { patch, readbacks };
     }, "create_verified_texts"),
+  });
+
+  // Explicit compensation for an existing, bounded UTF-8 file. It is a
+  // second conditional patch, not a rollback of unknown effects or a transaction.
+  Object.defineProperty(globalThis, "replace_with_compensation", {
+    value: async function replace_with_compensation({ path, source_sha256, text, guard, check }) {
+      if (!patchPath(path) || !patchHash(source_sha256) || typeof check !== "function" ||
+          typeof text !== "string" || !text.length || !text.isWellFormed())
+        throw new TypeError("expected a path, full source hash, nonempty UTF-8 text and a declared check");
+      const newBytes = smallBytes(text);
+      if (guard !== undefined && (!Array.isArray(guard) || guard.length > 63))
+        throw new TypeError("guard must contain at most 63 read-only dependency rows");
+      const guards = guard === undefined ? [] : Array.from(guard, row => Array.isArray(row) ? [...row] : row);
+      const source = await readRawHex(path, rawByteLimit);
+      if (!completeRawHex(source, source.file_bytes) || source.file_bytes === 0 ||
+          source.readback_sha256 !== source_sha256)
+        throw Object.assign(new Error("exact nonempty original bytes at the declared revision are required"), {
+          evidence: source,
+        });
+      let preimage;
+      try {
+        preimage = new TextDecoder("utf-8", {fatal:true, ignoreBOM:true})
+          .decode(Uint8Array.fromHex(source.results[0].data_hex));
+      } catch (cause) {
+        throw Object.assign(new Error("original bytes are not valid UTF-8", {cause}), {evidence: source});
+      }
+      if (preimage === text) return {status:"unchanged", readback:rawIdentity(source)};
+
+      const committed = (patch, byteLength) => {
+        const change = patch.changes?.[0];
+        return patch.success === true && patch.changes_exact === true && patch.outcome === "committed" &&
+          patch.environment_id === source.environment_id && patch.changes?.length === 1 &&
+          change?.kind === "update" && change.move_path == null &&
+          patchHash(change.write_receipt?.sha256) && change.write_receipt.bytes === byteLength
+          ? change.write_receipt.sha256 : null;
+      };
+      const patch = await apply_patch_plan({guard:guards, replace:[[path, source_sha256, preimage, text]]});
+      const postHash = committed(patch, newBytes.length);
+      if (postHash === null)
+        throw Object.assign(new Error("write not confirmed; do not retry or compensate"), {evidence: patch});
+
+      let verdict, restore;
+      try {
+        // Only an explicit false reports the declared failure. A thrown or
+        // indeterminate check does not authorize a compensating write.
+        verdict = await check();
+        if (verdict === true) {
+          const readback = await verifyBytes(path, newBytes);
+          if (readback.readback_sha256 === postHash && readback.environment_id === source.environment_id)
+            return {status:"verified", patch, readback};
+          throw Object.assign(new Error("readback does not bind to the committed revision"), {evidence: readback});
+        }
+        if (verdict !== false) throw new Error("check must return true or the declared failure false");
+        restore = await apply_patch_plan({replace:[[path, postHash, text, preimage]]});
+        if (committed(restore, source.file_bytes) !== source_sha256)
+          throw new Error("compensation not confirmed; do not retry");
+        const readback = await verifyBytes(path, smallBytes(preimage));
+        if (readback.readback_sha256 !== source_sha256 || readback.environment_id !== source.environment_id)
+          throw Object.assign(new Error("readback does not bind to the original revision"), {evidence: readback});
+        return {status:"compensated", patch, restore, readback};
+      } catch (cause) {
+        throw Object.assign(new Error("write committed; workflow unsettled; do not retry", {cause}), {
+          evidence: {patch, verdict, restore, failure: cause?.evidence ?? cause?.tool_failure ?? String(cause)},
+        });
+      }
+    },
   });
 
   // Never substitute a combined display, a decoded pipe or the last poll's suffix.

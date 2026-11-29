@@ -1,5 +1,6 @@
 use crate::context::ContextualUserFragment;
 use crate::context::PromptProvenanceSidecar;
+use crate::context::mcp_catalog_notice::project_mcp_catalog_notices;
 use crate::context::world_state::WorldState;
 use crate::context::world_state::WorldStateSnapshot;
 use crate::context_manager::normalize;
@@ -54,8 +55,8 @@ use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
 use std::sync::Weak;
 
-const PREPARED_HISTORY_POLICY_VERSION: u16 = 7;
-const PREPARED_HISTORY_HASH_DOMAIN: &[u8] = b"codex.pending-turn.prepared-history.v7";
+const PREPARED_HISTORY_POLICY_VERSION: u16 = 8;
+const PREPARED_HISTORY_HASH_DOMAIN: &[u8] = b"codex.pending-turn.prepared-history.v8";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PreparedHistoryPolicy {
@@ -371,6 +372,13 @@ impl SamplingProjectionCacheEntry {
 enum PreparedAppendSource {
     Prepared,
     Pending,
+}
+
+#[derive(Clone, Copy)]
+enum ItemTokenEstimateProjection {
+    Raw,
+    Prepared(PreparedHistoryPolicy),
+    Hypothetical(PreparedHistoryPolicy),
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -732,6 +740,10 @@ impl ContextManager {
         self.normalize_history(input_modalities);
         let mut normalized_items = Arc::unwrap_or_clone(self.items);
         retire_expired_turn_advice(&mut normalized_items);
+        project_mcp_catalog_notices(
+            &mut normalized_items,
+            stable_context_target != StableContextTarget::Sampling,
+        );
         let mut filtering_receipts: Arc<[crate::stable_context::StableContextComponent]> = Arc::from([]);
         if stable_context_target == StableContextTarget::Sampling {
             // Remove identical reinjections before latest-wins retirement. If
@@ -740,23 +752,20 @@ impl ContextManager {
             // its identity and turn metadata); changed values still retire below.
             normalized_items =
                 crate::stable_context::filter_unchanged_sampling_context_items(normalized_items);
-            // Retire superseded trusted slots only through the latest real
-            // request. Never hoist surviving fragments or rewrite active-tail
-            // injections on each continuation. Sent task-state snapshots stay
-            // until compaction.
-            if let Some(boundary) = normalized_items.iter().rposition(|item| {
+            // Selected-skill injections follow the user item. Deduplicate
+            // there on first presentation, not when a later user item moves
+            // them into the prefix. Other updates stay in chronological order.
+            if normalized_items.iter().rev().any(|item| {
                 matches!(item, ResponseItem::Message { role, .. } if role == "user")
                     && is_user_turn_boundary(item)
                     && !crate::compact::is_compaction_summary_item(item)
                     && !crate::stable_context::is_trusted_stable_context_item(item)
             }) {
-                let tail = normalized_items.split_off(boundary + 1);
                 let filtered = crate::stable_context::project_sampling_history_with_receipt(
                     normalized_items.into(),
                 );
                 filtering_receipts = Arc::from(filtered.manifest.components());
                 normalized_items = filtered.items.to_vec();
-                normalized_items.extend(tail);
             }
         }
         let normalized_items: Arc<[ResponseItem]> = normalized_items.into();
@@ -912,6 +921,7 @@ impl ContextManager {
         self.normalize_history(input_modalities);
         let mut items = Arc::unwrap_or_clone(self.items);
         retire_expired_turn_advice(&mut items);
+        project_mcp_catalog_notices(&mut items, /*reset*/ true);
         let items: Arc<[ResponseItem]> = items.into();
         *self.local_compaction_items.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(LocalCompactionItemsCacheEntry {
@@ -1125,11 +1135,7 @@ impl ContextManager {
         input_modalities: &[InputModality],
         base_instructions: &BaseInstructions,
     ) -> Option<i64> {
-        // Budgets are computed while a call runs, before its output exists.
-        let mut estimate_source = self.clone();
-        normalize::pair_in_flight_calls_for_estimate(&mut estimate_source.items);
-        let prepared = estimate_source
-            .prepare_for_prompt_target(input_modalities, StableContextTarget::Sampling);
+        let (prepared, projection) = self.prepare_for_sampling_estimate(input_modalities);
         let prepared_items = prepared.shared_items();
         let (projected, tail) = self.sampling_items_for_estimate(&prepared_items);
         self.estimate_projected_items_token_count(
@@ -1137,8 +1143,31 @@ impl ContextManager {
             &projected,
             tail,
             base_instructions,
-            Some(prepared.projection.policy),
+            projection,
         )
+    }
+
+    fn prepare_for_sampling_estimate(
+        &self,
+        input_modalities: &[InputModality],
+    ) -> (PreparedPromptInput, ItemTokenEstimateProjection) {
+        // Budgets can be computed while a call is still running. Its synthetic
+        // result is not a history append: don't let this short-lived source
+        // overwrite the live entry waiting to append the real result.
+        let mut source = self.clone();
+        let hypothetical = normalize::pair_in_flight_calls_for_estimate(&mut source.items);
+        if hypothetical {
+            source.prepared_history = Arc::new(StdMutex::new(None));
+        }
+        let prepared =
+            source.prepare_for_prompt_target(input_modalities, StableContextTarget::Sampling);
+        let policy = prepared.projection.policy;
+        let projection = if hypothetical {
+            ItemTokenEstimateProjection::Hypothetical(policy)
+        } else {
+            ItemTokenEstimateProjection::Prepared(policy)
+        };
+        (prepared, projection)
     }
 
     // Keep the anchored projection shared and borrow its appended source tail.
@@ -1200,15 +1229,16 @@ impl ContextManager {
         )
     }
 
-    /// Propose one later cut without changing the oldest-first default.
+    /// Propose one later cut within the original batch size, preserving the oldest-first default.
     pub fn pressure_retirement_later_cut(
         &self,
         keep_generations: usize,
         target_tokens: u64,
         first_call: &str,
+        max_calls: usize,
     ) -> (Vec<String>, u64, serde_json::Value) {
         self.tool_history.pressure_retirement_decision_excluding(
-            self.items.as_slice(), keep_generations, target_tokens, true, Some(first_call),
+            self.items.as_slice(), keep_generations, target_tokens, true, Some(first_call), max_calls,
         )
     }
 
@@ -1220,9 +1250,9 @@ impl ContextManager {
         input_modalities: &[InputModality],
     ) -> usize {
         let project = |source: &Self| {
-            let mut source = source.clone();
-            normalize::pair_in_flight_calls_for_estimate(&mut source.items);
-            source.prepare_for_prompt_target(input_modalities, StableContextTarget::Sampling)
+            source
+                .prepare_for_sampling_estimate(input_modalities)
+                .0
                 .shared_items()
         };
         let before = project(self);
@@ -1233,6 +1263,41 @@ impl ContextManager {
             .zip(candidate.iter().chain(candidate_tail))
             .take_while(|(a, b)| a == b)
             .count()
+    }
+
+    /// Estimate (shared prefix items, total tokens, divergent suffix tokens)
+    /// in the same sampling projection used for context-window estimates.
+    /// This is a local comparison, not evidence of a provider cache hit.
+    pub fn retirement_sampling_rewrite(
+        &self,
+        revised: &Self,
+        input_modalities: &[InputModality],
+    ) -> (usize, u64, u64) {
+        let before = self
+            .prepare_for_sampling_estimate(input_modalities)
+            .0
+            .shared_items();
+        let after = revised
+            .prepare_for_sampling_estimate(input_modalities)
+            .0
+            .shared_items();
+        let (base, base_tail) = self.sampling_items_for_estimate(&before);
+        let (candidate, candidate_tail) = revised.sampling_items_for_estimate(&after);
+        let after = candidate.iter().chain(candidate_tail);
+        let shared = after
+            .clone()
+            .zip(base.iter().chain(base_tail))
+            .take_while(|(a, b)| a == b)
+            .count();
+        let (mut total, mut suffix) = (0_u64, 0_u64);
+        for (index, item) in after.enumerate() {
+            let tokens = estimate_item_token_count(item) as u64;
+            total = total.saturating_add(tokens);
+            if index >= shared {
+                suffix = suffix.saturating_add(tokens);
+            }
+        }
+        (shared, total, suffix)
     }
 
     pub fn reserved_tool_call_ids(&self) -> std::collections::HashSet<String> {
@@ -1261,7 +1326,7 @@ impl ContextManager {
         projected_items: &Arc<[ResponseItem]>,
         projected_tail: &[ResponseItem],
         base_instructions: &BaseInstructions,
-        policy: Option<PreparedHistoryPolicy>,
+        projection: ItemTokenEstimateProjection,
     ) -> Option<i64> {
         let base_tokens =
             i64::try_from(approx_token_count(&base_instructions.text)).unwrap_or(i64::MAX);
@@ -1309,7 +1374,7 @@ impl ContextManager {
             }
         }
         let retained_tokens =
-            self.estimate_indexed_items_token_count_cached(retained.into_iter(), policy);
+            self.estimate_indexed_items_token_count_cached(retained.into_iter(), projection);
         Some(
             base_tokens
                 .saturating_add(retained_tokens)
@@ -1320,14 +1385,20 @@ impl ContextManager {
     fn estimate_indexed_items_token_count_cached<'a>(
         &self,
         items: impl Iterator<Item = (usize, &'a ResponseItem)>,
-        policy: Option<PreparedHistoryPolicy>,
+        projection: ItemTokenEstimateProjection,
     ) -> i64 {
         // Positions are stable within a projection revision, including items
         // without protocol IDs. Rewrites invalidate the namespace; safe appends
         // carry only unchanged prefix entries forward.
         // Raw history and prepared projections may share item IDs but contain
         // different content, so their estimates must use separate namespaces.
-        let projection_kind = u8::from(policy.is_some());
+        // A synthetic result can shift positions without changing the raw
+        // history revision. Its estimates cannot share real prompt positions.
+        let (projection_kind, policy) = match projection {
+            ItemTokenEstimateProjection::Raw => (0, None),
+            ItemTokenEstimateProjection::Prepared(policy) => (1, Some(policy)),
+            ItemTokenEstimateProjection::Hypothetical(policy) => (2, Some(policy)),
+        };
         let policy_version = policy.map_or(0, |policy| policy.version);
         let supports_images = policy.is_some_and(|policy| policy.supports_images);
         let stable_context_target =
@@ -1514,7 +1585,7 @@ impl ContextManager {
                     .iter()
                     .enumerate()
                     .map(|(index, item)| (tail_start + index, item)),
-                /*policy*/ None,
+                ItemTokenEstimateProjection::Raw,
             );
         last_tokens.saturating_add(items_after_last_model_generated_tokens)
     }
@@ -1557,7 +1628,7 @@ impl ContextManager {
             &projected,
             tail,
             base_instructions,
-            Some(prepared.projection.policy),
+            ItemTokenEstimateProjection::Prepared(prepared.projection.policy),
         );
         let active = if self.requires_local_context_estimate() {
             committed.unwrap_or(0)

@@ -148,7 +148,9 @@ pub fn collect_code_mode_tool_definitions_with_input_schemas<'a>(
         .into_iter()
         .map(|mut definition| {
             if let Some(schema) = canonical_input_schemas.get(&definition.tool_name) {
-                definition.input_schema = Some(schema.clone());
+                // Render the canonical presentation, not provider map or set order.
+                // The registered runtime still validates the authoritative schema.
+                definition.input_schema = Some(crate::json_schema::canonical_schema(schema.clone()));
             }
             codex_code_mode_protocol::augment_tool_definition(definition)
         })

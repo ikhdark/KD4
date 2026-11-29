@@ -176,6 +176,7 @@ struct RecoveryAttemptObservation<'a> {
     started: std::time::Instant,
     phase: &'static str,
     completed: bool,
+    settlement: &'static str,
     audit_only: bool,
     delivery_scope: &'static str,
     selection_observed: bool,
@@ -190,10 +191,11 @@ struct RecoveryAttemptObservation<'a> {
 
 impl Drop for RecoveryAttemptObservation<'_> {
     fn drop(&mut self) {
+        let ended = std::time::Instant::now();
         if !self.audit_only {
-            self.timing.record_artifact_recovery(self.call_id, self.started, serde_json::json!({
+            self.timing.record_artifact_recovery(self.call_id, self.started, ended, serde_json::json!({
                 "artifact_id":self.artifact_id, "source_thread_id":self.source_thread_id,
-                "phase":self.phase, "completed":self.completed,
+                "phase":self.phase, "completed":self.completed, "settlement":self.settlement,
                 "selection_observed":self.selection_observed,
                 "selection_successful":self.selection_successful,
                 "selection_complete":self.selection_complete,
@@ -209,7 +211,7 @@ impl Drop for RecoveryAttemptObservation<'_> {
         tracing::info!(event.name = "codex.tool_output_recovery.attempt_finished",
             thread_id = %self.thread_id, turn_id = self.turn_id, call_id = self.call_id,
             source_thread_id = %self.source_thread_id, artifact_id = self.artifact_id.as_str(),
-            phase = self.phase, completed = self.completed,
+            phase = self.phase, completed = self.completed, settlement = self.settlement,
             delivery_scope = self.delivery_scope,
             selection_observed = self.selection_observed,
             selection_successful = self.selection_successful,
@@ -253,8 +255,13 @@ async fn handle_read_tool_output(
         source_thread_id: invocation.session.thread_id,
         artifact_id: String::new(),
         started: std::time::Instant::now(), phase: "arguments", completed: false,
+        settlement: "abandoned",
         audit_only: false,
-        delivery_scope: "unknown",
+        delivery_scope: if matches!(&invocation.source, ToolCallSource::CodeMode { .. }) {
+            "code_mode"
+        } else {
+            "direct"
+        },
         selection_observed: false,
         selection_successful: false,
         selection_complete: false,
@@ -264,7 +271,21 @@ async fn handle_read_tool_output(
         selected_identity: serde_json::Value::Null,
         native_response_bytes: None,
     };
-    let ToolPayload::Function { ref arguments } = invocation.payload else {
+    let result = select_and_deliver(&invocation, &mut attempt).await;
+    attempt.completed = result.is_ok();
+    attempt.settlement = if result.is_ok() {
+        "returned"
+    } else {
+        "failed"
+    };
+    result
+}
+
+async fn select_and_deliver(
+    invocation: &ToolInvocation,
+    attempt: &mut RecoveryAttemptObservation<'_>,
+) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError> {
+    let ToolPayload::Function { arguments } = &invocation.payload else {
         return Err(FunctionCallError::RespondToModel(
             "read_tool_output received unsupported payload".to_string(),
         ));
@@ -301,17 +322,15 @@ async fn handle_read_tool_output(
             ));
         }
         attempt.phase = "metadata_audit";
-        let result = audit_evidence_handle(&invocation, &args.artifact_id, source_thread_id).await;
-        attempt.completed = result.is_ok();
-        return result;
+        return audit_evidence_handle(invocation, &args.artifact_id, source_thread_id).await;
     }
+    attempt.phase = "selectors";
     let selectors = resolved_selectors(&args)?;
     attempt.requested_selectors = serde_json::to_value(&selectors).unwrap_or_default();
     if !foreign_source {
         attempt.prior_evidence = invocation.session.tool_history_recovery_context(&args.artifact_id).await;
     }
     let code_mode_recovery = matches!(&invocation.source, ToolCallSource::CodeMode { .. });
-    attempt.delivery_scope = if code_mode_recovery { "code_mode" } else { "direct" };
     let delivery_policy = if code_mode_recovery {
         None
     } else {
@@ -381,6 +400,12 @@ async fn handle_read_tool_output(
         let envelope_bytes = serde_json::to_vec(delivered).map_err(|error|
             FunctionCallError::RespondToModel(format!("failed to serialize command recovery: {error}"))
         )?.len();
+        let success = output["results"].as_array().is_some_and(|results|
+            results.iter().all(|result| result["status"] == "ok"));
+        attempt.selection_observed = true;
+        attempt.selection_successful = success;
+        attempt.selection_complete = output["complete"] == true;
+        attempt.retained_artifact_complete = output["retained_artifact_complete"] == true;
         if envelope_bytes > command_delivery_limit {
             let has_source = output["results"].as_array().is_some_and(|results|
                 results.iter().any(|result| ["text", "data_base64"].iter().any(|key|
@@ -411,8 +436,6 @@ async fn handle_read_tool_output(
             command_limit = smaller;
             continue;
         }
-        let success = output["results"].as_array().is_some_and(|results|
-            results.iter().all(|result| result["status"] == "ok"));
         // Plain command logs bypass the snapshot path below. Completed native
         // selections must still discharge this artifact's recovery obligations.
         // Never treat a partial selection or merely retained bytes as delivery.
@@ -434,10 +457,6 @@ async fn handle_read_tool_output(
                 "source": "artifact", "scope": output["artifact_id"],
                 "identity": {"sha256": output["canonical_sha256"], "ranges": ranges},
             }));
-        attempt.selection_observed = true;
-        attempt.selection_successful = success;
-        attempt.selection_complete = output["complete"] == true;
-        attempt.retained_artifact_complete = output["retained_artifact_complete"] == true;
         attempt.selected_identity = evidence.as_ref().map(|evidence| evidence["identity"].clone()).unwrap_or_default();
         attempt.phase = "command_delivery";
         attempt.native_response_bytes = Some(envelope_bytes as u64);
@@ -453,8 +472,8 @@ async fn handle_read_tool_output(
         if let Some(model_value) = model_value {
             result = result.with_model_value(model_value);
         }
-        crate::tools::context::ensure_exact_model_delivery(&result, &invocation)?;
-        record_recovery_metrics(&invocation);
+        crate::tools::context::ensure_exact_model_delivery(&result, invocation)?;
+        record_recovery_metrics(invocation);
         // Command logs return before the snapshot recovery path below. Honor
         // the same opt-in cell allowance without relaxing its hard ceiling.
         if args.cell_recovery
@@ -463,7 +482,6 @@ async fn handle_read_tool_output(
             let tokens = codex_utils_output_truncation::model_token_count(&result.value().to_string());
             invocation.session.services.code_mode_service.raise_output_budget(cell_id, tokens);
         }
-        attempt.completed = true;
         return Ok(boxed_tool_output(result));
     }
     let mut action_bounds_digest = Sha256::new();
@@ -497,7 +515,7 @@ async fn handle_read_tool_output(
         Ok(snapshot) => snapshot,
         Err(ReadToolOutputError::Expired) => {
             let message =
-                missing_artifact_error(&invocation, &args.artifact_id, source_thread_id).await;
+                missing_artifact_error(invocation, &args.artifact_id, source_thread_id).await;
             return Err(FunctionCallError::RespondToModel(message));
         }
         Err(err) => return Err(FunctionCallError::RespondToModel(err.for_model())),
@@ -532,7 +550,7 @@ async fn handle_read_tool_output(
     // Direct reads and in-cell transactions have separate timing contracts.
     // Only direct recovery marks a following provider tool-result generation.
     // Automatic continuation pages are tracked separately by the transaction.
-    record_recovery_metrics(&invocation);
+    record_recovery_metrics(invocation);
 
     let exact_recovery_receipt = exact_code_mode_recovery_receipt(
         code_mode_recovery,
@@ -586,7 +604,7 @@ async fn handle_read_tool_output(
     let mut inner = recovery_tool_output(output, successful, evidence.clone());
     attempt.native_response_bytes = Some(inner.value().to_string().len() as u64);
     attempt.phase = "delivery";
-    crate::tools::context::ensure_exact_model_delivery(&inner, &invocation)?;
+    crate::tools::context::ensure_exact_model_delivery(&inner, invocation)?;
     if (evidence.is_some() || !selectors.is_empty()) && !foreign_source {
         invocation.session.record_tool_history_recovery(
             args.artifact_id.clone(), invocation.call_id.clone(), selectors,
@@ -594,14 +612,14 @@ async fn handle_read_tool_output(
     }
     if acquired_source_bytes {
         let proof = super::read_file::completed_source_inspection_evidence(
-            &invocation, &args.artifact_id, source_bytes, &source_sha256,
+            invocation, &args.artifact_id, source_bytes, &source_sha256,
         ).await;
         if !matches!(&proof, Ok(None)) {
             let mut output = inner.value().clone();
             let mut projected = codex_code_mode::model_visible_tool_result(
                 &ToolName::plain(READ_TOOL_OUTPUT_TOOL_NAME), &output,
             ).unwrap_or_else(|| output.clone());
-            super::read_file::attach_source_inspection_evidence(&mut output, &mut projected, proof, &invocation);
+            super::read_file::attach_source_inspection_evidence(&mut output, &mut projected, proof, invocation);
             inner = recovery_tool_output(output, successful, evidence).with_model_value(projected);
         }
     }
@@ -617,7 +635,6 @@ async fn handle_read_tool_output(
             .code_mode_service
             .raise_output_budget(cell_id, tokens);
     }
-    attempt.completed = true;
     Ok(boxed_tool_output(ReadToolOutputToolOutput {
         inner,
         exact_recovery: exact_recovery_receipt,

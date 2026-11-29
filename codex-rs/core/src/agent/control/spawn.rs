@@ -1,6 +1,8 @@
 use super::residency::is_v2_resident_session_source;
 use super::*;
 use crate::context::ContextualUserFragment;
+use crate::context::EffectiveMultiAgentMode;
+use crate::context::MultiAgentModeInstructions;
 use crate::context::TaskCapsuleFragment;
 use codex_extension_api::ExtensionDataInit;
 use codex_protocol::protocol::DiagnosticOrigins;
@@ -539,7 +541,7 @@ fn keep_forked_rollout_item(item: &RolloutItem, preserve_reference_context_item:
     }
 }
 
-fn keep_forked_replacement_item(item: &ResponseItem, hints: &[String]) -> bool {
+fn keep_forked_replacement_item(item: &ResponseItem, delegation: &ForkedDelegationContext) -> bool {
     let allowed = match item {
         ResponseItem::Message { role, phase, .. } => match role.as_str() {
             "system" | "developer" | "user" => true,
@@ -551,16 +553,23 @@ fn keep_forked_replacement_item(item: &ResponseItem, hints: &[String]) -> bool {
     };
     allowed
         && crate::plan_store::plan_snapshot_from_item(item).is_none()
-        && !is_multi_agent_v2_usage_hint_message(item, hints)
+        && !delegation.excludes_message(item)
 }
 
-fn clone_forked_rollout_item(item: &RolloutItem, hints: &[String]) -> RolloutItem {
+fn clone_forked_rollout_item(item: &RolloutItem, delegation: &ForkedDelegationContext) -> RolloutItem {
     if let RolloutItem::Compacted(compacted) = item {
         RolloutItem::Compacted(codex_protocol::protocol::CompactedItem {
             message: compacted.message.clone(),
             provenance: compacted.provenance.clone(),
             replacement_history: compacted.replacement_history.as_ref().map(|history| {
-                history.iter().filter(|item| keep_forked_replacement_item(item, hints)).cloned().collect()
+                history.iter()
+                    .filter(|item| keep_forked_replacement_item(item, delegation))
+                    .cloned()
+                    .map(|mut item| {
+                        delegation.remove_root_mode(&mut item);
+                        item
+                    })
+                    .collect()
             }),
             window_number: compacted.window_number,
             first_window_id: compacted.first_window_id.clone(),
@@ -569,6 +578,53 @@ fn clone_forked_rollout_item(item: &RolloutItem, hints: &[String]) -> RolloutIte
         })
     } else {
         item.clone()
+    }
+}
+
+struct ForkedDelegationContext {
+    usage_hints: Vec<String>,
+    root_mode_to_drop: Option<String>,
+    configured_policy_marker: String,
+}
+
+impl ForkedDelegationContext {
+    fn excludes_message(&self, item: &ResponseItem) -> bool {
+        is_multi_agent_v2_usage_hint_message(item, &self.usage_hints)
+            || matches!(item, ResponseItem::Message { content, .. }
+                if content.len() == 1 && self.root_mode_index(item).is_some())
+    }
+
+    fn root_mode_index(&self, item: &ResponseItem) -> Option<usize> {
+        let root_mode = self.root_mode_to_drop.as_ref()?;
+        if !crate::stable_context::is_trusted_stable_context_item(item) {
+            return None;
+        }
+        let ResponseItem::Message { role, content, .. } = item else {
+            return None;
+        };
+        if role != "developer" {
+            return None;
+        }
+        // The configured policy marker is followed by arbitrary authored text.
+        // Do not treat an exact quote in that slot as the root-owned mode.
+        content.iter().enumerate().find_map(|(index, part)| {
+            matches!(part, ContentItem::InputText { text } if text == root_mode)
+                .then_some(index)
+                .filter(|index| {
+                    index.checked_sub(1).is_none_or(|previous| {
+                        !matches!(&content[previous], ContentItem::InputText { text }
+                            if text == &self.configured_policy_marker)
+                    })
+                })
+        })
+    }
+
+    fn remove_root_mode(&self, item: &mut ResponseItem) {
+        if let Some(index) = self.root_mode_index(item)
+            && let ResponseItem::Message { content, .. } = item
+        {
+            content.remove(index);
+        }
     }
 }
 
@@ -1852,11 +1908,33 @@ impl AgentControl {
             } else {
                 Vec::new()
             };
+        // Borrow the conversation, not the root's delegation authority. The
+        // retained reference snapshot still drives the child's first mode update.
+        let root_mode_to_drop = (multi_agent_version == MultiAgentVersion::V2)
+            .then(|| MultiAgentModeInstructions::new(EffectiveMultiAgentMode::ScopeBasedRoot))
+            .filter(|root_mode| {
+                config.multi_agent_v2.multi_agent_mode_hint_text.as_deref()
+                    != Some(root_mode.body().as_ref())
+            })
+            .map(|root_mode| root_mode.render());
+        let configured_policy_marker = root_mode_to_drop
+            .as_deref()
+            .and_then(|mode| {
+                crate::stable_context::configured_developer_instructions_sections(Some(mode))
+                    .into_iter()
+                    .next()
+            })
+            .unwrap_or_default();
+        let delegation = ForkedDelegationContext {
+            usage_hints: multi_agent_v2_usage_hint_texts_to_filter,
+            root_mode_to_drop,
+            configured_policy_marker,
+        };
         let preserve_reference_context_item = matches!(fork_mode, SpawnAgentForkMode::FullHistory);
         let keep = |item: &RolloutItem| {
             keep_forked_rollout_item(item, preserve_reference_context_item)
                 && !matches!(item, RolloutItem::ResponseItem(response_item)
-                    if is_multi_agent_v2_usage_hint_message(response_item, &multi_agent_v2_usage_hint_texts_to_filter))
+                    if delegation.excludes_message(response_item))
         };
         let (mut forked_rollout_items, fork_origins) = match fork_mode {
             SpawnAgentForkMode::LastNTurns(last_n_turns) => {
@@ -1869,17 +1947,27 @@ impl AgentControl {
             }
             _ => crate::thread_rollout_truncation::filter_borrowed_rollout_preserving_rollbacks(
                 &parent_history.items, &parent_history.diagnostic_origins, keep,
-                |item| clone_forked_rollout_item(item, &multi_agent_v2_usage_hint_texts_to_filter),
+                |item| clone_forked_rollout_item(item, &delegation),
             ),
         };
         for item in &mut forked_rollout_items {
-            if let RolloutItem::Compacted(compacted) = item
-                && matches!(fork_mode, SpawnAgentForkMode::LastNTurns(_))
-                && let Some(replacement_history) = compacted.replacement_history.as_mut()
-            {
-                replacement_history.retain(|item| keep_forked_replacement_item(
-                    item, &multi_agent_v2_usage_hint_texts_to_filter,
-                ));
+            match item {
+                RolloutItem::ResponseItem(item) => delegation.remove_root_mode(item),
+                RolloutItem::Compacted(compacted)
+                    if matches!(fork_mode, SpawnAgentForkMode::LastNTurns(_)) =>
+                {
+                    if let Some(replacement_history) = compacted.replacement_history.as_mut() {
+                        replacement_history.retain_mut(|item| {
+                            if keep_forked_replacement_item(item, &delegation) {
+                                delegation.remove_root_mode(item);
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    }
+                }
+                _ => {}
             }
         }
         if preserve_reference_context_item && multi_agent_version == MultiAgentVersion::V2 {

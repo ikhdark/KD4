@@ -282,14 +282,13 @@ impl PlanHandler {
                     "update_plan cannot publish after this turn sealed its receipt; no changes were made".into(),
                 ));
             }
+            if let Some(packet) = measurements.as_ref() {
+                turn.turn_timing_state.validate_dependency_annotation_capacity(packet)
+                    .map_err(no_effects)?;
+            }
             // Anchor new work to accepted input, not to its checklist summary.
             // Incremental status updates keep the existing input anchors.
-            let scope_guard = if (requested_args.plan.is_some() || requested_args.inventory.is_some()
-                || !requested_args.pin.is_empty() || !requested_args.superseded.is_empty()
-                || !requested_args.scope_change_instructions.is_empty()
-                || !requested_args.scope_change_refs.is_empty()) && requested_args.needs_scope_inputs(
-                session.services.plan_store.snapshot().await.as_ref(),
-            ) {
+            let scope_guard = if session.services.plan_store.tool_needs_scope_inputs(&requested_args).await {
                 let (guard, inputs) = tokio::select! {
                     result = session.plan_scope_inputs_for_turn(
                         requested_args.anchor_work_input.then_some(turn.sub_id.as_str()),

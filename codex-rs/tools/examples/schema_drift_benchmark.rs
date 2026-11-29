@@ -88,6 +88,86 @@ fn observe_dependency_order(schema: &Value) -> Value {
     json!([observe("dependentRequired"), observe("dependencies")])
 }
 
+// Compare the actual wire and lazy Code Mode outputs, not just the revision hash.
+fn observe_schema_presentation(schema: &Value, reordered: &Value) -> Value {
+    let representation = |input: &Value| {
+        let spec = tool(input);
+        let definitions = codex_tools::collect_code_mode_tool_definitions_with_input_schemas(
+            [&spec],
+            &HashMap::from([(ToolName::plain("lookup"), input.clone())]),
+        );
+        let revision = effective(&spec, input);
+        let artifact = codex_tools::ToolSchemaArtifact::new(vec![spec]);
+        let wire = codex_tools::create_tools_json_for_responses_api(artifact.specs())
+            .expect("Responses tool schema");
+        (
+            serde_json::to_string(&wire).expect("Responses tool JSON"),
+            artifact.digest(),
+            revision,
+            definitions[0].description.clone(),
+        )
+    };
+    let (wire, digest, revision, description) = representation(schema);
+    let (reordered_wire, reordered_digest, reordered_revision, reordered_description) =
+        representation(reordered);
+
+    let mut singleton = schema.clone();
+    singleton["properties"]["tag"]["type"] = json!(["string"]);
+    let (singleton_wire, singleton_digest, singleton_revision, singleton_description) =
+        representation(&singleton);
+
+    // The same input path must still distinguish real restrictions and keep
+    // authored array ordering in literal data and composition/tuple positions.
+    let mut changed = schema.clone();
+    changed["properties"]["value"]["type"] = json!("integer");
+    let (changed_wire, changed_digest, changed_revision, changed_description) =
+        representation(&changed);
+    let mut ordered = schema.clone();
+    ordered["properties"]["value"]["default"] = json!({"required": ["b", "a"]});
+    ordered["properties"]["value"]["enum"] = json!(["y", "x"]);
+    ordered["properties"]["tag"]["anyOf"] = json!([{"type": "number"}, {"type": "string"}]);
+    ordered["properties"]["other"]["prefixItems"] =
+        json!([{"type": "number"}, {"type": "string"}]);
+    let (_, _, _, ordered_description) = representation(&ordered);
+    let mut reversed = ordered.clone();
+    reversed["properties"]["value"]["default"]["required"] = json!(["a", "b"]);
+
+    json!({
+        "object_and_set_permutation": {
+            "wire_equal": wire == reordered_wire,
+            "digest_equal": digest == reordered_digest,
+            "revision_equal": revision == reordered_revision,
+            "declaration_equal": description == reordered_description,
+        },
+        "singleton_type_spelling": {
+            "wire_equal": wire == singleton_wire,
+            "digest_equal": digest == singleton_digest,
+            "revision_equal": revision == singleton_revision,
+            "declaration_equal": description == singleton_description,
+        },
+        "real_type_change": {
+            "wire_distinct": wire != changed_wire,
+            "digest_distinct": digest != changed_digest,
+            "revision_distinct": revision != changed_revision,
+            "declaration_distinct": description != changed_description,
+        },
+        "preservation": {
+            "authoritative_fallback_delivered": description.contains("Authoritative input_schema")
+                && description.contains(r#""dependentRequired":{"value":["other"]}"#)
+                && description.contains("Read a record."),
+            "literal_array_order": ordered_description.contains(r#""default":{"required":["b","a"]}"#)
+                && ordered_description != representation(&reversed).3,
+            "enum_order": ordered_description.contains(r#""enum":["y","x"]"#),
+            "branch_order": ordered_description.contains(
+                r#""anyOf":[{"type":"number"},{"type":"string"}]"#,
+            ),
+            "tuple_order": ordered_description.contains(
+                r#""prefixItems":[{"type":"number"},{"type":"string"}]"#,
+            ),
+        },
+    })
+}
+
 fn main() {
     let schema = json!({
         "type": "object",
@@ -237,6 +317,7 @@ fn main() {
             "workload": "effective-tool-contracts-v1",
             "rows": rows,
             "dependency_order": observe_dependency_order(&schema),
+            "schema_presentation": observe_schema_presentation(&schema, &noise),
         })
     );
 }

@@ -411,12 +411,12 @@ async fn handle_owned(
     } else {
         None
     };
-    let deliver = args.deliver
+    let requested_delivery = args.deliver
         && job.status.as_str() == "completed"
         && progress.failed_items == 0
         && progress.completed_items == progress.total_items
         && job_error.is_none();
-    if deliver {
+    if requested_delivery {
         // Bind delivery to the final durable job state, not the mere presence
         // of a CSV that may have been exported during an earlier progress step.
         export_job_csv_snapshot(db.clone(), &job)
@@ -431,12 +431,15 @@ async fn handle_owned(
     let output_sha256 = db.agent_job_artifact_digest(&job_id).await.map_err(|error| {
         FunctionCallError::RespondToModel(format!("failed to load publication provenance: {error}"))
     })?;
-    // Only the explicitly whole-request batch adapter can settle its own
-    // row, and only after all reports and the final durable export exist.
+    // A completed job is not a terminal delivery until the current export has
+    // durable provenance. Only a standalone call may also settle its own row.
+    let delivery_digest = output_sha256
+        .as_deref()
+        .filter(|_| requested_delivery && !cancellation_token.is_cancelled());
+    let deliver = delivery_digest.is_some();
     let coverage_id = if standalone_batch
-        && deliver
-        && let Some(digest) = output_sha256.as_deref()
-        && !cancellation_token.is_cancelled()
+        && coverage_id.is_some()
+        && let Some(digest) = delivery_digest
     {
         session
             .retain_delegation_coverage(
@@ -472,7 +475,7 @@ async fn handle_owned(
         ))
     })?;
     let mut output = FunctionToolOutput::from_text(content.clone(), Some(true));
-    if deliver {
+    if deliver && !cancellation_token.is_cancelled() {
         let revision = hex::encode(sha2::Sha256::digest(content.as_bytes()));
         output.sampling_request_signal = Some(serde_json::json!({
             "authoritative_wait_owner_v1": {

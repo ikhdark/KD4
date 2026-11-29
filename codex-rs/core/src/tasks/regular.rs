@@ -113,11 +113,13 @@ impl SessionTask for RegularTask {
                     // Completion metadata is not a transcript item. Publish direct
                     // answers through the normal persisted message lifecycle so
                     // clients see them both live and when reopening the thread.
-                    if let Some(message) = turn_result
+                    let direct_final_message = turn_result
                         .surfaced_result
                         .as_ref()
-                        .and_then(|result| result.canonical_message.as_ref())
-                    {
+                        .and_then(|result| result.canonical_message.as_ref());
+                    let has_canonical_final =
+                        turn_result.accepted_final_message.is_some() || direct_final_message.is_some();
+                    if let Some(message) = direct_final_message {
                         published = sess.record_response_item_and_emit_turn_item_if_current(
                             &ctx,
                             ResponseItem::Message {
@@ -151,8 +153,11 @@ impl SessionTask for RegularTask {
                     } else if turn_result.surfaced_result.is_some() {
                         ctx.turn_timing_state.record_surfaced_final_answer();
                     }
+                    // A native final is a local suffix, not part of the provider's
+                    // completed response. The next request must still prove the exact
+                    // preceding provider prefix before sending that suffix as a delta.
                     if published
-                        && turn_result.accepted_final_message.is_some()
+                        && has_canonical_final
                         && let Some(client_session) = final_response_client_session.as_mut()
                         && !cancellation_token.is_cancelled()
                         && ctx.terminal_error.lock().await.is_none()

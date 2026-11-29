@@ -694,7 +694,7 @@ class Thread:
         )
         stream = turn.stream()
         try:
-            return _collect_turn_result(stream, turn_id=turn.id)
+            return _collect_turn_result(stream, turn_id=turn.id, thread_id=turn.thread_id)
         finally:
             stream.close()
 
@@ -796,7 +796,7 @@ class AsyncThread:
         )
         stream = turn.stream()
         try:
-            return await _collect_async_turn_result(stream, turn_id=turn.id)
+            return await _collect_async_turn_result(stream, turn_id=turn.id, thread_id=turn.thread_id)
         finally:
             await stream.aclose()
 
@@ -948,7 +948,7 @@ class TurnHandle:
         """Consume the turn stream and return its completed result."""
         stream = self.stream()
         try:
-            return _collect_turn_result(stream, turn_id=self.id)
+            return _collect_turn_result(stream, turn_id=self.id, thread_id=self.thread_id)
         finally:
             stream.close()
 
@@ -1045,6 +1045,6 @@ class AsyncTurnHandle:
         """Consume the turn stream and return its completed result."""
         stream = self.stream()
         try:
-            return await _collect_async_turn_result(stream, turn_id=self.id)
+            return await _collect_async_turn_result(stream, turn_id=self.id, thread_id=self.thread_id)
         finally:
             await stream.aclose()

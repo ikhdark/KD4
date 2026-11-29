@@ -17,9 +17,9 @@ enum OutputSchemaStorage {
 }
 
 impl ToolOutputSchema {
-    /// Borrow result field names without materializing an MCP envelope or cloning JSON.
-    /// Discovery uses only a bounded prefix; output evidence never authorizes a call.
-    pub(crate) fn search_field_names(&self) -> impl Iterator<Item = &str> {
+    /// Borrow a stable, bounded prefix of result field names without materializing
+    /// an MCP envelope or cloning JSON. Output evidence never authorizes a call.
+    pub(crate) fn search_field_names(&self, limit: usize) -> impl Iterator<Item = &str> {
         let properties = match &self.0 {
             OutputSchemaStorage::Json(schema) => {
                 if schema
@@ -39,10 +39,24 @@ impl ToolOutputSchema {
                 schema.as_ref().and_then(|schema| schema.get("properties"))
             }
         };
-        properties
-            .and_then(Value::as_object)
-            .into_iter()
-            .flat_map(|properties| properties.keys().map(String::as_str))
+        let Some(properties) = properties.and_then(Value::as_object) else {
+            return Vec::new().into_iter();
+        };
+        let names = properties.keys().map(String::as_str);
+        if matches!(&self.0, OutputSchemaStorage::Json(_)) {
+            // This storage already canonicalizes maps at construction.
+            return names.take(limit).collect::<Vec<_>>().into_iter();
+        }
+        // Keep only the first `limit` lexical names without cloning the raw MCP
+        // schema or retaining an unbounded list of keys.
+        let mut prefix = std::collections::BTreeSet::new();
+        for name in names {
+            prefix.insert(name);
+            if prefix.len() > limit {
+                let _ = prefix.pop_last();
+            }
+        }
+        prefix.into_iter().collect::<Vec<_>>().into_iter()
     }
 
     pub(crate) fn from_mcp_output_schema(

@@ -57,6 +57,9 @@ pub(super) async fn finalized_router_matches_current_exposure(
     {
         return false;
     }
+    if !router.matches_tool_search_context(step_context) {
+        return false;
+    }
     let turn_context = step_context.turn.as_ref();
     if !tool_suggest_enabled(turn_context) {
         return router.tool_suggest_candidates.is_none();

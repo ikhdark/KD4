@@ -19,6 +19,7 @@ use crate::session::turn::built_tools;
 use crate::session::turn::prepare_sampling_prompt_with_workspace_identity;
 use crate::session::turn::prompt_token_estimates;
 use crate::session::turn::validation_mode_base_instructions;
+use codex_analytics::SkillInvocation;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::TokenUsage;
@@ -40,9 +41,11 @@ pub(super) struct RemoteCompactV2Attempt {
     pub(super) owned_client_session: Option<ModelClientSession>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_remote_compact_v2_attempt(
     sess: &Arc<Session>,
     step_context: &Arc<StepContext>,
+    selected_skill_invocations: &[SkillInvocation],
     client_session: Option<&mut ModelClientSession>,
     compaction_metadata: CompactionTurnMetadata,
     analytics_details: &mut CompactionAnalyticsDetails,
@@ -54,7 +57,15 @@ pub(super) async fn run_remote_compact_v2_attempt(
     let mut history = source_history.clone();
     // The turn's own rendered instructions, so the compaction request shares its cached prefix.
     let base_instructions = validation_mode_base_instructions(turn_context).await.as_ref().clone();
-    let tool_router = built_tools(sess.as_ref(), step_context, &[], cancellation_token).await?;
+    // Keep skill-promoted MCP entries at the same exposure as sampling, while
+    // still resolving the catalog and deferred activations for this step.
+    let tool_router = built_tools(
+        sess.as_ref(),
+        step_context,
+        selected_skill_invocations,
+        cancellation_token,
+    )
+    .await?;
     let mut owned_client_session = None;
     let client_session = match client_session {
         Some(client_session) => client_session,

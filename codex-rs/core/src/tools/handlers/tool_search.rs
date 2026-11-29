@@ -1681,6 +1681,10 @@ impl ToolSearchHandler {
         self.result_cache.insert(self.reuse_key(key), Arc::clone(result), MAX_TOOL_SEARCH_CACHE_ENTRY_BYTES);
     }
 
+    pub(crate) fn matches_cache_context(&self, context: &serde_json::Value) -> bool {
+        &self.cache_context == context
+    }
+
     fn search_complete(&self, result: &ToolSearchResult) -> bool {
         self.cache_context["enumeration_complete"] == true
             && result.enumeration_complete

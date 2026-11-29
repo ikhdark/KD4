@@ -24,7 +24,7 @@ autobenches = false
 description = "hyper utilities"
 homepage = "https://hyper.rs"
 documentation = "https://docs.rs/hyper-util"
-readme = "README.md"
+readme = false
 keywords = [
     "http",
     "hyper",
