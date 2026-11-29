@@ -389,9 +389,12 @@ available for more configuration options.
 - `set_name(name: str) -> Awaitable[ThreadSetNameResponse]`
 - `compact() -> Awaitable[ThreadCompactStartResponse]`
 
-`recorded_answer(turn_id)` reads history and returns the exact text of a unique,
-nonempty, uninterrupted final answer in the specified completed turn, without
-starting a new turn. Missing, incomplete or ambiguous history returns `None`.
+`recorded_answer(turn_id)` reads the full history of the specified completed
+turn without starting a new one. It returns the surfaced tool result's canonical
+message first, then the accepted message from the final-answer receipt. Only
+when neither receipt is present does it use a unique, uninterrupted item marked
+as a final answer. Missing, incomplete or ambiguous history, or an authoritative
+receipt without nonblank text, returns `None`.
 Pass `fallback=...` only if a miss should start an ordinary turn on that same
 thread; read failures and thread ID mismatches propagate. Free-form
 `run(...)` always starts a turn.

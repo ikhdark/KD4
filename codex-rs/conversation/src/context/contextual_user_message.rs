@@ -13,11 +13,14 @@ use super::TaskCapsuleFragment;
 use super::TurnAborted;
 use super::UserInstructions;
 use super::UserShellCommand;
+use super::world_state::EnvironmentTimeState;
 use super::world_state::EnvironmentsState;
 
 static USER_INSTRUCTIONS_REGISTRATION: FragmentRegistrationProxy<UserInstructions> =
     FragmentRegistrationProxy::new();
 static ENVIRONMENT_CONTEXT_REGISTRATION: FragmentRegistrationProxy<EnvironmentsState> =
+    FragmentRegistrationProxy::new();
+static ENVIRONMENT_TIME_REGISTRATION: FragmentRegistrationProxy<EnvironmentTimeState> =
     FragmentRegistrationProxy::new();
 static SUBAGENTS_CONTEXT_REGISTRATION: FragmentRegistrationProxy<
     super::world_state::SubagentsState,
@@ -48,6 +51,7 @@ static TASK_STATE_REGISTRATION: FragmentRegistrationProxy<super::world_state::Ta
 static CONTEXTUAL_USER_FRAGMENTS: &[&dyn FragmentRegistration] = &[
     &USER_INSTRUCTIONS_REGISTRATION,
     &ENVIRONMENT_CONTEXT_REGISTRATION,
+    &ENVIRONMENT_TIME_REGISTRATION,
     &SUBAGENTS_CONTEXT_REGISTRATION,
     &ADDITIONAL_CONTEXT_REGISTRATION,
     &SKILL_INSTRUCTIONS_REGISTRATION,
@@ -64,6 +68,7 @@ static CONTEXTUAL_USER_FRAGMENTS: &[&dyn FragmentRegistration] = &[
 static STARTUP_CONTEXTUAL_USER_FRAGMENTS: &[&dyn FragmentRegistration] = &[
     &USER_INSTRUCTIONS_REGISTRATION,
     &ENVIRONMENT_CONTEXT_REGISTRATION,
+    &ENVIRONMENT_TIME_REGISTRATION,
     &SUBAGENTS_CONTEXT_REGISTRATION,
     &SKILL_INSTRUCTIONS_REGISTRATION,
     &AVAILABLE_SKILLS_REGISTRATION,

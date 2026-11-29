@@ -6,10 +6,11 @@ Use these opt-in recipes when the consumer needs a known subset of the result. T
   For a complete uniform native structured page, Code Mode may print `value_columns` once and positional `rows[].value` arrays. Pair each cell with the corresponding JSON pointer; keep the original row numbers. Nulls and wide integers retain their exact representation. Missing fields, incomplete coverage, and parser errors remain in the ordinary shape. Native JavaScript and direct results still use keyed row values.
   For a large JSONL file and a known sparse result, prefer a native `structured` selector with the requested field pointers and filter rather than reading every line into the cell. Treat an empty result as final only after complete coverage with `rows_exhausted: true`. If paged, follow the returned selector, check the same source revision on each page, and preserve row order and diagnosis. A full local read can be faster when selection needs several round trips and the full read fits.
 - **Schemas:** resolve a known tool by exact name; inspect its description or a detail section only when needed. Keep other tools discoverable. Do not enumerate and print the whole catalog to use one tool.
-  The eager nested `read_file` and `read_tool_output` schemas name specialized selector kinds without repeating their detailed fields. Use `resolve_tool(name).section("arguments")` for those fields. Ordinary selector forms and any advertised direct schemas keep their full contracts.
+  The eager nested `read_file` and `read_tool_output` schemas name specialized selector kinds without repeating their detailed fields. For a `structured` or `json_pointer` selector, request only its matching section: `resolve_tool(name).section("structured")` or `.section("json_pointer")`. Use `.section("arguments")` for other omitted forms or when the full union is needed. Ordinary selector forms and any advertised direct schemas keep their full contracts.
 - **Overlapping reads:** for two known, overlapping ranges of the same source revision, request their union in one selection. Retain the origin and bounds so both original slices can be reconstructed. Do not merge across files, revisions or gaps that were not requested.
   When concurrent consumers are known to need the same exact immutable artifact selection, retrieve it once and fan out the result. If independently assembled requests can overlap, share only an in-flight read for the same artifact and exact selector; don’t reuse settled errors or use an artifact read to stand in for refreshing a live file.
 - **Unchanged results:** reuse the existing request-local reference when its owner is present. Another marker or a duplicate cache is not needed.
+  A successful plain-text `exec` result that repeats a complete excerpt can also reference an earlier literal result. `output_utf8_byte_range` is a half-open range in that earlier output's decoded UTF-8 text, not a source-file range. The current call still identifies the current selection; neither native results nor durable history change.
 
 - **Progress after resume:** use the native plan as the durable owner. When only current progress is needed, project the latest revision, stable step IDs, statuses and unresolved obligations rather than printing every intermediate plan. Retain the original requirement pins and evidence; a display summary is not completion authority. Guard a subsequent status change with the recovered revision and step identity. Do not create a second checkpoint file solely to save input tokens.
   In [model request projection](../model-client/src/client_common/repeated_bodies.rs), a direct plan receipt can show `current_plan.steps_from` instead of repeating each `step`. Copy only the step text from the referenced earlier receipt in `step_ids` order; use the current statuses, revision and obligations. If no authenticated literal owner is included, step text remains inline. A pin’s `text.already_in_context` can point to the earlier user text by content index and preview; read the input ID and SHA-256 from that pin’s `source`. If the selected request lacks the authenticated text, this reference is not produced. Native tool results and stored plans are unchanged.
@@ -199,30 +200,8 @@ async function verifyPublishedBytes(expected) {
     verify_file_bytes(path, bytes)));
   const mismatches = reads.flatMap((read, i) => {
     if (read.status === "fulfilled") return [];
-    const [path, content] = expected[i];
-    const wanted = new TextEncoder().encode(content);
-    const receipt = read.reason.evidence;
-    const row = receipt?.results?.[0];
-    const issue = {path, reason: read.reason.tool_failure?.message ?? read.reason.message};
-    if (receipt?.read_mode === "byte_ranges" &&
-        receipt.selector_coordinate_space === "source_bytes" &&
-        receipt.complete === true && Number.isSafeInteger(receipt.file_bytes) &&
-        row?.status === "ok" && row.complete === true &&
-        row.canonical_range?.start === 0 &&
-        row.canonical_range.end === Math.min(receipt.file_bytes, Math.max(1, wanted.length)) &&
-        row.data_hex?.length === row.canonical_range.end * 2) {
-      const actualSize = receipt.file_bytes;
-      const actual = row.data_hex;
-      let offset = 0;
-      while (offset < Math.min(wanted.length, actualSize) &&
-             wanted[offset] === parseInt(actual.slice(offset * 2, offset * 2 + 2), 16)) offset++;
-      if (offset < Math.min(wanted.length, actualSize)) {
-        Object.assign(issue, {offset, expectedByte: wanted[offset],
-          actualByte: parseInt(actual.slice(offset * 2, offset * 2 + 2), 16)});
-      }
-      Object.assign(issue, {expectedSize: wanted.length, actualSize});
-    }
-    return [issue];
+    return [{path: expected[i][0], reason: read.reason.tool_failure?.message ?? read.reason.message,
+      ...read.reason.mismatch}];
   });
   if (mismatches.length) throw new Error("Published bytes not verified: " + JSON.stringify(mismatches));
   return reads.map(r => r.value);

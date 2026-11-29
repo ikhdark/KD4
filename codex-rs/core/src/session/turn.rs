@@ -325,7 +325,7 @@ pub(crate) fn run_turn<'a>(
     turn_context: Arc<TurnContext>,
     turn_extension_data: Arc<codex_extension_api::ExtensionData>,
     input: Vec<TurnInput>,
-    prewarmed_client_session: Option<ModelClientSession>,
+    continuing_client_session: Option<ModelClientSession>,
     final_response_client_session: &'a mut Option<ModelClientSession>,
     logical_generation_budget: &'a mut LogicalGenerationBudget,
     cancellation_token: CancellationToken,
@@ -399,7 +399,7 @@ pub(crate) fn run_turn<'a>(
         ));
         let mut preparation_timing_guard = None;
         let mut client_session =
-            prewarmed_client_session.unwrap_or_else(|| sess.services.model_client.new_session());
+            continuing_client_session.unwrap_or_else(|| sess.services.model_client.new_session());
         client_session.set_turn_timing(Arc::clone(&turn_context.turn_timing_state));
         // The first turn adopts the session's startup dial however far it has got, with a
         // fresh dial behind it if that one fails or stalls. An attestation-capable client
@@ -897,19 +897,28 @@ pub(crate) fn run_turn<'a>(
 
                 // Construct the input that we will send to the model.
                 let mcp_snapshot = step_context.mcp_tool_snapshot().await;
-                if !mcp_snapshot.pending_servers.is_empty() || !mcp_snapshot.failed_servers.is_empty() {
+                // The model needs to know which catalogs are incomplete, not which
+                // phase of startup or recovery each server is in. Keep operational
+                // status in MCP and append a notice only when the affected set changes.
+                let incomplete_servers = mcp_snapshot
+                    .pending_servers
+                    .iter()
+                    .chain(&mcp_snapshot.failed_servers)
+                    .map(String::as_str)
+                    .collect::<std::collections::BTreeSet<_>>();
+                if !incomplete_servers.is_empty() {
                     record_context_notice_if_changed(
                         sess.as_ref(), turn_context.as_ref(), "mcp_catalog_availability",
-                        &format!("MCP discovery is incomplete. Already advertised tools remain usable. Pending servers: {:?}. Failed or cancelled servers: {:?}. A later step may discover more capabilities.", mcp_snapshot.pending_servers, mcp_snapshot.failed_servers),
+                        ContextNoticeUpdate::Upsert(&format!("MCP discovery is incomplete for {incomplete_servers:?}. Already advertised tools remain usable. A later step may discover more capabilities.")),
                     ).await?;
                 } else if !mcp_snapshot.temporarily_unavailable {
                     // A coherent capture with nothing pending or failed supersedes an
                     // earlier incomplete-discovery notice; a timed-out capture proves nothing.
-                    supersede_context_notice_if_present(
+                    record_context_notice_if_changed(
                         sess.as_ref(),
                         turn_context.as_ref(),
                         "mcp_catalog_availability",
-                        MCP_DISCOVERY_COMPLETE_NOTICE,
+                        ContextNoticeUpdate::Supersede(MCP_DISCOVERY_COMPLETE_NOTICE),
                     )
                     .await?;
                 }
@@ -2244,7 +2253,7 @@ pub(crate) fn run_turn<'a>(
             }
         }
 
-        if accepted_final_message.is_some()
+        if (accepted_final_message.is_some() || surfaced_result.is_some())
             && !subagent_context_budget_reached
             && !defer_pending_input
             && turn_context.post_tool_stop_reason.get().is_none()
@@ -2266,27 +2275,92 @@ pub(crate) fn run_turn<'a>(
     })
 }
 
+enum RequestPolicySource {
+    Live(Arc<str>),
+    Prepared(Arc<BaseInstructions>),
+}
+
+impl RequestPolicySource {
+    fn matches(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Live(left), Self::Live(right)) => Arc::ptr_eq(left, right),
+            (Self::Prepared(left), Self::Prepared(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
+    }
+
+    fn text(&self) -> &str {
+        match self {
+            Self::Live(text) => text,
+            Self::Prepared(base) => &base.text,
+        }
+    }
+}
+
+struct ComposedRequestPolicy {
+    source: RequestPolicySource,
+    allow_no_prose: bool,
+    instructions: Arc<BaseInstructions>,
+}
+
+#[derive(Default)]
+struct RequestPolicyCache(Mutex<Option<ComposedRequestPolicy>>);
+
 /// Refresh the default policy for normal sampling and compaction alike. Explicit
 /// overrides and authored catalog policies retain their replacement semantics.
 pub(crate) async fn validation_mode_base_instructions(turn: &TurnContext) -> Arc<BaseInstructions> {
-    let directive =
-        "Full .5 is the only validation policy: Compile checks and other task-authorized operations are allowed; tests, full test suites, and test creation remain forbidden in every language. Non-test KD4 scripts/ workflows, including their non-compilation checks and just publish-local-codex-final, are explicitly permitted after inspecting their current options and delegated workload. Other non-compilation checks remain prohibited. Builds, formatting/editing, benchmarks, and KDA/KDR operations remain allowed unless they execute a prohibited workload. Preserve permissions and built-in safeguards. The base instructions define authorization and restrictions.";
-    let mut instructions = (*turn.base_instructions).clone();
-    if turn.model_info.uses_default_base_instructions {
-        match tokio::task::spawn_blocking(codex_protocol::models::default_base_instructions).await {
-            Ok(text) => instructions.text = text,
-            Err(error) => tracing::warn!(%error, "retaining prepared default instructions after reload worker failure"),
+    let source = if turn.model_info.uses_default_base_instructions {
+        match tokio::task::spawn_blocking(codex_protocol::models::default_base_instructions_shared)
+            .await
+        {
+            Ok(text) => RequestPolicySource::Live(text),
+            Err(error) => {
+                tracing::warn!(%error, "retaining prepared default instructions after reload worker failure");
+                RequestPolicySource::Prepared(Arc::clone(&turn.base_instructions))
+            }
         }
-    }
-    instructions.text.push_str(&format!(
-        "\n\n<validation_mode>\n{directive}\nFollow the base instructions for validation authorization, retry, evidence, and completion rules.\nThere is no validation attempt cap. When compilation is authorized, repair recompiles require changed relevant inputs. Explicit user restrictions still apply. Consume already-running work through its owner without launching duplicates.\n</validation_mode>",
-    ));
-    if turn.final_output_json_schema.is_none()
-        && turn.extension_data.get::<NoProseAuthorization>().is_some()
+    } else {
+        RequestPolicySource::Prepared(Arc::clone(&turn.base_instructions))
+    };
+    let allow_no_prose = turn.final_output_json_schema.is_none()
+        && turn.extension_data.get::<NoProseAuthorization>().is_some();
+    let cache = turn.extension_data.get_or_init(RequestPolicyCache::default);
+    let mut entry = cache.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(entry) = entry.as_ref()
+        && entry.allow_no_prose == allow_no_prose
+        && entry.source.matches(&source)
     {
-        instructions.text.push_str("\n\n<answer_delivery>\nThe original turn/start request explicitly permits completion without prose. After completing all required work, you may declare that disposition with an exactly empty completed final_answer message, not an absent final item, commentary, or an interrupted response. This permission does not waive completion hooks or a truthful blocker. Later accepted input revokes this permission.\n</answer_delivery>");
+        return Arc::clone(&entry.instructions);
     }
-    Arc::new(instructions)
+
+    // Each request uses the policy it just observed. The single-entry cache
+    // only avoids combining unchanged text and overlays again; it does not
+    // participate in observing the file or deciding current turn authority.
+    const DIRECTIVE: &str =
+        "Full .5 is the only validation policy: Compile checks and other task-authorized operations are allowed; tests, full test suites, and test creation remain forbidden in every language. Non-test KD4 scripts/ workflows, including their non-compilation checks and just publish-local-codex-final, are explicitly permitted after inspecting their current options and delegated workload. Other non-compilation checks remain prohibited. Builds, formatting/editing, benchmarks, and KDA/KDR operations remain allowed unless they execute a prohibited workload. Preserve permissions and built-in safeguards. The base instructions define authorization and restrictions.";
+    const VALIDATION_PREFIX: &str = "\n\n<validation_mode>\n";
+    const VALIDATION_SUFFIX: &str = "\nFollow the base instructions for validation authorization, retry, evidence, and completion rules.\nThere is no validation attempt cap. When compilation is authorized, repair recompiles require changed relevant inputs. Explicit user restrictions still apply. Consume already-running work through its owner without launching duplicates.\n</validation_mode>";
+    const ANSWER_DELIVERY: &str = "\n\n<answer_delivery>\nThe original turn/start request explicitly permits completion without prose. After completing all required work, you may declare that disposition with an exactly empty completed final_answer message, not an absent final item, commentary, or an interrupted response. This permission does not waive completion hooks or a truthful blocker. Later accepted input revokes this permission.\n</answer_delivery>";
+    let answer_delivery = if allow_no_prose { ANSWER_DELIVERY } else { "" };
+    let mut text = String::with_capacity(
+        source.text().len()
+            + VALIDATION_PREFIX.len()
+            + DIRECTIVE.len()
+            + VALIDATION_SUFFIX.len()
+            + answer_delivery.len(),
+    );
+    text.push_str(source.text());
+    text.push_str(VALIDATION_PREFIX);
+    text.push_str(DIRECTIVE);
+    text.push_str(VALIDATION_SUFFIX);
+    text.push_str(answer_delivery);
+    let instructions = Arc::new(BaseInstructions { text });
+    *entry = Some(ComposedRequestPolicy {
+        source,
+        allow_no_prose,
+        instructions: Arc::clone(&instructions),
+    });
+    instructions
 }
 
 
@@ -2384,9 +2458,12 @@ fn authoritative_wait_terminal_surface(
     match &decision.authoritative_wait {
         Some(AuthoritativeWaitResolution::Terminal(result)) => {
             if let Some(message) = result.surfaceable_message.as_deref() {
-                if message.trim().is_empty()
-                    || codex_utils_output_truncation::model_token_count(message) > token_limit
-                {
+                // A Code Mode result carries the native text charge. Counting
+                // its rendered Markdown would charge admitted image URLs as text.
+                let text_tokens = result.surfaceable_text_tokens.unwrap_or_else(|| {
+                    codex_utils_output_truncation::model_token_count(message)
+                });
+                if message.trim().is_empty() || text_tokens > token_limit {
                     return None;
                 }
                 if let Some(schema) = schema
@@ -2594,11 +2671,17 @@ fn uncertain_content_advisory(paths: &[String]) -> Option<String> {
     ))
 }
 
+enum ContextNoticeUpdate<'a> {
+    Upsert(&'a str),
+    /// Record nothing if no matching notice was previously delivered.
+    Supersede(&'a str),
+}
+
 async fn record_context_notice_if_changed(
     sess: &Session,
     turn: &TurnContext,
     marker: &str,
-    text: &str,
+    update: ContextNoticeUpdate<'_>,
 ) -> CodexResult<bool> {
     if matches!(turn.session_source, SessionSource::SubAgent(_))
         && matches!(
@@ -2609,7 +2692,7 @@ async fn record_context_notice_if_changed(
         return Ok(false);
     }
     let history = sess.clone_history().await;
-    let Some(item) = context_notice_item_if_changed(history.raw_items(), marker, text) else {
+    let Some(item) = context_notice_item_if_changed(history.raw_items(), marker, update) else {
         return Ok(false);
     };
     // The notice is owned; don't pin the canonical history during the append.
@@ -2622,10 +2705,9 @@ async fn record_context_notice_if_changed(
 fn context_notice_item_if_changed(
     history: &[ResponseItem],
     marker: &str,
-    text: &str,
+    update: ContextNoticeUpdate<'_>,
 ) -> Option<ResponseItem> {
     let opening = format!("<{marker}>");
-    let rendered = format!("{opening}\n{text}\n</{marker}>");
     let previous = history
         .iter()
         .rev()
@@ -2638,7 +2720,13 @@ fn context_notice_item_if_changed(
             }
             _ => None,
         });
-    if previous == Some(&rendered) || (previous.is_none() && text.is_empty()) {
+    let text = match update {
+        ContextNoticeUpdate::Upsert(text) if previous.is_some() || !text.is_empty() => text,
+        ContextNoticeUpdate::Supersede(text) if previous.is_some() => text,
+        _ => return None,
+    };
+    let rendered = format!("{opening}\n{text}\n</{marker}>");
+    if previous == Some(&rendered) {
         return None;
     }
     Some(ResponseItem::Message {
@@ -2652,27 +2740,6 @@ fn context_notice_item_if_changed(
 
 /// Settled state that supersedes an earlier incomplete-discovery notice.
 const MCP_DISCOVERY_COMPLETE_NOTICE: &str = "MCP discovery is complete: no servers are pending, failed, or cancelled. Earlier incomplete-discovery notices no longer apply.";
-
-/// Supersede a delivered `<marker>` notice with `text`. Records nothing when
-/// history holds no such notice, so a session never told otherwise sees nothing.
-async fn supersede_context_notice_if_present(
-    sess: &Session,
-    turn: &TurnContext,
-    marker: &str,
-    text: &str,
-) -> CodexResult<bool> {
-    let opening = format!("<{marker}>");
-    let delivered = sess.clone_history().await.raw_items().iter().any(|item| {
-        matches!(item, ResponseItem::Message { role, content, .. }
-            if role == "developer"
-                && content.iter().any(|content| matches!(content,
-                    ContentItem::InputText { text: body } if body.starts_with(&opening))))
-    });
-    if !delivered {
-        return Ok(false);
-    }
-    record_context_notice_if_changed(sess, turn, marker, text).await
-}
 
 /// Rough text capacity illustration, not a measured token or timing model.
 const SCOPE_ESTIMATE_BYTES_PER_TOKEN: i64 = 4;
@@ -2731,7 +2798,10 @@ async fn record_sampling_notices(
             sess,
             turn,
             "exhaustive_scope_feasibility",
-            &spawned_agent_context_budget_notice(turn, context_pressure_events),
+            ContextNoticeUpdate::Upsert(&spawned_agent_context_budget_notice(
+                turn,
+                context_pressure_events,
+            )),
         )
         .await?;
     }
@@ -2740,7 +2810,7 @@ async fn record_sampling_notices(
             sess,
             turn,
             "mcp_catalog_notice",
-            "The MCP tool catalog was temporarily unavailable when this notice was recorded. This does not mean no MCP tools are configured and is not evidence of availability on later requests. Continue independent local work; if needed, retry discovery on a subsequent step or report the unavailable capability.",
+            ContextNoticeUpdate::Upsert("The MCP tool catalog was temporarily unavailable when this notice was recorded. This does not mean no MCP tools are configured and is not evidence of availability on later requests. Continue independent local work; if needed, retry discovery on a subsequent step or report the unavailable capability."),
         ).await?;
     }
     if let Some(reason) = forced_terminal {
@@ -2756,7 +2826,7 @@ async fn record_sampling_notices(
             sess,
             turn,
             "forced_terminal_notice",
-            &format!("Applies only to the final synthesis in turn {}. Later user input may resume work.\n{directive}", turn.sub_id),
+            ContextNoticeUpdate::Upsert(&format!("Applies only to the final synthesis in turn {}. Later user input may resume work.\n{directive}", turn.sub_id)),
         ).await?;
     }
     Ok(())
@@ -3662,13 +3732,13 @@ async fn build_pure_pending_turn_plan(
     let mut dependency_notice_item = context_notice_item_if_changed(
         history.raw_items(),
         "skill_dependency_availability",
-        &dependency_notice,
+        ContextNoticeUpdate::Upsert(&dependency_notice),
     );
     if dependency_notice_item.is_some() && dependency_notice.is_empty() {
         dependency_notice_item = context_notice_item_if_changed(
             history.raw_items(),
             "skill_dependency_availability",
-            "Earlier selected-skill disabled-dependency notices no longer apply to the current selection. This does not enable any server.",
+            ContextNoticeUpdate::Upsert("Earlier selected-skill disabled-dependency notices no longer apply to the current selection. This does not enable any server."),
         );
     }
     if let Some(notice) = dependency_notice_item {
@@ -4674,6 +4744,17 @@ async fn run_pending_input_pre_sampling_compact(
         return Err(planning_failure_with_timing(
             turn_context,
             "the prompt still exceeds its configured token limit after compaction; stopping before another model request. Reduce attached context or start a new task",
+        ));
+    }
+
+    // Pending input and the planned prefix are not in history yet. With no prior
+    // items, neither compactor can free space for this projected request.
+    if token_status.full_context_window_limit_reached
+        && sess.state.lock().await.history.raw_items().is_empty()
+    {
+        return Err(planning_failure_with_timing(
+            turn_context,
+            "the projected prompt exceeds the model context window and there is no prior history to compact. Reduce the input or attached context",
         ));
     }
 
@@ -5991,7 +6072,7 @@ fn run_sampling_request<'a>(
             sess.as_ref(),
             turn_context.as_ref(),
             "tool_search_sources",
-            router.tool_search_sources(),
+            ContextNoticeUpdate::Upsert(router.tool_search_sources()),
         )
         .await?;
         let prepared_input = prepare_input.await?;
@@ -6233,7 +6314,7 @@ fn run_sampling_request<'a>(
                     sess.as_ref(),
                     turn_context.as_ref(),
                     "tool_search_sources",
-                    router.tool_search_sources(),
+                    ContextNoticeUpdate::Upsert(router.tool_search_sources()),
                 )
                 .await?;
                 let retry_input = prepare_sampling_prompt_for_client(
@@ -7258,14 +7339,17 @@ async fn admit_prepared_prompt(
     computed_admission: Option<PreparedPromptAdmission>,
     terminal_read_projection: bool,
 ) -> CodexResult<()> {
-    let image_count = crate::image_preparation::image_input_count(&prompt.input);
-    if image_count != 0 && !turn.model_info.input_modalities
+    if !turn.model_info
+        .input_modalities
         .contains(&codex_protocol::openai_models::InputModality::Image)
     {
-        return Err(CodexErr::Fatal(format!(
-            "Model {} cannot receive the {image_count} required image attachment(s). Select an image-capable model before continuing.",
-            turn.model_info.slug,
-        )));
+        let image_count = crate::image_preparation::image_input_count(&prompt.input);
+        if image_count != 0 {
+            return Err(CodexErr::Fatal(format!(
+                "Model {} cannot receive the {image_count} required image attachment(s). Select an image-capable model before continuing.",
+                turn.model_info.slug,
+            )));
+        }
     }
     let admission = match computed_admission {
         Some(admission) => admission,
@@ -8455,16 +8539,16 @@ fn try_run_sampling_request<'a>(
                 }
             }
         };
-        // Dropping the stream cancels its mapper. Never reuse that still-active
-        // socket or a stale final-answer candidate for the steered continuation.
+        // Dropping the stream cancels its mapper. Retire a socket that may still
+        // own that response, but keep completed ancestry on a pre-dispatch steer.
         drop(stream);
         if outcome.is_err() || was_steered {
             waiting_tool_cancellation_token.cancel();
         }
         if was_steered {
-            client_session.interrupt_response_for_steering();
+            let request_may_have_been_sent = client_session.interrupt_response_for_steering();
             final_message_candidate = None;
-            if !context_baseline_committed {
+            if request_may_have_been_sent && !context_baseline_committed {
                 sess.mark_context_baseline_unknown().await;
             }
         }

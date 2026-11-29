@@ -316,8 +316,8 @@ pub struct ResponsesApiRequest {
     pub client_metadata: Option<HashMap<String, String>>,
 }
 
-// A retry can rebuild this map with a different hash seed. Preserve the HTTP
-// wire bytes without reusing stale metadata or changing the WebSocket format.
+// Each request can rebuild this map with a different hash seed. Keep key order
+// stable on both transports without freezing per-request metadata values.
 fn serialize_ordered_client_metadata<S: serde::Serializer>(
     metadata: &Option<HashMap<String, String>>,
     serializer: S,
@@ -380,7 +380,10 @@ pub struct ResponseCreateWsRequest {
     pub text: Option<TextControls>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generate: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_ordered_client_metadata"
+    )]
     pub client_metadata: Option<HashMap<String, String>>,
 }
 

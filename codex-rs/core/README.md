@@ -29,7 +29,10 @@ process boundaries, start with the [workspace map](../README.md).
    obligations. It is bound to the input revision that authored it: steering
    accepted before the final history append invalidates reuse and stays queued
    for sampling. New evidence or workspace changes also require a model
-   decision.
+   decision. Native Code Mode delivery keeps its validated text-token charge
+   through final admission, including across plan reconciliation and retained
+   answer recovery. Image URLs rendered as Markdown are not charged again as
+   text; the runtime's media limits and the final schema still apply.
    [turn_context.rs](src/session/turn_context.rs) and
    [step_context.rs](src/session/step_context.rs) carry turn/step configuration.
 4. [tools/router.rs](src/tools/router.rs) and
@@ -52,7 +55,39 @@ process boundaries, start with the [workspace map](../README.md).
   pending. It selects no artifact, runs no branch, and records no consent.
   A recommended timeout or free-form text (even the dismissal label) is not a
   native dismissal and retains its ordinary continuation.
+- Delegation coverage (`spawn_agent`, a turn-triggering `followup_task`,
+  `spawn_agents_on_csv`) changes the plan revision without showing it to the
+  caller. The [plan store](../conversation/src/plan_store.rs) therefore still
+  accepts the caller's last revision as `expected_revision` for a status-only
+  `set` while only that coverage has changed the plan. The result reports the
+  current revision and inventory. Replacements, pins, inventory, `resolve`,
+  steering and any revision older than a checklist change stay refused as stale.
 - Send `exec_command.yield_time_ms` as an integer. The [command decoder](src/tools/handlers/unified_exec.rs) also repairs a canonical decimal string in that one observation field and reports the conversion before applying the usual bounds. It does not infer other arguments, repair shell syntax, or retry a command.
+- A `write_stdin.yield_time_ms` below 250 ms does not fail a Code Mode cell.
+  The [process owner](src/unified_exec/process_manager.rs) raises a short wait
+  to its floor (250 ms, or 5000 ms for an empty poll with no pending output),
+  and the [argument preflight](src/tools/registry.rs) admits it as the direct
+  path does. This includes the last poll of `await_command`, which requests
+  the time left in its wait budget. Negative, fractional and string values,
+  and waits above the advertised maximum, are still refused.
+- An `exec_command` cancelled before its launch boundary, for example when a
+  failed `Promise.all` sibling ends the cell, is reported as not started with
+  no effects. The [process owner](src/unified_exec/process_manager.rs) records
+  that no spawn, remote start or prepared-host hand-off was attempted, and the
+  [cancellation owner](src/tools/parallel.rs) keeps that result only when
+  cleanup found no process and no uncertainty. The
+  [retry preflight](../conversation/src/operation_history.rs) then runs an
+  unchanged reissue instead of refusing it. A command cancelled after launch
+  still reports unknown effects.
+- Put `rg` options before `--`; `rg` reads everything after it as the pattern
+  and paths. For a direct `program`/`args` search, the
+  [command preflight](../command-analysis/src/command_preflight.rs) moves
+  `-g`/`--glob`/`--iglob` and numeric `-m`/`--max-count` options written after
+  `--` ahead of it, and reports the original and executed commands. It does so
+  only when a moved glob is a wildcard that cannot be a path and every other
+  dash-prefixed operand after `--` is one of these options. Otherwise the
+  refusal names the misplaced option. A script still runs unchanged, with that
+  explanation as its advisory.
 - On clean final tool-result collection, the [turn drain](src/session/turn.rs)
   can attach up to four eligible, exited noninteractive commands as
   `background_completion` receipts for the next request. These carry the
@@ -90,6 +125,9 @@ Steering already admitted during turn startup is recorded in order before the
 first sampling request is prepared. Later steering still uses the request's
 existing intent fence. Durable follow-ups in the [thread queue](../app-server/THREAD_QUEUE.md)
 remain separate unless the user explicitly steers the active turn.
+If late input reopens completion within the same turn, the [regular task](src/tasks/regular.rs)
+keeps its model-client session and turn-scoped routing token. A new turn still
+gets a fresh token, and response ancestry still requires the normal exact-prefix checks.
 
 Use `run_graph.frontier(steps, decisions)` to execute the local prefix and
 return a single bundle of independently ready decision inputs. Declare each
@@ -213,6 +251,8 @@ not establish that an external effect did not happen.
 | Live recovery evidence | [session/resume_inventory.rs](src/session/resume_inventory.rs), [unified_exec/process_inventory.rs](src/unified_exec/process_inventory.rs) |
 | Speculative PowerShell launch (Windows) | [unified_exec/speculative_shell.rs](src/unified_exec/speculative_shell.rs) pre-starts pwsh 7 hosts for local, non-interactive `-Command` launches after an eligible launch or an announced `exec`/`exec_command` call (process-wide pool of two, up to two per key; `CODEX_THREAD_ID` is bound at handoff). Hosts run below normal priority until handoff and then restore the class Windows assigned at creation, so commands keep the priority an ordinary launch gets. The [bootstrap](src/unified_exec/speculative_shell_bootstrap.ps1) receives the exact launch script and runs it with `-Command` exit semantics, or declines before running anything (parse error, `param`/`begin`/`process` blocks, top-level `return`, `break`/`continue` outside a loop/switch/trap, or a non-empty profile for a login launch, after which no login hosts are prepared in that process). The script is written only to a pipe client whose process id is the host's, and an accepted host is recorded as the consuming call's requested root (creation and hand-off times). A key mismatch, decline, dead host or timeout falls back to the ordinary launch; unused hosts expire after 45 s. Automatic for eligible launches. |
 | Responses retry, reconnect and fallback | [responses_retry.rs](src/responses_retry.rs) owns the decisions. After a close that invites a reconnect, a sampling request dials its replacement WebSocket during the unchanged backoff ([`prewarm_websocket_during_backoff`](../model-client/src/client.rs)); dispatch adopts it only if already connected, otherwise connects as before. Deadlines, retry budgets and fallback are unchanged. |
+| Tool-free Responses Lite continuation | The [model client](../model-client/src/client.rs) may send `tool_choice: none` with only the appended input on an existing OpenAI Responses Lite chain. The catalog and inherited history must still match; changed context, a lost chain, startup warmup and other provider representations retain their existing admission and replay rules. |
+| Cross-turn Responses cache continuity | The [model client](../model-client/src/client.rs) returns an unused, previously accepted WebSocket chain to the session cache. A completed exact tool-history fallback can also seed the next turn; it is reused only after the transport, request properties and ordered input prefix match. If the fallback prefix does not match across turns, the next turn starts with its normal projection. Turn routing tokens, provider expiry, and cache-publication ownership are unchanged. |
 | Approval and full-access execution | [tools/orchestrator.rs](src/tools/orchestrator.rs), [tools/sandboxing.rs](src/tools/sandboxing.rs) (legacy compatibility names), [exec_policy.rs](src/exec_policy.rs) |
 | MCP session integration | [mcp.rs](src/mcp.rs), [mcp_tool_call.rs](src/mcp_tool_call.rs), [session/mcp.rs](src/session/mcp.rs) (start, refresh, publication), [session/mcp_runtime.rs](src/session/mcp_runtime.rs) (snapshots and lifecycle). Spawned agents cannot call MCP tools or MCP resource operations (`DynamicExternal`). Their sessions still [defer](../codex-mcp/src/connection_manager.rs) optional local stdio servers whose identical catalog is already known in this process; root sessions and required servers start eagerly as before. |
 | MCP hung-server probe | After any request to an MCP server times out, [`RmcpClient`](../rmcp-client/src/rmcp_client.rs) gates that server's next tool call on a `ping` answered within min(tool timeout / 4, 10 s). A timeout or transport failure refuses the call before it is sent; a response, including a JSON-RPC error, clears only the timeout generation that was probed. Apps uploads retain rollback ownership until the tool request can have reached the transport; an uncertain outcome after that boundary does not delete potentially consumed files. |
@@ -256,6 +296,11 @@ When remote compaction runs before sampling has recorded the selected effort
 before the trigger in [every remote input](src/compact_remote_v2_attempt.rs), in the
 compaction prompt only. History and the session pin are unchanged. A custom selected
 effort is sent as the request-level effort alone.
+
+After [history reconstruction](src/session/rollout_reconstruction.rs), sampling
+keeps its new request-level effort pin bound to the current turn. If the
+retained suffix already selects that effort, it does not append an identical
+positional update. Missing or different settings still get an explicit update.
 
 The [compaction history commit](src/session/mod.rs) records one pending
 `SessionStart(compact)` occurrence after each successful replacement. The

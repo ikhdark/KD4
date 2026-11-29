@@ -175,7 +175,20 @@ async def latest_in_window(source: asyncio.Queue[_Input], *, window: float) -> _
     latest = await take()
     loop = asyncio.get_running_loop()
     deadline = loop.time() + window
+    ready_count = 0
     while (remaining := deadline - loop.time()) > 0:
+        if not source.empty():
+            # Already queued: don't spend the window scheduling a task per revision.
+            latest = source.get_nowait()
+            source.task_done()
+            ready_count += 1
+            if ready_count == 64:
+                # Keep independent work and cancellation responsive during a burst.
+                await asyncio.sleep(0)
+                ready_count = 0
+            continue
+
+        ready_count = 0
         receiver = asyncio.create_task(take())
         try:
             done, _ = await asyncio.wait((receiver,), timeout=remaining)

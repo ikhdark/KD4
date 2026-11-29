@@ -170,12 +170,14 @@
       if (expected_source_sha256 !== undefined && (typeof expected_source_sha256 !== "string" ||
           !/^[0-9a-f]{64}$/.test(expected_source_sha256))) throw new TypeError("expected a full source SHA-256");
       const get = async () => {
-        const r = await capability("read_file")({ path });
-        const row = r.results?.[0];
-        if (!r.file_complete || r.results.length !== 1 || !row.complete ||
-            typeof row.text !== "string" || !/^[0-9a-f]{64}$/.test(r.source_sha256))
-          throw new Error("complete native source required");
-        return [r, row.text];
+        // Preview delivery is not a failed read. Finish the same bounded
+        // snapshot in this cell before checking uniqueness or exact readback.
+        const [row] = await globalThis.read_files([path], { full: true });
+        const content = globalThis.full_read_text(row);
+        const source = row.value.initial;
+        if (!/^[0-9a-f]{64}$/.test(source.source_sha256))
+          fail("complete native source required", row);
+        return [source, content];
       };
       const [source, old] = await get();
       const hash = source.source_sha256;
@@ -330,6 +332,29 @@
 
   const isLineWindow = (kind, start, end) => kind === "lines" &&
     Number.isSafeInteger(start) && Number.isSafeInteger(end) && start > 0 && end >= start;
+  // Mirror the command-log owner's union without ever reading through a gap.
+  function contiguousCommandWindow(selectors) {
+    if (!selectors.length || selectors.length > 64) return null;
+    const windowKind = selectors[0]?.kind;
+    const spans = [];
+    for (const selector of selectors) {
+      const { kind, start, end } = selector ?? {};
+      if (kind !== windowKind || !(isLineWindow(kind, start, end) ||
+          (kind === "bytes" && Number.isSafeInteger(start) && Number.isSafeInteger(end) &&
+            start >= 0 && end >= start))) return null;
+      arrayPush(spans, { start, end });
+    }
+    spans.sort((a, b) => a.start - b.start);
+    const start = spans[0].start;
+    let end = spans[0].end;
+    for (let i = 1; i < spans.length; ++i) {
+      // Lines have inclusive ends; byte ranges are half-open.
+      if (spans[i].start - end > (windowKind === "lines" ? 1 : 0)) return null;
+      end = Math.max(end, spans[i].end);
+    }
+    return { kind: windowKind, start, end };
+  }
+
   const nextLf = Function.prototype.call.bind(String.prototype.indexOf);
   const sliceText = Function.prototype.call.bind(String.prototype.slice);
   function restoreLineWindows(requested, results, reject) {
@@ -361,9 +386,9 @@
     });
   }
 
-  // Follow only the original line window. Its owner can switch an oversized
-  // remainder to exact bytes; both paths share one budget and receipt chain.
-  async function recoverCommandLine(
+  // Follow one requested window. A line cursor can switch to exact bytes;
+  // direct byte windows use the same decoder, bounds and receipt chain.
+  async function recoverCommandWindow(
     evidence, window, pageBytes, read, reject, maxCalls = 64, maxBytes = 8 * 1024 * 1024,
   ) {
     const { initial, pages } = evidence;
@@ -373,9 +398,9 @@
     let utf8 = true;
     let decoder;
     let retained = 0;
-    let offset;
-    let byteEnd;
-    let selector = { kind: "lines", ...window };
+    let offset = window.kind === "bytes" ? window.start : undefined;
+    let byteEnd = window.kind === "bytes" ? window.end : undefined;
+    let selector = window;
     let page = initial;
     const byteLimitReached = (start) => {
       if (start < byteEnd) evidence.recovery = { tool: "read_tool_output", arguments: {
@@ -403,7 +428,13 @@
       const next = part.continuation;
       const complete = part.status === "ok" && part.complete === true &&
         page.delivered_selection_complete === true && !next;
-      if (kind === "bytes" && (!complete || range.end !== selector.end))
+      // Only the initial direct byte read can be a prefix. Our follow-ups
+      // request exact chunks that fit and must deliver the whole chunk.
+      const bytePrefix = kind === "bytes" && page === initial && part.status === "ok" &&
+        part.complete === false && page.delivered_selection_complete === false &&
+        range.end > range.start && range.end < byteEnd &&
+        next?.kind === "bytes" && next.start === range.end && next.end === byteEnd;
+      if (kind === "bytes" && !bytePrefix && (!complete || range.end !== selector.end))
         reject("command-log byte continuation did not deliver the exact range");
       if (hasText === hasBase64)
         reject("command-log continuation lacks an exact byte representation");
@@ -447,9 +478,6 @@
             next?.kind === "bytes" && next.start === offset &&
             isSize(next.end) && next.end > next.start && next.end <= initial.canonical_bytes) {
           byteEnd = next.end;
-          if (Math.ceil((byteEnd - offset) / chunkSize) > maxCalls - pages.length ||
-              byteEnd - offset > maxBytes - retained)
-            byteLimitReached(offset);
         } else {
           if (part.status !== "ok" || part.exact_bytes === 0 ||
               !isLineWindow(next?.kind, next?.start, next?.end) ||
@@ -464,7 +492,9 @@
       if (byteEnd !== undefined) {
         const end = Math.min(offset + chunkSize, byteEnd);
         max_bytes = end - offset;
-        if (max_bytes > budget) byteLimitReached(offset);
+        if (Math.ceil((byteEnd - offset) / chunkSize) > maxCalls - pages.length ||
+            byteEnd - offset > budget)
+          byteLimitReached(offset);
         selector = { kind: "bytes", start: offset, end };
       } else {
         if (pages.length >= maxCalls || budget === 0)
@@ -525,9 +555,7 @@
         }
       }
 
-      const requestedLine = requested.length === 1 &&
-        isLineWindow(requested[0]?.kind, requested[0]?.start, requested[0]?.end)
-        ? { start: requested[0].start, end: requested[0].end } : null;
+      const window = contiguousCommandWindow(requested);
       const read = capability("read_tool_output");
       const initial = await read({
         artifact_id, source_thread_id, selectors: requested, max_bytes: initial_max_bytes,
@@ -561,11 +589,16 @@
       if (preserve_line_windows) reject("line windows need a complete native selection");
 
       if (!stop && authenticity === "unverified" && initial.delivered_selection_complete === false &&
-          requestedLine && initial.results.length === 1) {
+          initial.results.length === 1) {
         // Only follow native cursors within the window already requested.
         const follow = initial.results[0].continuation;
-        if (follow?.kind === "lines" || follow?.kind === "bytes")
-          return recoverCommandLine(evidence, requestedLine, initial_max_bytes, read, reject, max_calls, max_bytes);
+        if (window?.kind === "lines" && (follow?.kind === "lines" || follow?.kind === "bytes"))
+          return recoverCommandWindow(evidence, window, initial_max_bytes, read, reject, max_calls, max_bytes);
+        if (window?.kind === "bytes" && follow?.kind === "bytes") {
+          // Native byte selectors clamp an oversized end to the retained EOF.
+          const clamped = { ...window, end: Math.min(window.end, initial.canonical_bytes) };
+          return recoverCommandWindow(evidence, clamped, initial_max_bytes, read, reject, max_calls, max_bytes);
+        }
       }
       if (initial.delivered_selection_complete !== false || authenticity !== "authenticated" ||
           stop?.resumable !== true || !["budget", "page_limit"].includes(stop.reason) ||
@@ -1596,27 +1629,30 @@
   Object.defineProperty(globalThis, "finish_stdin", {
     value: async function finish_stdin(launch, chars) {
       const caps = launch?.session_capabilities;
-      if (typeof chars !== "string" || !chars || !chars.isWellFormed() ||
+      if (typeof chars !== "string" || !chars.isWellFormed() ||
           launch?.execution_state !== "running" || launch.error != null ||
           launch.tool_failure != null || !Number.isSafeInteger(launch.session_id) ||
           !caps?.stdin || !caps.close_stdin || typeof caps.incarnation !== "string" || !caps.incarnation)
-        throw new TypeError("expected an owned running stdin pipe and nonempty UTF-8 text");
+        throw new TypeError("expected an owned running stdin pipe and well-formed UTF-8 text");
       const write = capability("write_stdin");
       const handle = { session_id: launch.session_id, incarnation: caps.incarnation };
       const evidence = { launch };
       try {
-        const sent = evidence.sent = await write({ ...handle, chars, acknowledge_only: true, yield_time_ms: 250 });
-        if (sent?.execution_state !== "running" || sent.error != null || sent.tool_failure != null ||
-            sent.session_id !== handle.session_id || sent.session_capabilities?.incarnation !== handle.incarnation ||
-            sent.session_capabilities.close_stdin !== true)
-          throw new Error("input did not return the same running, closable pipe");
+        let sent = null;
+        if (chars.length !== 0) {
+          sent = evidence.sent = await write({ ...handle, chars, acknowledge_only: true, yield_time_ms: 250 });
+          if (sent?.execution_state !== "running" || sent.error != null || sent.tool_failure != null ||
+              sent.session_id !== handle.session_id || sent.session_capabilities?.incarnation !== handle.incarnation ||
+              sent.session_capabilities.close_stdin !== true)
+            throw new Error("input did not return the same running, closable pipe");
+        }
         const eof = evidence.eof = await write({ ...handle, close_stdin: true, yield_time_ms: 1000 });
         if (eof?.session_id != null && (eof.session_id !== handle.session_id ||
             eof.session_capabilities?.incarnation !== handle.incarnation))
           throw new Error("EOF returned a different owner");
         // Earlier interactions may already have drained output. Include those
         // receipts in order without polling them again.
-        const collection = await collectCommand(eof, undefined, [launch, sent]);
+        const collection = await collectCommand(eof, undefined, sent === null ? [launch] : [launch, sent]);
         return { sent, eof, collection, terminal: collection.terminal };
       } catch (cause) {
         throw Object.assign(new Error("stdin exchange incomplete: " + cause.message, { cause }),
@@ -1627,13 +1663,16 @@
 
   async function collectCommand(
       initial,
-      { max_observations = 256, max_wait_ms = 300_000, max_bytes = 4 * 1024 * 1024, on_progress } = {},
+      { max_observations = 256, max_wait_ms = 300_000, max_bytes = 4 * 1024 * 1024,
+        on_progress, expected_exit_code } = {},
       prior = [],
     ) {
       try {
         integer(max_observations, 1, 1024, "max_observations");
         integer(max_wait_ms, 5_000, 300_000, "max_wait_ms");
         integer(max_bytes, 1, 4 * 1024 * 1024, "max_bytes");
+        if (expected_exit_code !== undefined)
+          integer(expected_exit_code, -2147483648, 4294967295, "expected_exit_code");
         // This is an evidence-collection bound, not a display budget. Keep room
         // for one native receipt when callers request a smaller positive limit.
         max_bytes = Math.max(65536, max_bytes);
@@ -1785,6 +1824,23 @@
         ) {
           reject("command needs a decision", evidence);
         }
+        // Reuse is settled evidence, not a process observation. Preserve the
+        // native receipt and do not register it as a completed command.
+        if (prior.length === 0 && observations.length === 1 &&
+            current.compilation_evidence_reused === true && current.status === "reused" &&
+            current.dependency_coverage === "complete" && current.did_run === false &&
+            current.execution_state === "not_started" && current.process_exited === false &&
+            current.exit_code === null && current.session_id == null &&
+            current.tool_failure == null && current.success !== false &&
+            current.original_evidence?.exit_code === 0 &&
+            typeof current.original_evidence.call_id === "string" &&
+            current.original_evidence.call_id.length > 0) {
+          if (expected_exit_code !== undefined)
+            reject("reused compilation evidence cannot satisfy an expected exit code; no command ran", evidence);
+          if (retainedBytes > max_bytes)
+            reject("reused compilation evidence exceeded the byte limit; retain the original receipt", evidence);
+          return current;
+        }
         if (current.completion_recovered === true && current.success !== true) {
           reject("retained command outcome is failed or unresolved; reuse its provenance and output reference, not a dead handle", evidence,
             current.success === false ? "failed" : "uncertain_effects");
@@ -1802,18 +1858,23 @@
           // An exited process can still own unread output. Drain its authorized
           // handle before interpreting the final exit code, including failures.
           if (current.session_id == null) {
-            if (
-              current.exit_code === 0 ||
-              (current.exit_code === 1 && current.search_no_match === true) ||
-              current.session_capabilities?.shutdown === "shutdown_confirmed"
-            ) {
-              if (retainedBytes >= max_bytes)
-                reject("command succeeded but its completed evidence reached the byte limit; retain these observations, do not restart the command", evidence);
+            // An explicit exit contract settles collection, not native success.
+            // Keep observation-only, recovered and cancelled outcomes separate.
+            const shutdownConfirmed = current.session_capabilities?.shutdown === "shutdown_confirmed";
+            const accepted = expected_exit_code === undefined
+              ? current.exit_code === 0 || (current.exit_code === 1 && current.search_no_match === true) || shutdownConfirmed
+              : current.exit_code === expected_exit_code && current.output_drained === true &&
+                current.status_only !== true && current.completion_recovered !== true &&
+                current.tool_failure == null && !shutdownConfirmed;
+            if (accepted) {
+              if (retainedBytes > max_bytes)
+                reject("command settled but its completed evidence exceeded the byte limit; retain these observations, do not restart the command", evidence);
               registerCommandEvidence(evidence, true);
               return evidence;
             }
             reject(
-              `command did not succeed (exit_code=${current.exit_code ?? "unknown"}, ` +
+              (expected_exit_code === undefined ? "command did not succeed" : `command did not settle with expected exit code ${expected_exit_code}`) +
+                ` (exit_code=${current.exit_code ?? "unknown"}, ` +
                 `execution_state=${current.execution_state ?? "unknown"}, ` +
                 `process_exited=${current.process_exited ?? "unknown"})`,
               evidence,

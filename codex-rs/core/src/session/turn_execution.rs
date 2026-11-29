@@ -200,6 +200,7 @@ struct SamplingToolOutcome {
     ordinal: u64,
     kind: SamplingToolOutcomeKind,
     skip_disposition: Option<ToolOutputSkipDisposition>,
+    compilation_evidence_reused: bool,
     plan: Option<UpdatePlanArgs>,
     plan_status_revision: Option<String>,
     quiet_code_mode_result: bool,
@@ -276,6 +277,8 @@ impl SamplingToolOutcome {
             ordinal,
             kind,
             skip_disposition: outcome_context.skip_disposition,
+            compilation_evidence_reused: signal
+                .is_some_and(crate::validation_task::is_compilation_evidence_reuse),
             plan,
             plan_status_revision: signal
                 .filter(|signal| signal["kind"] == "plan_update" && signal["effect"] == "status_only")
@@ -383,6 +386,8 @@ pub(crate) struct AuthoritativeWaitOwnerResult {
     pub(crate) adapter: String,
     pub(crate) value: Value,
     pub(crate) surfaceable_message: Option<String>,
+    // Set only by Code Mode's native media-aware delivery owner.
+    pub(crate) surfaceable_text_tokens: Option<usize>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -517,7 +522,7 @@ struct SamplingRequestSignalState {
     saw_coordination: bool,
     direct_wait_agent_count: usize,
     direct_code_mode_exec_count: usize,
-    explicit_completion: Option<(u64, String)>,
+    explicit_completion: Option<(u64, String, usize)>,
     artifact_handoff_completion: Option<(u64, String)>,
     conflicting_explicit_completions: bool,
     code_mode_nested_tool_count: usize,
@@ -1532,15 +1537,20 @@ impl SamplingRequestSignalCollector {
                 .and_then(|signal| signal.get("explicit_completion_message"))
                 .and_then(Value::as_str)
                 .filter(|message| !message.trim().is_empty())
+            && let Some(text_tokens) = signal
+                .as_ref()
+                .and_then(|signal| signal.get("explicit_completion_text_tokens"))
+                .and_then(Value::as_u64)
+                .and_then(|tokens| usize::try_from(tokens).ok())
         {
             if state
                 .explicit_completion
                 .as_ref()
-                .is_some_and(|(owner, _)| *owner != ordinal)
+                .is_some_and(|(owner, _, _)| *owner != ordinal)
             {
                 state.conflicting_explicit_completions = true;
             }
-            state.explicit_completion = Some((ordinal, message.to_string()));
+            state.explicit_completion = Some((ordinal, message.to_string(), text_tokens));
         }
 
         if outcome.kind == SamplingToolOutcomeKind::Success
@@ -1626,6 +1636,7 @@ impl SamplingRequestSignalCollector {
             adapter: "artifact_handoff".to_string(),
             value: serde_json::from_str(message).ok()?,
             surfaceable_message: Some(message.clone()),
+            surfaceable_text_tokens: None,
         })
     }
 
@@ -1634,7 +1645,7 @@ impl SamplingRequestSignalCollector {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (ordinal, message) = state.explicit_completion.as_ref()?;
+        let (ordinal, message, text_tokens) = state.explicit_completion.as_ref()?;
         let admitted_cell = |outcome: &SamplingToolOutcome| {
             outcome.nested_in_code_mode
                 && outcome
@@ -1673,7 +1684,14 @@ impl SamplingRequestSignalCollector {
                                 && (!later.canonical_artifact_required || admitted_cell(later))
                         })
                     });
-                (!successful_terminal && !consumed_process)
+                // Reuse settles a nested lookup in this exact cell. Keep it
+                // skipped for validation; it cannot settle a live process or
+                // prove a fresh check.
+                let settled_reuse = outcome.kind == SamplingToolOutcomeKind::Skipped
+                    && outcome.compilation_evidence_reused
+                    && outcome.background_process_id.is_none()
+                    && admitted_cell(outcome);
+                (!successful_terminal && !consumed_process && !settled_reuse)
                         // The cell owner admits nested evidence using recovered
                         // coverage, which survives empty-yield packet rollover.
                         || (outcome.canonical_artifact_required && !admitted_cell(outcome))
@@ -1692,6 +1710,7 @@ impl SamplingRequestSignalCollector {
             adapter: "code_mode_delivery".to_string(),
             value: serde_json::json!({"message": message}),
             surfaceable_message: Some(message.clone()),
+            surfaceable_text_tokens: Some(*text_tokens),
         })
     }
 
@@ -2556,6 +2575,7 @@ fn authoritative_wait_observation(
             adapter: expected_adapter.to_string(),
             value: result,
             surfaceable_message,
+            surfaceable_text_tokens: None,
         },
         assignment_ids,
     })
@@ -3462,7 +3482,7 @@ impl TurnExecutionControl {
             return ObligationStoppingDecision::Suspend;
         }
         let directive = format!(
-            "Final answer deferred: unresolved requirement IDs {} (revision {}). Use the normal tools to advance the outstanding work, or recover an existing operation through its owner. Keep obligations not established as finished unresolved. For a prerequisite explicitly reserved to the user, use update_plan.report_blocked with fresh native NotFound evidence and the authentic source. An unchanged failed attempt or generic blocker claim does not resolve this debt.",
+            "Final answer deferred: unresolved requirement IDs {} (revision {}). Use the normal tools to advance the outstanding work, or recover an existing operation through its owner. Keep obligations not established as finished unresolved. Results already retained in this turn remain valid; do not repeat a completed read, search or check whose inputs have not changed. For a prerequisite explicitly reserved to the user, use update_plan.report_blocked with fresh native NotFound evidence and the authentic source. An unchanged failed attempt or generic blocker claim does not resolve this debt.",
             plan.obligations.unresolved.join(", "), plan.revision,
         );
         // Save the last ordinary deferral's debt; spending the recovery clears

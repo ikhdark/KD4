@@ -3243,6 +3243,8 @@ async fn supervise_cancelled_dispatch_cleanup(
     let mut output_reference = None;
     let mut settlement = CancelledHandlerSettlement::Unresolved { call_id: call_id.clone() };
     let mut effects = crate::tools::context::ToolEffectRecovery::unknown(None, None);
+    let mut launch_refused_by_owner = false;
+    let mut unpublished_process_seen = false;
     let recovery_for = |result: Option<&serde_json::Value>, error: Option<&str>| {
         step_context.tool_router().map_or_else(
             || crate::tools::context::ToolEffectRecovery::unknown(result, error),
@@ -3260,6 +3262,16 @@ async fn supervise_cancelled_dispatch_cleanup(
                     call_id: call_id.clone(), result: Some(serde_json::json!({"tool_failure":failure})), error: Some(error.to_string()),
                 };
                 effects = recovery_for(None, Some(&error.to_string()));
+                // Only the process owner's typed settlement establishes that
+                // nothing was launched; elapsed time does not.
+                launch_refused_by_owner = owns_unified_exec_processes
+                    && failure.execution_state
+                        == codex_protocol::tool_failure::ToolExecutionState::NotStarted
+                    && failure.effects == codex_protocol::tool_failure::ToolEffectsState::None
+                    && failure.live_operations.is_empty();
+                if launch_refused_by_owner {
+                    effects.uncertain_effects.clear();
+                }
                 recovery.push(
                     serde_json::json!({"kind":"handler_recovery","tool_failure":failure,"detail":error.to_string()}),
                 );
@@ -3344,6 +3356,7 @@ async fn supervise_cancelled_dispatch_cleanup(
         match result {
             Ok(retirement) => {
                 if let Some((confirmed, accounting)) = retirement {
+                    unpublished_process_seen = true;
                     if confirmed > 0 {
                         timing.mark_exec_process_exited();
                     }
@@ -3449,17 +3462,31 @@ async fn supervise_cancelled_dispatch_cleanup(
                 Some("handler_result" | "handler_recovery")
             )
         });
+    // A process owner that settled before its launch boundary, with no
+    // unpublished process to retire and no cleanup doubt, ran nothing. Like a
+    // call refused before admission, it is not an effect to recover first.
+    let not_launched = launch_refused_by_owner
+        && !unpublished_process_seen
+        && effects.uncertain_effects.is_empty()
+        && live_operations.is_empty()
+        && recovery.iter().all(|entry| entry["kind"] == "handler_recovery");
+    if not_launched {
+        effects.safe_next_actions =
+            vec!["Nothing was launched; reissue the command if its result is still needed.".into()];
+    }
     Some(serde_json::json!({
         "kind": "cancellation_recovery",
         "output_reference": output_reference,
         "call_id": call_id,
-        "effects_state": if effects_reported { "reported" } else { "unknown" },
+        "effects_state": if effects_reported { "reported" } else if not_launched { "none" } else { "unknown" },
         "retry_safe": false,
         "effects": effects,
         "live_operations":live_operations,
         "handler_settlement": settlement,
         "required_action": if effects_reported {
             "The handler finished; its details state the committed effects. Retry only work those details show was not committed."
+        } else if not_launched {
+            "This command was cancelled before launch and did not run; preserve effects of earlier calls and reissue it only if still needed and authorized."
         } else {
             "Inspect committed effects and retained process state before retrying."
         },

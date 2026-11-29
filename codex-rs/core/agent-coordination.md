@@ -237,6 +237,14 @@ Committed capsules are immutable: reads still accept capsules stored before
 `workspace_strategy` was removed, when that field is the only difference
 from the current canonical form.
 
+When a typed worker reads its own task, `get_agent_task` returns the
+assignment and current attempt without replaying the immutable launch capsule
+if exact recovery was retained. Read `bootstrap_recovery.artifact_id` with
+`read_tool_output` and its supplied JSON pointer when the original capsule
+is needed. If retention fails, the capsule stays inline. Explicit receipt
+handoffs retain their existing recovery paths; the launch capsule is not
+authority for an amended attempt.
+
 ### Settle an already-running redundant assignment
 
 Prevent duplicates before launch where possible. If two owned read-only

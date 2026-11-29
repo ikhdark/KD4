@@ -16,6 +16,7 @@ pub use managed_cargo_lane::compilation_sources;
 
 use super::command_search::rg_search_path_indices;
 use super::command_search::rg_search_path_operands;
+use super::command_search::rg_search_paths_after_separator;
 use crate::command_shape::CommandInvocation;
 use codex_shell_command::shell_detect::ShellType;
 
@@ -479,8 +480,14 @@ fn repair_rg_leaf_glob(
         let name = entry.file_name();
         let name = name.to_str()?;
         if pattern.matches(name) {
-            // Do not introduce recursion or dereference links as a repair.
-            if !entry.file_type().ok()?.is_file() || matches.len() >= 256 {
+            // A matched directory is searched like any other rg directory
+            // operand, as POSIX expansion would pass it. Never dereference
+            // links, and keep POSIX `*` from selecting dot-directories such as
+            // `.git` unless the pattern itself starts with a dot.
+            let file_type = entry.file_type().ok()?;
+            let searchable = file_type.is_file()
+                || (file_type.is_dir() && (leaf.starts_with('.') || !name.starts_with('.')));
+            if !searchable || matches.len() >= 256 {
                 return None;
             }
             matches.push(parent.join(name).to_str()?.to_string());
@@ -647,6 +654,8 @@ fn preflight_invocation_with_equivalent_repair_detailed(
         CommandPreflightIssueCode::KnownFlagTypo => {
             matches_ignore_ascii_case(program_name, &["rg", "rga", "grep"])
         }
+        // The only glob-path retry reorders options the command already has.
+        CommandPreflightIssueCode::RgLiteralGlobPath => is_rg_program(program),
         _ => false,
     };
     if !read_only_equivalent {
@@ -1169,6 +1178,22 @@ fn lint_rg_literal_glob_paths(
     if !argv.first().is_some_and(|program| is_rg_program(program)) {
         return Ok(());
     }
+    // Name the misplaced option. Advice to use `--glob` cannot correct a
+    // command that already does.
+    if let Some((option, moved)) = rg_glob_option_after_separator(argv) {
+        return Err(CommandPreflightIssue::reject(
+            CommandPreflightIssueCode::RgLiteralGlobPath,
+            CommandPreflightRejected::Argv(argv.to_vec()),
+            format!(
+                "`rg` stops reading options at `--`; `{option}` after it is read as a literal path, not as an option."
+            ),
+            Some(
+                "move the options written after `--` ahead of it, for example `rg --glob \"*.md\" -- PATTERN PATH`."
+                    .to_string(),
+            ),
+            moved.and_then(|moved| retry_argv_from_command(&moved)),
+        ));
+    }
     for arg in rg_search_path_operands(&[argv.to_vec()]).unwrap_or_default() {
         if looks_like_unexpanded_glob_path(&arg) {
             let detail = match shell_type {
@@ -1196,6 +1221,73 @@ fn lint_rg_literal_glob_paths(
     }
 
     Ok(())
+}
+
+/// The first glob option written after `--` whose value is a wildcard this
+/// lint already treats as a literal path, so the option reading is the only
+/// one that can work. With it comes the argv that moves those options ahead
+/// of the separator, when every dash-prefixed path operand after it is a glob
+/// or numeric match-count option with its value. Any other one may be a real
+/// path, and the caller corrects the command.
+fn rg_glob_option_after_separator(argv: &[String]) -> Option<(&str, Option<Vec<String>>)> {
+    let (separator, paths) = rg_search_paths_after_separator(argv)?;
+    let mut moved = Vec::new();
+    let mut misplaced_glob = None;
+    let mut all_movable = true;
+    let mut position = 0;
+    while let Some(&index) = paths.get(position) {
+        position += 1;
+        let arg = argv[index].as_str();
+        if !arg.starts_with('-') {
+            continue;
+        }
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
+            _ => (arg, None),
+        };
+        // A stdin `-` or the end of the arguments is not a value.
+        let value = inline.or_else(|| {
+            paths
+                .get(position)
+                .filter(|&&next| next == index + 1)
+                .map(|&next| argv[next].as_str())
+        });
+        let movable = match (flag, value) {
+            ("-g" | "--glob" | "--iglob", Some(value)) => {
+                if misplaced_glob.is_none() && looks_like_unexpanded_glob_path(value) {
+                    misplaced_glob = Some(arg);
+                }
+                true
+            }
+            ("-m" | "--max-count", Some(value)) => {
+                !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+            }
+            _ => false,
+        };
+        if !movable {
+            all_movable = false;
+            continue;
+        }
+        moved.push(index);
+        if inline.is_none() {
+            moved.push(index + 1);
+            position += 1;
+        }
+    }
+    let option = misplaced_glob?;
+    let repaired = all_movable.then(|| {
+        let mut repaired = argv[..separator].to_vec();
+        repaired.extend(moved.iter().map(|&index| argv[index].clone()));
+        repaired.extend(
+            argv.iter()
+                .enumerate()
+                .skip(separator)
+                .filter(|(index, _)| !moved.contains(index))
+                .map(|(_, arg)| arg.clone()),
+        );
+        repaired
+    });
+    Some((option, repaired))
 }
 
 fn lint_direct_argv_powershell_cmdlet(

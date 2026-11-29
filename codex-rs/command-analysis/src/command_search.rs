@@ -196,6 +196,19 @@ pub fn rg_search_path_indices(argv: &[String]) -> Option<Vec<usize>> {
     roles.searches.then_some(roles.path_indices)
 }
 
+/// The `--` that ended a search's options, and the path operands after it.
+/// The pattern and a stdin `-` are not path operands.
+pub fn rg_search_paths_after_separator(argv: &[String]) -> Option<(usize, Vec<usize>)> {
+    let roles = RgArgumentRoles::parse(argv);
+    let separator = roles.separator_index.filter(|_| roles.searches)?;
+    let paths = roles
+        .path_indices
+        .into_iter()
+        .filter(|&index| index > separator)
+        .collect();
+    Some((separator, paths))
+}
+
 
 pub fn skipped_hidden_rg_directories_with_cancellation(
     script: &str,
@@ -222,41 +235,71 @@ pub fn skipped_hidden_rg_directories_with_cancellation(
             .map(|index| cwd.join(&argv[*index]))
             .collect()
     };
-    let mut found = std::collections::BTreeSet::new();
-    let mut inspected = 0;
-    for root in roots {
-        if cancellation.is_cancelled() || std::time::Instant::now() >= deadline {
+    // Match ripgrep's ignore walk with the hidden filter disabled so that the
+    // only paths we suggest are directories the ignore rules let us reach.
+    // Prune at the first hidden directory; this is not a second content search.
+    let observations = std::sync::Arc::new(std::sync::Mutex::new((
+        SearchDiagnosticBudget {
+            remaining: 2048,
+            deadline,
+            cancellation: cancellation.clone(),
+        },
+        std::collections::BTreeSet::new(),
+    )));
+    'roots: for root in roots {
+        if cancellation.is_cancelled() || Instant::now() >= deadline {
             break;
         }
         if !root.is_dir() {
             continue;
         }
-        let mut walk = walkdir::WalkDir::new(&root)
-            .follow_links(false)
-            .into_iter();
-        loop {
-            if cancellation.is_cancelled()
-                || std::time::Instant::now() >= deadline
-                || inspected >= 2048
-                || found.len() >= 16
-            {
-                return found.into_iter().collect();
-            }
-            let Some(entry) = walk.next() else { break };
-            inspected += 1;
-            let Ok(entry) = entry else { continue };
-            if entry.depth() == 0 || !entry.file_type().is_dir() {
-                continue;
-            }
-            if entry.file_name().to_string_lossy().starts_with('.') {
-                walk.skip_current_dir();
-                if entry.file_name() != ".git" {
-                    found.insert(entry.into_path());
+        let for_filter = observations.clone();
+        let mut walk = ignore::WalkBuilder::new(root);
+        if !roles.no_ignore_dot {
+            walk.add_custom_ignore_filename(".rgignore");
+        }
+        walk.hidden(false)
+            .ignore(!roles.no_ignore_dot)
+            .parents(!roles.no_ignore_parent)
+            .git_ignore(!roles.no_ignore_vcs)
+            .git_exclude(!roles.no_ignore_exclude && !roles.no_ignore_vcs)
+            .git_global(!roles.no_ignore_global && !roles.no_ignore_vcs)
+            .require_git(!roles.no_require_git)
+            .current_dir(cwd)
+            .filter_entry(move |entry| {
+                let (budget, found) = &mut *for_filter
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if budget.check().is_err() || found.len() >= 16 {
+                    return true; // Yield to the loop below so it can stop.
                 }
+                if entry.depth() != 0
+                    && entry.file_type().is_some_and(|kind| kind.is_dir())
+                    && entry.file_name().to_string_lossy().starts_with('.')
+                {
+                    if entry.file_name() != ".git" {
+                        found.insert(entry.path().to_path_buf());
+                    }
+                    return false;
+                }
+                true
+            });
+        for entry in walk.build() {
+            let (budget, found) = &mut *observations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if entry.is_err() {
+                let _ = budget.check();
+            }
+            if !budget.has_capacity() || found.len() >= 16 {
+                break 'roots;
             }
         }
     }
-    found.into_iter().collect()
+    let (_, found) = &mut *observations
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    std::mem::take(found).into_iter().collect()
 }
 
 const MAX_MISSING_PATH_NOTES: usize = 3;
@@ -534,11 +577,17 @@ struct RgArgumentRoles<'a> {
     follows_links: bool,
     no_ignore_global: bool,
     no_ignore_parent: bool,
+    no_ignore_dot: bool,
+    no_ignore_vcs: bool,
+    no_ignore_exclude: bool,
+    no_require_git: bool,
     no_config: bool,
     files_mode: bool,
     type_list: bool,
     explicit_pattern: bool,
     uses_stdin: bool,
+    /// The `--` that ended option parsing; a later `--` is an operand.
+    separator_index: Option<usize>,
 }
 
 impl<'a> RgArgumentRoles<'a> {
@@ -568,20 +617,27 @@ impl<'a> RgArgumentRoles<'a> {
             "--no-hidden" => self.hidden = false,
             "-u" | "--unrestricted" => {
                 self.unrestricted += 1;
-                self.no_ignore_global = true;
-                self.no_ignore_parent = true;
+                self.option("--no-ignore", None);
                 if self.unrestricted >= 2 {
                     self.hidden = true;
                 }
             }
-            "--no-ignore" => {
-                self.no_ignore_global = true;
-                self.no_ignore_parent = true;
+            "--no-ignore" | "--ignore" => {
+                let disabled = flag == "--no-ignore";
+                self.no_ignore_global = disabled;
+                self.no_ignore_parent = disabled;
+                self.no_ignore_dot = disabled;
+                self.no_ignore_vcs = disabled;
+                self.no_ignore_exclude = disabled;
             }
-            "--ignore" => {
-                self.no_ignore_global = false;
-                self.no_ignore_parent = false;
-            }
+            "--no-ignore-dot" => self.no_ignore_dot = true,
+            "--ignore-dot" => self.no_ignore_dot = false,
+            "--no-ignore-vcs" => self.no_ignore_vcs = true,
+            "--ignore-vcs" => self.no_ignore_vcs = false,
+            "--no-ignore-exclude" => self.no_ignore_exclude = true,
+            "--ignore-exclude" => self.no_ignore_exclude = false,
+            "--no-require-git" => self.no_require_git = true,
+            "--require-git" => self.no_require_git = false,
             "--no-ignore-global" => self.no_ignore_global = true,
             "--ignore-global" => self.no_ignore_global = false,
             "--no-ignore-parent" => self.no_ignore_parent = true,
@@ -615,11 +671,16 @@ impl<'a> RgArgumentRoles<'a> {
             follows_links: false,
             no_ignore_global: false,
             no_ignore_parent: false,
+            no_ignore_dot: false,
+            no_ignore_vcs: false,
+            no_ignore_exclude: false,
+            no_require_git: false,
             no_config: false,
             files_mode: false,
             type_list: false,
             explicit_pattern: false,
             uses_stdin: false,
+            separator_index: None,
         };
         let mut options_finished = false;
         let mut index = 1;
@@ -628,6 +689,7 @@ impl<'a> RgArgumentRoles<'a> {
                 roles.path_indices.push(index);
             } else if arg == "--" {
                 options_finished = true;
+                roles.separator_index = Some(index);
             } else if arg.starts_with("--") {
                 let (flag, mut value) = arg
                     .split_once('=')

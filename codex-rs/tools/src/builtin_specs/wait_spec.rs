@@ -15,8 +15,9 @@ pub fn create_wait_tool() -> ToolSpec {
             JsonSchema {
                 minimum: Some(serde_json::Number::from(0_u64)),
                 ..JsonSchema::integer(Some(format!(
-                    "Cell output budget from this wait onward (omit to keep the cell's current budget). {}.",
-                    adaptive_output_budget_description()
+                    "Output budget for this and later waits. Omit to keep the current budget (initially the exec budget). {}; explicit requests are capped at {} tokens.",
+                    adaptive_output_budget_description(),
+                    codex_code_mode_protocol::MAX_OUTPUT_TOKENS_PER_EXEC_CALL
                 )))
             },
         ),

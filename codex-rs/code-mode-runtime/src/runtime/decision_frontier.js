@@ -31,6 +31,9 @@
             }
             return evidence;
           },
+          // A returned receipt completes collection, even when it describes
+          // a failed tool or unfinished process that needs a decision.
+          accept: () => true,
         };
       });
       if (steps.some(step => Array.isArray(step?.deps) &&

@@ -63,6 +63,9 @@ impl SessionTask for RegularTask {
             sess.send_event(ctx.as_ref(), event).await;
             let mut next_input = input;
             let mut logical_generation_budget = LogicalGenerationBudget::default();
+            // Re-entry handles late input in this same turn. Keep its sticky
+            // routing state; dispatch still checks the exact inherited prefix.
+            let mut continuing_client_session = None;
             loop {
                 let mut final_response_client_session = None;
                 let mut turn_result = Box::pin(run_turn(
@@ -70,7 +73,7 @@ impl SessionTask for RegularTask {
                     Arc::clone(&ctx),
                     Arc::clone(&turn_extension_data),
                     next_input,
-                    None,
+                    continuing_client_session.take(),
                     &mut final_response_client_session,
                     &mut logical_generation_budget,
                     cancellation_token.child_token(),
@@ -137,6 +140,7 @@ impl SessionTask for RegularTask {
                         ctx.extension_data.remove::<crate::stream_events_utils::DeferredFinalOutput>();
                         if !turn_result.defer_pending_input {
                             // The steering fence never drains the accepted input.
+                            continuing_client_session = final_response_client_session;
                             next_input = Vec::new();
                             continue;
                         }
@@ -148,6 +152,7 @@ impl SessionTask for RegularTask {
                         ctx.turn_timing_state.record_surfaced_final_answer();
                     }
                     if published
+                        && turn_result.accepted_final_message.is_some()
                         && let Some(client_session) = final_response_client_session.as_mut()
                         && !cancellation_token.is_cancelled()
                         && ctx.terminal_error.lock().await.is_none()
@@ -156,6 +161,7 @@ impl SessionTask for RegularTask {
                     }
                     return Ok(turn_result);
                 }
+                continuing_client_session = final_response_client_session;
                 next_input = Vec::new();
             }
         })

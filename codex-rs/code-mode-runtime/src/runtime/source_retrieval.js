@@ -46,9 +46,11 @@ function makeSourceRetrieval(search) {
       combined.coverage?.result_limit_hit === false;
     // Related matches can consume the shared per-file line cap before an exact
     // match. Repeat only the exact patterns instead of certifying a false miss.
-    // Relaxation does not requery a known read failure or treat it as a miss.
-    const exactFallback = relatedPatterns.length && !combined.search_complete &&
-      !(relax && failedScope) ? await search(exactPatterns, searchOptions) : null;
+    // If traversal finished and only a read error remains, narrowing the
+    // literals cannot recover the failed path. Keep the original partial hits.
+    const skipFallback = failedScope && (relax || combined.coverage.scope_exhausted === true);
+    const exactFallback = relatedPatterns.length && !combined.search_complete && !skipFallback
+      ? await search(exactPatterns, searchOptions) : null;
     const exactReceipt = exactFallback ?? combined;
     const exactMatches = hits(exactReceipt, exactPatterns);
     const relatedMatches = hits(combined, relatedPatterns);

@@ -1,4 +1,6 @@
 use crate::context::CollaborationModeInstructions;
+use crate::context::ContextualUserFragment;
+use crate::context::world_state::EnvironmentTimeState;
 use crate::context::PersonalitySpecInstructions;
 use crate::context::UserInstructions;
 use crate::context::world_state::AgentsMdState;
@@ -555,6 +557,7 @@ enum StableContextSlot {
     Plugins,
     RecommendedPlugins,
     Environment,
+    EnvironmentTime,
     Subagents,
     Permissions,
     ModelSwitch,
@@ -582,7 +585,9 @@ impl StableContextSlot {
             Self::AppContext => StableContextKind::AppContext,
             Self::Plugins => StableContextKind::Plugins,
             Self::RecommendedPlugins => StableContextKind::RecommendedPlugins,
-            Self::Environment | Self::Subagents => StableContextKind::Environment,
+            Self::Environment | Self::EnvironmentTime | Self::Subagents => {
+                StableContextKind::Environment
+            }
             Self::Permissions => StableContextKind::EnvironmentPermissions,
             Self::ModelSwitch => StableContextKind::ModelSwitch,
             Self::Personality => StableContextKind::Personality,
@@ -613,6 +618,7 @@ impl StableContextSlot {
             Self::Plugins => "plugins",
             Self::RecommendedPlugins => "recommended_plugins",
             Self::Environment => "environment",
+            Self::EnvironmentTime => "environment_time",
             Self::Subagents => "subagents",
             Self::Permissions => "environment_permissions",
             Self::ModelSwitch => "model_switch",
@@ -655,6 +661,7 @@ impl StableContextSlot {
             Self::Subagents => 23,
             Self::TaskState => 24,
             Self::RepositoryObservation => 25,
+            Self::EnvironmentTime => 26,
         }
     }
 
@@ -669,6 +676,7 @@ impl StableContextSlot {
                 | Self::AppContext
                 | Self::ModelSwitch
                 | Self::Environment
+                | Self::EnvironmentTime
                 | Self::Subagents
                 | Self::TaskState
                 | Self::RepositoryObservation
@@ -682,7 +690,11 @@ impl StableContextSlot {
     fn keeps_only_latest_value(self) -> bool {
         matches!(
             self,
-            Self::AppContext | Self::ModelSwitch | Self::Environment | Self::Subagents
+            Self::AppContext
+                | Self::ModelSwitch
+                | Self::Environment
+                | Self::EnvironmentTime
+                | Self::Subagents
         )
     }
 
@@ -1672,6 +1684,11 @@ fn classify_stable_text(role: &str, text: &str) -> Option<StableTextClassificati
             StableContextSlot::Collaboration,
         ),
         ("user", ENVIRONMENT_REMOVED, StableContextSlot::Environment),
+        (
+            "user",
+            EnvironmentTimeState::REMOVED,
+            StableContextSlot::EnvironmentTime,
+        ),
         ("user", SUBAGENTS_REMOVED, StableContextSlot::Subagents),
     ] {
         if role == expected_role && text == marker {
@@ -1717,6 +1734,11 @@ fn classify_stable_text(role: &str, text: &str) -> Option<StableTextClassificati
     if role == "user" && marked(text, "<environment_context>", "</environment_context>") {
         return Some(StableTextClassification::inline(
             StableContextSlot::Environment,
+        ));
+    }
+    if role == "user" && EnvironmentTimeState::matches_text(text) {
+        return Some(StableTextClassification::inline(
+            StableContextSlot::EnvironmentTime,
         ));
     }
     if role == "user" && marked(text, "<subagents_context>", "</subagents_context>") {
@@ -1911,6 +1933,7 @@ fn known_open_marker_kind(text: &str) -> Option<StableContextKind> {
         ),
         (SKILL_OPEN_TAG, StableContextKind::SelectedSkill),
         ("<environment_context>", StableContextKind::Environment),
+        ("<environment_time>", StableContextKind::Environment),
         ("<subagents_context>", StableContextKind::Environment),
         ("<codex_task_state>", StableContextKind::TaskState),
         (
@@ -2046,6 +2069,12 @@ pub fn disabled_builtin_retractions(
             "user",
             StableContextSlot::Environment,
             ENVIRONMENT_REMOVED,
+        ),
+        (
+            environment,
+            "user",
+            StableContextSlot::EnvironmentTime,
+            EnvironmentTimeState::REMOVED,
         ),
         (
             environment,

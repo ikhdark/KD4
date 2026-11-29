@@ -1557,6 +1557,7 @@ impl UnifiedExecProcessManager {
         // takes ownership of the command's terminal transition.
         let event_delivery = tokio::sync::Mutex::new(());
         let speculative_commit = SpeculativeCommitWatch::current_or_new();
+        let launch = registration.pending_spawns();
         let mut result = tokio::select! {
             biased;
             _ = async {
@@ -1564,12 +1565,20 @@ impl UnifiedExecProcessManager {
                 let _event_delivery = event_delivery.lock().await;
             } => {
                 cancelled = true;
-                let message = if speculative_commit.is_uncertain() {
-                    SPECULATIVE_COMMIT_UNCERTAIN_MESSAGE
+                if speculative_commit.is_uncertain() {
+                    Err(UnifiedExecError::process_failed(
+                        SPECULATIVE_COMMIT_UNCERTAIN_MESSAGE.to_string(),
+                    ))
+                } else if !launch.launch_attempted() {
+                    // The launch owner never reached its spawn boundary, so
+                    // this request ran nothing. Say so instead of the generic
+                    // failure, whose unknown effects refuse an unchanged reissue.
+                    Err(UnifiedExecError::CancelledBeforeLaunch)
                 } else {
-                    "unified exec cancelled"
-                };
-                Err(UnifiedExecError::process_failed(message.to_string()))
+                    Err(UnifiedExecError::process_failed(
+                        "unified exec cancelled".to_string(),
+                    ))
+                }
             }
             result = speculative_commit.clone().scope(self.exec_command_inner(
                 &mut request,
@@ -3054,6 +3063,8 @@ impl UnifiedExecProcessManager {
         exec_backend: Option<Arc<dyn codex_exec_server::ExecBackend>>,
         pending_spawns: &PendingSpawnRegistration,
     ) -> Result<Arc<UnifiedExecProcess>, UnifiedExecError> {
+        // Every local spawn, remote start and prepared-host hand-off is below.
+        pending_spawns.mark_launch_attempted();
         let spawn_phase = crate::tools::tool_dispatch_trace::begin_tool_phase("process_spawn");
         if let Some(dispatch) = active_tool_dispatch_timing()
             && let Some(timing) = dispatch.turn_timing_state()

@@ -2204,6 +2204,8 @@ pub struct ModelClientSession {
     /// Transport selected for the current stream, including failed connection attempts.
     /// `None` means no stream has been selected yet.
     last_stream_transport: Option<ModelAttemptTransport>,
+    // Per stream-open call; cancellation is conservative after transport handoff.
+    request_entered_transport: bool,
     /// Keep HTTP recovery sticky across ambiguous or post-dispatch retries. A new logical request
     /// or pre-dispatch connection recovery may retry WebSockets after the shared cooldown.
     http_for_turn: bool,
@@ -2239,17 +2241,34 @@ struct LastResponse {
     items_added: Arc<[ResponseItem]>,
 }
 
-const WEBSOCKET_HISTORY_NORMALIZATION_POLICY_VERSION: u16 = 1;
+const WEBSOCKET_HISTORY_NORMALIZATION_POLICY_VERSION: u16 = 3;
 const WEBSOCKET_HISTORY_HASH_DOMAIN: &[u8] = b"codex.websocket.history.v1";
-const WEBSOCKET_REQUEST_FINGERPRINT_DOMAIN: &[u8] = b"codex.websocket.request-properties.v1";
+const WEBSOCKET_REQUEST_FINGERPRINT_DOMAIN: &[u8] = b"codex.websocket.request-properties.v2";
 const WEBSOCKET_SETUP_FINGERPRINT_DOMAIN: &[u8] = b"codex.websocket.setup.v1";
 
-fn normalized_websocket_history_item(item: &ResponseItem) -> std::borrow::Cow<'_, ResponseItem> {
-    if item.internal_chat_message_metadata_passthrough().is_none() {
+fn omit_response_item_id_from_wire(item: &ResponseItem, strip_all_ids: bool) -> bool {
+    item.id().is_some_and(|id| {
+        strip_all_ids
+            || !id.is_prefixed()
+            || (id.len() > 64 && id.chars().take(65).count() > 64)
+    })
+}
+
+fn normalized_websocket_history_item(
+    item: &ResponseItem,
+    strip_all_ids: bool,
+) -> std::borrow::Cow<'_, ResponseItem> {
+    // Normal and rebuilt requests can reach prefix comparison before or after
+    // wire preparation. An ID neither path can send is not a prefix change.
+    let strip_id = omit_response_item_id_from_wire(item, strip_all_ids);
+    if !strip_id && item.internal_chat_message_metadata_passthrough().is_none() {
         return std::borrow::Cow::Borrowed(item);
     }
     let mut normalized = item.clone();
     normalized.clear_internal_chat_message_metadata_passthrough();
+    if strip_id {
+        normalized.set_id(/*new_id*/ None);
+    }
     std::borrow::Cow::Owned(normalized)
 }
 
@@ -2257,23 +2276,27 @@ fn normalized_websocket_history_item(item: &ResponseItem) -> std::borrow::Cow<'_
 struct CanonicalPrefixHash {
     item_count: usize,
     digest: [u8; 32],
+    strip_ids: bool,
 }
 
 impl CanonicalPrefixHash {
-    fn empty() -> Self {
+    fn empty(strip_ids: bool) -> Self {
         let mut hasher = Sha256::new();
         hasher.update(WEBSOCKET_HISTORY_HASH_DOMAIN);
         hasher.update(WEBSOCKET_HISTORY_NORMALIZATION_POLICY_VERSION.to_be_bytes());
+        hasher.update([u8::from(strip_ids)]);
         Self {
             item_count: 0,
             digest: hasher.finalize().into(),
+            strip_ids,
         }
     }
 
     fn from_iter<'a>(
         items: impl IntoIterator<Item = &'a ResponseItem>,
+        strip_ids: bool,
     ) -> serde_json::Result<Self> {
-        let mut prefix = Self::empty();
+        let mut prefix = Self::empty(strip_ids);
         prefix.extend_iter(items)?;
         Ok(prefix)
     }
@@ -2290,7 +2313,7 @@ impl CanonicalPrefixHash {
         // histories otherwise allocate and grow a fresh JSON buffer per item.
         let mut serialized = Vec::new();
         for item in items {
-            let normalized = normalized_websocket_history_item(item);
+            let normalized = normalized_websocket_history_item(item, self.strip_ids);
             serialized.clear();
             serde_json::to_writer(&mut serialized, &normalized)?;
             let mut hasher = Sha256::new();
@@ -2353,6 +2376,9 @@ struct WebsocketSession {
     routing_hint: Option<HeaderValue>,
     setup_fingerprint: Option<WebsocketSetupFingerprint>,
     last_request: Option<ResponsesApiRequest>,
+    last_request_used_tool_history_fallback: bool,
+    /// Set only for ancestry admitted to the shared cache after a completed turn.
+    cached_accepted_ancestry: bool,
     last_request_history: Option<WebsocketHistoryBaseline>,
     next_history_generation: u64,
     last_response_rx: Option<oneshot::Receiver<LastResponse>>,
@@ -2393,7 +2419,9 @@ pub enum StartupPrewarmClaim {
 // delivery-only stream options, diagnostic comparisons and client metadata do not
 // affect previous_response_id reuse. Keep this destructuring exhaustive so new
 // fields require an explicit reuse decision.
-// Both equality and fingerprinting use this same ordered projection.
+// Both equality and fingerprinting use this same ordered projection. Tool
+// choice is checked separately: only an OpenAI Responses Lite continuation
+// may tighten it without invalidating an otherwise exact input prefix.
 fn responses_request_reuse_properties(
     request: &ResponsesApiRequest,
 ) -> impl serde::Serialize + PartialEq + '_ {
@@ -2402,7 +2430,7 @@ fn responses_request_reuse_properties(
         instructions,
         input: _,
         tools,
-        tool_choice,
+        tool_choice: _,
         parallel_tool_calls,
         reasoning,
         store,
@@ -2418,7 +2446,6 @@ fn responses_request_reuse_properties(
         model,
         instructions,
         tools,
-        tool_choice,
         parallel_tool_calls,
         reasoning,
         store,
@@ -2577,6 +2604,7 @@ impl WebsocketSession {
             || (self.last_response_rx.is_none() && self.last_response.is_none())
             || baseline.normalization_policy_version
                 != WEBSOCKET_HISTORY_NORMALIZATION_POLICY_VERSION
+            || previous_request.tool_choice != request.tool_choice
             || !responses_request_properties_match(previous_request, request)
             || responses_request_properties_fingerprint(request).ok()
                 != Some(baseline.request_properties_fingerprint)
@@ -2589,6 +2617,7 @@ impl WebsocketSession {
                 .input
                 .iter()
                 .take(baseline.request_prefix.item_count),
+            baseline.request_prefix.strip_ids,
         )
         .ok()
             != Some(baseline.request_prefix)
@@ -2626,6 +2655,8 @@ impl WebsocketSession {
 
     fn into_transport_only(mut self) -> Self {
         self.last_request = None;
+        self.last_request_used_tool_history_fallback = false;
+        self.cached_accepted_ancestry = false;
         self.last_request_history = None;
         self.next_history_generation = 0;
         self.last_response_rx = None;
@@ -2852,6 +2883,7 @@ impl ModelClient {
             prepared_startup_websocket_attempt: None,
             tool_history_fail_open_pending: false,
             last_stream_transport: None,
+            request_entered_transport: false,
             http_for_turn: false,
             effective_input: None,
             effective_consumption_input: None,
@@ -2883,6 +2915,7 @@ impl ModelClient {
             prepared_startup_websocket_attempt: None,
             tool_history_fail_open_pending: false,
             last_stream_transport: None,
+            request_entered_transport: false,
             http_for_turn: false,
             effective_input: None,
             effective_consumption_input: None,
@@ -2946,6 +2979,8 @@ impl ModelClient {
             return false;
         }
         let websocket_session = if accepted_ancestry {
+            let mut websocket_session = websocket_session;
+            websocket_session.cached_accepted_ancestry = true;
             websocket_session.set_connection_reused(/*connection_reused*/ false);
             websocket_session
         } else {
@@ -3221,14 +3256,17 @@ impl ModelClient {
                 .cloned()
                 .collect();
         }
-        let image_count = crate::image_preparation::image_input_count(&input);
-        if image_count != 0 && !model_info.input_modalities
+        if !model_info
+            .input_modalities
             .contains(&codex_protocol::openai_models::InputModality::Image)
         {
-            return Err(CodexErr::Fatal(format!(
-                "Model {} cannot receive {image_count} required image attachment(s); select an image-capable model.",
-                model_info.slug,
-            )));
+            let image_count = crate::image_preparation::image_input_count(&input);
+            if image_count != 0 {
+                return Err(CodexErr::Fatal(format!(
+                    "Model {} cannot receive {image_count} required image attachment(s); select an image-capable model.",
+                    model_info.slug,
+                )));
+            }
         }
         input = crate::image_preparation::for_model_image_detail(
             input,
@@ -3352,17 +3390,15 @@ impl ModelClient {
         Some((scope, Arc::clone(owner)))
     }
 
+    fn strip_all_response_item_ids(&self) -> bool {
+        !self.state.provider.info().is_openai()
+    }
+
     fn prepare_response_items_for_request(&self, input: &mut codex_api::ResponsesInput) {
-        let strip_all_ids = !self.state.provider.info().is_openai();
-        // Item IDs are optional on the wire. Keep durable receipt/recovery IDs
-        // intact in history, but omit those exceeding the API's 64-character cap.
-        let should_strip_id = |item: &ResponseItem| {
-            item.id().is_some_and(|id| {
-                strip_all_ids
-                    || !id.is_prefixed()
-                    || (id.len() > 64 && id.chars().take(65).count() > 64)
-            })
-        };
+        let strip_all_ids = self.strip_all_response_item_ids();
+        // Keep durable IDs intact in history, including legacy IDs that
+        // cannot be sent to the provider.
+        let should_strip_id = |item: &ResponseItem| omit_response_item_id_from_wire(item, strip_all_ids);
         if !input.iter().any(should_strip_id) {
             return;
         }
@@ -3581,7 +3617,11 @@ impl Drop for ModelClientSession {
         let Some(permit) = self.websocket_cache_publication.take() else {
             return;
         };
-        let accepted_ancestry = self.accepted_websocket_ancestry
+        // Planning can exit without selecting a stream. Return the previous
+        // accepted chain intact unless this session invalidated or used it.
+        let unused_ancestry = self.last_stream_transport.is_none()
+            && self.websocket_session.cached_accepted_ancestry;
+        let newly_accepted_ancestry = self.accepted_websocket_ancestry
             && self.client.state.provider.info().is_openai()
             && matches!(
                 self.websocket_ancestry_auth_mode,
@@ -3595,7 +3635,8 @@ impl Drop for ModelClientSession {
                 self.last_stream_transport,
                 Some(ModelAttemptTransport::ResponsesWebsocket)
             )
-            && !self.tool_history_fail_open_pending
+            && (!self.tool_history_fail_open_pending
+                || self.websocket_session.last_request_used_tool_history_fallback)
             && !self.websocket_session.last_response_from_untraced_warmup
             && self.websocket_session.setup_fingerprint.is_some()
             && self.get_last_response().is_some_and(|response| !response.response_id.is_empty());
@@ -3603,7 +3644,7 @@ impl Drop for ModelClientSession {
         self.client.try_store_cached_websocket_transport(
             permit,
             websocket_session,
-            accepted_ancestry,
+            unused_ancestry || newly_accepted_ancestry,
         );
     }
 }
@@ -3738,11 +3779,15 @@ impl ModelClientSession {
             .set_connection_reused(/*connection_reused*/ false);
     }
 
-    /// Steering abandons an unfinished response, not the turn. Its socket may
-    /// still be draining asynchronously, so reconnect without treating local
-    /// interruption as a provider failure or inheriting the abandoned response.
-    pub fn interrupt_response_for_steering(&mut self) {
+    /// Preserve completed ancestry if steering superseded local preparation.
+    /// After transport handoff, the socket may still be draining the abandoned
+    /// response and must not be reused or counted as a provider failure.
+    pub fn interrupt_response_for_steering(&mut self) -> bool {
+        if !self.request_entered_transport {
+            return false;
+        }
         self.reset_websocket_session();
+        true
     }
 
     /// Retires a rejected or closed websocket so recovery reconnects without
@@ -3770,6 +3815,8 @@ impl ModelClientSession {
             );
         }
         self.websocket_session.last_request = None;
+        self.websocket_session.last_request_used_tool_history_fallback = false;
+        self.websocket_session.cached_accepted_ancestry = false;
         self.websocket_session.last_request_history = None;
         self.websocket_session.last_response_rx = None;
         self.websocket_session.last_response = None;
@@ -3801,7 +3848,10 @@ impl ModelClientSession {
         let (request_prefix, request_properties_fingerprint) = match verified {
             Some(verified) => (Ok(verified.prefix), Ok(verified.properties)),
             None => (
-                CanonicalPrefixHash::from_iter(request.input.iter()),
+                CanonicalPrefixHash::from_iter(
+                    request.input.iter(),
+                    self.client.strip_all_response_item_ids(),
+                ),
                 responses_request_properties_fingerprint(request),
             ),
         };
@@ -3879,7 +3929,16 @@ impl ModelClientSession {
         allow_empty_delta: bool,
     ) -> Option<(Vec<ResponseItem>, Option<VerifiedRequestHistory>)> {
         let previous_request = self.websocket_session.last_request.as_ref()?;
-        if !responses_request_properties_match(previous_request, request) {
+        // Responses Lite carries the catalog in input, where the prefix check
+        // still protects it. The current frame's force-none choice gates this
+        // generation; it does not change any previously processed input.
+        let terminal_lite_continuation = self.client.state.provider.info().is_openai()
+            && request.tools.is_none()
+            && previous_request.tool_choice == "auto"
+            && request.tool_choice == "none";
+        if !responses_request_properties_match(previous_request, request)
+            || (previous_request.tool_choice != request.tool_choice && !terminal_lite_continuation)
+        {
             trace!(target: "codex_core::client", "incremental request failed, websocket reuse properties didn't match");
             return None;
         }
@@ -3905,7 +3964,7 @@ impl ModelClientSession {
                     ?err,
                     "response-prefix hashing unavailable; using full comparison"
                 );
-                return Self::get_incremental_items_full_compare(
+                return self.get_incremental_items_full_compare(
                     previous_request,
                     request,
                     last_response,
@@ -3920,7 +3979,7 @@ impl ModelClientSession {
             // Exact normalized comparison proves the unchanged prefix without
             // serializing it again. Extend the already trusted digest only for
             // new response/input items, and carry it through remember().
-            let incremental_items = Self::get_incremental_items_full_compare(
+            let incremental_items = self.get_incremental_items_full_compare(
                 previous_request, request, last_response, allow_empty_delta,
             )?;
             let mut prefix = expected_prefix;
@@ -3937,7 +3996,7 @@ impl ModelClientSession {
             ));
         }
 
-        Self::get_incremental_items_full_compare(
+        self.get_incremental_items_full_compare(
             previous_request,
             request,
             last_response,
@@ -3949,6 +4008,7 @@ impl ModelClientSession {
     /// Correctness fallback for missing/unknown hash state. Compare the
     /// normalized prefix without materializing copies of both histories.
     fn get_incremental_items_full_compare(
+        &self,
         previous_request: &ResponsesApiRequest,
         request: &ResponsesApiRequest,
         last_response: Option<&LastResponse>,
@@ -3964,6 +4024,7 @@ impl ModelClientSession {
             trace!(target: "codex_core::client", "incremental request failed, incompatible request length");
             return None;
         };
+        let strip_ids = self.client.strip_all_response_item_ids();
         if !previous_request
             .input
             .iter()
@@ -3971,8 +4032,8 @@ impl ModelClientSession {
             .zip(request.input.iter().take(previous_len))
             .all(|(previous, current)| {
                 previous == current
-                    || normalized_websocket_history_item(previous)
-                        == normalized_websocket_history_item(current)
+                    || normalized_websocket_history_item(previous, strip_ids)
+                        == normalized_websocket_history_item(current, strip_ids)
             })
         {
             trace!(target: "codex_core::client", "incremental request failed, items didn't match");
@@ -4010,10 +4071,12 @@ impl ModelClientSession {
         &self,
         substitutions: &[codex_conversation::tool_history::ToolHistorySubstitution],
         response: &LastResponse,
+        wire_index: impl Fn(usize) -> usize,
     ) -> bool {
         let previous = self.websocket_session.last_request.as_ref();
         let previous_len = previous.map_or(0, |request| request.input.len());
         codex_conversation::tool_history::substitutions_overlap_items(substitutions, |index| {
+            let index = wire_index(index);
             if index < previous_len {
                 previous.and_then(|request| request.input.get_item(index))
             } else {
@@ -4026,7 +4089,7 @@ impl ModelClientSession {
         &mut self,
         mut payload: ResponseCreateWsRequest,
         request: &ResponsesApiRequest,
-        tool_history_substitutions: &[codex_conversation::tool_history::ToolHistorySubstitution],
+        prompt: &Prompt,
         mut build_tool_history_fail_open_request: Option<
             Box<dyn FnOnce() -> Result<ResponsesApiRequest> + '_>,
         >,
@@ -4038,11 +4101,15 @@ impl ModelClientSession {
         // Appended context changes the manifest without changing the inherited
         // prefix. The request-property and normalized-prefix checks below are
         // authoritative; a manifest change alone must not discard that proof.
-        if tool_history_substitutions.is_empty() {
-            self.tool_history_fail_open_pending = false;
-        }
+        let tool_history_substitutions = prompt.tool_history_substitutions_for_request(
+            /* use_stable_context_fallback */ false,
+        );
+        // Preparation can be abandoned by admission or steering. Do not make its
+        // selected projection sticky or retire the completed predecessor yet.
+        let tool_history_fail_open_pending =
+            self.tool_history_fail_open_pending && !tool_history_substitutions.is_empty();
         let mut logical_request_override = None;
-        if self.tool_history_fail_open_pending {
+        if tool_history_fail_open_pending {
             let build_fallback_request =
                 build_tool_history_fail_open_request.take().ok_or_else(|| {
                     CodexErr::Fatal(
@@ -4062,17 +4129,28 @@ impl ModelClientSession {
                 None,
             ));
         };
-        if !tool_history_substitutions.is_empty() && !self.tool_history_fail_open_pending {
+        if !tool_history_substitutions.is_empty() && !tool_history_fail_open_pending {
+            // Substitutions index the prepared conversation, not the wire input.
+            // Formatting preserves item positions, but request composition can
+            // remove configuration updates and prepend the Responses Lite envelope.
+            let envelope_len = request.input.prepended_items().len();
+            let mut removed_updates = Vec::new();
+            if request.input.len() - envelope_len < prompt.input.len() {
+                removed_updates.extend(prompt.input.iter().enumerate().filter_map(|(index, item)| {
+                    matches!(item, ResponseItem::ConfigurationUpdate { .. }).then_some(index)
+                }));
+            }
+            let wire_index =
+                |index| envelope_len + (index - removed_updates.partition_point(|&update| update < index));
             if !codex_conversation::tool_history::substitutions_match_items(
                 tool_history_substitutions,
-                |index| request.input.get_item(index),
+                |index| request.input.get_item(wire_index(index)),
             ) {
                 trace!(target: "codex_core::client", "completed-tool substitution metadata did not match request input");
             }
             if self
-                .substitutions_overlap_provider_history(tool_history_substitutions, &last_response)
+                .substitutions_overlap_provider_history(tool_history_substitutions, &last_response, wire_index)
             {
-                self.tool_history_fail_open_pending = true;
                 let build_fallback_request =
                     build_tool_history_fail_open_request.take().ok_or_else(|| {
                         CodexErr::Fatal(
@@ -4109,9 +4187,14 @@ impl ModelClientSession {
                         verified_history,
                     ));
                 }
-                self.invalidate_provider_history_inheritance(
-                    "completed-tool fallback did not match inherited history",
-                );
+                let inherited_fallback = self.websocket_session.cached_accepted_ancestry
+                    && self.websocket_session.last_request_used_tool_history_fallback;
+                trace!(target: "codex_core::client", "completed-tool fallback did not match inherited history");
+                if inherited_fallback {
+                    // Across turns the fallback is useful only as an exact
+                    // continuation. A fresh request keeps the normal projection.
+                    return Ok((ResponsesWsRequest::ResponseCreate(payload), None, None));
+                }
                 payload.previous_response_id = None;
                 payload.input = fallback_request.input.clone();
                 return Ok((
@@ -4126,9 +4209,6 @@ impl ModelClientSession {
             Some(&last_response),
             /*allow_empty_delta*/ true,
         ) else {
-            self.invalidate_provider_history_inheritance(
-                "request no longer matches inherited history",
-            );
             return Ok((
                 ResponsesWsRequest::ResponseCreate(payload),
                 logical_request_override,
@@ -4938,6 +5018,7 @@ impl ModelClientSession {
                     let measurement_dispatch = Arc::new(StdMutex::new(None));
                     let measurement_dispatch_for_callback = Arc::clone(&measurement_dispatch);
                     let measurement_owner = Arc::clone(&self.prompt_context_measurements);
+                    self.request_entered_transport = true;
                     let stream_result = client
                         .stream_request_with_dispatch_ready(&request, options, {
                             let dispatched_identity = attempt_identity.clone();
@@ -5418,7 +5499,6 @@ impl ModelClientSession {
                         /* use_tool_history_fallback */ true,
                     )?;
                     fallback_request.prompt_cache_options = comparison_options;
-                    client.prepare_response_items_for_request(&mut fallback_request.input);
                     Ok(fallback_request)
                 }))
             };
@@ -5426,7 +5506,7 @@ impl ModelClientSession {
                 self.prepare_websocket_request(
                     ws_payload,
                     &request,
-                    tool_history_substitutions,
+                    prompt,
                     build_tool_history_fail_open_request,
                 )?;
             let mut selected_representation = SelectedInputRepresentation::default();
@@ -5452,7 +5532,6 @@ impl ModelClientSession {
                 && verified_history.is_none()
             {
                 trace!(target: "codex_core::client", "discarding unproven provider inheritance before stable-context dispatch");
-                self.invalidate_incremental_history("stable context inheritance unproven");
                 final_payload.previous_response_id = None;
                 let mut fallback_request = self.client.build_responses_request_with_input(
                     &client_setup.api_provider,
@@ -5465,8 +5544,6 @@ impl ModelClientSession {
                     /* use_stable_context_fallback */ true,
                 )?;
                 fallback_request.prompt_cache_options = request.prompt_cache_options.clone();
-                self.client
-                    .prepare_response_items_for_request(&mut fallback_request.input);
                 final_payload.input = fallback_request.input.clone();
                 request = fallback_request;
                 verified_history = None;
@@ -5475,20 +5552,17 @@ impl ModelClientSession {
                     tool_history_fallback: false,
                 };
             }
-            // `prepare_websocket_request` may invalidate a superseded stable
-            // context baseline. Read the generation only after that decision
-            // so a fresh full replay is never attributed to the stale provider
-            // generation it replaced.
-            let baseline_generation = self
-                .websocket_session
-                .last_request_history
-                .as_ref()
-                .map(|baseline| baseline.generation);
             let previous_response_id_present = match &ws_request {
                 ResponsesWsRequest::ResponseCreate(payload) => {
                     payload.previous_response_id.is_some()
                 }
             };
+            let baseline_generation = self
+                .websocket_session
+                .last_request_history
+                .as_ref()
+                .filter(|_| previous_response_id_present)
+                .map(|baseline| baseline.generation);
             let provider_baseline = if previous_response_id_present {
                 ModelAttemptProviderBaseline::ExactPrefixInherited
             } else {
@@ -5630,6 +5704,7 @@ impl ModelClientSession {
             let diagnostic_connection_id = self.websocket_session.diagnostic_connection_id.clone();
             let startup_connection_id = self.websocket_session.startup_observation.as_ref()
                 .map(|observation| observation.connection_id().to_owned());
+            self.request_entered_transport = true;
             let stream_result = websocket_connection
                 .stream_request_with_observers(
                     &ws_request,
@@ -5714,6 +5789,10 @@ impl ModelClientSession {
                     response_telemetry,
                 )
                 .await;
+            // Stream open can return an error event without a send. The socket
+            // owner runs this callback after queue/auth checks and before sending.
+            let may_have_sent = dispatched_request.get().is_some();
+            self.request_entered_transport = may_have_sent;
             if stream_result.is_err()
                 && let Some(clock) = attempt_clock.as_ref()
             {
@@ -5864,15 +5943,22 @@ impl ModelClientSession {
                 // Bound to the returned stream; timing will require its send-entry callback.
                 self.stream_retry_source = attempt.as_ref().map(ModelAttemptState::response_identity);
             }
-            self.remember_verified_request_history(
-                &request,
-                prompt.stable_context_manifest.fingerprint(),
-                verified_history,
-            );
             self.effective_input = Some(Arc::clone(&request.input));
             self.effective_consumption_input = Some(selected_representation.source_input(prompt));
-            self.websocket_session.last_request = Some(request);
-            self.websocket_session.last_response_from_untraced_warmup = warmup;
+            if may_have_sent {
+                self.remember_verified_request_history(
+                    &request,
+                    prompt.stable_context_manifest.fingerprint(),
+                    verified_history,
+                );
+                self.tool_history_fail_open_pending = selected_representation.tool_history_fallback;
+                self.websocket_session.last_request = Some(request);
+                self.websocket_session.last_request_used_tool_history_fallback =
+                    selected_representation.tool_history_fallback;
+                self.websocket_session.cached_accepted_ancestry = false;
+                self.websocket_session.last_response_from_untraced_warmup = warmup;
+                self.websocket_session.last_response = None;
+            }
             let (mut stream, last_request_rx) = map_response_stream(
                 stream_result,
                 request_session_telemetry,
@@ -5882,8 +5968,9 @@ impl ModelClientSession {
                 cache_comparison,
             );
             stream.pending_capture = pending_capture.take();
-            self.websocket_session.last_response_rx = Some(last_request_rx);
-            self.websocket_session.last_response = None;
+            if may_have_sent {
+                self.websocket_session.last_response_rx = Some(last_request_rx);
+            }
             return Ok(WebsocketStreamOutcome::Stream(stream));
         }
     }
@@ -6080,6 +6167,8 @@ impl ModelClientSession {
         attempt_prepared: Option<AttemptPreparedCallback>,
         turn_scoped: bool,
     ) -> impl std::future::Future<Output = Result<ResponseStream>> + 'a {
+        // A pending steer can win the biased select before the request is polled.
+        self.request_entered_transport = false;
         // Construct the transport future outside the caller's polling frame;
         // the dispatch owner already heap-pins its input on this same task.
         codex_http_client::with_request_dispatch_scope(async move {

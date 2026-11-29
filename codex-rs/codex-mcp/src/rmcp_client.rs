@@ -347,6 +347,11 @@ impl CodexAppsStartupReconnect {
             {
                 return;
             }
+            // The initial shared future can keep returning the same failed
+            // client after a replacement attempt fails. Only the first loss
+            // invalidates the published catalog; later attempts do not hide
+            // any additional tools. Success resets the failure count below.
+            let lost_active_catalog = failed_client.is_some() && state.consecutive_failures == 0;
             let startup = (self.factory)();
             let pending_client = async move {
                 if let Some(failed_client) = failed_client {
@@ -368,7 +373,12 @@ impl CodexAppsStartupReconnect {
             .boxed()
             .shared();
             state.pending_client = Some(pending_client.clone());
-            self.tool_catalog_revision.fetch_add(1, Ordering::AcqRel);
+            // Only bump the catalog revision when an active client was lost.
+            // Retrying a server that already has no active client does not
+            // change the exposed tools; a successful reconnect bumps below.
+            if lost_active_catalog {
+                self.tool_catalog_revision.fetch_add(1, Ordering::AcqRel);
+            }
             pending_client
         };
 

@@ -3181,7 +3181,7 @@ impl CodeModeArgumentPreflight {
         {
             return Err(reject(format!("tool `{tool_name}` rejected before execution: {hint}")));
         }
-        let value = parsed_function_arguments
+        let mut value = parsed_function_arguments
             .and_then(|parsed| parsed.value().ok())
             .cloned()
             .ok_or_else(|| {
@@ -3200,6 +3200,9 @@ impl CodeModeArgumentPreflight {
                 correction: "Supply named arguments as a JSON object, not an array or scalar.".into(),
             });
             return Err(failure);
+        }
+        if native_compatibility && tool_name.namespace.is_none() && tool_name.name == "write_stdin" {
+            floor_short_write_stdin_yield(&mut value);
         }
 
         let validator = self
@@ -3261,6 +3264,20 @@ impl CodeModeArgumentPreflight {
             }
             None => Ok(()),
         }
+    }
+}
+
+// The process owner raises a short `write_stdin` wait to its floor, and a
+// direct call relies on that. Check the wait the owner will apply, so the same
+// call is not refused in a cell. The handler still receives the original
+// arguments. Only an unsigned integer qualifies; the native decoder rejects
+// every other form.
+fn floor_short_write_stdin_yield(value: &mut Value) {
+    let floor = crate::unified_exec::MIN_YIELD_TIME_MS;
+    if let Some(requested) = value.get_mut("yield_time_ms")
+        && requested.as_u64().is_some_and(|ms| ms < floor)
+    {
+        *requested = floor.into();
     }
 }
 

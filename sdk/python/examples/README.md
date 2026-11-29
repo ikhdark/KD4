@@ -46,21 +46,23 @@ a test-free, offline documentation check.
 
 ## Run examples
 
-From `sdk/python`:
+From `sdk/python`, run the variant that matches your client. For example,
+for synchronous code:
 
 ```bash
 python examples/<example-folder>/sync.py
-python examples/<example-folder>/async.py
 ```
+
+For asynchronous code, use `async.py` instead where available.
 
 The checked-in examples use the local SDK source tree automatically.
 
 ## Recommended first run
 
-```bash
-python examples/01_quickstart_constructor/sync.py
-python examples/01_quickstart_constructor/async.py
-```
+Both quickstarts submit the same greeting as a live model turn. Choose one:
+
+- Sync client: `python examples/01_quickstart_constructor/sync.py`
+- Async client: `python examples/01_quickstart_constructor/async.py`
 
 ## Index
 

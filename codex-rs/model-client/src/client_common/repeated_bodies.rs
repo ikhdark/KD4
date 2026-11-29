@@ -2,18 +2,23 @@
 //! own a reference; canonical history and native tool values are never edited.
 
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::ResponseItem;
+use codex_utils_output_truncation::model_token_count;
 use serde_json::Value;
 use serde_json::json;
 use sha2::Digest;
 use sha2::Sha256;
 
 const MIN_BODY_BYTES: usize = 256;
+const MIN_EXEC_EXCERPT_BYTES: usize = 1024;
+const MAX_EXEC_EXCERPT_OWNER_BYTES: usize = 32 * 1024;
+const RECENT_EXEC_EXCERPT_OWNERS: usize = 8;
 
 #[derive(Clone)]
 struct IncludedBody {
@@ -25,6 +30,8 @@ struct IncludedBody {
 struct IncludedContent<'a> {
     user_inputs: HashMap<&'a str, Option<&'a [ContentItem]>>,
     exact: HashMap<[u8; 32], Vec<IncludedBody>>,
+    literal_exec_outputs: VecDeque<(&'a str, Value)>,
+    packed_evidence: HashMap<String, Value>,
     requirements: HashMap<String, Vec<IncludedBody>>,
     sources: HashMap<String, Vec<(usize, IncludedBody)>>,
     artifact_sources: HashMap<(String, String), String>,
@@ -101,10 +108,11 @@ pub(super) fn deduplicate(source: &Arc<[ResponseItem]>) -> Arc<[ResponseItem]> {
             && matches!(&output.body, FunctionCallOutputBody::Text(_));
         for (content_index, text) in texts {
             let location = json!({"call_id":call_id,"content_index":content_index});
-            // Do not register the raw bytes as an included reference owner
-            // when this request sends a different representation instead.
-            let Some(replacement) = is_exec_evidence.then(|| packed_evidence_display(text)).flatten()
-                .or_else(|| included.project_text(text, &location, is_direct_plan)) else {
+            let Some(replacement) = is_exec_evidence
+                .then(|| included.project_packed_evidence(text, &location))
+                .flatten()
+                .or_else(|| included.project_text(text, &location, is_direct_plan, is_exec_evidence))
+            else {
                 continue;
             };
             let output = match &mut Arc::make_mut(&mut result)[item_index] {
@@ -127,7 +135,7 @@ pub(super) fn deduplicate(source: &Arc<[ResponseItem]>) -> Arc<[ResponseItem]> {
     result
 }
 
-fn packed_evidence_display(text: &str) -> Option<String> {
+fn packed_evidence_display(text: &str) -> Option<(String, usize)> {
     // Only one losslessly parseable JSON array qualifies. Never recognize a
     // preformatted packet, substring, diagnostic, or incomplete output.
     if text.len() > 32 * 1024 || !text.starts_with('[') {
@@ -151,13 +159,28 @@ fn packed_evidence_display(text: &str) -> Option<String> {
         "Packed JSON array: each row maps its cells to columns by position; preserve row order and JSON value types."
     };
     let display = format!("{instruction}\n{packet}");
-    use codex_utils_output_truncation::model_token_count;
-    (display.len() <= 32 * 1024
-        && model_token_count(&display).saturating_add(8) <= model_token_count(text))
-        .then_some(display)
+    if display.len() > 32 * 1024 {
+        return None;
+    }
+    let tokens = model_token_count(&display);
+    (tokens.saturating_add(8) <= model_token_count(text)).then_some((display, tokens))
 }
 
-impl IncludedContent<'_> {
+impl<'a> IncludedContent<'a> {
+    /// Reference only an earlier literal packed display, never its hidden raw bytes.
+    fn project_packed_evidence(&mut self, text: &str, location: &Value) -> Option<String> {
+        let (display, tokens) = packed_evidence_display(text)?;
+        if let Some(owner) = self.packed_evidence.get(&display) {
+            let repeated = json!({"already_in_context":reference(owner, &display)}).to_string();
+            if model_token_count(&repeated).saturating_add(8) <= tokens {
+                return Some(repeated);
+            }
+        } else {
+            self.packed_evidence.insert(display.clone(), location.clone());
+        }
+        Some(display)
+    }
+
     /// Share identical labels only with an earlier literal direct plan
     /// receipt in the current request. Statuses and authority remain current.
     fn project_plan_labels(&mut self, value: &mut Value, location: &Value) -> bool {
@@ -205,23 +228,20 @@ impl IncludedContent<'_> {
             return None;
         }
         let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
-        if let Some(owner) = self
-            .exact
-            .get(&digest)
-            .into_iter()
-            .flatten()
-            .find(|owner| owner.text == text)
-        {
-            let reference = reference(&owner.location, text);
-            if reference.to_string().len() + 64 < text.len() {
-                return Some(reference);
-            }
+        if let Some(reference) = self.exact_body_reference(text, &digest) {
+            return Some(reference);
         }
         self.exact.entry(digest).or_default().push(IncludedBody {
             text: text.to_string(),
             location: location.clone(),
         });
         None
+    }
+
+    fn exact_body_reference(&self, text: &str, digest: &[u8; 32]) -> Option<Value> {
+        let owner = self.exact.get(digest)?.iter().find(|owner| owner.text == text)?;
+        let reference = reference(&owner.location, text);
+        (reference.to_string().len() + 64 < text.len()).then_some(reference)
     }
 
     fn source_key(&mut self, value: &Value) -> Option<String> {
@@ -243,7 +263,51 @@ impl IncludedContent<'_> {
         Some(key)
     }
 
-    fn project_text(&mut self, text: &str, location: &Value, is_plan: bool) -> Option<String> {
+    // Code Mode can print a bare source selection with text(row.text), so there
+    // is no source frame to match. Share only complete line excerpts whose
+    // bytes are still literal in an earlier successful exec output.
+    fn project_exec_excerpt(&mut self, text: &'a str, location: &Value) -> Option<String> {
+        if !(MIN_EXEC_EXCERPT_BYTES..=MAX_EXEC_EXCERPT_OWNER_BYTES).contains(&text.len())
+            || !text.contains('\n')
+            || text.trim_start().starts_with(['[', '{', '"'])
+        {
+            return None;
+        }
+        for (owner, origin) in self.literal_exec_outputs.iter().rev() {
+            if owner.len() <= text.len() {
+                continue;
+            }
+            for (start, _) in owner.match_indices(text) {
+                let end = start + text.len();
+                let line_start = start == 0 || owner.as_bytes()[start - 1] == b'\n';
+                let line_end = end == owner.len()
+                    || text.ends_with('\n')
+                    || owner[end..].starts_with(['\r', '\n']);
+                if line_start && line_end {
+                    let mut excerpt = reference(origin, text);
+                    excerpt["output_utf8_byte_range"] = json!({"start":start,"end_exclusive":end});
+                    let display = json!({"already_in_context":excerpt}).to_string();
+                    if model_token_count(&display).saturating_add(8) <= model_token_count(text) {
+                        return Some(display);
+                    }
+                    break;
+                }
+            }
+        }
+        if self.literal_exec_outputs.len() == RECENT_EXEC_EXCERPT_OWNERS {
+            self.literal_exec_outputs.pop_front();
+        }
+        self.literal_exec_outputs.push_back((text, location.clone()));
+        None
+    }
+
+    fn project_text(
+        &mut self,
+        text: &'a str,
+        location: &Value,
+        is_plan: bool,
+        is_exec_evidence: bool,
+    ) -> Option<String> {
         if text.len() < MIN_BODY_BYTES {
             return None;
         }
@@ -338,6 +402,9 @@ impl IncludedContent<'_> {
         // Never register the original bytes of a rewritten result: subsequent
         // references must not form chains to content that was removed above.
         if !changed {
+            if is_exec_evidence && let Some(excerpt) = self.project_exec_excerpt(text, location) {
+                return Some(excerpt);
+            }
             self.exact.entry(digest).or_default().push(IncludedBody {
                 text: text.to_string(),
                 location: location.clone(),
@@ -420,6 +487,17 @@ impl IncludedContent<'_> {
                                 .insert(field.to_string(), json!({"already_in_context":reference}));
                             changed = true;
                         }
+                    }
+                    // An empty terminal drain can carry the full transcript again.
+                    // Keep it literal unless this request still includes an exact copy.
+                    if object.get("retained_output_complete") == Some(&Value::Bool(true))
+                        && let Some(text) = object.get("retained_output").and_then(Value::as_str)
+                            .filter(|text| text.len() >= MIN_BODY_BYTES)
+                        && let Some(reference) =
+                            self.exact_body_reference(text, &Sha256::digest(text.as_bytes()).into())
+                    {
+                        object.insert("retained_output".into(), json!({"already_in_context":reference}));
+                        changed = true;
                     }
                 }
                 for (name, child) in object.iter_mut() {

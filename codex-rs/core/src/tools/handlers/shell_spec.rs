@@ -706,7 +706,7 @@ fn unified_exec_output_schema() -> Value {
             "output_drained": {"type":["boolean","null"], "description":"Observed reader closure, separate from process exit, complete capture, and output delivery; null when not retained."},
             "validation_receipt_id": {"type":"string", "description":"Optional durable evidence ID from an eligible native validation launch that settles with exact closed output and no live handle. Polling and reuse do not mint it. Not the command call ID."},
             "criterion_evidence": {"type":"object", "description":"Optional separate evidence reference for one matched agent-task attempt.", "additionalProperties":true},
-            "compilation_evidence_reused": {"type":"boolean", "description":"No new process or passing execution receipt. Consult original_evidence; do not pass this receipt to await_command."},
+            "compilation_evidence_reused": {"type":"boolean", "description":"No new process or passing execution receipt. Code Mode await_command returns this reuse receipt unchanged; original_evidence describes the earlier execution."},
             "status": {"const":"reused"},
             "dependency_coverage": {"const":"complete"},
             "original_evidence": {"type":"object", "description":"Original successful command call_id, exact command context and output_reference, unchanged by reuse.", "additionalProperties":true},

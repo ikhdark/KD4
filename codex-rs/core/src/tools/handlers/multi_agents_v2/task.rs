@@ -9,6 +9,7 @@ use codex_agent_task_store::AgentRole;
 use codex_agent_task_store::AgentStatusClaim;
 use codex_agent_task_store::AgentTask;
 use codex_agent_task_store::ArchitectureContractV1;
+use codex_agent_task_store::AssignmentAdmissionOrigin;
 use codex_agent_task_store::AssignmentId;
 use codex_agent_task_store::Attempt;
 use codex_agent_task_store::AttemptAmendment;
@@ -218,6 +219,7 @@ async fn handle_get_agent_task(
         cold_review_context,
         receipt_handoffs,
         handoff_recovery: None,
+        bootstrap_recovery: None,
     };
     if !result.receipt_handoffs.is_empty() {
         let full = serde_json::to_value(&result).map_err(|error| {
@@ -245,6 +247,33 @@ async fn handle_get_agent_task(
             "tool": "read_tool_output",
             "selector_kind": "json_pointer",
         }));
+    } else if caller_binding.as_ref().is_some_and(|binding| binding.assignment_id == assignment_id)
+        && result.task.assignment.admission_origin == AssignmentAdmissionOrigin::Typed
+        && let Some(capsule) = result.task.assignment.task_capsule.as_ref()
+    {
+        // The current contract and attempt are already returned in structured
+        // fields. Keep the original bootstrap available without resending its
+        // contract as an escaped JSON string on every worker lookup.
+        let canonical = codex_tools::CanonicalToolResult::json(json!({ "task_capsule": capsule }));
+        let artifact = crate::tools::command_output_artifact::create_canonical_output_artifact(
+            &turn.config.codex_home, &session.thread_id.to_string(), &canonical,
+        ).await;
+        if let Some(artifact_id) = artifact.artifact_id().filter(|_| {
+            artifact.complete && artifact.retained_bytes == canonical.exact_bytes
+                && artifact.unavailable_ranges.is_empty()
+        }) {
+            session.register_tool_artifact_origin(
+                artifact_id.clone(), call_id, canonical.exact_bytes, canonical.sha256.clone(),
+            ).await;
+            result.bootstrap_recovery = Some(json!({
+                "artifact_id": artifact_id,
+                "canonical_sha256": canonical.sha256,
+                "canonical_bytes": canonical.exact_bytes,
+                "json_pointer": "/task_capsule",
+            }));
+            result.task.assignment.task_capsule = None;
+        }
+        // If exact recovery could not be retained, preserve the inline result.
     }
     Ok(boxed_tool_output(result))
 }
@@ -1151,6 +1180,7 @@ struct GetAgentTaskResult {
     cold_review_context: Option<ColdReviewContext>,
     receipt_handoffs: Vec<TaskReceiptHandoff>,
     handoff_recovery: Option<JsonValue>,
+    bootstrap_recovery: Option<JsonValue>,
 }
 
 /// Closed task-to-task evidence transfer: no observations, tool history, or transcript.
@@ -1185,9 +1215,13 @@ impl Serialize for GetAgentTaskResult {
             "GetAgentTaskResult",
             1 + usize::from(self.cold_review_context.is_some())
                 + usize::from(self.task.assignment.role == AgentRole::Integrator
-                    && !self.receipt_handoffs.is_empty()),
+                    && !self.receipt_handoffs.is_empty())
+                + usize::from(self.bootstrap_recovery.is_some()),
         )?;
         value.serialize_field("task", &self.task)?;
+        if let Some(recovery) = &self.bootstrap_recovery {
+            value.serialize_field("bootstrap_recovery", recovery)?;
+        }
         if let Some(context) = &self.cold_review_context {
             value.serialize_field("cold_review_context", &ColdReviewContextWithReceipt {
                 context,
@@ -1466,6 +1500,7 @@ fn task_projection(result: &GetAgentTaskResult) -> JsonValue {
         "assignment_id": task.assignment.assignment_id,
         "attempt_id": task.current_attempt.attempt_id,
         "contract_recovery_json_pointers": ["/task/assignment", "/task/current_attempt/amendment"],
+        "bootstrap_recovery": result.bootstrap_recovery,
         "role": task.assignment.role,
         "attempt_state": task.current_attempt.state,
         "dependency_provenance": {
@@ -2025,6 +2060,9 @@ fn get_agent_task_spec() -> ToolSpec {
          Bound Reviewers, Verifiers and Integrators use their OWN assignment_id for compact \
          target/dependency handoffs. Recover only needed contract, receipt or evidence fields \
          with read_tool_output using canonical_recovery.artifact_id and the supplied JSON pointers. \
+         A typed worker reading its own task may get the original launch capsule separately: use \
+         read_tool_output with bootstrap_recovery.artifact_id and its json_pointer to read it exactly. \
+         The assignment and current attempt remain the effective contract inputs. \
          Summaries and worker declarations are not proof or workspace-freshness claims; null \
          receipts mean unavailable. Current attempts are separate from pinned admission provenance. \
          Handoffs include no transcripts. Root and active subagents may read tasks in this team.",

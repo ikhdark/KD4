@@ -962,17 +962,22 @@ pub(super) fn latest_summary_message(items: &[ResponseItem]) -> Option<&str> {
     items.iter().rev().find_map(compaction_summary_text)
 }
 
-fn history_after_latest_summary_is_user_only(items: &[ResponseItem]) -> bool {
+/// The summarizer input (`compaction_summary_items`) ends at the latest
+/// model-generated item. Without one after the summary, a new request would only
+/// restate that unchanged summary: the later tail (user input, context updates,
+/// retained agent reports, orphan results) is never summarized, and replacement
+/// history is built from it the same way in either mode.
+fn history_after_latest_summary_has_no_model_output(items: &[ResponseItem]) -> bool {
     let Some(summary_index) = items.iter().rposition(is_compaction_summary_item) else {
         return false;
     };
-    items[summary_index + 1..]
+    !items[summary_index + 1..]
         .iter()
-        .all(|item| matches!(item, ResponseItem::Message { role, .. } if role == "user"))
+        .any(is_compaction_model_generated_item)
 }
 
 pub(super) fn can_reuse_previous_summary(items: &[ResponseItem], omitted_user_text: bool) -> bool {
-    !omitted_user_text && history_after_latest_summary_is_user_only(items)
+    !omitted_user_text && history_after_latest_summary_has_no_model_output(items)
 }
 
 pub(crate) fn has_authoritative_task_state_context(items: &[ResponseItem]) -> bool {

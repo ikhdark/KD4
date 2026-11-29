@@ -17,9 +17,13 @@
     initial.results.every(row => row.status === "ok" && row.complete === true);
   const hasOwner = r => typeof r?.canonical_uri === "string" && typeof r.environment_id === "string";
   const sameOwner = (a, b) => hasOwner(a) && a.canonical_uri === b?.canonical_uri && a.environment_id === b.environment_id;
+  // Native JSON selectors compare object fields by name, not insertion order.
+  // Keep array order and every value (including nested selector options) in the key.
   const key = query => JSON.stringify([
     query.path, query.detail, query.environment_id ?? null, query.selectors ?? null,
-  ]);
+  ], (_, value) => value && typeof value === "object" && !Array.isArray(value)
+    ? Object.fromEntries(Object.keys(value).sort().map(name => [name, value[name]]))
+    : value);
   // A successful recheck can seed the next recheck without retaining or
   // serializing the original body. This is not a new acquisition receipt.
   const freshness = new WeakMap();

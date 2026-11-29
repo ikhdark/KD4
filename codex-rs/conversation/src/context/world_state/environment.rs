@@ -14,8 +14,6 @@ use std::collections::BTreeMap;
 pub struct EnvironmentsState {
     environments: BTreeMap<String, EnvironmentState>,
     primary_environment_id: Option<String>,
-    current_date: Option<String>,
-    timezone: Option<String>,
     filesystem: Option<FileSystemContext>,
 }
 
@@ -23,11 +21,13 @@ impl EnvironmentsState {
     pub fn from_inputs(
         environments: BTreeMap<String, EnvironmentState>,
         primary_environment_id: Option<String>,
-        current_date: Option<String>,
-        timezone: Option<String>,
         filesystem: Option<FileSystemContext>,
     ) -> Self {
-        Self { environments, primary_environment_id, current_date, timezone, filesystem }
+        Self {
+            environments,
+            primary_environment_id,
+            filesystem,
+        }
     }
 
     fn rendered_full(&self) -> RenderedEnvironments {
@@ -45,8 +45,6 @@ impl EnvironmentsState {
                 .collect(),
             legacy_single: is_legacy_single(&self.environments),
             replace_all: false,
-            current_date: self.current_date.clone(),
-            timezone: self.timezone.clone(),
             filesystem: self.filesystem.as_ref().map(FileSystemContext::render),
             subagents: None,
         }
@@ -88,8 +86,6 @@ impl WorldStateSection for EnvironmentsState {
                     )
                 })
                 .collect(),
-            current_date: self.current_date.clone(),
-            timezone: self.timezone.clone(),
             filesystem: self.filesystem.as_ref().map(FileSystemContext::render),
             subagents: None,
         }
@@ -107,9 +103,7 @@ impl WorldStateSection for EnvironmentsState {
             PreviousSectionState::Known(previous) => previous,
             PreviousSectionState::Absent | PreviousSectionState::Unknown => &empty,
         };
-        let turn_context_values_changed = current.current_date != previous.current_date
-            || current.timezone != previous.timezone
-            || current.filesystem != previous.filesystem;
+        let filesystem_changed = current.filesystem != previous.filesystem;
         let subagents_changed = current.subagents != previous.subagents;
         let mut updates =
             self.environments
@@ -162,7 +156,7 @@ impl WorldStateSection for EnvironmentsState {
                 .all(|update| matches!(update, EnvironmentUpdate::Current(..)));
         (replace_all
             || !updates.is_empty()
-            || turn_context_values_changed
+            || filesystem_changed
             || subagents_changed
             || current.primary_environment_id != previous.primary_environment_id)
             .then(|| {
@@ -180,12 +174,6 @@ impl WorldStateSection for EnvironmentsState {
                     // This block contains all current facts. Make omission semantics explicit
                     // so its delivery remains sufficient if an earlier clearing delta is lost.
                     replace_all: replace_visible_context,
-                    current_date: changed_value(
-                        &current.current_date,
-                        &previous.current_date,
-                        "unknown",
-                    ),
-                    timezone: changed_value(&current.timezone, &previous.timezone, "unknown"),
                     filesystem: changed_value(
                         &current.filesystem,
                         &previous.filesystem,
@@ -220,8 +208,6 @@ struct RenderedEnvironments {
     updates: BTreeMap<String, EnvironmentUpdate>,
     legacy_single: bool,
     replace_all: bool,
-    current_date: Option<String>,
-    timezone: Option<String>,
     filesystem: Option<String>,
     subagents: Option<String>,
 }
@@ -248,7 +234,7 @@ impl ContextualUserFragment for RenderedEnvironments {
         std::borrow::Cow::Owned({
             let mut rendered = "\n".to_string();
             if self.replace_all {
-                rendered.push_str("  This environment context replaces all previously provided environment context. Unlisted environments are unavailable; omitted fields are unspecified; omitted subagents means none.\n");
+                rendered.push_str("  This environment context replaces previously provided environment facts other than date and timezone. Unlisted environments are unavailable; omitted fields are unspecified; omitted subagents means none.\n");
             }
             if !self.legacy_single {
                 push_optional_element(
@@ -289,8 +275,6 @@ impl ContextualUserFragment for RenderedEnvironments {
                 }
                 rendered.push_str("  </environments>\n");
             }
-            push_optional_element(&mut rendered, "current_date", self.current_date.as_deref());
-            push_optional_element(&mut rendered, "timezone", self.timezone.as_deref());
             if let Some(filesystem) = &self.filesystem {
                 rendered.push_str("  ");
                 rendered.push_str(filesystem);
@@ -307,6 +291,86 @@ impl ContextualUserFragment for RenderedEnvironments {
             }
             rendered
         })
+    }
+}
+
+/// The host clock is observed at turn creation. Keep it independent from
+/// execution-environment facts, which can also change within a turn.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct EnvironmentTimeState {
+    current_date: Option<String>,
+    timezone: Option<String>,
+}
+
+impl EnvironmentTimeState {
+    pub const REMOVED: &'static str = "<environment_time state=\"removed\" />";
+
+    pub fn new(current_date: Option<String>, timezone: Option<String>) -> Self {
+        Self {
+            current_date,
+            timezone,
+        }
+    }
+}
+
+impl WorldStateSection for EnvironmentTimeState {
+    const ID: &'static str = "environment_time";
+    type Snapshot = Self;
+
+    fn matches_legacy_fragment(role: &str, text: &str) -> bool {
+        role == "user" && Self::matches_text(text)
+    }
+
+    fn required() -> bool {
+        true
+    }
+
+    fn records_delivery() -> bool {
+        true
+    }
+
+    fn snapshot(&self) -> Self::Snapshot {
+        self.clone()
+    }
+
+    fn render_diff(
+        &self,
+        previous: PreviousSectionState<'_, Self::Snapshot>,
+    ) -> Option<Box<dyn ContextualUserFragment>> {
+        if matches!(previous, PreviousSectionState::Known(previous) if previous == self) {
+            return None;
+        }
+        Some(Box::new(self.clone()))
+    }
+}
+
+impl ContextualUserFragment for EnvironmentTimeState {
+    fn role(&self) -> &'static str {
+        "user"
+    }
+
+    fn markers(&self) -> (&'static str, &'static str) {
+        Self::type_markers()
+    }
+
+    fn type_markers() -> (&'static str, &'static str) {
+        ("<environment_time>", "</environment_time>")
+    }
+
+    fn body(&self) -> std::borrow::Cow<'_, str> {
+        let mut rendered =
+            "\n  This replaces any earlier environment date and timezone.\n".to_string();
+        push_optional_element(
+            &mut rendered,
+            "current_date",
+            Some(self.current_date.as_deref().unwrap_or("unknown")),
+        );
+        push_optional_element(
+            &mut rendered,
+            "timezone",
+            Some(self.timezone.as_deref().unwrap_or("unknown")),
+        );
+        std::borrow::Cow::Owned(rendered)
     }
 }
 
@@ -389,8 +453,6 @@ pub struct EnvironmentsSnapshot {
     environments: BTreeMap<String, EnvironmentSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     primary_environment_id: Option<String>,
-    current_date: Option<String>,
-    timezone: Option<String>,
     filesystem: Option<String>,
     subagents: Option<String>,
 }

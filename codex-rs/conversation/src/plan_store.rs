@@ -671,7 +671,15 @@ struct PlanState {
     /// Exact closure accepted from the immediately preceding revision and still
     /// owned by this live state. Never reconstructed from rollout prose.
     last_closure: Option<[u8; 32]>,
+    /// Revisions a caller can still hold from before host-authored delegation
+    /// coverage, which it never observes. That coverage adds or settles
+    /// inventory and input pins only: checklist rows, step IDs and step
+    /// revisions are exactly as the caller read them. Any other change clears it.
+    delegation_predecessors: Vec<String>,
 }
+
+/// Bounds the live-only predecessor list; older revisions become stale again.
+const MAX_DELEGATION_PREDECESSORS: usize = 16;
 
 /// Derived views share the immutable owner revision, never durable authority.
 /// An update detaches this cache before changing either plan or lineage.
@@ -1348,6 +1356,7 @@ impl PlanStore {
                     derived: Default::default(),
                     sampling_owner: None,
                     last_closure: None,
+                    delegation_predecessors: Vec::new(),
                 }
             })
             .unwrap_or_default();
@@ -1399,6 +1408,18 @@ impl PlanStore {
         if next.lineage == current.lineage && current.durably_published {
             return Ok((id, None));
         }
+        // The dispatching caller is not shown this revision. Keep the one it
+        // holds usable for status-only progress instead of refusing that write
+        // as stale and spending a model request on the retry.
+        if next.lineage != current.lineage && current.plan.is_some() {
+            let previous = current.revision().to_string();
+            if !next.delegation_predecessors.contains(&previous) {
+                if next.delegation_predecessors.len() >= MAX_DELEGATION_PREDECESSORS {
+                    next.delegation_predecessors.remove(0);
+                }
+                next.delegation_predecessors.push(previous);
+            }
+        }
         let plan = next.plan.get_or_insert_with(|| UpdatePlanArgs {
             explanation: None,
             plan: Vec::new(),
@@ -1438,6 +1459,8 @@ impl PlanStore {
         next.derived = Default::default();
         next.sampling_owner = None;
         next.last_closure = None;
+        // Steering is new user scope, not delegation bookkeeping.
+        next.delegation_predecessors.clear();
         let update = PlanStoreUpdate {
             current: plan,
             lineage: next.lineage.clone(),
@@ -1477,9 +1500,12 @@ impl PlanStore {
         if inventory.is_some() && !resolve.is_empty() {
             return Err("inventory reconciliation is separate from checklist resolve; no changes were made".into());
         }
+        // A reviewed input revision authorizes nothing by itself: only pin
+        // sources and structural retirement read it. Like a structural
+        // replacement without retirement, set/resolve ignore a bare one
+        // instead of failing a valid update into a full-plan retry.
         if plan.is_none() && (!superseded.is_empty() || !scope_change_instructions.is_empty()
-            || !scope_change_refs.is_empty()
-            || (scope_change_reviewed_revision.is_some() && pin.is_empty()))
+            || !scope_change_refs.is_empty())
         {
             return Err("scope changes require a structural plan replacement; no changes were made".into());
         }
@@ -1499,11 +1525,21 @@ impl PlanStore {
                 && guard.plan.is_some()
                 && expected_revision.is_none()
                 && !unchanged_since_sampling;
+        // Only host delegation coverage separates this revision from the
+        // current one, so the checklist the caller read is intact and its
+        // status-only update is not stale. Replacements, pins, inventory and
+        // resolve keep the strict fence.
+        let delegation_only_since_expected = statuses.is_some()
+            && resolve.is_empty()
+            && expected_revision.as_ref().is_some_and(|expected| {
+                guard.delegation_predecessors.contains(expected)
+            });
         if missing_revision
             || (!resolve.is_empty() && expected_revision.is_none() && !unchanged_since_sampling)
-            || expected_revision
+            || (expected_revision
                 .as_deref()
                 .is_some_and(|expected| expected != revision)
+                && !delegation_only_since_expected)
         {
             // The revision precondition still forbids applying the write. A
             // matching live receipt only describes the plan already published.
@@ -1657,7 +1693,7 @@ impl PlanStore {
                 }
             } else {
                 if !superseded.is_empty() || !scope_change_instructions.is_empty()
-                    || !scope_change_refs.is_empty() || scope_change_reviewed_revision.is_some()
+                    || !scope_change_refs.is_empty()
                 {
                     return Err("scope changes require a structural plan replacement; no changes were made".into());
                 }
@@ -1751,6 +1787,8 @@ impl PlanStore {
             update.effect = PlanUpdateEffect::StructuralRevision;
         }
         if !std::sync::Arc::ptr_eq(&current.derived, &guard.derived) {
+            // Earlier revisions no longer describe this checklist.
+            current.delegation_predecessors.clear();
             current.last_closure = closure.filter(|_| {
                 guard.plan.as_ref().is_some_and(|prior| {
                     !guard.lineage.obligation_summary(prior).unresolved.is_empty()

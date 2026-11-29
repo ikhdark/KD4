@@ -226,6 +226,24 @@ pub(crate) fn canonical_schema(mut value: JsonValue) -> JsonValue {
                 normalize_set_keyword(value, keyword == "type");
             }
         }
+        // Property dependencies are sets of required names, not ordered
+        // declarations. Legacy dependencies can also contain full subschemas.
+        if let Some(JsonValue::Object(entries)) = map.get_mut("dependentRequired") {
+            for names in entries.values_mut() {
+                normalize_set_keyword(names, /*is_type*/ false);
+            }
+        }
+        if let Some(JsonValue::Object(entries)) = map.get_mut("dependencies") {
+            for dependency in entries.values_mut() {
+                match dependency {
+                    JsonValue::Array(_) => normalize_set_keyword(dependency, /*is_type*/ false),
+                    JsonValue::Object(_) => {
+                        *dependency = canonical_schema(std::mem::take(dependency));
+                    }
+                    _ => {}
+                }
+            }
+        }
         for keyword in [
             "properties",
             "patternProperties",

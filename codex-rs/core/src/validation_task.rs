@@ -34,6 +34,24 @@ impl codex_tools::ToolOutput for CompilationEvidenceOutput {
     }
 }
 
+/// Historical proof supplied by the validation owner, not a command launch.
+pub(crate) fn is_compilation_evidence_reuse(receipt: &serde_json::Value) -> bool {
+    receipt["compilation_evidence_reused"] == true
+        && receipt["status"] == "reused"
+        && receipt["dependency_coverage"] == "complete"
+        && receipt["execution_state"] == "not_started"
+        && receipt["did_run"] == false
+        && receipt["process_exited"] == false
+        && receipt["exit_code"].is_null()
+        && receipt["session_id"].is_null()
+        && receipt["error"].is_null()
+        && receipt["tool_failure"].is_null()
+        && receipt["original_evidence"]["exit_code"] == 0
+        && receipt["original_evidence"]["call_id"]
+            .as_str()
+            .is_some_and(|call_id| !call_id.is_empty())
+}
+
 pub(crate) struct ValidationPolicyRefusalOutput(crate::tools::context::FunctionToolOutput);
 
 impl codex_tools::ToolOutput for ValidationPolicyRefusalOutput {

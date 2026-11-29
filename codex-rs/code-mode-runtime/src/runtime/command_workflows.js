@@ -51,8 +51,9 @@
         !entry || !(entry.kind === "file" || entry.kind === "symlink") ||
         !requiredString(entry.path) || entry.path.includes("\u0000")))
         fail("glob contained unaddressable entries; no command launched");
+      // A leading @ can select a response file even in a shell-free argv.
       const paths = listing.entries.map((entry) =>
-        entry.path.startsWith("-") ? "./" + entry.path : entry.path).sort();
+        /^[-@]/.test(entry.path) ? "./" + entry.path : entry.path).sort();
       return resolve_tool("exec_command")({
         ...request, environment_id: listing.environment_id, args: [...request.args, ...paths],
       });

@@ -165,6 +165,10 @@ pub(crate) struct ExecCommandRequest {
 pub(crate) struct PendingSpawnRegistration {
     processes: Arc<StdMutex<Vec<Arc<UnifiedExecProcess>>>>,
     termination_owner: Option<process::ProcessTerminationOwner>,
+    /// Set by the launch owner before its first spawn, remote start or
+    /// prepared-host hand-off. Unset means this request created no process;
+    /// set says nothing about how the launch ended.
+    launch_attempted: Arc<std::sync::atomic::AtomicBool>,
 }
 
 
@@ -173,7 +177,18 @@ impl PendingSpawnRegistration {
         Self {
             processes: Arc::default(),
             termination_owner: Some(owner),
+            launch_attempted: Arc::default(),
         }
+    }
+
+    pub(crate) fn mark_launch_attempted(&self) {
+        self.launch_attempted
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn launch_attempted(&self) -> bool {
+        self.launch_attempted
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
 

@@ -173,7 +173,14 @@ pub(crate) struct ExecCommandArgs {
     prefix_rule: Option<Vec<String>>,
     force_fresh: bool,
     validation: Option<codex_protocol::validation::ValidationCommandContext>,
-    argument_notices: Vec<String>,
+    extra_argument_fields: Vec<ExtraExecArgumentField>,
+    argument_repairs: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+enum ExtraExecArgumentField {
+    Unsupported(String),
+    CodeModeProjection(String),
 }
 
 #[derive(Debug, Deserialize)]
@@ -280,13 +287,21 @@ impl TryFrom<RawExecCommandArgs> for ExecCommandArgs {
                 );
             }
         }
-        let mut argument_notices = raw
+        let extra_argument_fields = raw
             .extra
-            .keys()
-            .map(|field| format!("Ignored unsupported exec_command field `{field}`."))
-            .collect::<Vec<_>>();
+            .into_iter()
+            .map(|(field, value)| {
+                // The nested result projector reads this from the original payload.
+                if field == "artifact_only_on_success" && value.is_boolean() {
+                    ExtraExecArgumentField::CodeModeProjection(field)
+                } else {
+                    ExtraExecArgumentField::Unsupported(field)
+                }
+            })
+            .collect();
+        let mut argument_repairs = Vec::new();
         if raw.timeout_ms.is_some() {
-            argument_notices.push("Ignored `timeout_ms`; `yield_time_ms` controls observation, not a process deadline.".to_string());
+            argument_repairs.push("Ignored `timeout_ms`; `yield_time_ms` controls observation, not a process deadline.".to_string());
         }
 
         let command = CommandInvocation::from_parts(
@@ -322,7 +337,7 @@ impl TryFrom<RawExecCommandArgs> for ExecCommandArgs {
             .yield_time_ms
             .map_or_else(|| i128::from(default_exec_yield_time_ms()), |window| window.milliseconds);
         if raw.yield_time_ms.is_some_and(|window| window.repaired_decimal_string) {
-            argument_notices.push("Interpreted decimal string `yield_time_ms` as integer milliseconds.".to_string());
+            argument_repairs.push("Interpreted decimal string `yield_time_ms` as integer milliseconds.".to_string());
         }
         let yield_time_ms = requested_yield_time_ms.clamp(
             i128::from(crate::unified_exec::MIN_YIELD_TIME_MS),
@@ -332,7 +347,7 @@ impl TryFrom<RawExecCommandArgs> for ExecCommandArgs {
             .yield_time_ms
             .is_some_and(|window| window.milliseconds != i128::from(yield_time_ms))
         {
-            argument_notices.push(format!("Adjusted `yield_time_ms` to {yield_time_ms}."));
+            argument_repairs.push(format!("Adjusted `yield_time_ms` to {yield_time_ms}."));
         }
         Ok(Self {
             command,
@@ -359,12 +374,26 @@ impl TryFrom<RawExecCommandArgs> for ExecCommandArgs {
             prefix_rule: raw.prefix_rule,
             force_fresh: raw.force_fresh,
             validation: raw.validation,
-            argument_notices,
+            extra_argument_fields,
+            argument_repairs,
         })
     }
 }
 
 impl ExecCommandArgs {
+    fn argument_notices(&self, nested: bool) -> impl Iterator<Item = String> + '_ {
+        self.extra_argument_fields
+            .iter()
+            .filter_map(move |field| match field {
+                ExtraExecArgumentField::CodeModeProjection(_) if nested => None,
+                ExtraExecArgumentField::Unsupported(field)
+                | ExtraExecArgumentField::CodeModeProjection(field) => {
+                    Some(format!("Ignored unsupported exec_command field `{field}`."))
+                }
+            })
+            .chain(self.argument_repairs.iter().cloned())
+    }
+
     pub(super) fn apply_validation_observation_policy(&mut self, validation: bool) {
         if validation {
             if !self.yield_time_requested {

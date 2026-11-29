@@ -1852,7 +1852,7 @@ fn project_update_plan_history(items: &mut Vec<ResponseItem>) {
     );
 }
 
-fn prepared_append_can_be_completed(items: &[ResponseItem], supports_images: bool) -> bool {
+fn prepared_append_can_be_completed(items: &[ResponseItem], policy: PreparedHistoryPolicy) -> bool {
     let mut calls = BTreeSet::new();
     let paired = crate::tool_occurrence::pairs(items);
     for (index, item) in items.iter().enumerate() {
@@ -1872,7 +1872,11 @@ fn prepared_append_can_be_completed(items: &[ResponseItem], supports_images: boo
                 namespace,
                 call_id,
                 ..
-            } if namespace.is_some() || name != "update_plan" => {
+            } if namespace.is_some()
+                || name != "update_plan"
+                // Sampling preserves earlier plan receipts; reset projections
+                // must still run latest-wins plan normalization.
+                || policy.stable_context_target == StableContextTarget::Sampling => {
                 if !calls.insert((false, call_id.as_str())) {
                     return false;
                 }
@@ -1888,7 +1892,7 @@ fn prepared_append_can_be_completed(items: &[ResponseItem], supports_images: boo
             | ResponseItem::CustomToolCallOutput {
                 output, ..
             } => {
-                if !supports_images
+                if !policy.supports_images
                     && matches!(
                         &output.body,
                         FunctionCallOutputBody::ContentItems(content)
@@ -1910,8 +1914,8 @@ fn prepared_append_can_be_completed(items: &[ResponseItem], supports_images: boo
     true
 }
 
-fn prepared_append_is_complete_and_safe(items: &[ResponseItem], supports_images: bool) -> bool {
-    if !prepared_append_can_be_completed(items, supports_images) {
+fn prepared_append_is_complete_and_safe(items: &[ResponseItem], policy: PreparedHistoryPolicy) -> bool {
+    if !prepared_append_can_be_completed(items, policy) {
         return false;
     }
     let calls = items
@@ -2002,10 +2006,10 @@ impl ContextManager {
                 return;
             }
         };
-        if !prepared_append_is_complete_and_safe(&append, entry.prepared.policy.supports_images) {
+        if !prepared_append_is_complete_and_safe(&append, entry.prepared.policy) {
             const MAX_PENDING_PREPARED_APPEND_ITEMS: usize = 64;
             if append.len() <= MAX_PENDING_PREPARED_APPEND_ITEMS
-                && prepared_append_can_be_completed(&append, entry.prepared.policy.supports_images)
+                && prepared_append_can_be_completed(&append, entry.prepared.policy)
             {
                 entry.projection_revision = self.projection_revision;
                 entry.pending_source_items = Some(Arc::downgrade(&self.items));

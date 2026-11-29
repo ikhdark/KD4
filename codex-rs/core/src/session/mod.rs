@@ -6892,6 +6892,7 @@ impl Session {
 
         let (world_state_fragments, delivered_world_state_snapshot) =
             world_state.render_full_with_snapshot();
+        let mut environment_time = Vec::new();
         for fragment in world_state_fragments {
             let item = fragment.into_boxed_response_item();
             if let ResponseItem::Message { role, content, .. } = item {
@@ -6899,6 +6900,11 @@ impl Session {
                     if let codex_protocol::models::ContentItem::InputText { text } = part {
                         match role.as_str() {
                             "developer" => developer_sections.push(text),
+                            "user"
+                                if crate::context_manager::updates::is_environment_time(&text) =>
+                            {
+                                environment_time.push(text);
+                            }
                             "user" => contextual_user_sections.push(text),
                             _ => {}
                         }
@@ -6929,6 +6935,13 @@ impl Session {
             crate::context_manager::updates::build_contextual_user_message(contextual_user_sections)
         {
             items.push(contextual_user_message);
+        }
+
+        // Keep clock changes out of the message carrying stable user context.
+        if let Some(message) = crate::context_manager::updates::build_contextual_user_message(
+            environment_time,
+        ) {
+            items.push(message);
         }
 
         // Compaction installs these items directly into replacement history.

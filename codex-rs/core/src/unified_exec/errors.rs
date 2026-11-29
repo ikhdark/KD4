@@ -18,6 +18,10 @@ pub(crate) enum UnifiedExecError {
     LaunchInputRefused { message: String, kind: &'static str },
     #[error("Command denied: {message}")]
     PermissionDenied { message: String },
+    /// Cancellation won before the request reached its launch boundary: no
+    /// spawn, remote start or prepared-host hand-off was attempted.
+    #[error("unified exec cancelled before launch; the command was not started")]
+    CancelledBeforeLaunch,
     #[error("Unified exec process failed: {message}")]
     ProcessFailed { message: String },
     #[error("Unified exec process failed: {message}")]

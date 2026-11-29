@@ -105,15 +105,22 @@ def _exact_recorded_answer(
     turn = matches[0]
     if turn.status != TurnStatus.completed or turn.items_view != TurnItemsView.full:
         return None
-    answers = [
-        item.root
-        for item in turn.items
-        if isinstance(item.root, AgentMessageThreadItem)
-        and item.root.phase == MessagePhase.final_answer
-    ]
-    if len(answers) != 1 or answers[0].interruption is not None or not answers[0].text.strip():
-        return None
-    return answers[0].text
+    if turn.surfaced_result is not None:
+        text = turn.surfaced_result.canonical_message
+    elif turn.timing is not None and turn.timing.final_answer is not None:
+        message = turn.timing.final_answer.message
+        text = message.text if message is not None else None
+    else:
+        answers = [
+            item.root
+            for item in turn.items
+            if isinstance(item.root, AgentMessageThreadItem)
+            and item.root.phase == MessagePhase.final_answer
+        ]
+        if len(answers) != 1 or answers[0].interruption is not None:
+            return None
+        text = answers[0].text
+    return text if text and text.strip() else None
 
 
 def _scoped_directory(cwd: str | Path) -> str:

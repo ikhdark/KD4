@@ -436,12 +436,11 @@ impl McpConnectionManager {
                 // Its identical catalog is already advertised; nothing is pending.
                 continue;
             }
-            if !client.startup_complete.load(Ordering::Acquire)
-                || client
-                    .startup_reconnect
-                    .pending_client()
-                    .is_some()
-            {
+            // Background reconnect retries after a failed startup or unhealthy
+            // client stay reported as failed until recovery actually succeeds;
+            // treating in-flight retries as pending causes repeated
+            // Pending/Failed notice churn in conversation history.
+            if !client.startup_complete.load(Ordering::Acquire) {
                 pending.push(name.clone());
             } else {
                 match client.client().await {

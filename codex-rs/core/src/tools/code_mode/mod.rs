@@ -157,7 +157,7 @@ impl CodeModePacketAdmission {
 /// evidence is recovered, a deliver cell that prints nothing delivers it
 /// unchanged, so the model does not compose the same answer twice.
 struct RetainedDeliveryAnswer {
-    text: String,
+    delivery: execute_handler::ValidatedDelivery,
     schema: Option<Arc<crate::session::turn_context::PreparedOutputSchema>>,
     input_activity: tokio::sync::watch::Receiver<crate::session::InputQueueActivity>,
 }
@@ -839,13 +839,13 @@ impl CodeModeService {
         }
     }
 
-    pub(super) fn delivery_for_response(
+    fn delivery_for_response(
         &self,
         cell_id: &CellId,
         turn: &TurnContext,
         response: &RuntimeResponse,
         command_states: &[JsonValue],
-    ) -> Result<Option<String>, JsonValue> {
+    ) -> Result<Option<execute_handler::ValidatedDelivery>, JsonValue> {
         let mut admission = self
             .packet_admission
             .lock()
@@ -933,7 +933,7 @@ impl CodeModeService {
                 let limit = intent
                     .limit
                     .min(metrics.output_budget.unwrap_or(intent.limit));
-                if let Ok(text) = execute_handler::schema_validated_delivery(
+                if let Ok(delivery) = execute_handler::schema_validated_delivery(
                     response,
                     limit,
                     intent.schema.as_deref(),
@@ -942,7 +942,7 @@ impl CodeModeService {
                     retained_answers.insert(
                         turn.sub_id.clone(),
                         RetainedDeliveryAnswer {
-                            text,
+                            delivery,
                             schema: intent.schema.clone(),
                             input_activity: intent.input_activity,
                         },
@@ -1006,7 +1006,7 @@ impl CodeModeService {
             return Err(serde_json::json!({"category":"retained_answer_stale",
                 "reason":"input or the output schema changed after the refusal; print the answer"}));
         }
-        let required_tokens = codex_utils_output_truncation::model_token_count(&retained.text);
+        let required_tokens = retained.delivery.text_tokens;
         if required_tokens > limit {
             // A smaller retry budget does not invalidate an otherwise fresh
             // answer. Keep it for another empty retry with an adequate budget.
@@ -1014,7 +1014,7 @@ impl CodeModeService {
             return Err(serde_json::json!({"category":"output_budget", "limit":limit,
                 "required_tokens":required_tokens, "retained_answer":"kept"}));
         }
-        Ok(Some(retained.text))
+        Ok(Some(retained.delivery))
     }
 
     pub(crate) fn cell_parent_call_id(&self, cell_id: &CellId) -> Option<String> {
@@ -1040,6 +1040,7 @@ impl CodeModeService {
     fn record_delivery_evidence(
         &self,
         cell_id: &CellId,
+        tool_name: &ToolName,
         artifact_required: bool,
         artifact: Option<(String, String, u64)>,
         signal: Option<&JsonValue>,
@@ -1123,6 +1124,27 @@ impl CodeModeService {
             for result in results {
                 match (result["complete"] == true, range(result)) {
                     (true, delivered) => delivered_ranges.extend(delivered),
+                    (false, Some((start, end)))
+                        if tool_name == &ToolName::plain("read_tool_output")
+                            && value["historical_authenticity"] == "unverified"
+                            && value["retained_artifact_complete"] == true
+                            && result["status"] == "ok"
+                            && result["selector"]["kind"] == "bytes"
+                            && result["selector"]["start"].as_u64() == Some(start)
+                            && result["continuation"]["kind"] == "bytes"
+                            && result["continuation"]["start"].as_u64() == Some(end)
+                            && result["exact_bytes"].as_u64() == Some(end - start)
+                            && (result["text"].is_string() || result["data_base64"].is_string())
+                            && let Some(limit) = result["selector"]["end"].as_u64()
+                            && end < limit && limit <= bytes
+                            && result["continuation"]["end"].as_u64() == Some(limit) =>
+                    {
+                        // A native command-log page names the delivered prefix,
+                        // not the debt, in canonical_range. Owe the full window
+                        // and credit only the prefix present in this receipt.
+                        required_ranges.push((start, limit));
+                        delivered_ranges.push((start, end));
+                    }
                     (false, Some(required)) => required_ranges.push(required),
                     (false, None) => unauthenticated = true,
                 }
@@ -1714,10 +1736,13 @@ fn refresh_ready_command_states(exec: &ExecContext, packet: &mut CodeModePacketR
 
 /// Packaged exec output, the nested call ids it delivered, and the delivery
 /// decision consumed by `attach_delivery_decision`.
-pub(super) type RuntimeResponseOutput =
-    (FunctionToolOutput, Vec<String>, Result<Option<String>, JsonValue>);
+type RuntimeResponseOutput = (
+    FunctionToolOutput,
+    Vec<String>,
+    Result<Option<execute_handler::ValidatedDelivery>, JsonValue>,
+);
 
-pub(super) async fn handle_runtime_response(
+async fn handle_runtime_response(
     exec: &ExecContext,
     response: RuntimeResponse,
     max_output_tokens: Option<usize>,
@@ -3902,6 +3927,7 @@ async fn call_nested_tool(
         .code_mode_service
         .record_delivery_evidence(
             &cell_id,
+            &tool_name,
             canonical_artifact_required,
             delivery_artifact,
             signal.as_ref(),
@@ -4669,6 +4695,12 @@ fn nested_command_state(
     result: &JsonValue,
 ) -> Option<JsonValue> {
     let tool_name = tool_name?;
+    // A native reuse receipt is settled historical evidence, not a process
+    // lifecycle event. Keep the raw receipt and validation accounting, but
+    // don't project it as an unstarted command failure or block delivery on it.
+    if crate::validation_task::is_compilation_evidence_reuse(result) {
+        return None;
+    }
     let mut state = command_result_state(result)?;
     state["call_id"] = call_id.into();
     state["tool"] = tool_name.name.clone().into();

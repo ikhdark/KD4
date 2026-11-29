@@ -1123,8 +1123,8 @@ impl Session {
             && !matches!(turn.session_source, SessionSource::Internal(_))
     }
 
-    /// Append rather than rewrite the prefix. Only this runtime's successful
-    /// commits establish a pin; replay/import and history replacement start fresh.
+    /// Append rather than rewrite the prefix. A new pin takes its baseline from
+    /// the current turn, never from replay/import or replaced history.
     pub(crate) async fn record_reasoning_effort_override(
         &self,
         turn: &TurnContext,
@@ -1138,9 +1138,9 @@ impl Session {
             return Ok(());
         };
         let (baseline, history_version) = {
-            let state = self.state.lock().await;
+            let mut state = self.state.lock().await;
             let history_version = state.history.history_version();
-            match state.reasoning_effort_pin.as_ref() {
+            let baseline = match state.reasoning_effort_pin.as_ref() {
                 Some((model, version, baseline, latest))
                     if model == &turn.model_info.slug
                         && *version == history_version
@@ -1150,10 +1150,40 @@ impl Session {
                     if latest == &selected {
                         return Ok(());
                     }
-                    (baseline.clone(), history_version)
+                    baseline.clone()
                 }
-                _ => (selected.clone(), history_version),
-            }
+                _ => {
+                    // The retained active-window suffix can already select
+                    // this effort. Never adopt a historical baseline: the new
+                    // pin is still derived entirely from the current turn.
+                    let latest = state
+                        .history
+                        .raw_items()
+                        .iter()
+                        .rev()
+                        .take_while(|item| {
+                            !matches!(
+                                item,
+                                ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
+                            )
+                        })
+                        .find_map(|item| match item {
+                            ResponseItem::ConfigurationUpdate { reasoning } => Some(&reasoning.effort),
+                            _ => None,
+                        });
+                    if latest == Some(&selected) {
+                        state.reasoning_effort_pin = Some((
+                            turn.model_info.slug.clone(),
+                            history_version,
+                            selected.clone(),
+                            selected,
+                        ));
+                        return Ok(());
+                    }
+                    selected.clone()
+                }
+            };
+            (baseline, history_version)
         };
         self.record_conversation_items(
             turn,

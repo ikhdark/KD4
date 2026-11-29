@@ -26,6 +26,7 @@ use std::fmt;
 
 pub use agents_md::AgentsMdState;
 pub use apps_instructions::AppsInstructionsState;
+pub use environment::EnvironmentTimeState;
 pub use environment::EnvironmentsState;
 pub use plugins_instructions::PluginsInstructionsState;
 pub use subagents::SubagentsState;

@@ -206,6 +206,9 @@ enum AlignedPromptChunk {
 struct AlignedPromptItems {
     base: Arc<[PromptItemProvenance]>,
     suffix: Arc<[(usize, Arc<AlignedPromptChunk>)]>,
+    // Exact built-in fragments change only a few aligned positions. Keep the
+    // prepared base and append chunks shared instead of flattening them.
+    replacements: Option<Arc<BTreeMap<usize, PromptItemProvenance>>>,
     len: usize,
 }
 
@@ -246,6 +249,7 @@ impl AlignedPromptItems {
         Self {
             base: Arc::clone(&self.base),
             suffix: suffix.into(),
+            replacements: self.replacements.clone(),
             len,
         }
     }
@@ -271,7 +275,22 @@ impl AlignedPromptItems {
             }
             None
         });
-        self.base.iter().chain(suffix.flatten())
+        let mut replacements = self.replacements.iter().flat_map(|items| items.iter());
+        let mut next_replacement = replacements.next();
+        self.base
+            .iter()
+            .chain(suffix.flatten())
+            .enumerate()
+            .map(move |(index, provenance)| {
+                if let Some((replacement_index, replacement)) = next_replacement
+                    && *replacement_index == index
+                {
+                    next_replacement = replacements.next();
+                    replacement
+                } else {
+                    provenance
+                }
+            })
     }
 }
 
@@ -419,64 +438,105 @@ impl PromptProvenanceSidecar {
         items: &[ResponseItem],
         fragments: impl IntoIterator<Item = (&'a str, PromptContextCategory)>,
     ) -> Self {
-        let fragments = fragments.into_iter().collect::<Vec<_>>();
+        #[derive(Clone, Copy)]
+        enum Occurrence {
+            Absent,
+            Unique(usize, usize),
+            Duplicate,
+        }
+        let mut fragments = fragments
+            .into_iter()
+            .map(|(text, category)| (text, category, Occurrence::Absent))
+            .collect::<Vec<_>>();
         if fragments.is_empty() {
             return self.clone();
         }
-        let mut occurrences = HashMap::<&str, usize>::new();
-        for item in items {
+
+        // Uniqueness is a property of this request, not of the reused prefix:
+        // a new developer occurrence can suppress an earlier exact match.
+        // The scaffold supplies only a few candidates. Comparing exact strings
+        // rejects unequal lengths without hashing unrelated developer bodies.
+        for (item_index, item) in items.iter().enumerate() {
             if let ResponseItem::Message { role, content, .. } = item
                 && role == "developer"
             {
-                for part in content {
-                    if let ContentItem::InputText { text } = part {
-                        *occurrences.entry(text.as_str()).or_default() += 1;
+                for (part_index, part) in content.iter().enumerate() {
+                    if let ContentItem::InputText { text } = part
+                        && let Some((_, _, occurrence)) = fragments
+                            .iter_mut()
+                            .rev()
+                            .find(|(fragment, _, _)| text.as_str() == *fragment)
+                    {
+                        *occurrence = match *occurrence {
+                            Occurrence::Absent => Occurrence::Unique(item_index, part_index),
+                            Occurrence::Unique(..) | Occurrence::Duplicate => Occurrence::Duplicate,
+                        };
                     }
                 }
             }
         }
-        let mut contributions_by_item = Arc::clone(&self.contributions_by_item);
-        let mut aligned_items = Vec::with_capacity(items.len());
-        for (item, aligned) in items.iter().zip(self.aligned_items_with_offset(0)) {
-            let ResponseItem::Message { role, content, .. } = item else {
-                aligned_items.push(PromptItemProvenance::default());
-                continue;
-            };
-            let mut categories = aligned
-                .map(|item| item.categories.to_vec())
-                .or_else(|| self.contributions(item).map(<[_]>::to_vec))
-                .unwrap_or_else(|| vec![None; content.len()]);
-            let mut changed = false;
-            for (index, content_item) in content.iter().enumerate() {
-                let ContentItem::InputText { text } = content_item else {
-                    continue;
-                };
-                if role == "developer"
-                    && occurrences.get(text.as_str()) == Some(&1)
-                    && let Some((_, category)) = fragments
-                        .iter()
-                        .rev()
-                        .find(|(fragment, _)| text.as_str() == *fragment)
-                {
-                    categories[index] = Some(*category);
-                    changed = true;
+        let mut matches = fragments
+            .into_iter()
+            .filter_map(|(_, category, occurrence)| match occurrence {
+                Occurrence::Unique(item_index, part_index) => {
+                    Some((item_index, part_index, category))
                 }
-            }
-            if changed && let Some(fingerprint) = response_item_fingerprint(item) {
-                Arc::make_mut(&mut contributions_by_item)
-                    .insert(fingerprint, categories.clone().into());
-            }
-            aligned_items.push(PromptItemProvenance::new(
-                categories,
-                aligned.map_or_else(|| self.is_current_input(item), |item| item.current_input),
-            ));
+                Occurrence::Absent | Occurrence::Duplicate => None,
+            })
+            .collect::<Vec<_>>();
+        matches.sort_unstable_by_key(|&(item_index, part_index, _)| (item_index, part_index));
+
+        let mut attributed = self.clone();
+        if self.aligned_items.len != items.len() {
+            // Preserve fingerprint/current-input recovery for an unaligned
+            // tail, and discard excess alignment for a shorter sequence.
+            attributed.aligned_items = items
+                .iter()
+                .zip(self.aligned_items_with_offset(0))
+                .map(|(item, aligned)| {
+                    let ResponseItem::Message { content, .. } = item else {
+                        return PromptItemProvenance::default();
+                    };
+                    aligned.cloned().unwrap_or_else(|| PromptItemProvenance {
+                        categories: self.contributions(item).map_or_else(
+                            || vec![None; content.len()].into(),
+                            Arc::from,
+                        ),
+                        current_input: self.is_current_input(item),
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into();
         }
-        Self {
-            contributions_by_item,
-            aligned_items: aligned_items.into(),
-            current_turn_id: self.current_turn_id.clone(),
-            current_input_fingerprint: self.current_input_fingerprint,
+        if matches.is_empty() {
+            return attributed;
         }
+
+        let original_alignment = attributed.aligned_items.clone();
+        let mut aligned = original_alignment.iter().enumerate();
+        let replacements = Arc::make_mut(
+            attributed
+                .aligned_items
+                .replacements
+                .get_or_insert_with(Arc::default),
+        );
+        for group in matches.chunk_by(|left, right| left.0 == right.0) {
+            let item_index = group[0].0;
+            let mut provenance = aligned
+                .find(|(index, _)| *index == item_index)
+                .map(|(_, provenance)| provenance.clone())
+                .expect("exact fragment position is aligned");
+            let categories = Arc::make_mut(&mut provenance.categories);
+            for &(_, part_index, category) in group {
+                categories[part_index] = Some(category);
+            }
+            if let Some(fingerprint) = response_item_fingerprint(&items[item_index]) {
+                Arc::make_mut(&mut attributed.contributions_by_item)
+                    .insert(fingerprint, Arc::clone(&provenance.categories));
+            }
+            replacements.insert(item_index, provenance);
+        }
+        attributed
     }
 
     /// Assigns one already-rendered response item to a category without

@@ -30,8 +30,26 @@ pub(crate) struct SaveTurnDiffHandler;
 #[serde(deny_unknown_fields)]
 struct SaveTurnDiffArgs {
     name: String,
+    extension: Option<NetDiffExtension>,
     operation: Option<u64>,
     environment_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum NetDiffExtension {
+    #[default]
+    Patch,
+    Txt,
+}
+
+impl NetDiffExtension {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Patch => "patch",
+            Self::Txt => "txt",
+        }
+    }
 }
 
 /// One request's export, read under a single tracker lock. Each refusal
@@ -53,7 +71,7 @@ impl ToolExecutor<ToolInvocation> for SaveTurnDiffHandler {
     fn spec(&self) -> ToolSpec {
         ToolSpec::Function(ResponsesApiTool {
             name: SAVE_TURN_DIFF_TOOL_NAME.into(),
-            description: "Save this turn's exact tracked net diff to .codex/gitdiff/<name>.patch. Refuses partial diffs and occupied artifact names. After a discontinuity, select an available operation number to save its historical committed before/after receipt as <name>.operation-<number>.json instead. Operation receipts do not reconstruct an integrated diff or verify current source.".into(),
+            description: "Save this turn's exact tracked net diff to .codex/gitdiff/<name>.patch by default, or directly to .codex/gitdiff/<name>.txt with extension=txt (identical patch bytes). Refuses partial diffs and occupied artifact names. After a discontinuity, select an available operation number to save its historical committed before/after receipt as <name>.operation-<number>.json instead. Operation receipts do not reconstruct an integrated diff or verify current source.".into(),
             strict: false,
             defer_loading: None,
             parameters: JsonSchema::object(
@@ -61,6 +79,15 @@ impl ToolExecutor<ToolInvocation> for SaveTurnDiffHandler {
                     ("environment_id".into(), JsonSchema::string(Some(
                         "Select one environment when several have tracked edits; save each separately. Replay paths are relative to that environment's working root, never UI labels.".into(),
                     ))),
+                    (
+                        "extension".into(),
+                        JsonSchema {
+                            enum_values: Some(vec![json!("patch"), json!("txt")]),
+                            ..JsonSchema::string(Some(
+                                "Filename extension for a net diff only; defaults to patch. Omit when selecting a historical operation.".into(),
+                            ))
+                        },
+                    ),
                     (
                         "name".into(),
                         JsonSchema::string(Some(format!(
@@ -93,6 +120,11 @@ impl ToolExecutor<ToolInvocation> for SaveTurnDiffHandler {
             };
             let args: SaveTurnDiffArgs = parse_arguments(arguments)?;
             let name = validated_patch_name(&args.name)?;
+            if args.operation.is_some() && args.extension.is_some() {
+                return Err(FunctionCallError::RespondToModel(
+                    "extension applies only to a net diff; omit it when selecting operation".into(),
+                ));
+            }
             let (export, unattributed) = {
                 let tracker = invocation.tracker.lock().await;
                 let export = match args.operation {
@@ -160,7 +192,7 @@ impl ToolExecutor<ToolInvocation> for SaveTurnDiffHandler {
             let path = directory
                 .join(&match args.operation {
                     Some(sequence) => format!("{name}.operation-{sequence}.json"),
-                    None => format!("{name}.patch"),
+                    None => format!("{name}.{}", args.extension.unwrap_or_default().as_str()),
                 })
                 .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
             let sandbox = invocation

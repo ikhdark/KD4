@@ -539,7 +539,7 @@ impl ExecCommandHandler {
         })?;
         let repaired = preflight.repaired();
         let mut repair_notice = {
-            let mut notices = args.argument_notices.clone();
+            let mut notices: Vec<_> = args.argument_notices(nested).collect();
             notices.extend(preflight.model_notice());
             (!notices.is_empty()).then(|| notices.join("\n"))
         };
@@ -1462,6 +1462,10 @@ fn exec_command_error_output(
         }
         UnifiedExecError::MissingCommandLine | UnifiedExecError::ForeignPath { .. } => {
             ToolFailure::no_effects(ToolFailureCode::InvalidInput, message)
+        }
+        // The process owner cancelled before its launch boundary; nothing ran.
+        UnifiedExecError::CancelledBeforeLaunch if no_process_registered => {
+            ToolFailure::no_effects(ToolFailureCode::Cancelled, message)
         }
         // Only the orchestrator's approval stage denies, before the launch attempt.
         UnifiedExecError::PermissionDenied { .. } if no_process_registered => {

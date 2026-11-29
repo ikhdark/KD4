@@ -4,6 +4,7 @@ use super::step_context::StepContext;
 use crate::connectors;
 use crate::context::world_state::AgentsMdState;
 use crate::context::world_state::AppsInstructionsState;
+use crate::context::world_state::EnvironmentTimeState;
 use crate::context::world_state::EnvironmentsState;
 use crate::context::world_state::PluginsInstructionsState;
 use crate::context::world_state::SubagentsState;
@@ -99,6 +100,10 @@ impl Session {
             {
                 world_state.add_section(SubagentsState::new(environment_subagents));
             }
+            world_state.add_section(EnvironmentTimeState::new(
+                turn_context.current_date.clone(),
+                turn_context.timezone.clone(),
+            ));
         }
         // A model whose catalog entry says it needs no usage guidance gets
         // none. Guidance an earlier request already delivered stays tracked, so
@@ -290,8 +295,6 @@ fn environment_state(
     EnvironmentsState::from_inputs(
         environment_states(environments),
         environments.to_selections().first().map(|selection| selection.environment_id.clone()),
-        turn_context.current_date.clone(),
-        turn_context.timezone.clone(),
         Some(FileSystemContext::from_permission_profile(
             &turn_context.permission_profile, turn_context.effective_workspace_roots(),
         ).without_session_visualizations(&turn_context.config.codex_home)),

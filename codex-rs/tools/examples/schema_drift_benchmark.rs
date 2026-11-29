@@ -39,6 +39,55 @@ fn effective(spec: &ToolSpec, schema: &Value) -> String {
         .to_string()
 }
 
+// Observe wire and revision behavior independently of the original timed arms.
+fn observe_dependency_order(schema: &Value) -> Value {
+    let tool_representation = |schema: &Value| {
+        let spec = tool(schema);
+        let revision = effective(&spec, schema);
+        let artifact = codex_tools::ToolSchemaArtifact::new(vec![spec]);
+        let wire = codex_tools::create_tools_json_for_responses_api(artifact.specs())
+            .expect("Responses tool schema");
+        (
+            serde_json::to_string(&wire).expect("Responses tool JSON"),
+            revision,
+            artifact.digest(),
+        )
+    };
+    let observe = |keyword: &str| {
+        let representation = |names: &[&str]| {
+            let mut input = schema.clone();
+            input
+                .as_object_mut()
+                .expect("object")
+                .remove("dependentRequired");
+            input["$schema"] = json!(if keyword == "dependencies" {
+                "http://json-schema.org/draft-07/schema#"
+            } else {
+                "https://json-schema.org/draft/2020-12/schema"
+            });
+            // Don't make the dependency on tag redundant with a global requirement.
+            input["required"] = json!(["value"]);
+            input[keyword] = json!({"value": names});
+            tool_representation(&input)
+        };
+        let (first_wire, first_revision, first_digest) = representation(&["tag", "other"]);
+        let (second_wire, second_revision, second_digest) = representation(&["other", "tag"]);
+        let (changed_wire, changed_revision, changed_digest) = representation(&["other"]);
+        json!({
+            "keyword": keyword,
+            "wire_stable_under_permutation": first_wire == second_wire,
+            "revision_stable_under_permutation": first_revision == second_revision,
+            "artifact_stable_under_permutation": first_digest == second_digest,
+            "wire_changes_for_removed_requirement": first_wire != changed_wire,
+            "revision_changes_for_removed_requirement": first_revision != changed_revision,
+            "artifact_changes_for_removed_requirement": first_digest != changed_digest,
+            "duplicate_lists_left_as_authored": representation(&["tag", "other", "tag"])
+                != representation(&["other", "tag", "tag"]),
+        })
+    };
+    json!([observe("dependentRequired"), observe("dependencies")])
+}
+
 fn main() {
     let schema = json!({
         "type": "object",
@@ -184,6 +233,10 @@ fn main() {
         .collect::<Vec<_>>();
     println!(
         "{}",
-        json!({"workload": "effective-tool-contracts-v1", "rows": rows})
+        json!({
+            "workload": "effective-tool-contracts-v1",
+            "rows": rows,
+            "dependency_order": observe_dependency_order(&schema),
+        })
     );
 }

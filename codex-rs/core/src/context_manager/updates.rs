@@ -193,11 +193,17 @@ pub(crate) fn build_contextual_user_message(text_sections: Vec<String>) -> Optio
     build_text_message("user", text_sections)
 }
 
+pub(crate) fn is_environment_time(text: &str) -> bool {
+    use crate::context::world_state::EnvironmentTimeState;
+    EnvironmentTimeState::matches_text(text)
+}
+
 pub(crate) fn merge_contextual_fragments(
     fragments: Vec<Box<dyn ContextualUserFragment>>,
 ) -> Vec<ResponseItem> {
     let mut messages: Vec<(&str, Vec<String>)> = Vec::with_capacity(fragments.len());
     let mut items = Vec::new();
+    let mut clock_items = Vec::new();
     for fragment in fragments {
         let role = fragment.role();
         let item = fragment.into_boxed_response_item();
@@ -212,6 +218,10 @@ pub(crate) fn merge_contextual_fragments(
             })
             .collect::<Vec<_>>()
             .join("");
+        if role == "user" && is_environment_time(&text) {
+            clock_items.extend(build_contextual_user_message(vec![text]));
+            continue;
+        }
         match messages.last_mut() {
             Some((previous_role, text_sections)) if *previous_role == role => {
                 text_sections.push(text);
@@ -224,6 +234,7 @@ pub(crate) fn merge_contextual_fragments(
             .into_iter()
             .filter_map(|(role, text_sections)| build_text_message(role, text_sections)),
     );
+    items.extend(clock_items);
     items
 }
 

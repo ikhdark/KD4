@@ -38,10 +38,15 @@ struct TimeoutCatalog {
     tools: Arc<[codex_code_mode::ToolDefinition]>,
 }
 
+pub(super) struct ValidatedDelivery {
+    pub(super) text: String,
+    pub(super) text_tokens: usize,
+}
+
 fn direct_delivery_text(
     response: &codex_code_mode::RuntimeResponse,
     limit: usize,
-) -> Result<String, serde_json::Value> {
+) -> Result<ValidatedDelivery, serde_json::Value> {
     use codex_code_mode::FunctionCallOutputContentItem;
     let codex_code_mode::RuntimeResponse::Result {
         content_items,
@@ -101,32 +106,36 @@ fn direct_delivery_text(
     }
     // Native media already crossed runtime byte admission. Charge only its
     // accompanying text, never base64 image bytes as model text tokens.
-    if codex_utils_output_truncation::model_token_count(&text_parts.join("\n")) > limit {
+    let text_tokens = codex_utils_output_truncation::model_token_count(&text_parts.join("\n"));
+    if text_tokens > limit {
         return Err(serde_json::json!({"category":"output_budget", "limit":limit}));
     }
-    Ok(message)
+    Ok(ValidatedDelivery {
+        text: message,
+        text_tokens,
+    })
 }
 
 pub(super) fn schema_validated_delivery(
     response: &codex_code_mode::RuntimeResponse,
     limit: usize,
     schema: Option<&crate::session::turn_context::PreparedOutputSchema>,
-) -> Result<String, serde_json::Value> {
-    let text = direct_delivery_text(response, limit)?;
+) -> Result<ValidatedDelivery, serde_json::Value> {
+    let delivery = direct_delivery_text(response, limit)?;
     if let Some(schema) = schema {
-        schema.validate_text(Some(&text))?;
+        schema.validate_text(Some(&delivery.text))?;
     }
-    Ok(text)
+    Ok(delivery)
 }
 
 pub(super) fn attach_delivery_decision(
     output: &mut FunctionToolOutput,
-    decision: Result<Option<String>, serde_json::Value>,
+    decision: Result<Option<ValidatedDelivery>, serde_json::Value>,
 ) {
     let refusal = match decision {
         Ok(None) => return,
         Err(refusal) => refusal,
-        Ok(Some(message)) => {
+        Ok(Some(delivery)) => {
             if output.success != Some(true) {
                 serde_json::json!({"category":"failed_output"})
             } else if output
@@ -139,7 +148,8 @@ pub(super) fn attach_delivery_decision(
                 .as_mut()
                 .and_then(serde_json::Value::as_object_mut)
             {
-                signal.insert("explicit_completion_message".into(), message.into());
+                signal.insert("explicit_completion_message".into(), delivery.text.into());
+                signal.insert("explicit_completion_text_tokens".into(), delivery.text_tokens.into());
                 return;
             } else {
                 serde_json::json!({"category":"completion_signal_unavailable"})
