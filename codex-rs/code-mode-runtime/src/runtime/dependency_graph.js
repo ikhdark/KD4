@@ -17,7 +17,8 @@ Object.defineProperty(globalThis, "run_graph", {
     }
     // Without `accept`, explicit failed tool receipts reject the prerequisite.
     // A zero exit is not enough when a command result is observation-only or
-    // still has a handle to collect. Domain-specific outcomes use explicit accept.
+    // still has a handle to collect. Honor the command owner's typed empty
+    // search result without interpreting other nonzero exits as success.
     const isCommand = (value) =>
       value !== null &&
       typeof value === "object" &&
@@ -42,8 +43,11 @@ Object.defineProperty(globalThis, "run_graph", {
           !isGroupedProcessObservation(item) &&
           (item?.completion_recovered !== true || item.success === true) &&
           (!isCommand(item) ||
-            (item.error == null && item.exit_code === 0 &&
-              item.status_only !== true && item.session_id == null)),
+            (item.error == null && item.status_only !== true && item.session_id == null &&
+              (item.exit_code === 0 ||
+                (item.exit_code === 1 && item.search_no_match === true &&
+                  item.execution_state === "exited" && item.process_exited === true &&
+                  item.output_drained === true)))),
       );
     // Capture definitions before running callbacks. Reject the entire graph
     // before starting any effect, including errors in disconnected components.

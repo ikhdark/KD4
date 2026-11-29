@@ -23,6 +23,7 @@ use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_types::ServerRequest;
 use codex_app_server_protocol_types::ServerRequestPayload;
 use codex_app_server_protocol_types::ThreadTokenUsageUpdatedNotification;
+use codex_app_server_protocol_types::ToolRequestUserInputParams;
 use codex_otel::span_w3c_trace_context;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::W3cTraceContext;
@@ -450,6 +451,8 @@ struct PendingCallbackEntry {
     callback: oneshot::Sender<ClientRequestResult>,
     thread_id: Option<ThreadId>,
     request: ServerRequest,
+    /// Present only for a host-owned picker; its original turn owns expiry.
+    artifact_picker_deadline: Option<tokio::time::Instant>,
     /// Connections that received this request and may resolve its callback.
     connection_ids: HashSet<ConnectionId>,
     /// Successful initial or replay publication, shared across fanout owners.
@@ -457,6 +460,11 @@ struct PendingCallbackEntry {
 }
 
 impl PendingCallbackEntry {
+    fn artifact_picker_expired(&self) -> bool {
+        self.artifact_picker_deadline
+            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+    }
+
     /// Returns whether no published recipient remains.
     fn retain_published_recipients(&mut self) -> bool {
         self.connection_ids
@@ -599,6 +607,28 @@ impl ThreadScopedOutgoingMessageSender {
         &self,
         payload: ServerRequestPayload,
     ) -> (Option<RequestId>, oneshot::Receiver<ClientRequestResult>) {
+        self.send_thread_request(payload, None).await
+    }
+
+    /// Keep this thread-scoped picker eligible for replay until the caller's
+    /// deadline, while granting no reply authority to the disconnected client.
+    pub async fn send_artifact_picker(
+        &self,
+        params: ToolRequestUserInputParams,
+        deadline: tokio::time::Instant,
+    ) -> (Option<RequestId>, oneshot::Receiver<ClientRequestResult>) {
+        self.send_thread_request(
+            ServerRequestPayload::ToolRequestUserInput(params),
+            Some(deadline),
+        )
+        .await
+    }
+
+    async fn send_thread_request(
+        &self,
+        payload: ServerRequestPayload,
+        artifact_picker_deadline: Option<tokio::time::Instant>,
+    ) -> (Option<RequestId>, oneshot::Receiver<ClientRequestResult>) {
         let connection_ids = match &payload {
             ServerRequestPayload::DynamicToolCall(_) => {
                 self.experimental_api_connection_ids.as_slice()
@@ -607,7 +637,12 @@ impl ThreadScopedOutgoingMessageSender {
         };
         match self
             .outgoing
-            .send_request_to_connections(Some(connection_ids), payload, Some(self.thread_id))
+            .send_request_with_picker_deadline(
+                Some(connection_ids),
+                payload,
+                Some(self.thread_id),
+                artifact_picker_deadline,
+            )
             .await
         {
             Ok((id, receiver)) => (Some(id), receiver),
@@ -648,6 +683,18 @@ impl ThreadScopedOutgoingMessageSender {
         self.outgoing
             .send_thread_notification(self.connection_ids.as_slice(), notification)
             .await;
+    }
+
+    pub async fn send_experimental_notification_to_subscriber(
+        &self,
+        connection_id: ConnectionId,
+        notification: ServerNotification,
+    ) {
+        if self.experimental_api_connection_ids.contains(&connection_id) {
+            self.outgoing
+                .send_thread_notification(&[connection_id], notification)
+                .await;
+        }
     }
 
     pub async fn send_component_notification_if_changed(
@@ -1070,8 +1117,10 @@ impl OutgoingMessageSender {
                 .filter_map(|(request_id, entry)| {
                     entry.delivered_connection_ids.remove(&connection_id);
                     let was_authorized = entry.connection_ids.remove(&connection_id);
-                    (was_authorized && entry.connection_ids.is_empty())
-                        .then_some(request_id.clone())
+                    (was_authorized
+                        && entry.connection_ids.is_empty()
+                        && entry.artifact_picker_deadline.is_none())
+                    .then_some(request_id.clone())
                 })
                 .collect::<Vec<_>>();
             orphaned_request_ids
@@ -1302,6 +1351,18 @@ impl OutgoingMessageSender {
         thread_id: Option<ThreadId>,
     ) -> std::result::Result<(RequestId, oneshot::Receiver<ClientRequestResult>), JSONRPCErrorError>
     {
+        self.send_request_with_picker_deadline(connection_ids, request, thread_id, None)
+            .await
+    }
+
+    async fn send_request_with_picker_deadline(
+        &self,
+        connection_ids: Option<&[ConnectionId]>,
+        request: ServerRequestPayload,
+        thread_id: Option<ThreadId>,
+        artifact_picker_deadline: Option<tokio::time::Instant>,
+    ) -> std::result::Result<(RequestId, oneshot::Receiver<ClientRequestResult>), JSONRPCErrorError>
+    {
         let id = self.next_request_id()?;
         let outgoing_message_id = id.clone();
         if matches!(&request, ServerRequestPayload::ExecCommandApproval(_)) {
@@ -1362,7 +1423,7 @@ impl OutgoingMessageSender {
         let authorized_connection_ids = target_connection_ids.iter().copied().collect();
 
         let (tx_approve, rx_approve) = oneshot::channel();
-        if target_connection_ids.is_empty() {
+        if target_connection_ids.is_empty() && artifact_picker_deadline.is_none() {
             let message = if explicit_recipients {
                 NO_ACTIVE_AUTHORIZED_CONNECTIONS_ERROR
             } else {
@@ -1388,6 +1449,7 @@ impl OutgoingMessageSender {
                     callback: tx_approve,
                     thread_id,
                     request: request.clone(),
+                    artifact_picker_deadline,
                     connection_ids: authorized_connection_ids,
                     delivered_connection_ids: HashSet::new(),
                 },
@@ -1441,7 +1503,7 @@ impl OutgoingMessageSender {
             let Some(entry) = callbacks.get_mut(&outgoing_message_id) else {
                 break;
             };
-            if !entry.connection_ids.contains(&connection_id) {
+            if !entry.connection_ids.contains(&connection_id) || entry.artifact_picker_expired() {
                 continue;
             }
             let envelope = OutgoingEnvelope::ToConnection {
@@ -1516,7 +1578,7 @@ impl OutgoingMessageSender {
             let requests = request_id_to_callback
                 .iter()
                 .filter_map(|(request_id, entry)| {
-                    if entry.thread_id != Some(thread_id) {
+                    if entry.thread_id != Some(thread_id) || entry.artifact_picker_expired() {
                         return None;
                     }
                     // Execution may already have produced effects. Subscription
@@ -1584,7 +1646,9 @@ impl OutgoingMessageSender {
             let Some(entry) = request_id_to_callback.get_mut(&request_id) else {
                 continue;
             };
-            if !active_connections[&connection_id].accepts_request(&entry.request) {
+            if entry.artifact_picker_expired()
+                || !active_connections[&connection_id].accepts_request(&entry.request)
+            {
                 continue;
             }
             let envelope = OutgoingEnvelope::ToConnection {
@@ -1730,7 +1794,11 @@ impl OutgoingMessageSender {
         let Some(entry) = request_id_to_callback.get(id) else {
             return TakeCallbackResult::Missing;
         };
-        if !entry.connection_ids.contains(&connection_id) {
+        if !entry.connection_ids.contains(&connection_id)
+            || (entry.artifact_picker_deadline.is_some()
+                && (!entry.delivered_connection_ids.contains(&connection_id)
+                    || entry.artifact_picker_expired()))
+        {
             return TakeCallbackResult::Unauthorized;
         }
         match request_id_to_callback.remove_entry(id) {

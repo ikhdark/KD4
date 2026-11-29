@@ -671,6 +671,8 @@ pub(crate) struct ThreadState {
     pub(crate) listener_generation: u64,
     resume_history_seeded_generation: Option<u64>,
     last_thread_settings: Option<ThreadSettings>,
+    // Core's unique submission ID indexes the requesting connection and client correlation ID.
+    pending_thread_settings_updates: HashMap<String, (ConnectionId, String)>,
     listener_command_tx: Option<mpsc::Sender<ThreadListenerCommand>>,
     current_turn_history: ThreadHistoryBuilder,
     active_stream_replay: active_stream_replay::ActiveStreamReplay,
@@ -782,6 +784,7 @@ impl ThreadState {
         self.active_stream_replay = active_stream_replay::ActiveStreamReplay::default();
         self.listener_generation = self.listener_generation.wrapping_add(1);
         self.last_thread_settings = Some(thread_settings_baseline);
+        self.pending_thread_settings_updates.clear();
         let (listener_command_tx, listener_command_rx) = thread_listener_command_channel();
         self.listener_command_tx = Some(listener_command_tx);
         self.listener_thread = Some(Arc::downgrade(conversation));
@@ -794,6 +797,7 @@ impl ThreadState {
             cancellation.cancel();
         }
         self.listener_command_tx = None;
+        self.pending_thread_settings_updates.clear();
         self.active_stream_replay = active_stream_replay::ActiveStreamReplay::default();
         self.current_turn_history.reset();
         self.turn_summary = TurnSummary::default();
@@ -1227,6 +1231,35 @@ impl ThreadState {
 
     pub(crate) fn turn_origin_tracker(&self) -> TurnOriginTracker {
         self.turn_origin_tracker.clone()
+    }
+
+    pub(crate) fn reserve_thread_settings_update(
+        &mut self,
+        submission_id: String,
+        connection_id: ConnectionId,
+        update_id: String,
+    ) -> Result<(), &'static str> {
+        const MAX_PENDING_UPDATES: usize = 128;
+        if self.pending_thread_settings_updates.len() >= MAX_PENDING_UPDATES {
+            return Err("too many pending thread settings updates");
+        }
+        if self
+            .pending_thread_settings_updates
+            .values()
+            .any(|(owner, pending_id)| *owner == connection_id && pending_id == &update_id)
+        {
+            return Err("updateId already identifies a pending thread settings update");
+        }
+        self.pending_thread_settings_updates
+            .insert(submission_id, (connection_id, update_id));
+        Ok(())
+    }
+
+    pub(crate) fn take_thread_settings_update(
+        &mut self,
+        submission_id: &str,
+    ) -> Option<(ConnectionId, String)> {
+        self.pending_thread_settings_updates.remove(submission_id)
     }
 
     pub(crate) fn note_thread_settings(&mut self, thread_settings: ThreadSettings) -> bool {

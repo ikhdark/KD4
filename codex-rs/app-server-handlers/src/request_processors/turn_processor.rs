@@ -79,6 +79,7 @@ use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::protocol::AdditionalContextEntry as CoreAdditionalContextEntry;
 use codex_protocol::protocol::AdditionalContextKind as CoreAdditionalContextKind;
 use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::Submission;
 use codex_state::BugAttemptReceipt;
 use codex_state::BugClaim;
 use codex_state::BugClassification;
@@ -1570,7 +1571,7 @@ impl TurnRequestProcessor {
         request_id: &ConnectionRequestId,
         params: ThreadSettingsUpdateParams,
     ) -> Result<ThreadSettingsUpdateResponse, JSONRPCErrorError> {
-        let (_, thread) = self.load_thread(&params.thread_id).await?;
+        let (thread_id, thread) = self.load_thread(&params.thread_id).await?;
         let cwd = resolve_request_cwd(params.cwd)?;
         let environments = self
             .build_environment_override(thread.as_ref(), cwd, /*environment_selections*/ None)
@@ -1601,7 +1602,63 @@ impl TurnRequestProcessor {
                 .map_err(|error| invalid_request(error.to_string()))?;
         }
         thread_settings.subagent_settings = params.subagent_settings;
-        if thread_settings != codex_protocol::protocol::ThreadSettingsOverrides::default() {
+        let has_settings =
+            thread_settings != codex_protocol::protocol::ThreadSettingsOverrides::default();
+        if let Some(update_id) = params.update_id {
+            if update_id.trim().is_empty() || update_id.len() > 128 {
+                return Err(invalid_request(
+                    "updateId must be nonempty and at most 128 bytes",
+                ));
+            }
+            if !has_settings {
+                return Err(invalid_request("a correlated update must specify settings"));
+            }
+            let (_, experimental_subscribers) =
+                self.thread_state_manager.connection_ids_for_thread(thread_id).await;
+            if !experimental_subscribers.contains(&request_id.connection_id) {
+                return Err(invalid_request(
+                    "correlated thread settings updates require a thread subscription",
+                ));
+            }
+            let state = self
+                .thread_state_manager
+                .existing_thread_state(thread_id)
+                .await
+                .ok_or_else(|| invalid_request("thread settings listener is unavailable"))?;
+            let trace = self.request_trace_context(request_id).await;
+            let submission_id = thread.reserve_turn_id();
+            {
+                let mut state = state.lock().await;
+                if !state.listener_matches(&thread) {
+                    return Err(invalid_request("thread settings listener is unavailable"));
+                }
+                state
+                    .reserve_thread_settings_update(
+                        submission_id.clone(),
+                        request_id.connection_id,
+                        update_id,
+                    )
+                    .map_err(invalid_request)?;
+            }
+            // Core can send the application event before the enqueue response.
+            let result = thread
+                .submit_with_id(Submission {
+                    id: submission_id.clone(),
+                    op: Op::ThreadSettings { thread_settings },
+                    client_user_message_id: None,
+                    trace,
+                })
+                .await;
+            if let Err(err) = result {
+                state
+                    .lock()
+                    .await
+                    .take_thread_settings_update(&submission_id);
+                return Err(internal_error(format!(
+                    "failed to update thread settings: {err}"
+                )));
+            }
+        } else if has_settings {
             self.submit_core_op(
                 request_id,
                 thread.as_ref(),

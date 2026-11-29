@@ -46,6 +46,11 @@ use codex_app_server_protocol_types::ThreadQueueListParams;
 use codex_app_server_protocol_types::ThreadQueueListResponse;
 use codex_app_server_protocol_types::ThreadQueueReorderParams;
 use codex_app_server_protocol_types::ThreadQueueReorderResponse;
+use codex_app_server_protocol_types::ThreadQueueReplaceParams;
+use codex_app_server_protocol_types::ThreadQueueReplaceReceipt;
+use codex_app_server_protocol_types::ThreadQueueReplaceResponse;
+use codex_app_server_protocol_types::ThreadQueueReplaceStatusParams;
+use codex_app_server_protocol_types::ThreadQueueReplaceStatusResponse;
 use codex_app_server_protocol_types::ThreadQueueStartParams;
 use codex_app_server_protocol_types::ThreadQueueStartResponse;
 use codex_app_server_protocol_types::ThreadQueueUpdateParams;
@@ -54,6 +59,8 @@ use indexmap::IndexMap;
 use indexmap::IndexSet;
 use serde::Deserialize;
 use serde::Serialize;
+use sha2::Digest as _;
+use sha2::Sha256;
 use std::fs::File;
 use std::fs::TryLockError;
 use std::sync::Mutex as StdMutex;
@@ -65,6 +72,7 @@ const MAX_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ACCEPTED_SUBMISSIONS: usize = 100;
 // A rolled-back entry needs only its retry identities, never its prompt.
 const MAX_ROLLED_BACK_SUBMISSIONS: usize = 100;
+const MAX_REPLACEMENT_RECEIPTS: usize = 100;
 
 /// Separate from the wire DTO: this payload is versioned and includes admission
 /// recovery state. A pending start keeps the prompt until core accepts it.
@@ -82,6 +90,8 @@ struct Queue {
     accepted: Vec<AcceptedSubmission>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     rolled_back: Vec<RolledBackSubmission>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    replacement_receipts: Vec<ReplacementReceipt>,
     /// Immutable execution inputs; submissions retain original UI/idempotency input.
     #[serde(default)]
     execution_inputs: HashMap<String, Vec<V2UserInput>>,
@@ -132,6 +142,34 @@ struct RolledBackSubmission {
     turn_id: String,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplacementOperation {
+    id: String,
+    expected_revision: u64,
+    input_sha256: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplacementReceipt {
+    operation: ReplacementOperation,
+    disposition: ThreadQueueReplaceReceipt,
+}
+
+fn replacement_operation_revision(operation_id: &str) -> Result<u64, JSONRPCErrorError> {
+    (|| {
+        let (revision, nonce) = operation_id.split_once(':')?;
+        let parsed_revision = revision.parse::<u64>().ok()?;
+        let parsed_nonce = uuid::Uuid::parse_str(nonce).ok()?;
+        (parsed_revision.to_string() == revision && parsed_nonce.to_string() == nonce)
+            .then_some(parsed_revision)
+    })()
+    .ok_or_else(|| {
+        invalid_params("operationId must be <expectedRevision>:<canonical lowercase UUID>")
+    })
+}
+
 impl RolledBackSubmission {
     fn retry_error(&self) -> JSONRPCErrorError {
         let mut error = invalid_request(
@@ -164,6 +202,7 @@ impl Default for Queue {
             pending_steer: None,
             accepted: Vec::new(),
             rolled_back: Vec::new(),
+            replacement_receipts: Vec::new(),
             execution_inputs: HashMap::new(),
             task_observations: HashMap::new(),
         }
@@ -171,9 +210,34 @@ impl Default for Queue {
 }
 
 impl Queue {
-    fn encode_with_budget(&mut self, max_bytes: usize) -> Result<String, JSONRPCErrorError> {
+    fn encode_with_budget(
+        &mut self,
+        max_bytes: usize,
+        protected_operation: Option<&str>,
+    ) -> Result<String, JSONRPCErrorError> {
         let payload = serde_json::to_string(&*self).map_err(queue_error)?;
         let mut bytes = payload.len();
+        // Once a receipt is evicted, its embedded revision must fence a replay.
+        // Preserve the operation being committed and all receipts at the current
+        // revision (possible for no-ops). Evict earlier receipts before legacy
+        // rollback/acceptance evidence.
+        let mut evicted_replacements = 0;
+        for receipt in &self.replacement_receipts {
+            if bytes <= max_bytes
+                || receipt.operation.expected_revision == self.revision
+                || protected_operation == Some(receipt.operation.id.as_str())
+            {
+                break;
+            }
+            bytes -= serde_json::to_vec(receipt).map_err(queue_error)?.len()
+                + if self.replacement_receipts.len() - evicted_replacements > 1 {
+                    1
+                } else {
+                    br#","replacementReceipts":[]"#.len()
+                };
+            evicted_replacements += 1;
+        }
+        self.replacement_receipts.drain(..evicted_replacements);
         // Prefer retaining existing accepted receipts when trimming compact
         // rollback identities. Dropping the last identity also omits the field.
         let mut evicted_rolled_back = 0;
@@ -214,7 +278,7 @@ impl Queue {
         if bytes > max_bytes {
             return Err(invalid_params("thread queue exceeds its storage limit"));
         }
-        if evicted == 0 && evicted_rolled_back == 0 {
+        if evicted == 0 && evicted_rolled_back == 0 && evicted_replacements == 0 {
             Ok(payload)
         } else {
             // Pending prompts are encoded at most twice, not once per receipt.
@@ -247,6 +311,65 @@ impl Queue {
             observation.accepted_at_unix_ms = super::turn_processor::task_wall_time_ms();
         }
         Ok((item, added))
+    }
+
+    fn replacement_receipt(&self, operation_id: &str) -> Option<&ReplacementReceipt> {
+        self.replacement_receipts
+            .iter()
+            .find(|receipt| receipt.operation.id == operation_id)
+    }
+
+    fn replay_replacement(
+        &self,
+        params: &ThreadQueueUpdateParams,
+        operation: &ReplacementOperation,
+    ) -> Result<Option<(QueuedSubmission, bool)>, JSONRPCErrorError> {
+        let Some(receipt) = self.replacement_receipt(&operation.id) else {
+            return Ok(None);
+        };
+        if receipt.disposition.queued_submission_id != params.queued_submission_id
+            || receipt.operation.input_sha256 != operation.input_sha256
+        {
+            let mut error = invalid_params("operationId is already bound to a different replacement");
+            error.data = Some(serde_json::json!({ "reason": "replacementOperationConflict" }));
+            return Err(error);
+        }
+        // A replaceable submission has no client message ID. Reconstruct the
+        // original reply without copying prompt bytes into the durable receipt.
+        Ok(Some((
+            QueuedSubmission {
+                id: params.queued_submission_id.clone(),
+                client_user_message_id: None,
+                input: params.input.clone(),
+            },
+            receipt.disposition.obsolete_model_requests_prevented != 0,
+        )))
+    }
+
+    fn record_replacement(
+        &mut self,
+        operation: ReplacementOperation,
+        submission: &QueuedSubmission,
+        changed: bool,
+    ) -> Result<(), JSONRPCErrorError> {
+        if self.replacement_receipts.len() >= MAX_REPLACEMENT_RECEIPTS {
+            if !changed
+                && self.replacement_receipts[0].operation.expected_revision == self.revision
+            {
+                return Err(invalid_request(
+                    "replacement receipt limit reached for this queue revision",
+                ));
+            }
+            self.replacement_receipts.remove(0);
+        }
+        self.replacement_receipts.push(ReplacementReceipt {
+            operation,
+            disposition: ThreadQueueReplaceReceipt {
+                queued_submission_id: submission.id.clone(),
+                obsolete_model_requests_prevented: u8::from(changed),
+            },
+        });
+        Ok(())
     }
 
     fn rolled_back_submission(&self, submission_id: &str) -> Option<&RolledBackSubmission> {
@@ -702,6 +825,17 @@ impl ThreadQueueRequestProcessor {
     }
 
     async fn save(&self, id: ThreadId, queue: &mut Queue) -> Result<(), JSONRPCErrorError> {
+        self.save_payload(id, queue, /*advance_revision*/ true, None)
+            .await
+    }
+
+    async fn save_payload(
+        &self,
+        id: ThreadId,
+        queue: &mut Queue,
+        advance_revision: bool,
+        protected_operation: Option<&str>,
+    ) -> Result<(), JSONRPCErrorError> {
         queue
             .execution_inputs
             .retain(|id, _| queue.submissions.iter().any(|item| &item.id == id));
@@ -714,11 +848,13 @@ impl ThreadQueueRequestProcessor {
         if queue.submissions.is_empty() && queue.pending_start.is_none() {
             queue.paused = false;
         }
-        queue.revision = queue
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| internal_error("queue revision overflow"))?;
-        let payload = queue.encode_with_budget(MAX_QUEUE_BYTES)?;
+        if advance_revision {
+            queue.revision = queue
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| internal_error("queue revision overflow"))?;
+        }
+        let payload = queue.encode_with_budget(MAX_QUEUE_BYTES, protected_operation)?;
         let db = self.db()?;
         if let Some(mut metadata) = db.get_thread(id).await.map_err(queue_error)? {
             // Archive visibility may have changed since the queue was loaded.
@@ -1244,62 +1380,182 @@ impl ThreadQueueRequestProcessor {
         &self,
         params: ThreadQueueUpdateParams,
     ) -> Result<ThreadQueueUpdateResponse, JSONRPCErrorError> {
+        let (queued_submission, _) = self.update_input(params, None, None).await?;
+        Ok(ThreadQueueUpdateResponse { queued_submission })
+    }
+
+    pub(crate) async fn replace(
+        &self,
+        params: ThreadQueueReplaceParams,
+    ) -> Result<ThreadQueueReplaceResponse, JSONRPCErrorError> {
+        let operation = if let Some(id) = params.operation_id {
+            let expected_revision = replacement_operation_revision(&id)?;
+            if expected_revision != params.expected_revision {
+                return Err(invalid_params("operationId revision must match expectedRevision"));
+            }
+            // Bind the typed request, not the JSON framing or a mutable local
+            // file's current bytes. A retry owns the first sealed snapshot.
+            let bytes = serde_json::to_vec(&params.input).map_err(queue_error)?;
+            Some(ReplacementOperation {
+                id,
+                expected_revision,
+                input_sha256: hex::encode(Sha256::digest(bytes)),
+            })
+        } else {
+            None
+        };
+        let (queued_submission, changed) = self
+            .update_input(
+                ThreadQueueUpdateParams {
+                    thread_id: params.thread_id,
+                    queued_submission_id: params.queued_submission_id,
+                    input: params.input,
+                },
+                Some(params.expected_revision),
+                operation,
+            )
+            .await?;
+        Ok(ThreadQueueReplaceResponse {
+            queued_submission,
+            obsolete_model_requests_prevented: u8::from(changed),
+        })
+    }
+
+    pub(crate) async fn replace_status(
+        &self,
+        params: ThreadQueueReplaceStatusParams,
+    ) -> Result<ThreadQueueReplaceStatusResponse, JSONRPCErrorError> {
+        replacement_operation_revision(&params.operation_id)?;
+        let id = parse_thread_id_for_request(&params.thread_id)?;
+        // The replacement and receipt share one SQLite write. Neither queue
+        // recovery nor dispatch is needed to read the last committed state.
+        let queue = self.load(id).await?;
+        Ok(ThreadQueueReplaceStatusResponse {
+            receipt: queue
+                .replacement_receipt(&params.operation_id)
+                .map(|receipt| receipt.disposition.clone()),
+        })
+    }
+
+    async fn update_input(
+        &self,
+        params: ThreadQueueUpdateParams,
+        expected_revision: Option<u64>,
+        operation: Option<ReplacementOperation>,
+    ) -> Result<(QueuedSubmission, bool), JSONRPCErrorError> {
+        if let Some(operation) = &operation {
+            let id = parse_thread_id_for_request(&params.thread_id)?;
+            if let Some(reply) = self.load(id).await?.replay_replacement(&params, operation)? {
+                return Ok(reply);
+            }
+        }
         TurnRequestProcessor::validate_queue_input(&params.input)?;
         let execution_input = if params
             .input
             .iter()
             .any(|input| matches!(input, V2UserInput::LocalImage { .. }))
         {
-            Some(seal_queue_input(params.input.clone()).await?)
+            seal_queue_input(params.input.clone()).await.map(Some)
         } else {
-            None
+            Ok(None)
+        };
+        // A simultaneous retry may win while this request reads the file.
+        // Preserve a failed seal until the locked receipt check for keyed calls.
+        let execution_input = if operation.is_none() {
+            Ok(execution_input?)
+        } else {
+            execution_input
         };
         let id = parse_thread_id_for_request(&params.thread_id)?;
-        let admission = self.lock(id).await?;
+        let (guard, publication) = self.lock(id).await?;
         let processor = self.clone();
         self.background_tasks
             .spawn(async move {
-                processor.update_owned(params, execution_input, id, admission).await
+                let mut queue = processor.load(id).await?;
+                if let Some(operation) = &operation
+                    && let Some(reply) = queue.replay_replacement(&params, operation)?
+                {
+                    return Ok(reply);
+                }
+                let execution_input = execution_input?;
+                processor.recover(id, &mut queue).await?;
+                let (submission, changed) =
+                    Self::apply_update(&mut queue, params, expected_revision, execution_input)?;
+                if let Some(operation) = operation {
+                    let operation_id = operation.id.clone();
+                    queue.record_replacement(operation, &submission, changed)?;
+                    processor
+                        .save_payload(id, &mut queue, changed, Some(&operation_id))
+                        .await?;
+                } else if changed {
+                    processor.save(id, &mut queue).await?;
+                }
+                drop(guard);
+                if changed {
+                    processor.changed(id, queue.revision, publication).await;
+                }
+                Ok((submission, changed))
             })
             .await
             .map_err(queue_error)?
     }
 
-    async fn update_owned(
-        &self,
+    fn apply_update(
+        queue: &mut Queue,
         params: ThreadQueueUpdateParams,
+        expected_revision: Option<u64>,
         execution_input: Option<Vec<V2UserInput>>,
-        id: ThreadId,
-        admission: (File, Arc<Mutex<u64>>),
-    ) -> Result<ThreadQueueUpdateResponse, JSONRPCErrorError> {
-        let queued_submission = self
-            .mutate_locked(id, admission, |queue| {
-                if queue
-                    .pending_start
-                    .as_ref()
-                    .is_some_and(|pending| pending.submission_id == params.queued_submission_id)
-                {
-                    return Err(invalid_request(
-                        "queued submission is starting; input is still owned by the queue",
-                    ));
-                }
-                let item = queue
-                    .submissions
-                    .iter_mut()
-                    .find(|item| item.id == params.queued_submission_id)
-                    .ok_or_else(|| invalid_params("queued submission not found"))?;
-                let changed = item.input != params.input
-                    || queue.execution_inputs.get(&item.id) != execution_input.as_ref();
-                if let Some(input) = execution_input {
-                    queue.execution_inputs.insert(item.id.clone(), input);
-                } else {
-                    queue.execution_inputs.remove(&item.id);
-                }
-                item.input = params.input;
-                Ok((item.clone(), changed))
-            })
-            .await?;
-        Ok(ThreadQueueUpdateResponse { queued_submission })
+    ) -> Result<(QueuedSubmission, bool), JSONRPCErrorError> {
+        let replace_error = |reason: &str, message: &str| {
+            let mut error = invalid_request(message);
+            error.data = Some(serde_json::json!({ "reason": reason }));
+            error
+        };
+        if queue
+            .pending_start
+            .as_ref()
+            .is_some_and(|pending| pending.submission_id == params.queued_submission_id)
+        {
+            let message = "queued submission is starting; input is still owned by the queue";
+            return Err(match expected_revision {
+                Some(_) => replace_error("submissionDispatchInProgress", message),
+                None => invalid_request(message),
+            });
+        }
+        let item = queue
+            .submissions
+            .iter_mut()
+            .find(|item| item.id == params.queued_submission_id)
+            .ok_or_else(|| match expected_revision {
+                Some(_) => replace_error(
+                    "submissionNotPending",
+                    "queued submission is no longer pending",
+                ),
+                None => invalid_params("queued submission not found"),
+            })?;
+        if let Some(expected_revision) = expected_revision {
+            if item.client_user_message_id.is_some() {
+                return Err(replace_error(
+                    "submissionSupportsSteer",
+                    "replace only supports submissions without a client user message ID",
+                ));
+            }
+            if queue.revision != expected_revision {
+                return Err(replace_error(
+                    "queueRevisionMismatch",
+                    "the queue changed; reload before replacing",
+                ));
+            }
+        }
+        let changed = item.input != params.input
+            || queue.execution_inputs.get(&item.id) != execution_input.as_ref();
+        if let Some(input) = execution_input {
+            queue.execution_inputs.insert(item.id.clone(), input);
+        } else {
+            queue.execution_inputs.remove(&item.id);
+        }
+        item.input = params.input;
+        Ok((item.clone(), changed))
     }
 
     pub(crate) async fn delete(

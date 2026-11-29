@@ -49,12 +49,21 @@ thread titles and cached previews instead.
 
 The [request registry](../app-server-protocol-types/src/protocol/common/client_requests.rs)
 is the authority for experimental opt-ins. `project/*`, paginated thread
-history (`thread/turns/list`, `thread/items/list`), thread search, thread settings,
-elicitation and background-terminal requests, `collaborationMode/list`,
-`environment/info`, fuzzy file-search sessions, remote-control requests, and the
-connection-owned `process/*` requests have no method-level experimental gate.
-Process output and exit receipts follow the owning connection. Other
-notification and field negotiation remains separate.
+history (`thread/turns/list`, `thread/items/list`), thread search, elicitation
+and background-terminal requests, `collaborationMode/list`, `environment/info`,
+and fuzzy file-search sessions have no method-level experimental gate. Remote-control
+requests and connection-owned `process/*` requests remain negotiated, as do process
+output and exit receipts. `thread/settings/update` requires the
+same negotiated capability as `thread/settings/updated`: the response acknowledges
+enqueueing, and the notification confirms the applied settings. A subscribed
+client can send a fresh `updateId` and match the connection-local
+`thread/settings/updated` (applied) or `thread/settings/updateRejected`
+(rejected after enqueueing) by both thread ID and update ID. Start observing
+before sending the request: the notification may precede the RPC response.
+A settings snapshot without the matching ID is not a receipt. If the
+connection closes or no receipt arrives, application is unknown; do not
+assume failure or retry automatically. Other notification and field
+negotiation remains separate.
 
 When full history reopens a legacy collaboration result, `agentsStates` may
 include a `completion` object containing the original gate status, reasons,
@@ -187,6 +196,35 @@ and the catalog owner phases share one operation ID. Use the typed wire request-
 hash on ingress to match the client call. Other transports keep catalog phases
 without claiming an ingress join. This does not record cwd strings, change
 hook discovery or imply client consumption.
+
+## Choosing a verified build artifact
+
+The ordinary `item/tool/requestUserInput` dialog can hand off one of two
+previously verified build artifacts. The [request input handler](../core/src/tools/handlers/request_user_input.rs) binds the
+two paths and SHA-256 values in displayed order. If the reply contains the
+explicit option index and matching label, the handler rechecks both files
+through the existing sandboxed checksum owner. The turn can then return the
+selected path, digest and size without another model request. It does not
+execute, copy, install or publish the file.
+
+Missing or inconsistent selection metadata, free-form replies and changed
+artifacts keep the model continuation. Older clients can keep sending answer
+strings. Ordinary prompts and approval dialogs retain their existing behavior.
+
+## Reconnecting to a pending artifact picker
+
+When Desktop rejoins a running thread with `thread/resume`, app-server can
+replay a still-pending artifact picker even if its last recipient disconnected.
+The replay uses the original request, item and question IDs and the original
+ordered options; replies use the existing `selectedOptionIndex` field. Only
+a current recipient of that request can answer it. Reconnecting does not
+extend the host deadline or restore a completed, dismissed or canceled picker,
+and it does not resume a picker after an app-server restart.
+
+The [artifact handoff owner](../core/src/tools/handlers/request_user_input.rs)
+still revalidates the offered artifacts before returning a selected path.
+Free-form replies and changed artifacts remain on the fallback path. Ordinary
+user-input requests and approvals keep their existing disconnect behavior.
 
 ## Mobile RPC boundaries
 

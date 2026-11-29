@@ -20,8 +20,11 @@ use codex_protocol::protocol::TurnEnvironmentSelection;
 use codex_protocol::request_permissions::RequestPermissionProfile;
 use codex_protocol::request_permissions::RequestPermissionsResponse;
 use codex_protocol::request_permissions::UriAdditionalPermissionProfile;
-use codex_protocol::request_user_input::RequestUserInputResponse;
 use codex_protocol::request_user_input::RequestUserInputArgs;
+use codex_protocol::request_user_input::RequestUserInputDisposition;
+use codex_protocol::request_user_input::RequestUserInputQuestion;
+use codex_protocol::request_user_input::RequestUserInputQuestionOption;
+use codex_protocol::request_user_input::RequestUserInputResponse;
 use codex_rmcp_client::ElicitationResponse;
 use codex_sandboxing::policy_transforms::merge_uri_permission_profiles;
 use rmcp::model::RequestId;
@@ -451,14 +454,74 @@ impl Drop for TurnTerminalPermit {
     }
 }
 
-type UserInputResponseSender = oneshot::Sender<std::io::Result<RequestUserInputResponse>>;
+pub(crate) enum UserInputOutcome {
+    Response(RequestUserInputResponse),
+    Dismissed,
+}
+
+type UserInputResponseSender = oneshot::Sender<std::io::Result<UserInputOutcome>>;
+
+pub(crate) struct UserInputDismissal {
+    question_id: String,
+    index: u32,
+    label: String,
+}
+
+impl UserInputDismissal {
+    pub(crate) fn append_to(question: &mut RequestUserInputQuestion) -> Option<Self> {
+        let options = question.options.as_mut()?;
+        // Keep every artifact label selectable even when it matches the usual
+        // dismissal label. Native clients may match display choices by label.
+        let base = "Dismiss picker";
+        let mut label = base.to_owned();
+        let mut suffix = 2;
+        while options.iter().any(|option| option.label.trim() == label) {
+            label = format!("{base} ({suffix})");
+            suffix += 1;
+        }
+        let index = u32::try_from(options.len()).ok()?;
+        options.push(RequestUserInputQuestionOption {
+            label: label.clone(),
+            description: "Close without selecting or running anything.".to_owned(),
+        });
+        Some(Self {
+            question_id: question.id.clone(),
+            index,
+            label,
+        })
+    }
+
+    pub(crate) fn proves_dismissal(&self, reply: &RequestUserInputResponse) -> bool {
+        !reply.interrupted
+            && matches!(reply.disposition, None | Some(RequestUserInputDisposition::Answered))
+            && reply.answers.len() == 1
+            && reply.answers.get(&self.question_id).is_some_and(|answer| {
+                answer.selected_option_index == Some(self.index)
+                    && matches!(answer.answers.as_slice(), [label] if label == &self.label)
+            })
+    }
+
+    pub(crate) fn is_dismissal_candidate(&self, reply: &RequestUserInputResponse) -> bool {
+        reply.answers.get(&self.question_id).is_some_and(|answer| {
+            answer.selected_option_index == Some(self.index)
+                || answer.answers.contains(&self.label)
+        })
+    }
+}
+
+pub(crate) struct PendingUserInput {
+    pub(crate) call_id: String,
+    pub(crate) args: RequestUserInputArgs,
+    pub(crate) dismissal: Option<UserInputDismissal>,
+    pub(crate) tx_response: UserInputResponseSender,
+}
 
 /// Mutable state for a single turn.
 #[derive(Default)]
 pub(crate) struct TurnState {
     pending_approvals: HashMap<String, oneshot::Sender<ReviewDecision>>,
     pending_request_permissions: HashMap<String, PendingRequestPermissions>,
-    pending_user_input: HashMap<String, (String, RequestUserInputArgs, UserInputResponseSender)>,
+    pending_user_input: HashMap<String, PendingUserInput>,
     user_input_request_counts: HashMap<String, usize>,
     pending_elicitations: HashMap<(String, RequestId), oneshot::Sender<ElicitationResponse>>,
     pending_dynamic_tools: HashMap<String, (String, oneshot::Sender<DynamicToolResponse>)>,
@@ -548,9 +611,7 @@ impl TurnState {
     pub(crate) fn insert_pending_user_input(
         &mut self,
         key: String,
-        call_id: String,
-        args: RequestUserInputArgs,
-        tx: UserInputResponseSender,
+        pending: PendingUserInput,
     ) -> Option<UserInputResponseSender> {
         let count = self
             .user_input_request_counts
@@ -558,29 +619,22 @@ impl TurnState {
             .or_default();
         *count = count.saturating_add(1);
         self.pending_user_input
-            .insert(key, (call_id, args, tx))
-            .map(|(_, _, tx)| tx)
-    }
-
-    pub(crate) fn remove_pending_user_input(
-        &mut self,
-        key: &str,
-    ) -> Option<(String, RequestUserInputArgs, UserInputResponseSender)> {
-        self.pending_user_input.remove(key)
+            .insert(key, pending)
+            .map(|pending| pending.tx_response)
     }
 
     pub(crate) fn remove_matching_user_input(
         &mut self,
         key: &str,
         call_id: Option<&str>,
-    ) -> Option<(String, RequestUserInputArgs, UserInputResponseSender)> {
-        let (pending_id, _, _) = self.pending_user_input.get(key)?;
+    ) -> Option<PendingUserInput> {
+        let pending = self.pending_user_input.get(key)?;
         let matches = match call_id {
-            Some(call_id) => call_id == pending_id,
+            Some(call_id) => call_id == pending.call_id,
             None => self.user_input_request_counts.get(key) == Some(&1),
         };
         if matches {
-            self.remove_pending_user_input(key)
+            self.pending_user_input.remove(key)
         } else {
             None
         }
@@ -590,7 +644,7 @@ impl TurnState {
         if self
             .pending_user_input
             .get(key)
-            .is_some_and(|(_, _, tx)| tx.is_closed())
+            .is_some_and(|pending| pending.tx_response.is_closed())
         {
             self.pending_user_input.remove(key);
         }

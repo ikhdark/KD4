@@ -42,6 +42,8 @@ const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 const WARM_STREAM_MAX_AGE: Duration = Duration::from_secs(10);
 /// Refill is speculative and detached from the foreground dial's budget.
 const WARM_STREAM_REFILL_TIMEOUT: Duration = Duration::from_secs(10);
+/// `0` keeps transport establishment demand-driven.
+const WARM_STREAM_POOL_ENV: &str = "CODEX_WEBSOCKET_TRANSPORT_POOL";
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct WarmStreamKey {
@@ -75,6 +77,9 @@ fn warm_stream_key(
     route: &OutboundProxyRoute,
     tcp_nodelay: TcpNodelay,
 ) -> Option<WarmStreamKey> {
+    if std::env::var_os(WARM_STREAM_POOL_ENV).is_some_and(|value| value == "0") {
+        return None;
+    }
     if !matches!(route, OutboundProxyRoute::Direct | OutboundProxyRoute::Proxy { .. }) {
         return None;
     }

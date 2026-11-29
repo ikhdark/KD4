@@ -21,7 +21,8 @@ It returns an I/O error if the native operation fails, does not raise scheduling
 priority or change timer resolution, and is a no-op on other platforms.
 
 `prefer_largest_last_level_cache()` runs from `codex-arg0` at startup, before
-runtime threads exist. On a single-processor-group Windows machine with a
+runtime threads exist, unless `CODEX_CPU_SET_PREFERENCE=off` preserves the
+scheduler's default placement. On a single-processor-group Windows machine with a
 uniquely largest L3 cache (for example a Ryzen X3D part with one stacked-cache
 CCD), it sets this process's default CPU Sets to eligible logical processors
 sharing that cache. Real-time sets and sets reserved for other processes are

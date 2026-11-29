@@ -1090,112 +1090,255 @@ def replace_package_file(source: Path, destination: Path) -> None:
         # The staging directory's owner removes this source after activation.
 
 
-def recover_package_activation(output_dir: Path) -> None:
-    journal = output_dir / ".npm-activation.json"
-    if not journal.exists():
-        return
+ACTIVATION_JOURNAL = ".npm-activation.json"
+
+
+def activation_digest(path: Path) -> str | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & (
+        stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise ValueError(f"npm activation requires an ordinary file: {path}")
+    return file_sha256(path)
+
+
+def read_activation(output_dir: Path) -> dict | None:
+    journal = output_dir / ACTIVATION_JOURNAL
+    try:
+        info = journal.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & (
+        stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise ValueError(f"npm activation requires an ordinary journal: {journal}")
     state = json.loads(journal.read_text(encoding="utf-8"))
-    if state.get("version") != 1 or state.get("phase") not in {
-        "preparing",
-        "committed",
-    }:
-        raise ValueError("invalid npm activation journal")
-    entries = state.get("entries")
-    if not isinstance(entries, list):
-        raise ValueError("invalid npm activation entries")
+    if not isinstance(state, dict):
+        raise ValueError(f"invalid npm activation journal: {journal}")
+    return state
+
+
+def activation_steps(state: dict, journal: Path) -> tuple[list[dict], int, str]:
+    entries, index, phase = state.get("entries"), state.get("next"), state.get("phase")
+    if (
+        state.get("version") != 2
+        or not isinstance(entries, list)
+        or not entries
+        or type(index) is not int
+        or not 0 <= index <= len(entries)
+        or phase not in ("ready", "writing", "committed", "complete", "reported")
+        or (phase in ("committed", "complete", "reported")) != (index == len(entries))
+        or ("request" in state and (
+            not isinstance(state["request"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", state["request"])
+        ))
+    ):
+        raise ValueError(f"invalid resumable npm activation journal: {journal}")
     seen = set()
     for entry in entries:
+        if not isinstance(entry, dict) or entry.keys() != {"name", "backup", "old", "new"}:
+            raise ValueError(f"invalid npm activation entry: {journal}")
+        name, backup, old, new = (entry[key] for key in ("name", "backup", "old", "new"))
         if (
-            not isinstance(entry, dict)
-            or not isinstance(entry.get("name"), str)
-            or not entry["name"].endswith(".tgz")
-            or entry["name"] in seen
-            or not isinstance(entry.get("backup"), str)
-            or not re.fullmatch(
-                re.escape("." + entry["name"] + ".") + r"[0-9a-f]{32}\.old",
-                entry["backup"],
-            )
+            not isinstance(name, str)
+            or not re.fullmatch(r"(?:codex|codex-sdk)-npm-[a-zA-Z0-9_.+-]+\.tgz", name)
+            or name.casefold() in seen
+            or not isinstance(backup, str)
+            or not re.fullmatch(re.escape(f".{name}.") + r"[0-9a-f]{32}\.old", backup)
+            or not isinstance(new, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", new)
+            or (old is not None and (
+                not isinstance(old, str) or not re.fullmatch(r"[0-9a-f]{64}", old)
+            ))
         ):
-            raise ValueError("invalid npm activation filenames")
-        seen.add(entry["name"])
-    for entry in reversed(entries):
-        for key in ("name", "backup"):
-            if Path(entry[key]).name != entry[key] or entry[key] in {".", ".."}:
-                raise ValueError("npm recovery path must be an output filename")
-        destination, backup = output_dir / entry["name"], output_dir / entry["backup"]
-        if destination.is_symlink() or backup.is_symlink():
-            raise ValueError("npm recovery refuses indirect outputs")
-        current = file_sha256(destination) if destination.exists() else None
-        if current not in {None, entry["old"], entry["new"]}:
-            raise ValueError(f"npm recovery found external edits: {destination}")
-        if backup.exists() and file_sha256(backup) != entry["old"]:
-            raise ValueError(f"npm backup changed: {backup}")
-        if state["phase"] == "committed":
-            if current != entry["new"]:
-                raise ValueError(
-                    f"committed npm output is missing or changed: {destination}"
+            raise ValueError(f"invalid npm activation entry: {journal}")
+        seen.add(name.casefold())
+    return entries, index, phase
+
+
+def activation_paths(output_dir: Path, entry: dict) -> tuple[Path, Path, Path]:
+    backup = output_dir / entry["backup"]
+    return output_dir / entry["name"], backup, backup.with_suffix(".new")
+
+
+def continue_activation(output_dir: Path, state: dict, *, resumed: bool = False) -> list[Path]:
+    # The caller holds the output lock. The receipt, not matching output bytes,
+    # decides which declared steps committed.
+    journal = output_dir / ACTIVATION_JOURNAL
+    entries, index, phase = activation_steps(state, journal)
+    if resumed:
+        committed = ", ".join(entry["name"] for entry in entries[:index])
+        print(f"Recovered committed npm activations: {committed or '(none)'}", flush=True)
+    if phase == "writing":
+        raise RuntimeError(
+            f"Uncertain npm activation write: {entries[index]['name']}; "
+            f"no writes replayed. Keep the outputs, backups, and receipt for "
+            f"manual reconciliation: {journal}"
+        )
+
+    steps = [(entry, *activation_paths(output_dir, entry)) for entry in entries]
+    # Reconcile the whole batch before mutating anything, including cleanup.
+    for position, (entry, destination, backup, payload) in enumerate(steps):
+        current = activation_digest(destination)
+        saved = activation_digest(backup)
+        staged = activation_digest(payload)
+        if position < index:
+            matches = current == entry["new"] and staged is None and (
+                phase == "ready" and saved == entry["old"]
+                or phase == "committed" and saved in (entry["old"], None)
+                or phase == "complete" and saved is None
+            )
+        else:
+            matches = current == entry["old"] and saved is None and staged == entry["new"]
+        if not matches:
+            raise RuntimeError(
+                f"npm activation files disagree with the receipt at {destination}; "
+                f"no writes replayed. Inspect {journal}"
+            )
+
+    if resumed and index < len(steps):
+        print(f"Resuming npm activation at {entries[index]['name']}", flush=True)
+    for position in range(index, len(steps)):
+        entry, destination, backup, payload = steps[position]
+        # Neither a matching digest nor the lack of a reply proves that this
+        # operation did not happen. Make the uncertainty durable before writing.
+        state["phase"] = "writing"
+        write_json_atomic(journal, state)
+        if entry["old"] is not None:
+            destination.replace(backup)
+        payload.replace(destination)
+        if activation_digest(destination) != entry["new"]:
+            raise RuntimeError(f"npm output changed during activation: {destination}")
+        state["next"] = position + 1
+        state["phase"] = "committed" if state["next"] == len(steps) else "ready"
+        write_json_atomic(journal, state)
+
+    if phase != "complete":
+        for _, _, backup, _ in steps:
+            backup.unlink(missing_ok=True)
+        # Keep the latest receipt even after cleanup, so a lost success reply
+        # never leaves recovery unable to distinguish completion from no run.
+        state["phase"] = "complete"
+        write_json_atomic(journal, state)
+    return [destination for _, destination, _, _ in steps]
+
+
+def finish_activation(
+    output_dir: Path, state: dict, packages: Sequence[str], *, resumed: bool = False
+) -> None:
+    destinations = continue_activation(output_dir, state, resumed=resumed)
+    for package, destination in zip(packages, destinations, strict=True):
+        print(f"Staged {package} at {destination}", flush=True)
+    # Until success is reported, a restart can re-emit the report but never
+    # replay a tarball write. A later staging invocation is a new transaction.
+    state["phase"] = "reported"
+    write_json_atomic(output_dir / ACTIVATION_JOURNAL, state)
+
+
+def resume_activation(
+    output_dir: Path,
+    state: dict | None,
+    packages: Sequence[str],
+    names: Sequence[str],
+    request: str,
+    *,
+    prepared: Sequence[Path] | None = None,
+) -> bool:
+    # The caller holds the output lock. Matching destinations alone are not an
+    # operation identity, and a legacy rollback must not silently start a retry.
+    if state is None:
+        return False
+    journal = output_dir / ACTIVATION_JOURNAL
+    if state.get("version") == 1:
+        raise RuntimeError(
+            f"Legacy npm activation at {journal} has no verified request identity "
+            "or per-write receipts; no writes replayed. Keep it for manual reconciliation."
+        )
+    entries, index, phase = activation_steps(state, journal)
+    if phase == "reported":
+        return False
+    uncertain = (
+        f" The outcome of the write to {entries[index]['name']} is uncertain."
+        if phase == "writing" else ""
+    )
+    if "request" not in state:
+        raise RuntimeError(
+            f"Pending npm activation at {journal} has no verified request identity."
+            f"{uncertain} No writes replayed. Keep it for manual reconciliation."
+        )
+    if state["request"] != request or [entry["name"] for entry in entries] != list(names):
+        raise RuntimeError(
+            f"Pending npm activation at {journal} belongs to a different staging request."
+            f"{uncertain} No writes replayed. Rerun the original command with the same "
+            "inputs and output directory."
+        )
+    if prepared is not None and phase != "writing":
+        # Another command may have prepared a different generation before the
+        # pending receipt appeared. Verify its actual inputs, not just its args.
+        for entry, payload in zip(entries, prepared, strict=True):
+            if file_sha256(payload) != entry["new"]:
+                raise RuntimeError(
+                    f"Prepared npm tarball {payload.name} differs from the pending "
+                    f"activation at {journal}; no writes replayed."
                 )
-        elif backup.exists():
-            if file_sha256(backup) != entry["old"]:
-                raise ValueError(f"npm backup changed: {backup}")
-            backup.replace(destination)
-        elif entry["old"] is None:
-            destination.unlink(missing_ok=True)
-        elif current != entry["old"]:
-            raise ValueError(f"npm previous generation unavailable: {destination}")
-        backup.unlink(missing_ok=True)
-    journal.unlink()
+    finish_activation(output_dir, state, packages, resumed=True)
+    return True
+
+
+def resume_before_staging(
+    output_dir: Path, packages: Sequence[str], names: Sequence[str], request: str
+) -> bool:
+    output_dir = output_dir.resolve()
+    try:
+        (output_dir / ACTIVATION_JOURNAL).lstat()
+    except FileNotFoundError:
+        return False
+    with exclusive_file_lock(output_dir / ".npm-activation.lock"):
+        return resume_activation(output_dir, read_activation(output_dir), packages, names, request)
 
 
 def commit_staged_packages(
-    results: Sequence[StagePackageResult], output_dir: Path
-) -> list[StagePackageResult]:
+    results: Sequence[StagePackageResult], output_dir: Path, request: str
+) -> None:
     output_dir = output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     with exclusive_file_lock(output_dir / ".npm-activation.lock"):
-        recover_package_activation(output_dir)
+        prior = read_activation(output_dir)
+        packages = [result.package for result in results]
+        names = [result.pack_output.name for result in results]
+        if resume_activation(
+            output_dir, prior, packages, names, request,
+            prepared=[result.pack_output for result in results],
+        ):
+            return
+
         entries = []
         for result in results:
-            destination = output_dir / result.pack_output.name
-            if destination.is_symlink() or destination.resolve().parent != output_dir:
-                raise ValueError("npm output escapes destination")
+            name = result.pack_output.name
             entries.append(
                 {
-                    "name": destination.name,
-                    "backup": f".{destination.name}.{uuid.uuid4().hex}.old",
-                    "old": file_sha256(destination) if destination.exists() else None,
+                    "name": name,
+                    "backup": f".{name}.{uuid.uuid4().hex}.old",
+                    "old": activation_digest(output_dir / name),
                     "new": file_sha256(result.pack_output),
                 }
             )
-        if len({entry["name"] for entry in entries}) != len(entries):
-            raise ValueError("duplicate npm output filenames")
-        journal = output_dir / ".npm-activation.json"
-        state = {"version": 1, "phase": "preparing", "entries": entries}
+        journal = output_dir / ACTIVATION_JOURNAL
+        state = {
+            "version": 2, "phase": "ready", "next": 0, "entries": entries,
+            "request": request,
+        }
+        activation_steps(state, journal)
+        for result, entry in zip(results, entries):
+            # Keep a receipt-owned payload beside the destination so a fresh
+            # process never needs the old runner's staging directory.
+            _, _, payload = activation_paths(output_dir, entry)
+            replace_package_file(result.pack_output, payload)
         write_json_atomic(journal, state)
-        try:
-            for result, entry in zip(results, entries):
-                destination = output_dir / entry["name"]
-                if destination.exists():
-                    destination.replace(output_dir / entry["backup"])
-                replace_package_file(result.pack_output, destination)
-                if file_sha256(destination) != entry["new"]:
-                    raise ValueError(
-                        f"npm output changed during activation: {destination}"
-                    )
-            state["phase"] = "committed"
-            write_json_atomic(journal, state)
-        except BaseException:
-            recover_package_activation(output_dir)
-            raise
-        recover_package_activation(output_dir)
-    return [
-        StagePackageResult(
-            package=result.package,
-            pack_output=output_dir / result.pack_output.name,
-            log=result.log,
-        )
-        for result in results
-    ]
+        finish_activation(output_dir, state, packages)
 
 
 def main() -> int:
@@ -1208,10 +1351,6 @@ def _main() -> int:
     vendor_src_arg = getattr(args, "vendor_src", None)
 
     output_dir = args.output_dir or (REPO_ROOT / "dist" / "npm")
-
-    runner_temp = Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir())).resolve()
-    if runner_temp.is_relative_to(REPO_ROOT.resolve()):
-        raise ValueError("RUNNER_TEMP must be outside the repository")
     if vendor_src_arg is not None and (args.workflow_url or args.workflow_name):
         raise ValueError(
             "--vendor-src cannot be combined with workflow artifact options"
@@ -1236,6 +1375,23 @@ def _main() -> int:
     github_repo = args.github_repo or workflow_repo
 
     packages = expand_packages(list(args.packages))
+    names = [tarball_name_for_package(package, args.release_version) for package in packages]
+    request = hashlib.sha256(json.dumps({
+        "packages": packages,
+        "release_version": args.release_version,
+        "vendor_src": (
+            os.path.normcase(str(vendor_src_arg.resolve())) if vendor_src_arg is not None else None
+        ),
+        "workflow_url": args.workflow_url,
+        "workflow_name": args.workflow_name,
+        "github_repo": github_repo,
+    }, sort_keys=True).encode("utf-8")).hexdigest()
+    if resume_before_staging(output_dir, packages, names, request):
+        return 0
+
+    runner_temp = Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir())).resolve()
+    if runner_temp.is_relative_to(REPO_ROOT.resolve()):
+        raise ValueError("RUNNER_TEMP must be outside the repository")
     native_component_sets = collect_native_component_sets(packages)
     print("Expanded packages: " + ", ".join(packages), flush=True)
     if native_component_sets:
@@ -1253,8 +1409,6 @@ def _main() -> int:
     staged_output_root: Path | None = None
     cleanup_artifacts_root = False
     resolved_head_sha: str | None = None
-
-    final_messages = []
 
     try:
         if native_component_sets:
@@ -1374,8 +1528,7 @@ def _main() -> int:
                 owned_paths=owned_paths,
             )
 
-        for result in commit_staged_packages(staged_results, output_dir):
-            final_messages.append(f"Staged {result.package} at {result.pack_output}")
+        commit_staged_packages(staged_results, output_dir, request)
     finally:
         if not args.keep_staging_dirs:
             for vendor_temp_root in vendor_temp_roots:
@@ -1384,9 +1537,6 @@ def _main() -> int:
             shutil.rmtree(artifacts_temp_root, ignore_errors=True)
         if staged_output_root is not None:
             shutil.rmtree(staged_output_root, ignore_errors=True)
-
-    for msg in final_messages:
-        print(msg, flush=True)
 
     return 0
 

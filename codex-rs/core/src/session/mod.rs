@@ -477,8 +477,11 @@ use crate::state::AutoCompactWindowIds;
 use crate::state::AutoCompactWindowSnapshot;
 use crate::state::ContextBaselineCandidate;
 use crate::state::PendingRequestPermissions;
+use crate::state::PendingUserInput;
 use crate::state::SessionServices;
 use crate::state::SessionState;
+use crate::state::UserInputDismissal;
+use crate::state::UserInputOutcome;
 use crate::tasks::ReviewTask;
 use crate::tools::sandboxing::ApprovalStore;
 use crate::turn_timing::InteractiveWaitKind;
@@ -4446,19 +4449,56 @@ impl Session {
             .flatten()
     }
 
+    pub(crate) async fn request_user_input_with_outcome(
+        &self,
+        turn_context: &TurnContext,
+        call_id: String,
+        args: RequestUserInputArgs,
+        auto_resolution_ms: Option<u64>,
+    ) -> std::io::Result<Option<RequestUserInputResponse>> {
+        match self
+            .request_user_input_with_optional_dismissal(
+                turn_context,
+                call_id,
+                args,
+                auto_resolution_ms,
+                /*allow_dismissal*/ false,
+            )
+            .await?
+        {
+            Some(UserInputOutcome::Response(response)) => Ok(Some(response)),
+            None => Ok(None),
+            Some(UserInputOutcome::Dismissed) => Err(std::io::Error::other(
+                "non-dismissible user input produced a dismissal",
+            )),
+        }
+    }
+
     #[expect(
         clippy::await_holding_invalid_type,
         reason = "active turn checks and turn state updates must remain atomic"
     )]
-    pub(crate) async fn request_user_input_with_outcome(
+    pub(crate) async fn request_user_input_with_optional_dismissal(
         &self,
         turn_context: &TurnContext,
         call_id: String,
         mut args: RequestUserInputArgs,
         auto_resolution_ms: Option<u64>,
-    ) -> std::io::Result<Option<RequestUserInputResponse>> {
+        allow_dismissal: bool,
+    ) -> std::io::Result<Option<UserInputOutcome>> {
         // Only the trusted caller supplies a deadline, never legacy tool arguments.
         args.auto_resolution_ms = auto_resolution_ms;
+        let mut displayed_questions = args.questions.clone();
+        let dismissal = if allow_dismissal {
+            let [question] = displayed_questions.as_mut_slice() else {
+                return Err(std::io::Error::other("dismissal requires one picker question"));
+            };
+            Some(UserInputDismissal::append_to(question).ok_or_else(|| {
+                std::io::Error::other("dismissal requires displayed picker options")
+            })?)
+        } else {
+            None
+        };
         let _elicitation = self.services.elicitations.register();
         let sub_id = turn_context.sub_id.clone();
         let cleanup = CancellationToken::new();
@@ -4489,7 +4529,15 @@ impl Session {
                 return Ok(None);
             }
             let mut ts = at.turn_state.lock().await;
-            let previous = ts.insert_pending_user_input(sub_id, call_id.clone(), args.clone(), tx_response);
+            let previous = ts.insert_pending_user_input(
+                sub_id,
+                PendingUserInput {
+                    call_id: call_id.clone(),
+                    args,
+                    dismissal,
+                    tx_response,
+                },
+            );
             (Arc::clone(&at.turn_state), previous)
         };
         self.terminal_tasks.spawn(async move {
@@ -4512,10 +4560,11 @@ impl Session {
         drop(prev_entry);
 
         let event = EventMsg::RequestUserInput(RequestUserInputEvent {
+            artifact_picker_timeout_ms: auto_resolution_ms.filter(|_| allow_dismissal),
             call_id,
             turn_id: turn_context.sub_id.clone(),
-            questions: args.questions,
-            auto_resolution_ms: args.auto_resolution_ms,
+            questions: displayed_questions,
+            auto_resolution_ms,
         });
         turn_context
             .turn_metadata_state
@@ -4540,7 +4589,7 @@ impl Session {
         call_id: Option<&str>,
         response: RequestUserInputResponse,
     ) {
-        let ((call_id, args, tx_response), terminal, turn_context, in_flight) = {
+        let (pending, terminal, turn_context, in_flight) = {
             let active = self.active_turn.lock().await;
             let Some(at) = active.as_ref() else {
                 warn!("No pending user input found for sub_id: {sub_id}");
@@ -4568,7 +4617,7 @@ impl Session {
                 warn!("No pending user input found for sub_id: {sub_id}");
                 return;
             };
-            if pending.2.is_closed() {
+            if pending.tx_response.is_closed() {
                 return;
             }
             (
@@ -4578,17 +4627,24 @@ impl Session {
                 self.retain_tool_dispatch_commit(),
             )
         };
+        let PendingUserInput {
+            call_id,
+            args,
+            dismissal,
+            tx_response,
+        } = pending;
         if response.interrupted {
+            let outcome = UserInputOutcome::Response(response);
             // The interrupted reply adds no native decision. Preserve the
             // retained, sampling-fenced delivery without taking the history gate.
             let delivery = tokio::spawn(async move {
                 let _in_flight = in_flight;
                 if let Some(terminal) = terminal {
                     terminal
-                        .mark_interrupt_pending_if(|| tx_response.send(Ok(response)).is_ok())
+                        .mark_interrupt_pending_if(|| tx_response.send(Ok(outcome)).is_ok())
                         .await;
                 } else {
-                    tx_response.send(Ok(response)).ok();
+                    tx_response.send(Ok(outcome)).ok();
                 }
             });
             if let Err(error) = delivery.await {
@@ -4597,6 +4653,15 @@ impl Session {
             return;
         }
 
+        let dismissed = dismissal
+            .as_ref()
+            .is_some_and(|control| control.proves_dismissal(&response));
+        // An unproven dismissal claim (for example a legacy reply with only
+        // the display label) still takes the regular model path, but grants no
+        // native scope. Only the matched built-in action settles the picker.
+        let may_record_decision = !dismissal
+            .as_ref()
+            .is_some_and(|control| control.is_dismissal_candidate(&response));
         let session = Arc::clone(self);
         let sub_id = sub_id.to_owned();
         let (queued, admission) = oneshot::channel();
@@ -4614,10 +4679,11 @@ impl Session {
                     std::task::Poll::Pending => gate.await,
                 }
                 .map_err(|_| std::io::Error::other("history commit gate is closed"))?;
-                if let Some(item) = user_decision::AcceptedUserDecision::snapshot(
-                    &sub_id, &call_id, &args, &response,
-                )
-                .map_err(std::io::Error::other)?
+                if may_record_decision
+                    && let Some(item) = user_decision::AcceptedUserDecision::snapshot(
+                        &sub_id, &call_id, &args, &response,
+                    )
+                    .map_err(std::io::Error::other)?
                 {
                     // Later cancellation does not erase this accepted input.
                     session
@@ -4635,7 +4701,13 @@ impl Session {
             if let Err(error) = &result {
                 warn!("Could not persist native user decision: {error}");
             }
-            let _ = tx_response.send(result.map(|()| response));
+            let _ = tx_response.send(result.map(|()| {
+                if dismissed {
+                    UserInputOutcome::Dismissed
+                } else {
+                    UserInputOutcome::Response(response)
+                }
+            }));
         });
         let _ = admission.await;
     }
@@ -5080,6 +5152,17 @@ impl Session {
         turn_context: &TurnContext,
         items: &[ResponseItem],
     ) -> std::io::Result<()> {
+        self.record_conversation_items_if_current(turn_context, items, None)
+            .await
+            .map(|_| ())
+    }
+
+    async fn record_conversation_items_if_current(
+        &self,
+        turn_context: &TurnContext,
+        items: &[ResponseItem],
+        reconciled_final_epoch: Option<u64>,
+    ) -> std::io::Result<bool> {
         let items = self.prepare_conversation_items_for_history(turn_context, items);
         let items = items.as_ref();
         let commit_permit = match self.durable_history_commit_gate.acquire().await {
@@ -5091,6 +5174,14 @@ impl Session {
         let persistence_timing_guard = turn_context
             .turn_timing_state
             .begin_local_phase(TurnLocalPhase::Persistence);
+        let publication_guard = if let Some(epoch) = reconciled_final_epoch {
+            let Some(guard) = self.input_queue.lock_reconciled_final_publication(epoch).await else {
+                return Ok(false);
+            };
+            Some(guard)
+        } else {
+            None
+        };
         // Ordinary and durability-sensitive commits share one serialization
         // point and both append before mutating live history. That keeps rollout
         // and in-memory order identical under concurrency.
@@ -5108,11 +5199,14 @@ impl Session {
                 turn_context.model_info.truncation_policy.into(),
             );
         }
+        // The canonical history append is the publication boundary. Live
+        // notifications follow it without holding the steering admission lock.
+        drop(publication_guard);
         drop(commit_permit);
         Self::record_model_visible_tool_outputs(turn_context, items).await;
         drop(persistence_timing_guard);
         self.send_raw_response_items(turn_context, items).await;
-        Ok(())
+        Ok(true)
     }
 
     /// Source ownership advances only with its exact admitted messages. This
@@ -8818,16 +8912,29 @@ impl Session {
         turn_context: &TurnContext,
         response_item: ResponseItem,
     ) -> std::io::Result<()> {
-        // Add to conversation history and persist response item to rollout.
-        self.record_conversation_items(turn_context, std::slice::from_ref(&response_item))
-            .await?;
+        self.record_response_item_and_emit_turn_item_if_current(turn_context, response_item, None)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn record_response_item_and_emit_turn_item_if_current(
+        &self,
+        turn_context: &TurnContext,
+        response_item: ResponseItem,
+        reconciled_final_epoch: Option<u64>,
+    ) -> std::io::Result<bool> {
+        if !self.record_conversation_items_if_current(
+            turn_context, std::slice::from_ref(&response_item), reconciled_final_epoch,
+        ).await? {
+            return Ok(false);
+        }
 
         // Derive a turn item and emit lifecycle events if applicable.
         if let Some(item) = parse_turn_item(&response_item) {
             self.emit_turn_item_started(turn_context, &item).await;
             self.emit_turn_item_completed(turn_context, item).await;
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) async fn record_user_prompt_and_emit_turn_item(

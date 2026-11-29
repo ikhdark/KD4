@@ -70,7 +70,23 @@ pub fn create_request_user_input_tool(description: String) -> ToolSpec {
         Some("Questions to show the user. Prefer 1 and do not exceed 3".to_string()),
     );
 
-    let properties = BTreeMap::from([("questions".to_string(), questions_schema)]);
+    let artifact = JsonSchema::object(
+        BTreeMap::from([
+            ("path".to_string(), JsonSchema::string(Some("Absolute artifact path.".to_string()))),
+            ("sha256".to_string(), JsonSchema::string(Some("Previously verified SHA-256.".to_string()))),
+        ]),
+        Some(vec!["path".to_string(), "sha256".to_string()]),
+        Some(false.into()),
+    );
+    let properties = BTreeMap::from([
+        ("questions".to_string(), questions_schema),
+        (
+            "artifact_handoff".to_string(),
+            JsonSchema::array(artifact, Some(
+                "When the entire request is to choose one of two already verified build artifacts, bind each option of the single question to its artifact in displayed order. A native click returns the selected artifact's path, digest and size after rechecking both files. The host adds a dismissal control that selects nothing and grants no consent. This neither runs nor publishes either file; leave it absent when further work is required.".to_string()
+            )),
+        ),
+    ]);
 
     ToolSpec::Function(ResponsesApiTool {
         name: REQUEST_USER_INPUT_TOOL_NAME.to_string(),
@@ -105,6 +121,18 @@ pub fn create_request_user_input_tool(description: String) -> ToolSpec {
                     "type": "string",
                     "enum": ["answered", "timed_out", "skipped", "interrupted", "transport_error"],
                     "description": "How the request ended. Timed-out answers are automatic defaults, not user approval. Legacy clients may omit this field."
+                },
+                "artifact_handoff": {
+                    "type": "object",
+                    "description": "A prebound artifact selection or dismissal receipt, or the reason no handoff was made.",
+                    "properties": {
+                        "status": { "enum": ["selected", "dismissed", "artifact_state_changed", "no_structured_selection"] },
+                        "path": { "type": "string" },
+                        "sha256": { "type": "string" },
+                        "size": { "type": "integer" }
+                    },
+                    "required": ["status"],
+                    "additionalProperties": false
                 },
                 "scope_input_provenance": {
                     "type": "object",

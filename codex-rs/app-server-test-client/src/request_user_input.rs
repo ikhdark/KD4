@@ -137,6 +137,7 @@ fn prompt_for_answers_with(
             question.id.clone(),
             ToolRequestUserInputAnswer {
                 answers: answer_values,
+                selected_option_index: None,
             },
         );
     }

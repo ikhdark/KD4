@@ -65,7 +65,7 @@ impl SessionTask for RegularTask {
             let mut logical_generation_budget = LogicalGenerationBudget::default();
             loop {
                 let mut final_response_client_session = None;
-                let turn_result = Box::pin(run_turn(
+                let mut turn_result = Box::pin(run_turn(
                     Arc::clone(&sess),
                     Arc::clone(&ctx),
                     Arc::clone(&turn_extension_data),
@@ -88,10 +88,24 @@ impl SessionTask for RegularTask {
                     // ordinary (including absent) finals must satisfy it too. A turn that
                     // already recorded a terminal error has no final; keep that cause.
                     validate_final_response(&ctx, &turn_result).await?;
+                    let reconciled_epoch = turn_result.reconciled_final_epoch;
+                    let mut published = true;
                     if let Some(message) = turn_result.accepted_final_message.as_ref() {
-                        crate::stream_events_utils::publish_deferred_final_output(
-                            &sess, &ctx, &message.item_id,
-                        ).await;
+                        // A withheld draft is already in canonical history;
+                        // fence its first client publication instead.
+                        let guard = if let Some(epoch) = reconciled_epoch {
+                            let guard = sess.input_queue.lock_reconciled_final_publication(epoch).await;
+                            published = guard.is_some();
+                            guard
+                        } else {
+                            None
+                        };
+                        if published {
+                            crate::stream_events_utils::publish_deferred_final_output(
+                                &sess, &ctx, &message.item_id,
+                            ).await;
+                        }
+                        drop(guard);
                     }
                     // Completion metadata is not a transcript item. Publish direct
                     // answers through the normal persisted message lifecycle so
@@ -101,8 +115,7 @@ impl SessionTask for RegularTask {
                         .as_ref()
                         .and_then(|result| result.canonical_message.as_ref())
                     {
-                        ctx.turn_timing_state.record_direct_final_content();
-                        sess.record_response_item_and_emit_turn_item(
+                        published = sess.record_response_item_and_emit_turn_item_if_current(
                             &ctx,
                             ResponseItem::Message {
                                 id: Some(ResponseItemId::new("msg")),
@@ -113,10 +126,29 @@ impl SessionTask for RegularTask {
                                 phase: Some(MessagePhase::FinalAnswer),
                                 internal_chat_message_metadata_passthrough: None,
                             },
+                            reconciled_epoch,
                         )
                         .await?;
+                        if published {
+                            ctx.turn_timing_state.record_direct_final_content();
+                        }
                     }
-                    if let Some(client_session) = final_response_client_session.as_mut()
+                    if !published {
+                        ctx.extension_data.remove::<crate::stream_events_utils::DeferredFinalOutput>();
+                        if !turn_result.defer_pending_input {
+                            // The steering fence never drains the accepted input.
+                            next_input = Vec::new();
+                            continue;
+                        }
+                        turn_result.accepted_final_message = None;
+                        turn_result.surfaced_result = None;
+                        turn_result.last_agent_message = None;
+                        turn_result.reconciled_final_epoch = None;
+                    } else if turn_result.surfaced_result.is_some() {
+                        ctx.turn_timing_state.record_surfaced_final_answer();
+                    }
+                    if published
+                        && let Some(client_session) = final_response_client_session.as_mut()
                         && !cancellation_token.is_cancelled()
                         && ctx.terminal_error.lock().await.is_none()
                     {

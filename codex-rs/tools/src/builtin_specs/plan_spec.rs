@@ -101,7 +101,7 @@ pub fn create_update_plan_tool() -> ToolSpec {
         ]), Some(vec!["obligation_ids".into(), "receipt_call_id".into(), "path".into(), "source".into()]), Some(false.into()))),
         ("explanation".into(), JsonSchema::string(None)),
         ("expected_revision".into(), JsonSchema::string(Some(
-            "Revision returned by the last update, required after the plan changed since this sampling step. Rejects stale updates without mutation.".into()))),
+            "Revision returned by the last update, required after the plan changed since this sampling step. Rejects stale writes without mutation. An exact closure already durably satisfied in this turn may return already_satisfied; do not retry a stale write.".into()))),
         ("expected_step_revisions".into(), JsonSchema {
             description: Some("With set and stable step IDs, map each updated step ID to its observed revision to reject stale changes without replacing the checklist.".into()),
             ..JsonSchema::object(BTreeMap::new(), None, Some(JsonSchema {
@@ -153,7 +153,7 @@ pub fn create_update_plan_tool() -> ToolSpec {
                 "revision":{"type":"string"},
                 "step_ids":{"type":"array","items":{"type":"string"}},
                 "message":{"type":"string"},
-                "effect":{"enum":["initial","structural_revision","status_only","no_op"]},
+                "effect":{"enum":["initial","structural_revision","status_only","no_op","already_satisfied"]},
                 "no_progress":{"type":"boolean"},
                 "completion_authority":{"const":"checklist_only"},
                 "lineage_complete":{"const":false,"description":"This compact model result omits durable requirement lineage and is not a complete replay snapshot."},

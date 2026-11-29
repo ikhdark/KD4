@@ -20,7 +20,9 @@ set of required reading.
 | Task | Entry point |
 | --- | --- |
 | KDA development, builds and scan-and-fix workflow | [KDA overview](../KDA/README.md), [development](../KDA/docs/development.md#development), [scan contract](../KDA/src/scan.md) |
-| KD4 runtime, source navigation and development | [KD4 overview](../KD4/README.md) |
+| KD4 runtime, source navigation and development | [KD4 overview](../KD4/README.md), [Rust workspace map](../KD4/codex-rs/README.md) |
+| KDR scanner, offline session analysis and diagnostics | [KDR documentation](../KDR/docs/README.md#run-the-scanner), [CLI implementation](../KDR/rolloutdetect/cli.py) |
+| KDR reusable tools and workload selection | [Scripts and tools guide](../KDR/scripts/README.md) |
 | KDR behavioral verification | [Verification workflow](../KDR/docs/operations/VERIFICATION.md) |
 | Build execution safeguards | [Managed builds](../KDR/scripts/build/README.md) |
 | Audit cases, findings and closure | [KD4/KDR closure commands](../KDR/audits/README.md#check-close-and-inspect-status); [KDA checklist](../KDA/audits/README.md#closure-checklist) |
@@ -33,6 +35,13 @@ Start searches in the owning component's authoritative, maintained files.
 Expand into archives, generated workspaces, or sibling repositories only when
 necessary for the requested scope, a dependency, or an evidence gap. Check
 referenced dependencies early.
+
+KDR analyzes saved session evidence offline and hosts explicit verification
+workloads. Use a focused `parse` for one-off analysis without scanner
+configuration; `scan` can write scanner state and reports. Neither runs
+recorded commands or verifies KD4 runtime behavior. When a KDR finding points
+to KD4, trace the live producer in KD4 and the evidence consumer in KDR;
+repair the owning component and verify the affected path.
 
 KD4 owns the backend. For frontend work in the sibling `Codex-Fork`
 checkout, start with the [frontend checkout guide](../Codex-Fork/README.md)
@@ -241,8 +250,9 @@ silently invalidate historical comparisons.
   calls, when offline evidence is insufficient. Bound runs and aggregate work
   within permissions and user limits, with retries and stopping conditions.
   Per-run bounds do not reset those limits.
-  Do not invent approval ceilings or ask again for authorized runs; an opt-in
-  flag alone does not require permission. This does not authorize publishing,
+  Do not invent approval ceilings or ask again for authorized runs. Do not use
+  opt-in flags or other opt-in mechanisms. If a workload requires one, use a
+  permitted alternative or report the verification gap. This does not authorize publishing,
   provisioning, machine-wide setup, destructive operations, background monitoring
   or unrelated campaigns. Background monitoring requires a request.
 - Sessions live at `C:\Users\kuh\Desktop\LOCAL-KD\sessions`. Prefer recent
@@ -344,6 +354,8 @@ KD4/KDR use KDR’s audits and benchmarks. KDA follows the same lifecycle in its
   report, relocation receipt or build. Update affected guidance and live links,
   verify placement, and summarize in chat unless a separate report is requested
   or required by the workflow.
+  Do not introduce, require, or recommend opt-in flags or other opt-in
+  mechanisms in documentation, examples, or documentation workflows.
   Keep KD4's `codex-rs/protocol/src/prompts/base_instructions/default.md`
   repository-neutral; it is reread live by the harness, while other KD4
   prompt templates are compiled in and need a rebuilt binary.

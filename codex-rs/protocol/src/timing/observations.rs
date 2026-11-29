@@ -55,7 +55,7 @@ fn journal() -> Option<&'static Mutex<Journal>> {
     static JOURNAL: OnceLock<Option<Mutex<Journal>>> = OnceLock::new();
     JOURNAL
         .get_or_init(|| {
-            if std::env::var_os("CODEX_RUNTIME_OBSERVATIONS").is_some_and(|value| value != "1") {
+            if std::env::var("CODEX_RUNTIME_OBSERVATIONS").as_deref() != Ok("1") {
                 return None;
             }
             let directory = PathBuf::from(std::env::var_os("CODEX_RUNTIME_OBSERVATIONS_DIR")?);
@@ -325,7 +325,7 @@ struct RuntimeAsyncRow {
 pub fn prepare_runtime_async_lane() -> bool {
     RUNTIME_ASYNC
         .get_or_init(|| {
-            if std::env::var_os("CODEX_RUNTIME_OBSERVATIONS").is_some_and(|value| value != "1") {
+            if std::env::var("CODEX_RUNTIME_OBSERVATIONS").as_deref() != Ok("1") {
                 return None;
             }
             let directory = PathBuf::from(std::env::var_os("CODEX_RUNTIME_OBSERVATIONS_DIR")?);
@@ -624,7 +624,7 @@ struct TerminalRow {
 pub fn prepare_terminal_lane() -> bool {
     TERMINAL
         .get_or_init(|| {
-            if std::env::var_os("CODEX_RUNTIME_OBSERVATIONS").is_some_and(|value| value != "1") {
+            if std::env::var("CODEX_RUNTIME_OBSERVATIONS").as_deref() != Ok("1") {
                 return None;
             }
             let directory = PathBuf::from(std::env::var_os("CODEX_RUNTIME_OBSERVATIONS_DIR")?);

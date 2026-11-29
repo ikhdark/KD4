@@ -55,6 +55,7 @@ use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_types::ServerRequestPayload;
 use codex_app_server_protocol_types::ThreadItem;
 use codex_app_server_protocol_types::ThreadRollbackResponse;
+use codex_app_server_protocol_types::ThreadSettingsUpdateRejectedNotification;
 use codex_app_server_protocol_types::ThreadSettingsUpdatedNotification;
 use codex_app_server_protocol_types::ThreadStatus;
 use codex_app_server_protocol_types::ThreadTokenUsage;
@@ -501,10 +502,13 @@ pub(crate) async fn apply_bespoke_event_handling(
             });
         }
         EventMsg::RequestUserInput(request) => {
-            let fallback = request.auto_resolution_ms.and_then(|ms| {
-                recommended_user_input_response(&request.questions)
-                    .map(|response| (Duration::from_millis(ms), response))
-            });
+            let fallback = request
+                .artifact_picker_timeout_ms
+                .or(request.auto_resolution_ms)
+                .and_then(|ms| {
+                    recommended_user_input_response(&request.questions)
+                        .map(|response| (Duration::from_millis(ms), response))
+                });
             let user_input_guard = thread_watch_manager
                 .note_user_input_requested(&conversation_id.to_string())
                 .await;
@@ -540,13 +544,38 @@ pub(crate) async fn apply_bespoke_event_handling(
                 // their own timeout or send defaults as human answers.
                 auto_resolution_ms: None,
             };
-            let (pending_request_id, mut rx) = outgoing
-                .send_request(ServerRequestPayload::ToolRequestUserInput(params))
-                .await;
+            let picker_deadline = request
+                .artifact_picker_timeout_ms
+                .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
+            let (pending_request_id, mut rx) = match picker_deadline {
+                Some(deadline) => outgoing.send_artifact_picker(params, deadline).await,
+                None => {
+                    outgoing
+                        .send_request(ServerRequestPayload::ToolRequestUserInput(params))
+                        .await
+                }
+            };
             tokio::spawn(async move {
-                let response = match (fallback, pending_request_id.as_ref()) {
-                    (Some((wait, fallback)), Some(id)) => {
-                        match tokio::time::timeout(wait, &mut rx).await {
+                let timeout = match (picker_deadline, fallback) {
+                    (Some(deadline), fallback) => Some((
+                        deadline,
+                        fallback.map_or_else(
+                            || CoreRequestUserInputResponse {
+                                answers: HashMap::new(),
+                                interrupted: false,
+                                disposition: Some(RequestUserInputDisposition::TimedOut),
+                            },
+                            |(_, response)| response,
+                        ),
+                    )),
+                    (None, Some((wait, response))) => {
+                        Some((tokio::time::Instant::now() + wait, response))
+                    }
+                    (None, None) => None,
+                };
+                let response = match (timeout, pending_request_id.as_ref()) {
+                    (Some((deadline, fallback)), Some(id)) => {
+                        match tokio::time::timeout_at(deadline, &mut rx).await {
                             Ok(result) => request_user_input_response_from_client_result(result),
                             Err(_) if outgoing.cancel_request_sync(id) => Some(fallback),
                             // A reply or cancellation already owns the callback.
@@ -773,6 +802,25 @@ pub(crate) async fn apply_bespoke_event_handling(
                 .await;
         }
         EventMsg::Error(ev) => {
+            let settings_update = thread_state
+                .lock()
+                .await
+                .take_thread_settings_update(&event_turn_id);
+            if let Some((connection_id, update_id)) = settings_update {
+                outgoing
+                    .send_experimental_notification_to_subscriber(
+                        connection_id,
+                        ServerNotification::ThreadSettingsUpdateRejected(
+                            ThreadSettingsUpdateRejectedNotification {
+                                thread_id: conversation_id.to_string(),
+                                update_id,
+                                message: ev.message,
+                            },
+                        ),
+                    )
+                    .await;
+                return;
+            }
             let message = ev.message.clone();
             let codex_error_info = ev.codex_error_info.clone();
             // If this error belongs to an in-flight `thread/rollback` request, fail that request
@@ -1049,18 +1097,34 @@ pub(crate) async fn apply_bespoke_event_handling(
         EventMsg::ThreadSettingsApplied(thread_settings_event) => {
             let thread_settings =
                 thread_settings_from_core_snapshot(thread_settings_event.thread_settings);
-            let changed = {
+            let (changed, settings_update) = {
                 let mut state = thread_state.lock().await;
-                state.note_thread_settings(thread_settings.clone())
+                (
+                    state.note_thread_settings(thread_settings.clone()),
+                    state.take_thread_settings_update(&event_turn_id),
+                )
+            };
+            let notification = ThreadSettingsUpdatedNotification {
+                thread_id: conversation_id.to_string(),
+                thread_settings,
+                update_id: None,
             };
             if changed {
                 outgoing
                     .send_server_notification(ServerNotification::ThreadSettingsUpdated(
-                        ThreadSettingsUpdatedNotification {
-                            thread_id: conversation_id.to_string(),
-                            thread_settings,
-                        },
+                        notification.clone(),
                     ))
+                    .await;
+            }
+            if let Some((connection_id, update_id)) = settings_update {
+                outgoing
+                    .send_experimental_notification_to_subscriber(
+                        connection_id,
+                        ServerNotification::ThreadSettingsUpdated(ThreadSettingsUpdatedNotification {
+                            update_id: Some(update_id),
+                            ..notification
+                        }),
+                    )
                     .await;
             }
         }
@@ -1570,6 +1634,7 @@ fn recommended_user_input_response(
                 question.id.clone(),
                 CoreRequestUserInputAnswer {
                     answers: vec![label.clone()],
+                    selected_option_index: None,
                 },
             ))
         })
@@ -1649,6 +1714,7 @@ fn request_user_input_response_from_client_result(
                             id,
                             CoreRequestUserInputAnswer {
                                 answers: answer.answers,
+                                selected_option_index: answer.selected_option_index,
                             },
                         )
                     })

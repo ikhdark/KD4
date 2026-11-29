@@ -1397,6 +1397,10 @@ pub struct ToolRequestUserInputParams {
 /// Captures a user's answer to a request_user_input question.
 pub struct ToolRequestUserInputAnswer {
     pub answers: Vec<String>,
+    /// Zero-based index of an actual displayed choice, never of typed Other text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub selected_option_index: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]

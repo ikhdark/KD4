@@ -666,7 +666,9 @@ async fn apply_hunks_with_verified_action(
             }
             ensure_rebased_updates_keep_their_sites(hunks, cwd, &previous_updates, &prepared, action)?;
         }
-        apply_hunks_to_files(hunks, revision_guards, cwd, fs, sandbox, &mut delta, &mut retained_deletions, prepared, &destinations, is_cancelled, verified.is_some() || !revision_guards.is_empty()).await
+        let verified_sites = verified.is_some() || !revision_guards.is_empty()
+            || hunks.iter().any(Hunk::has_exact_anchor);
+        apply_hunks_to_files(hunks, revision_guards, cwd, fs, sandbox, &mut delta, &mut retained_deletions, prepared, &destinations, is_cancelled, verified_sites).await
     }
     .await;
     match result {

@@ -785,7 +785,53 @@ impl Handler {
                 drained_event_pages = drained_event_pages.saturating_add(
                     u32::try_from(drain.internally_drained_pages()).unwrap_or(u32::MAX),
                 );
-                let (wake_read, hydrated_assignments) = drain.finish();
+                let (mut wake_read, hydrated_assignments) = drain.finish();
+                // An ordinary wait is a notification path, not a replay. A
+                // caller can have read an exact report without advancing this
+                // cursor, including in a different process before reconnect.
+                if !explicit_cursor
+                    && drain_outcome == WaitOutcome::DurableActivity
+                    && hydrated_assignments.failures.is_empty()
+                {
+                    let partial_ids = wake_read.updated_agents.iter()
+                        .filter(|event| event.reason == codex_agent_task_store::ObservationKind::PartialResult)
+                        .map(|event| event.event_id)
+                        .collect::<Vec<_>>();
+                    if !partial_ids.is_empty() {
+                        match before_delivery!(store.consumed_partial_result_wakes(&consuming_agent_path, &partial_ids), cursor) {
+                            Ok(consumed) if !consumed.is_empty() => {
+                                wake_read.updated_agents.retain(|event| {
+                                    if !consumed.contains(&event.event_id) {
+                                        return true;
+                                    }
+                                    if let Some(task) = hydrated_assignments.tasks.get(&event.assignment_id) {
+                                        coordinator.record_first_meaningful_progress_once(
+                                            event.attempt_id, event.reason, &task.assignment.created_at,
+                                            &event.created_at, &turn.session_telemetry,
+                                        );
+                                        if task.receipt.is_some() {
+                                            coordinator.record_root_receipt_hydration_once(
+                                                event.attempt_id, &turn.session_telemetry,
+                                            );
+                                        }
+                                    }
+                                    false
+                                });
+                                wake_read.reason = wake_read.updated_agents.last().map(|event| event.reason);
+                                if wake_read.updated_agents.is_empty()
+                                    && wake_read.lost_to_retention_count == 0
+                                {
+                                    // Keep the published cursor and recovery
+                                    // receipt intact until delivering a result.
+                                    scan_cursor = wake_read.latest_event_id;
+                                    continue;
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(error) => tracing::warn!(%error, "partial-result consumption unavailable; delivering unfiltered wakes"),
+                        }
+                    }
+                }
                 if drain_outcome == WaitOutcome::DurableActivity
                     && hydrated_assignments.failures.is_empty()
                     && is_admission_only(&wake_read)

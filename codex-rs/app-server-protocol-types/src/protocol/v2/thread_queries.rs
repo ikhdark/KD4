@@ -42,6 +42,7 @@ pub struct ThreadListParams {
     pub archived: Option<bool>,
     /// Omit to include every project, set to null for unassigned threads,
     /// or provide a project ID to return only threads in that project.
+    #[experimental("thread/list.projectId")]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

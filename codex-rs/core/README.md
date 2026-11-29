@@ -24,6 +24,12 @@ process boundaries, start with the [workspace map](../README.md).
    launch or replay checks, or treat capture loss as a pending operation.
    An already published answer, or one without generation capacity left,
    completes normally with the pending check in its assessment.
+   A plan-blocked native Code Mode delivery can publish its original exact text
+   after the immediately following quiet plan-only status update closes all
+   obligations. It is bound to the input revision that authored it: steering
+   accepted before the final history append invalidates reuse and stays queued
+   for sampling. New evidence or workspace changes also require a model
+   decision.
    [turn_context.rs](src/session/turn_context.rs) and
    [step_context.rs](src/session/step_context.rs) carry turn/step configuration.
 4. [tools/router.rs](src/tools/router.rs) and
@@ -39,6 +45,13 @@ process boundaries, start with the [workspace map](../README.md).
   this when every question has one unambiguous recommendation and none are
   secret. The result is marked `timed_out`, not recorded as user consent or
   authorization to change plan scope. Approval prompts are unaffected.
+- The optional native [artifact picker](src/tools/handlers/request_user_input.rs)
+  adds a host-owned **Dismiss picker** control. A matching native selection of
+  that control returns `{"status":"dismissed"}` without a follow-up model
+  request when the picker is the only action and no new input or work is
+  pending. It selects no artifact, runs no branch, and records no consent.
+  A recommended timeout or free-form text (even the dismissal label) is not a
+  native dismissal and retains its ordinary continuation.
 - Send `exec_command.yield_time_ms` as an integer. The [command decoder](src/tools/handlers/unified_exec.rs) also repairs a canonical decimal string in that one observation field and reports the conversion before applying the usual bounds. It does not infer other arguments, repair shell syntax, or retry a command.
 - On clean final tool-result collection, the [turn drain](src/session/turn.rs)
   can attach up to four eligible, exited noninteractive commands as
@@ -87,6 +100,38 @@ an answer, and keep native plan reconciliation and final delivery separate.
 Compose declared work in [Code Mode](../code-mode-protocol/src/description/exec_reference.md);
 do not infer the next action from tool success or default to round trips between
 known steps.
+
+### Compose a known deferred call
+
+When the canonical name, arguments, and expected result are already known,
+resolve and invoke the tool in the same cell. Do not spend a request printing
+its schema just to use it unchanged. If a lazy part of the contract matters to
+the call, compare the relevant section with the contract the workflow was
+written against; do not use a substring match to bless a changed schema.
+
+```js
+function resolveKnownTool(name, section, expectedContract) {
+  const tool = resolve_tool(name, { diagnostic: true });
+  if (typeof tool !== "function") return { decision: tool };
+  const observed = tool.section(section);
+  if (observed !== expectedContract) {
+    return { decision: { status: "contract_changed", name, section, observed } };
+  }
+  return { tool };
+}
+```
+
+Use the returned callable with the declared arguments only when there is no
+decision. Otherwise print the decision and stop without invoking a candidate.
+The comparison is deliberately conservative: even a different rendering of the
+section can return control to the model. Do not learn the expected contract
+from the same lookup being checked. The native callable still owns argument
+validation, permissions and failure diagnostics; do not catch a refusal and
+try a different tool. Return unexpected results to the model rather than
+treating them as the expected outcome. Use discovery when the tool or arguments
+are not already known, and keep direct-only tools on their direct interface.
+
+### Other composition boundaries
 
 | Situation | Workflow |
 | --- | --- |

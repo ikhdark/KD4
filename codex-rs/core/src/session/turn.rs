@@ -110,12 +110,14 @@ use crate::session::TurnInput;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
+use crate::session::turn_execution::AuthoritativeWaitOwnerResult;
 use crate::session::turn_execution::AuthoritativeWaitResolution;
 use crate::session::turn_execution::ContinuationDisposition;
 use crate::session::turn_execution::ConvergenceGuardKind;
 use crate::session::turn_execution::GenerationRequestDisposition;
 use crate::session::turn_execution::ObligationStoppingDecision;
 use crate::session::turn_execution::SamplingConvergenceDecision;
+use crate::session::turn_execution::SamplingRequestBaselines;
 use crate::session::turn_execution::SamplingRequestSettledState;
 use crate::session::turn_execution::SamplingRequestSignalCollector;
 use crate::session::turn_execution::TurnExecutionControl;
@@ -537,6 +539,7 @@ pub(crate) fn run_turn<'a>(
 
         let mut last_agent_message: Option<String> = None;
         let mut surfaced_result: Option<SurfacedToolResult> = None;
+        let mut reconciled_final_epoch = None;
         let mut output_state = TurnOutputState {
             no_prose_authorized: turn_context
                 .extension_data
@@ -544,6 +547,8 @@ pub(crate) fn run_turn<'a>(
                 .is_some(),
             ..Default::default()
         };
+        // Keep each proof only for the immediately following admitted sample.
+        let mut blocked_delivery: Option<BlockedNativeDelivery> = None;
         let mut accepted_final_message = None;
         let mut completion_assessment: Option<codex_protocol::protocol::TurnCompletionAssessment>;
         let mut stop_hook_active = false;
@@ -659,6 +664,7 @@ pub(crate) fn run_turn<'a>(
                 provider_overflow_recovery_attempted = false;
                 turn_execution.accepted_context_input(recorded_input.instructions_changed);
                 output_state = TurnOutputState::default();
+                blocked_delivery = None;
                 if kd4_runtime && turn_context.collaboration_mode.mode != ModeKind::Plan {
                     turn_execution.refresh_plan(sess.services.plan_store.execution_snapshot().await);
                 }
@@ -839,6 +845,14 @@ pub(crate) fn run_turn<'a>(
                 ordinal: logical_generation_ordinal,
             };
             logical_generation_ordinal = logical_generation_ordinal.saturating_add(1);
+            let prior_delivery = blocked_delivery.take().filter(|proof| {
+                proof.user_intent_epoch == step_context.user_intent_epoch
+                    && sess.input_queue.is_current_user_intent(proof.user_intent_epoch)
+            });
+            let open_plan_revision_at_dispatch = prior_delivery
+                .as_ref()
+                .and_then(|_| turn_execution.unresolved_plan())
+                .map(|plan| plan.revision.clone());
             let sampling_request_result: CodexResult<_> = async {
                 // Resolve once: checkpoint references and this logical request
                 // must consume the same live policy, including explicit overrides.
@@ -1033,6 +1047,7 @@ pub(crate) fn run_turn<'a>(
                             last_agent_message: if obligation_assessment.is_some() { None } else { last_agent_message },
                             accepted_final_message: None,
                             surfaced_result,
+                            reconciled_final_epoch: None,
                             completion_assessment: obligation_assessment,
                             required_tool_terminal: Some(required_tool_terminal),
                             defer_pending_input: false,
@@ -1058,6 +1073,7 @@ pub(crate) fn run_turn<'a>(
                         .or_cancel(&cancellation_token)
                         .await
                         .map_err(|_| CodexErr::TurnAborted)??;
+                    let has_terminal_feedback = !terminal_feedback.is_empty();
                     for text in terminal_feedback {
                         sess.record_conversation_items(
                             &turn_context,
@@ -1077,6 +1093,7 @@ pub(crate) fn run_turn<'a>(
                             settled_state.tool_exposure_revision,
                         )
                         .relevant_state_fingerprint();
+                    let sampled_assistant_output = assistant_output.is_some();
                     output_state.observe(
                         assistant_output,
                         final_message_candidate,
@@ -1128,6 +1145,7 @@ pub(crate) fn run_turn<'a>(
                             last_agent_message: None,
                             accepted_final_message: None,
                             surfaced_result: None,
+                            reconciled_final_epoch: None,
                             completion_assessment: Some(assessment),
                             required_tool_terminal: Some(terminal),
                             defer_pending_input: false,
@@ -1165,9 +1183,68 @@ pub(crate) fn run_turn<'a>(
                             }
                         }
                     }
+                    let draft_reconciliation_eligible = ordinary_root
+                        && allows_ordinary_final_reconciliation()
+                        && budget_forced_terminal.is_none()
+                        && !has_pending_input
+                        && sess.input_queue.is_current_user_intent(step_context.user_intent_epoch)
+                        && !has_terminal_feedback
+                        && !server_end_turn_false
+                        && !turn_execution.has_pending_validation_for_stop();
+                    let settled_draft_scope = || {
+                        let mut scope = turn_execution.baselines_with_tool_exposure_revision(
+                            settled_state.mutation_revision,
+                            settled_state.tool_exposure_revision,
+                        );
+                        scope.set_attributed_mutation_revision(settled_state.attributed_mutation_revision);
+                        scope.set_command_mutation_intent_revision(settled_state.command_mutation_intent_revision);
+                        scope
+                    };
+                    let carried_delivery = if draft_reconciliation_eligible
+                        && needs_follow_up
+                        && tool_result_continuation
+                        && !sampled_assistant_output
+                        && !matches!(pending_continuation_cause, Some(ContinuationCause::Compaction))
+                        && let Some(proof) = prior_delivery.as_ref()
+                        && open_plan_revision_at_dispatch.as_ref() == Some(&proof.plan_revision)
+                        && let Some(plan) = turn_execution.plan_snapshot()
+                        && plan.obligations.unresolved.is_empty()
+                        && plan.obligations.superseded == proof.superseded
+                        && proof.scope.same_draft_scope(&request_baselines)
+                        && proof.scope.same_draft_scope(&settled_draft_scope())
+                        && request_signals.reconciled_only_plan_status(&plan.revision)
+                    {
+                        Some(SamplingConvergenceDecision {
+                            continuation: ContinuationDisposition::SurfaceExistingResult,
+                            authoritative_wait: Some(AuthoritativeWaitResolution::Terminal(
+                                proof.result.clone(),
+                            )),
+                            ..Default::default()
+                        })
+                    } else {
+                        None
+                    };
+                    let next_delivery_proof = (draft_reconciliation_eligible
+                        && needs_follow_up
+                        && tool_result_continuation
+                        && !sampled_assistant_output)
+                        .then(|| {
+                            let plan = turn_execution.unresolved_plan()?;
+                            Some(BlockedNativeDelivery {
+                                result: request_signals.explicit_completion()?,
+                                user_intent_epoch: step_context.user_intent_epoch,
+                                scope: settled_draft_scope(),
+                                plan_revision: plan.revision.clone(),
+                                superseded: plan.obligations.superseded,
+                            })
+                        })
+                        .flatten();
                     let request_analysis = request_signals.analyze_settled_request();
+                    let used_carried_delivery = carried_delivery.is_some();
                     let mut convergence_decision =
-                        if kd4_runtime && needs_follow_up && !has_pending_input {
+                        if used_carried_delivery {
+                            carried_delivery
+                        } else if kd4_runtime && needs_follow_up && !has_pending_input {
                             Some(turn_execution.evaluate_convergence_with_analysis(
                                 &request_baselines,
                                 &request_analysis,
@@ -1485,9 +1562,9 @@ pub(crate) fn run_turn<'a>(
                                     phase: None,
                                     internal_chat_message_metadata_passthrough: None,
                                 }]).await?;
-                                output_state.invalidate_for_repair();
                                 let _ = turn_context.extension_data
                                     .remove::<crate::stream_events_utils::DeferredFinalOutput>();
+                                output_state.invalidate_for_repair();
                                 last_agent_message = None;
                                 pending_generation_request = Some(GenerationRequestDisposition {
                                     purpose: Some(TurnTimingGenerationPurpose::Repair),
@@ -1646,10 +1723,15 @@ pub(crate) fn run_turn<'a>(
                             }
                             return Ok(after_agent_abort_result(None, None, defer_pending_input));
                         }
-                        if let Some(authoritative_result) = candidate.as_ref() {
-                            last_agent_message = authoritative_result.canonical_message.clone();
-                        } else {
-                            last_agent_message = output_state.answer_text();
+                        let completion_message = match candidate.as_ref() {
+                            Some(result) => result.canonical_message.clone(),
+                            None => output_state.answer_text(),
+                        };
+                        let reused_final = used_carried_delivery && candidate.is_some();
+                        // Hooks may inspect a provisional final, but an aborted
+                        // or redirected attempt must not leak it as terminal text.
+                        if !reused_final {
+                            last_agent_message = completion_message.clone();
                         }
                         // Completion hooks retain their authority after the gate.
                         // Explicit goal intents retain their separate acceptance owner.
@@ -1685,7 +1767,7 @@ pub(crate) fn run_turn<'a>(
                                     &sess,
                                     &turn_context,
                                     &sampling_request_input,
-                                    last_agent_message.clone(),
+                                    completion_message.clone(),
                                 )
                                 .await;
                                 // Finalizers can partially mutate even when they fail.
@@ -1757,7 +1839,7 @@ pub(crate) fn run_turn<'a>(
                             &sess,
                             &turn_context,
                             stop_hook_active,
-                            last_agent_message.clone(),
+                            completion_message.clone(),
                             || async {
                                 let (
                                     changed_existing,
@@ -1845,7 +1927,7 @@ pub(crate) fn run_turn<'a>(
                                     .collect::<Vec<_>>(),
                                 turn_execution.settled_revision_key(&repair_state),
                                 completion_evidence.clone(),
-                                last_agent_message.clone(),
+                                completion_message.clone(),
                             );
                             if seen_stop_repairs.contains(&repair) {
                                 emit_status_affecting_turn_error(
@@ -1917,7 +1999,7 @@ pub(crate) fn run_turn<'a>(
                                 &sess,
                                 &turn_context,
                                 &sampling_request_input,
-                                last_agent_message.clone(),
+                                completion_message.clone(),
                             )
                             .await;
                             if sess.hooks().has_legacy_after_agent_hooks() {
@@ -1986,8 +2068,9 @@ pub(crate) fn run_turn<'a>(
                             return Ok(after_agent_abort_result(None, None, defer_pending_input));
                         }
                         surfaced_result = candidate;
-                        if surfaced_result.is_some() {
-                            turn_context.turn_timing_state.record_surfaced_final_answer();
+                        if reused_final {
+                            reconciled_final_epoch = Some(step_context.user_intent_epoch);
+                            last_agent_message = completion_message;
                         }
                         accepted_final_message = if surfaced_result.is_none() {
                             last_agent_message = output_state.answer_text();
@@ -1997,6 +2080,22 @@ pub(crate) fn run_turn<'a>(
                         };
                         break;
                     }
+                    if next_delivery_proof.is_some() {
+                        sess.record_conversation_items(
+                            &turn_context,
+                            &[ResponseItem::Message {
+                                id: None,
+                                role: "developer".into(),
+                                content: vec![ContentItem::InputText {
+                                    text: "Native final delivery is held by open plan obligations. If the exact result is still final and the evidence already supports closing the remaining obligations, make only the native plan status update now (with no prose or cell output). The runtime can publish the original result after reconciliation. If evidence is missing, facts changed, or interpretation is needed, continue normally; do not close obligations just to release the result.".into(),
+                                }],
+                                phase: None,
+                                internal_chat_message_metadata_passthrough: None,
+                            }],
+                        )
+                        .await?;
+                    }
+                    blocked_delivery = next_delivery_proof;
                     pending_continuation_cause = ordinary_continuation_cause(
                         tool_result_continuation,
                         server_end_turn_false,
@@ -2158,6 +2257,7 @@ pub(crate) fn run_turn<'a>(
             last_agent_message,
             accepted_final_message,
             surfaced_result,
+            reconciled_final_epoch,
             completion_assessment,
             required_tool_terminal: None,
             defer_pending_input: defer_pending_input
@@ -2214,6 +2314,7 @@ fn after_agent_abort_result(
         accepted_final_message: None,
         // Rejected output remains in tool/history evidence, not accepted output.
         surfaced_result: None,
+        reconciled_final_epoch: None,
         completion_assessment: None,
         required_tool_terminal: None,
         defer_pending_input,
@@ -2261,6 +2362,15 @@ async fn join_recommendations_and_mcp<A, B>(
     mcp_tools: impl Future<Output = B> + Send,
 ) -> (A, B) {
     tokio::join!(recommendations, mcp_tools)
+}
+
+/// Tool-owned final text held for one ordinary plan-only reconciliation.
+struct BlockedNativeDelivery {
+    result: AuthoritativeWaitOwnerResult,
+    user_intent_epoch: u64,
+    scope: SamplingRequestBaselines,
+    plan_revision: String,
+    superseded: usize,
 }
 
 fn authoritative_wait_terminal_surface(

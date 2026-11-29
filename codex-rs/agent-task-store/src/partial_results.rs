@@ -1,5 +1,6 @@
-//! Versioned provisional evidence in the existing task store. Publication and
-//! its wake observation commit together; neither changes acceptance or seals work.
+//! Versioned provisional evidence in the existing task store. Worker publications
+//! commit with a wake observation; host checkpoints are journal-only. Neither
+//! changes acceptance or seals work.
 
 use super::*;
 use serde::Deserialize;
@@ -148,8 +149,31 @@ impl LocalAgentTaskStore {
                 "partial result version exhausted".into(),
             ));
         }
-        self.commit_partial_result_tx(transaction, &assignment, attempt_id, version, draft)
-            .await
+        let result = Self::persist_partial_result_tx(
+            &mut transaction,
+            &assignment,
+            attempt_id,
+            version,
+            draft,
+        )
+        .await?;
+        let observation = append_observation_tx(
+            &mut transaction, &assignment, attempt_id, ObservationKind::PartialResult,
+            format!("Provisional partial result v{version}; retrieve with get_agent_partial_result assignment_id={} attempt_id={attempt_id} version={version}. This is not accepted evidence or terminal completion.", assignment.assignment_id),
+            None,
+        ).await?;
+        sqlx::query(
+            "INSERT INTO partial_result_wake_publications (attempt_id, version, wake_event_id)
+             VALUES (?, ?, ?)",
+        )
+        .bind(attempt_id.to_string())
+        .bind(i64::from(version))
+        .bind(observation.wake_event_id.to_string())
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        self.notify_wake_waiters();
+        Ok(result)
     }
 
     /// Host-synthesized periodic checkpoint. It is numbered after
@@ -182,17 +206,24 @@ impl LocalAgentTaskStore {
         let version = u32::try_from(
             latest_host.unwrap_or_else(|| i64::from(HOST_PARTIAL_VERSION_BASE)) + 1,
         ).map_err(|_| StoreError::InvalidAssignment("partial result version exhausted".into()))?;
-        self.commit_partial_result_tx(transaction, &assignment, attempt_id, version, draft)
-            .await
-            .map(Some)
+        // Periodic host checkpoints contain no handoff or authority change.
+        // Keep them retrievable without publishing a parent wake event.
+        let result = Self::persist_partial_result_tx(
+            &mut transaction,
+            &assignment,
+            attempt_id,
+            version,
+            draft,
+        )
+        .await?;
+        transaction.commit().await?;
+        Ok(Some(result))
     }
 
-    /// Insert one row, renew the workspace lease and append the wake observation
-    /// in the caller's writer-locked transaction, then commit; shared by worker
-    /// and host publication.
-    async fn commit_partial_result_tx(
-        &self,
-        mut transaction: sqlx::Transaction<'_, sqlx::Sqlite>,
+    /// Journal one row and renew the workspace lease in the caller's
+    /// writer-locked transaction. The producer owns commit and wake policy.
+    async fn persist_partial_result_tx(
+        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         assignment: &Assignment,
         attempt_id: AttemptId,
         version: u32,
@@ -215,10 +246,9 @@ impl LocalAgentTaskStore {
         .bind(attempt_id.to_string())
         .bind(i64::from(version))
         .bind(encode(&result)?)
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await?;
-        let workspace_id =
-            assignment_workspace_id_tx(&mut transaction, assignment.assignment_id).await?;
+        let workspace_id = assignment_workspace_id_tx(transaction, assignment.assignment_id).await?;
         sqlx::query(
             "UPDATE workspace_actors SET last_progress_at = ?, state = 'active',
                  nudge_sent_at = NULL, lease_expires_at = ?
@@ -231,16 +261,67 @@ impl LocalAgentTaskStore {
         )?)
         .bind(workspace_id)
         .bind(attempt_id.to_string())
+        .execute(&mut **transaction)
+        .await?;
+        Ok(result)
+    }
+
+    /// Bind successful retrieval to the exact actionable publication, not to
+    /// the stream tail or latest attempt. Journal-only rows have no wake to acknowledge.
+    pub async fn record_partial_result_consumption(
+        &self,
+        root_session_id: &str,
+        consuming_agent_path: &str,
+        results: &[AgentPartialResult],
+    ) -> StoreResult<()> {
+        let publications = results.iter()
+            .filter(|result| result.version < HOST_PARTIAL_VERSION_BASE)
+            .map(|result| (result.assignment_id, result.attempt_id, result.version))
+            .collect::<Vec<_>>();
+        if publications.is_empty() {
+            return Ok(());
+        }
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO partial_result_wake_consumptions (consuming_agent_path, wake_event_id)
+             SELECT ?, p.wake_event_id
+             FROM json_each(?) AS acquired
+             JOIN partial_result_wake_publications p
+               ON p.attempt_id = json_extract(acquired.value, '$[1]')
+               AND p.version = json_extract(acquired.value, '$[2]')
+             JOIN observations o ON o.wake_event_id = p.wake_event_id
+               AND o.attempt_id = p.attempt_id
+             WHERE o.root_session_id = ? AND o.assignment_id = json_extract(acquired.value, '$[0]')
+             ON CONFLICT(consuming_agent_path, wake_event_id) DO NOTHING",
+        )
+        .bind(consuming_agent_path)
+        .bind(encode(&publications)?)
+        .bind(root_session_id)
         .execute(&mut *transaction)
         .await?;
-        append_observation_tx(
-            &mut transaction, assignment, attempt_id, ObservationKind::PartialResult,
-            format!("Provisional partial result v{version}; retrieve with get_agent_partial_result assignment_id={} attempt_id={attempt_id} version={version}. This is not accepted evidence or terminal completion.", assignment.assignment_id),
-            None,
-        ).await?;
         transaction.commit().await?;
-        self.notify_wake_waiters();
-        Ok(result)
+        Ok(())
+    }
+
+    /// Check only the wake identities in the bounded page the consumer read.
+    pub async fn consumed_partial_result_wakes(
+        &self,
+        consuming_agent_path: &str,
+        event_ids: &[WakeEventId],
+    ) -> StoreResult<HashSet<WakeEventId>> {
+        let ids = event_ids.iter().map(ToString::to_string).collect::<Vec<_>>();
+        sqlx::query_scalar::<_, String>(
+            "SELECT wake_event_id FROM partial_result_wake_consumptions
+             WHERE consuming_agent_path = ?
+               AND wake_event_id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(consuming_agent_path)
+        .bind(encode(&ids)?)
+        .fetch_all(&self.pool)
+        .await?
+        .iter()
+        .map(|value| parse_persisted_id(value, "partial_result_wake_consumptions.wake_event_id"))
+        .collect()
     }
 
     /// Read the latest or an exact immutable version, including historical

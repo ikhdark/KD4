@@ -19,6 +19,15 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "selectedOptionIndex": {
+          "description": "Zero-based index of an actual displayed choice, never of typed Other text.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [

@@ -143,6 +143,15 @@ impl SamplingRequestBaselines {
         self.command_mutation_intent_revision = revision;
     }
 
+    pub(crate) fn same_draft_scope(&self, other: &Self) -> bool {
+        self.mutation_revision == other.mutation_revision
+            && self.attributed_mutation_revision == other.attributed_mutation_revision
+            && self.command_mutation_intent_revision == other.command_mutation_intent_revision
+            && self.input_revision == other.input_revision
+            && self.instruction_revision == other.instruction_revision
+            && self.tool_exposure_revision == other.tool_exposure_revision
+    }
+
     fn revision_key(&self) -> String {
         format!(
             "mutation={};plan={};input={};tool_exposure={}",
@@ -192,6 +201,8 @@ struct SamplingToolOutcome {
     kind: SamplingToolOutcomeKind,
     skip_disposition: Option<ToolOutputSkipDisposition>,
     plan: Option<UpdatePlanArgs>,
+    plan_status_revision: Option<String>,
+    quiet_code_mode_result: bool,
     source_evidence: Option<Value>,
     source_artifact_id: Option<String>,
     failure_fingerprint: Option<String>,
@@ -266,6 +277,11 @@ impl SamplingToolOutcome {
             kind,
             skip_disposition: outcome_context.skip_disposition,
             plan,
+            plan_status_revision: signal
+                .filter(|signal| signal["kind"] == "plan_update" && signal["effect"] == "status_only")
+                .and_then(|signal| signal["revision"].as_str())
+                .map(str::to_owned),
+            quiet_code_mode_result: signal.is_some_and(|signal| signal["quiet_code_mode_result"] == true),
             source_evidence: sampling_source_evidence(signal),
             source_artifact_id: signal
                 .and_then(|signal| signal["source_artifact_id"].as_str())
@@ -502,6 +518,7 @@ struct SamplingRequestSignalState {
     direct_wait_agent_count: usize,
     direct_code_mode_exec_count: usize,
     explicit_completion: Option<(u64, String)>,
+    artifact_handoff_completion: Option<(u64, String)>,
     conflicting_explicit_completions: bool,
     code_mode_nested_tool_count: usize,
     code_mode_call_ordinals: BTreeMap<String, u64>,
@@ -1526,6 +1543,16 @@ impl SamplingRequestSignalCollector {
             state.explicit_completion = Some((ordinal, message.to_string()));
         }
 
+        if outcome.kind == SamplingToolOutcomeKind::Success
+            && !canonical_artifact_required
+            && let Some(message) = signal.as_ref()
+                .and_then(|signal| signal.get("artifact_handoff_completion"))
+                .and_then(Value::as_str)
+            && !message.is_empty()
+        {
+            state.artifact_handoff_completion = Some((ordinal, message.to_owned()));
+        }
+
         state.saw_canonical_artifact_requirement |= canonical_artifact_required;
         state.outcomes.push(outcome);
         if let Some(evidence_identity) = evidence_identity {
@@ -1539,7 +1566,70 @@ impl SamplingRequestSignalCollector {
 
 
 
-    fn explicit_completion(&self) -> Option<AuthoritativeWaitOwnerResult> {
+    /// Exactly one successful native status update, either direct or alone
+    /// inside one settled exec. No sibling evidence or interpretation is covered.
+    pub(crate) fn reconciled_only_plan_status(&self, revision: &str) -> bool {
+        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let [first, rest @ ..] = state.outcomes.as_slice() else {
+            return false;
+        };
+        if state.registered_count != 1
+            || state.explicit_completion.is_some()
+            || state.outcomes.iter().any(|outcome| {
+                outcome.kind != SamplingToolOutcomeKind::Success
+                    || outcome.background_process_id.is_some()
+                    || outcome.canonical_artifact_required
+            })
+        {
+            return false;
+        }
+        let is_update = |outcome: &SamplingToolOutcome| {
+            outcome.plan.is_some() && outcome.plan_status_revision.as_deref() == Some(revision)
+        };
+        match rest {
+            [] => state.code_mode_nested_tool_count == 0
+                && !first.nested_in_code_mode
+                && is_update(first),
+            [second] if state.direct_code_mode_exec_count == 1 && state.code_mode_nested_tool_count == 1 => {
+                let (nested, wrapper) = if first.nested_in_code_mode { (first, second) } else { (second, first) };
+                nested.nested_in_code_mode
+                    && !wrapper.nested_in_code_mode
+                    && wrapper.quiet_code_mode_result
+                    && wrapper.ordinal != nested.ordinal
+                    && nested.code_mode_cell_id.as_ref()
+                        .and_then(|cell| state.code_mode_cell_owners.get(cell)) == Some(&wrapper.ordinal)
+                    && is_update(nested)
+            }
+            _ => false,
+        }
+    }
+
+    fn artifact_handoff_completion(&self) -> Option<AuthoritativeWaitOwnerResult> {
+        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (ordinal, message) = state.artifact_handoff_completion.as_ref()?;
+        let [outcome] = state.outcomes.as_slice() else {
+            return None;
+        };
+        // The native handoff is terminal only when it has no sibling or
+        // nested action in the sample that could require interpretation.
+        if state.registered_count != 1 || state.code_mode_nested_tool_count != 0
+            || outcome.ordinal != *ordinal
+            || outcome.kind != SamplingToolOutcomeKind::Success
+            || outcome.nested_in_code_mode || outcome.background_process_id.is_some()
+        {
+            return None;
+        }
+        let source_call_id = state.call_ordinals.iter()
+            .find_map(|(call_id, index)| (index == ordinal).then(|| call_id.clone()))?;
+        Some(AuthoritativeWaitOwnerResult {
+            source_call_id: Some(source_call_id),
+            adapter: "artifact_handoff".to_string(),
+            value: serde_json::from_str(message).ok()?,
+            surfaceable_message: Some(message.clone()),
+        })
+    }
+
+    pub(crate) fn explicit_completion(&self) -> Option<AuthoritativeWaitOwnerResult> {
         let state = self
             .state
             .lock()
@@ -3344,6 +3434,10 @@ impl TurnExecutionControl {
         })
     }
 
+    pub(crate) fn plan_snapshot(&self) -> Option<&crate::plan_store::PlanExecutionSnapshot> {
+        self.plan.as_ref()
+    }
+
     pub(crate) fn has_pending_validation_for_stop(&self) -> bool {
         !self.pending_validation_processes.is_empty()
     }
@@ -4038,7 +4132,9 @@ impl TurnExecutionControl {
             .is_some_and(|plan| !plan.obligations.unresolved.is_empty());
         if !unresolved_requirements
             && self.input_revision == baselines.input_revision
-            && let Some(result) = collector.explicit_completion()
+            && let Some(result) = collector
+                .explicit_completion()
+                .or_else(|| collector.artifact_handoff_completion())
         {
             return SamplingConvergenceDecision {
                 continuation: ContinuationDisposition::SurfaceExistingResult,

@@ -8,6 +8,8 @@ version gating:
 | `thread/queue/list` | optional `cursor`, `limit` | `data`, `nextCursor`, optional `snapshot` |
 | `thread/queue/add` | `input`, optional `clientUserMessageId` | `queuedSubmission` |
 | `thread/queue/update` | `queuedSubmissionId`, `input` | `queuedSubmission` |
+| `thread/queue/replace` | `queuedSubmissionId`, `expectedRevision`, `input`, optional `operationId` | `queuedSubmission`, `obsoleteModelRequestsPrevented` |
+| `thread/queue/replace/status` | `operationId` | `receipt` (object or null) |
 | `thread/queue/delete` | `queuedSubmissionId` | `deleted` |
 | `thread/queue/reorder` | `queuedSubmissionIds` | `{}` |
 | `thread/queue/start` | `queuedSubmissionId` | `turn` |
@@ -23,6 +25,58 @@ The list snapshot exposes `revision`, `paused`, `pendingStart`, and bounded rece
 `acceptedSubmissions` receipts mapping queued submission IDs to turn IDs. An
 absent snapshot on an older peer, or an ID missing from the bounded receipts, is
 unknown or expired evidence, not proof of rejection or permission to resubmit.
+
+## Replace queued request (prototype)
+
+An app-server client can explicitly replace a queued follow-up that has no
+`clientUserMessageId`. This limits the prototype to queue-to-new-turn
+submissions; the Desktop's client-keyed Send now/steer path and existing
+Update action are unchanged.
+
+Use the submission ID and revision from the same list snapshot. The server
+checks both under the queue admission lock and replaces the typed input
+(including any sealed attachment) in the original slot. This does not start
+a turn, enqueue a second submission, or compare prompts for similarity.
+If dispatch has claimed the entry or it is no longer pending, the action
+rejects with `submissionDispatchInProgress` or `submissionNotPending` and
+does not submit either version. A stale revision while the target is still
+pending rejects with `queueRevisionMismatch`; a client-keyed entry rejects
+with `submissionSupportsSteer`. Do not fall back to adding a new entry on
+refusal or an unknown outcome.
+
+A committed change returns `obsoleteModelRequestsPrevented: 1`; an exact
+no-op returns `0`. This counts obsolete queued turn dispatches suppressed,
+not provider retries, billing, or a promise that the replacement will run.
+A changed replacement increments the queue revision; unchanged input does not.
+
+### Recovering a lost replacement reply
+
+Before sending a retryable replacement, keep its identity and request. Set
+`operationId` to the decimal `expectedRevision`, a colon, and a fresh canonical
+lowercase UUID (for example, `12:550e8400-e29b-41d4-a716-446655440000`).
+The ID is scoped to the thread and cannot be reused with a different revision.
+
+If the reply is lost, call `thread/queue/replace/status` with that thread and
+operation ID, without resending the replacement. A receipt reports the original
+`queuedSubmissionId` and `obsoleteModelRequestsPrevented` (including zero for a
+committed no-op), not whether the submission is still queued. The receipt and
+replacement commit together and survive reconnects and process restarts.
+`receipt: null` means unknown: the operation may not have committed, may still
+be in flight, or its receipt may have expired. A missing receipt or a failed
+lookup does not prove the replacement failed. Do not automatically resend the
+replacement, add a submission, start a turn, or mint a new operation ID on
+that basis. Older peers and calls without an operation ID do not provide this
+receipt.
+
+An exact repeat while the receipt is retained returns the original response,
+even after later queue changes, without writing the queue, issuing another
+change notification, or rereading local attachments. Reusing the operation ID
+with a different target or typed input is rejected with
+`replacementOperationConflict`. Up to 100 recent receipts per thread are
+retained, subject to the queue's storage limit. A receipt cannot be evicted
+while its original revision is still current; if a new receipt cannot be
+stored safely, the operation is rejected. After expiry the original revision
+cannot admit a new change.
 
 ## Execution and persistence
 

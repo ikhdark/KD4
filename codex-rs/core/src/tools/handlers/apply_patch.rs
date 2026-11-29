@@ -949,7 +949,8 @@ impl ApplyPatchHandler {
                     // A receipt replays the submitted revision guards, so only a
                     // fresh reconciled patch can recover from a stale guard.
                     let guard_mismatch = parse_error.is_revision_guard_mismatch();
-                    let retry = (!guard_mismatch).then(|| {
+                    let retry = (!guard_mismatch
+                        && !requested_hunks.iter().any(codex_apply_patch::Hunk::has_exact_anchor)).then(|| {
                         session.services.retained_patches.lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .retain(&retained_input, &turn_environment.environment_id,
@@ -1448,7 +1449,10 @@ async fn run_owned_patch(
             Some(ToolFailure::new(ToolFailureCode::PermissionDenied, "Patch execution was denied by the active permission policy."))
         } else { runtime.failure().cloned() };
         let result = emitter.finish(event_ctx, out, delta.as_ref()).await;
-        let unattempted = codex_apply_patch::parse_patch(&req.action.patch).map(|args|
+        let parsed = codex_apply_patch::parse_patch(&req.action.patch).ok();
+        let exact_anchor = parsed.as_ref().is_some_and(|args|
+            args.hunks.iter().any(codex_apply_patch::Hunk::has_exact_anchor));
+        let unattempted = parsed.map(|args|
             codex_apply_patch::AppliedPatchDelta::unattempted(&args.hunks, &req.action.cwd))
             .unwrap_or_default();
         let receipt_delta = if runtime.committed_delta().manifest().is_empty() {
@@ -1470,6 +1474,7 @@ async fn run_owned_patch(
                 // stale guard needs a fresh reconciled patch instead.
                 let retry = (req.action.cwd == *req.turn_environment.cwd()
                     && !runtime.revision_guard_mismatch()
+                    && !exact_anchor
                     && !terminal_failure.as_ref().is_some_and(|failure|
                         matches!(failure.code, ToolFailureCode::PermissionDenied | ToolFailureCode::Cancelled)))
                     .then(|| {

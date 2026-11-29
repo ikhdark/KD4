@@ -27,6 +27,20 @@ lifecycle scripts) and builds the SDK, even with local `--vendor-src`. It may
 download dependencies; local staging is not an offline/no-install check. Inspect
 the selected workload and obtain any required setup authorization first.
 The helper writes tarballs to `dist/npm/` by default; `--output-dir` overrides it.
+After an interruption, rerun the original staging command with the same inputs
+and output directory. It automatically reads `.npm-activation.json`, reports
+the committed tarballs, and starts at the next one without downloading, building,
+or packing again. If all tarballs committed, it only finishes cleanup and reports
+success. Once success has been reported, a later command starts a new staging
+run. Recovery matches the original package order, release version and source
+selection, and verifies the exact tarball bytes recorded in the receipt. A
+different request or differently prepared tarball does not take over a pending
+activation. If a write was in flight, files disagree with the receipt, or an
+older journal cannot establish the request identity, the command stops. Keep
+the journal, tarballs, and hidden backup/payload files for manual reconciliation;
+do not delete the journal to force a retry. An interruption before the
+activation journal was created requires staging again.
+
 Native tarballs contain the canonical runtime tree under `vendor/<target>/`;
 the launcher and SDK do not embed native payloads.
 Current KD4 native packages do not require or build sandbox helpers.

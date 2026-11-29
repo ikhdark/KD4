@@ -111,6 +111,18 @@ async fn group(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Functi
         "count_semantics":"sum of original reported counts, not unique physical defects",
     }));
     crate::tools::context::ensure_exact_model_delivery(&output, &invocation)?;
+    // A large nested group can be returned as a recovery pointer instead
+    // of the reports. Leave those wakes deliverable rather than acknowledging
+    // an acquisition that did not include the report bodies.
+    let reports_inline = !matches!(
+        invocation.source,
+        crate::tools::context::ToolCallSource::CodeMode { .. }
+    ) || serde_json::to_vec(output.value()).is_ok_and(|encoded| {
+        encoded.len() <= codex_code_mode::host::MAX_FRAME_BYTES / 2 - 1024 * 1024
+    });
+    if reports_inline && let Some(root) = coordinator.root_session_id() {
+        record_result_consumption(&invocation, &store, &root, &reports).await;
+    }
     Ok(boxed_tool_output(output))
 }
 
@@ -245,17 +257,12 @@ async fn publish(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Func
 }
 
 async fn get(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, FunctionCallError> {
-    let ToolInvocation {
-        session,
-        step_context,
-        payload,
-        ..
-    } = invocation;
-    let args: GetArgs = parse_arguments(&function_arguments(payload)?)?;
+    let args: GetArgs = parse_arguments(&function_arguments(invocation.payload.clone())?)?;
     let assignment_id = parse_assignment_id(GET_TOOL, &args.assignment_id)?;
-    let coordinator = session.services.agent_control.task_coordinator();
-    let task =
-        load_authorized_task(coordinator, &step_context.turn, assignment_id, 0, GET_TOOL).await?;
+    let coordinator = invocation.session.services.agent_control.task_coordinator();
+    let task = load_authorized_task(
+        coordinator, &invocation.step_context.turn, assignment_id, 0, GET_TOOL,
+    ).await?;
     let attempt_id = args
         .attempt_id
         .as_deref()
@@ -265,16 +272,42 @@ async fn get(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Function
     let store = coordinator.store().ok_or_else(|| {
         FunctionCallError::RespondToModel(format!("{GET_TOOL}: task store is unavailable"))
     })?;
+    let root = task.assignment.root_session_id;
     let result = store
-        .get_agent_partial_result(
-            task.assignment.root_session_id,
-            assignment_id,
-            attempt_id,
-            args.version,
-        )
+        .get_agent_partial_result(root.clone(), assignment_id, attempt_id, args.version)
         .await
         .map_err(|error| task_store_error(GET_TOOL, error))?;
-    Ok(boxed_tool_output(output(assignment_id, result)))
+    let response = output(assignment_id, result);
+    if let Some(result) = &response.partial_result
+        && crate::tools::context::ensure_exact_model_delivery(&response, &invocation).is_ok()
+    {
+        record_result_consumption(&invocation, &store, &root, std::slice::from_ref(result)).await;
+    }
+    Ok(boxed_tool_output(response))
+}
+
+// The native tool acquisition itself is the consumer boundary (including
+// nested Code Mode calls). Never acknowledge an absent, unauthorized,
+// truncated direct response, or a call already cancelled before acquisition.
+async fn record_result_consumption(
+    invocation: &ToolInvocation,
+    store: &codex_agent_task_store::LocalAgentTaskStore,
+    root: &str,
+    results: &[AgentPartialResult],
+) {
+    let consuming_agent_path = invocation.step_context.turn.session_source
+        .get_agent_path()
+        .unwrap_or_else(AgentPath::root)
+        .to_string();
+    tokio::select! {
+        biased;
+        _ = invocation.cancellation_token.cancelled() => {}
+        result = store.record_partial_result_consumption(root, &consuming_agent_path, results) => {
+            if let Err(error) = result {
+                tracing::warn!(%error, "could not retain partial-result consumption; wake remains deliverable");
+            }
+        }
+    }
 }
 
 fn publish_spec() -> ToolSpec {

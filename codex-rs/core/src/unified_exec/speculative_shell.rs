@@ -30,14 +30,14 @@
 //! own process. An accepted host is attributed to the consuming call's process
 //! observation scope as its requested root (creation time kept, hand-off time added).
 //!
-//! Automatic for eligible Windows launches.
+//! Automatic for eligible Windows launches; `KD4_SPECULATIVE_SHELL=0` retains
+//! demand-driven startup without spare processes.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-#[cfg(windows)]
 use std::sync::LazyLock;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::AtomicBool;
@@ -55,6 +55,7 @@ const BOOTSTRAP_PIPE_ENV: &str = "KD4_SPECULATIVE_SHELL_PIPE";
 const BOOTSTRAP_LOGIN_ENV: &str = "KD4_SPECULATIVE_SHELL_LOGIN";
 /// Per-thread variable bound at handoff so spares can serve any thread.
 const LATE_BOUND_ENV: &str = "CODEX_THREAD_ID";
+const ENABLE_ENV: &str = "KD4_SPECULATIVE_SHELL";
 /// Process-wide bound on idle speculative hosts.
 #[cfg(windows)]
 const POOL_CAP: usize = 2;
@@ -73,6 +74,13 @@ const HANDOFF_TIMEOUT: Duration = Duration::from_secs(5);
 /// Only a ready host receiving `C` (commit) may reply `A` (accepted) and run.
 #[cfg(windows)]
 const BOOTSTRAP: &str = include_str!("speculative_shell_bootstrap.ps1");
+
+fn enabled() -> bool {
+    static ENABLED: LazyLock<bool> = LazyLock::new(|| {
+        cfg!(windows) && std::env::var_os(ENABLE_ENV).is_none_or(|value| value != "0")
+    });
+    *ENABLED
+}
 
 /// Everything that shapes a launch except the script and the late-bound thread id.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,7 +107,7 @@ impl SpeculativeShellKey {
         env: &HashMap<String, String>,
         arg0: &Option<String>,
     ) -> Option<SpeculativeLaunch<'a>> {
-        if !cfg!(windows) {
+        if !enabled() {
             return None;
         }
         let (program, rest) = command.split_first()?;
@@ -210,7 +218,7 @@ tokio::task_local! {
 
 impl SpeculativeCommitWatch {
     pub(crate) fn new(observe: bool) -> Self {
-        Self((observe && cfg!(windows)).then(Arc::default))
+        Self((observe && enabled()).then(Arc::default))
     }
 
     pub(crate) fn current_or_new() -> Self {
@@ -392,7 +400,7 @@ impl SpeculativeShellSlot {
 
     /// Lookahead: an announced shell-capable call re-arms this session's last key.
     pub(crate) fn prime(&self) {
-        if !cfg!(windows) {
+        if !enabled() {
             return;
         }
         let Some(key) = self

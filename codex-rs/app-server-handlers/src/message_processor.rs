@@ -1611,6 +1611,16 @@ impl MessageProcessor {
                         .update(params)
                         .await
                         .map(|response| Some(response.into())),
+                    ClientRequest::ThreadQueueReplace { params, .. } => self
+                        .thread_queue_processor
+                        .replace(params)
+                        .await
+                        .map(|response| Some(response.into())),
+                    ClientRequest::ThreadQueueReplaceStatus { params, .. } => self
+                        .thread_queue_processor
+                        .replace_status(params)
+                        .await
+                        .map(|response| Some(response.into())),
                     ClientRequest::ThreadQueueDelete { params, .. } => self
                         .thread_queue_processor
                         .delete(params)

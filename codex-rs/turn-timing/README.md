@@ -125,9 +125,9 @@ manufacture those observations from server flush or elapsed residuals.
 
 These captures are separate from [runtime metrics and OpenTelemetry export](../runtime-config/src/config/schema.md#runtime-metrics).
 
-`CODEX_RUNTIME_OBSERVATIONS_DIR` selects an existing absolute private capture
-directory. An explicit non-`1` value of `CODEX_RUNTIME_OBSERVATIONS` disables
-capture; older binaries require `1` alongside the directory.
+Runtime capture requires `CODEX_RUNTIME_OBSERVATIONS=1` and
+`CODEX_RUNTIME_OBSERVATIONS_DIR` set to an existing absolute private capture
+directory. Supplying a destination alone does not authorize capture.
 `protocol::timing::observations` retains content-free, sequence-numbered JSONL
 with exact identities and the process clock, independently of terminal snapshots.
 The synchronous runtime journal uses 32 MiB per segment. Separate lanes cover
@@ -147,9 +147,9 @@ open, its observations fall back to the runtime budget and rows identify
 `unavailable_journal_lanes`; lane isolation is then unavailable. The
 [journal owner](../protocol/src/timing/observations.rs) defines these limits.
 The numeric `client_probe` format and genuine provider token capture are unchanged.
-For the client-probe journal, set `CODEX_CLIENT_OBSERVATIONS_DIR` to the
-absolute path of an existing private directory. An explicit non-`1` value of
-`CODEX_CLIENT_OBSERVATIONS` disables it.
+The client-probe journal requires `CODEX_CLIENT_OBSERVATIONS=1` and
+`CODEX_CLIENT_OBSERVATIONS_DIR` set to the absolute path of an existing private
+directory.
 
 The journal covers stream milestones, accepted/settled tools, nested dispatch and
 promise settlement, validated `run_graph` node scopes, agent spawn/completion

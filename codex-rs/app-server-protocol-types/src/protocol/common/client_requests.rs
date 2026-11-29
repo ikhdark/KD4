@@ -603,6 +603,7 @@ client_request_definitions! {
         serialization: thread_id(params.thread_id),
         response: v2::ThreadMetadataUpdateResponse,
     },
+    #[experimental("thread/settings/update")]
     ThreadSettingsUpdate => "thread/settings/update" {
         params: v2::ThreadSettingsUpdateParams,
         inspect_params: true,
@@ -658,6 +659,16 @@ client_request_definitions! {
         params: v2::ThreadQueueUpdateParams,
         serialization: thread_id(params.thread_id),
         response: v2::ThreadQueueUpdateResponse,
+    },
+    ThreadQueueReplace => "thread/queue/replace" {
+        params: v2::ThreadQueueReplaceParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::ThreadQueueReplaceResponse,
+    },
+    ThreadQueueReplaceStatus => "thread/queue/replace/status" {
+        params: v2::ThreadQueueReplaceStatusParams,
+        serialization: None,
+        response: v2::ThreadQueueReplaceStatusResponse,
     },
     ThreadQueueDelete => "thread/queue/delete" {
         params: v2::ThreadQueueDeleteParams,
@@ -961,36 +972,43 @@ client_request_definitions! {
         serialization: global("config"),
         response: v2::ExperimentalFeatureEnablementSetResponse,
     },
+    #[experimental("remoteControl/enable")]
     RemoteControlEnable => "remoteControl/enable" {
         params: #[ts(optional = nullable)] #[serde(skip_serializing_if = "Option::is_none")] v2::NullableRemoteControlEnableParams,
         serialization: global("remote-control"),
         response: v2::RemoteControlEnableResponse,
     },
+    #[experimental("remoteControl/disable")]
     RemoteControlDisable => "remoteControl/disable" {
         params: #[ts(optional = nullable)] #[serde(skip_serializing_if = "Option::is_none")] v2::NullableRemoteControlDisableParams,
         serialization: global("remote-control"),
         response: v2::RemoteControlDisableResponse,
     },
+    #[experimental("remoteControl/status/read")]
     RemoteControlStatusRead => "remoteControl/status/read" {
         params: #[ts(optional, type = "null | Record<string, never>")] #[schemars(default, schema_with = "crate::schema_support::no_params_schema")] #[serde(skip_serializing_if = "Option::is_none")] Option<()>,
         serialization: global_shared_read("remote-control"),
         response: v2::RemoteControlStatusReadResponse,
     },
+    #[experimental("remoteControl/pairing/start")]
     RemoteControlPairingStart => "remoteControl/pairing/start" {
         params: v2::RemoteControlPairingStartParams,
         serialization: global("remote-control-pairing"),
         response: v2::RemoteControlPairingStartResponse,
     },
+    #[experimental("remoteControl/pairing/status")]
     RemoteControlPairingStatus => "remoteControl/pairing/status" {
         params: v2::RemoteControlPairingStatusParams,
         serialization: global_shared_read("remote-control-pairing"),
         response: v2::RemoteControlPairingStatusResponse,
     },
+    #[experimental("remoteControl/client/list")]
     RemoteControlClientsList => "remoteControl/client/list" {
         params: v2::RemoteControlClientsListParams,
         serialization: global_shared_read("remote-control-clients"),
         response: v2::RemoteControlClientsListResponse,
     },
+    #[experimental("remoteControl/client/revoke")]
     RemoteControlClientsRevoke => "remoteControl/client/revoke" {
         params: v2::RemoteControlClientsRevokeParams,
         serialization: global("remote-control-clients"),
@@ -1135,24 +1153,28 @@ client_request_definitions! {
         serialization: command_process_id(params.process_id),
         response: v2::CommandExecResizeResponse,
     },
+    #[experimental("process/spawn")]
     /// Spawn a standalone process (argv vector) without a Codex sandbox.
     ProcessSpawn => "process/spawn" {
         params: v2::ProcessSpawnParams,
         serialization: process_handle(params.process_handle),
         response: v2::ProcessSpawnResponse,
     },
+    #[experimental("process/writeStdin")]
     /// Write stdin bytes to a running `process/spawn` session or close stdin.
     ProcessWriteStdin => "process/writeStdin" {
         params: v2::ProcessWriteStdinParams,
         serialization: process_handle(params.process_handle),
         response: v2::ProcessWriteStdinResponse,
     },
+    #[experimental("process/kill")]
     /// Terminate a running `process/spawn` session by client-supplied `processHandle`.
     ProcessKill => "process/kill" {
         params: v2::ProcessKillParams,
         serialization: process_handle(params.process_handle),
         response: v2::ProcessKillResponse,
     },
+    #[experimental("process/resizePty")]
     /// Resize a running PTY-backed `process/spawn` session by client-supplied `processHandle`.
     ProcessResizePty => "process/resizePty" {
         params: v2::ProcessResizePtyParams,

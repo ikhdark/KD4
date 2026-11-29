@@ -181,6 +181,62 @@ new read. Propagate refusals with the original evidence; do not cache them
 or treat them as an empty selection. If the consumer requested a fresh
 native receipt, call the owner instead of reusing the previous value.
 
+## Check exact publication before handing off to semantic review
+
+If the complete intended contents of each edited local UTF-8 file are already
+known, compute them from the pinned preimages and declared edits **before**
+publishing. After an exact, committed patch receipt for the declared files, run
+the check below in the **same cell**, before closing plan obligations or
+reporting success. Use the original bytes, including BOM and line endings, and
+keep each file at most 64 KiB. On success, pass the native byte digests to the
+normal final response; do not schedule a model pass to confirm them.
+
+<!-- verifyPublishedBytes -->
+```js
+async function verifyPublishedBytes(expected) {
+  // expected: [path, complete intended UTF-8 text][] from before the write.
+  const reads = await Promise.allSettled(expected.map(([path, bytes]) =>
+    verify_file_bytes(path, bytes)));
+  const mismatches = reads.flatMap((read, i) => {
+    if (read.status === "fulfilled") return [];
+    const [path, content] = expected[i];
+    const wanted = new TextEncoder().encode(content);
+    const receipt = read.reason.evidence;
+    const row = receipt?.results?.[0];
+    const issue = {path, reason: read.reason.tool_failure?.message ?? read.reason.message};
+    if (receipt?.read_mode === "byte_ranges" &&
+        receipt.selector_coordinate_space === "source_bytes" &&
+        receipt.complete === true && Number.isSafeInteger(receipt.file_bytes) &&
+        row?.status === "ok" && row.complete === true &&
+        row.canonical_range?.start === 0 &&
+        row.canonical_range.end === Math.min(receipt.file_bytes, Math.max(1, wanted.length)) &&
+        row.data_hex?.length === row.canonical_range.end * 2) {
+      const actualSize = receipt.file_bytes;
+      const actual = row.data_hex;
+      let offset = 0;
+      while (offset < Math.min(wanted.length, actualSize) &&
+             wanted[offset] === parseInt(actual.slice(offset * 2, offset * 2 + 2), 16)) offset++;
+      if (offset < Math.min(wanted.length, actualSize)) {
+        Object.assign(issue, {offset, expectedByte: wanted[offset],
+          actualByte: parseInt(actual.slice(offset * 2, offset * 2 + 2), 16)});
+      }
+      Object.assign(issue, {expectedSize: wanted.length, actualSize});
+    }
+    return [issue];
+  });
+  if (mismatches.length) throw new Error("Published bytes not verified: " + JSON.stringify(mismatches));
+  return reads.map(r => r.value);
+}
+```
+
+On failure, return every affected path, the first differing byte (zero-based
+offset, expected and actual byte values) when available, and any size difference.
+An unreadable or incomplete selection is unverified, not an empty file. Do
+not retry a committed or uncertain write to obtain a pass. The check proves
+only the declared files at readback time; it does not establish worktree-wide
+scope, rule out subsequent writes, or assess whether the edits are correct.
+Keep independent semantic review when the task calls for it.
+
 ## A sparse change to an already-consumed text window
 
 This optional cell function projects one contiguous line splice. Use it only for two **complete selections** of the same logical window, when the consumer still has the exact earlier body. For each selection, check the native result and selector status/completeness; construct `{scope, sha, body}` from its identity and exact text. Bind `scope` to the environment, canonical path, representation and selector; `sha` is its full source revision hash. Pass the consumer's confirmed base hash as `expected`, **not** a hash inferred from the latest read. If the base was retired, truncated, or never seen, pass `null`. Retaining a value locally does not prove the consumer saw it.

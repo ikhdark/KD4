@@ -131,6 +131,7 @@ pub struct ThreadStartParams {
     pub thread_source: Option<ThreadSource>,
     /// Optional project identity for this new thread. Durable threads persist
     /// the assignment; ephemeral threads expose it only in live responses.
+    #[experimental("thread/start.projectId")]
     #[ts(optional = nullable)]
     pub project_id: Option<String>,
     /// Optional sticky environments for this thread.
@@ -219,6 +220,11 @@ impl ThreadStartResponse {
 #[ts(export_to = "v2/")]
 pub struct ThreadSettingsUpdateParams {
     pub thread_id: String,
+    /// Unique client correlation ID for this update on the subscribed connection.
+    /// The RPC acknowledges enqueueing only; await the matching notification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub update_id: Option<String>,
     /// Preferences for future subagents in this chat, independent of parent settings.
     /// Explicit per-spawn overrides remain supported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -228,6 +234,7 @@ pub struct ThreadSettingsUpdateParams {
     #[ts(optional = nullable)]
     pub cwd: Option<PathBuf>,
     /// Override the approval policy for subsequent turns.
+    #[experimental(nested)]
     #[ts(optional = nullable)]
     pub approval_policy: Option<AskForApproval>,
     /// Legacy compatibility selection; KD4 always executes with full access.
@@ -235,11 +242,13 @@ pub struct ThreadSettingsUpdateParams {
     pub sandbox_policy: Option<SandboxPolicy>,
     /// Compatibility permission profile, normalized to full access by KD4.
     /// Does not bypass the independent approval policy.
+    #[experimental("thread/settings/update.permissionProfile")]
     #[serde(default)]
     #[ts(optional = nullable)]
     pub permission_profile: Option<PermissionProfile>,
     /// Select a named permissions profile id for subsequent turns. Cannot be
     /// combined with `sandboxPolicy` or `permissionProfile`.
+    #[experimental("thread/settings/update.permissions")]
     #[ts(optional = nullable)]
     pub permissions: Option<String>,
     /// Override the model for subsequent turns.
@@ -265,6 +274,7 @@ pub struct ThreadSettingsUpdateParams {
     ///
     /// For `collaboration_mode.settings.developer_instructions`, `null` means
     /// "use the built-in instructions for the selected mode".
+    #[experimental("thread/settings/update.collaborationMode")]
     #[ts(optional = nullable)]
     pub collaboration_mode: Option<CollaborationMode>,
     /// Override the personality for subsequent turns.
@@ -317,6 +327,19 @@ pub struct ThreadSettings {
 pub struct ThreadSettingsUpdatedNotification {
     pub thread_id: String,
     pub thread_settings: ThreadSettings,
+    /// Only present on the confirmation for the requesting connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub update_id: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadSettingsUpdateRejectedNotification {
+    pub thread_id: String,
+    pub update_id: String,
+    pub message: String,
 }
 
 #[derive(
@@ -786,6 +809,7 @@ pub struct ThreadSetNameResponse {}
 pub struct ThreadMetadataUpdateParams {
     pub thread_id: String,
     /// Omit to leave unchanged, use an empty string to clear, or assign an existing project.
+    #[experimental("thread/metadata/update.projectId")]
     #[ts(optional = nullable)]
     pub project_id: Option<String>,
     /// Patch the stored Git metadata for this thread.

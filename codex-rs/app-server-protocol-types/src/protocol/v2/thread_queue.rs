@@ -103,6 +103,56 @@ pub struct ThreadQueueUpdateResponse {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
+pub struct ThreadQueueReplaceParams {
+    pub thread_id: String,
+    pub queued_submission_id: String,
+    /// Revision from the same queue snapshot as the selected submission.
+    #[ts(type = "number")]
+    pub expected_revision: u64,
+    pub input: Vec<UserInput>,
+    /// Optional retry identity, formatted as `<expectedRevision>:<canonical lowercase UUID>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub operation_id: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadQueueReplaceResponse {
+    pub queued_submission: QueuedSubmission,
+    /// One obsolete queued dispatch prevented if the effective input changed; otherwise zero.
+    pub obsolete_model_requests_prevented: u8,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadQueueReplaceStatusParams {
+    pub thread_id: String,
+    /// Exact operation identity supplied to `thread/queue/replace`.
+    pub operation_id: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadQueueReplaceReceipt {
+    pub queued_submission_id: String,
+    pub obsolete_model_requests_prevented: u8,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadQueueReplaceStatusResponse {
+    /// A committed operation's disposition, or null for unknown/expired.
+    pub receipt: Option<ThreadQueueReplaceReceipt>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
 pub struct ThreadQueueDeleteParams {
     pub thread_id: String,
     pub queued_submission_id: String,

@@ -552,30 +552,6 @@
             },
             "method": {
               "enum": [
-                "thread/settings/update"
-              ],
-              "title": "Thread/settings/updateRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/v2/ThreadSettingsUpdateParams"
-            }
-          },
-          "required": [
-            "id",
-            "method",
-            "params"
-          ],
-          "title": "Thread/settings/updateRequest",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/v2/RequestId"
-            },
-            "method": {
-              "enum": [
                 "thread/unarchive"
               ],
               "title": "Thread/unarchiveRequestMethod",
@@ -807,6 +783,54 @@
             "params"
           ],
           "title": "Thread/queue/updateRequest",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "$ref": "#/definitions/v2/RequestId"
+            },
+            "method": {
+              "enum": [
+                "thread/queue/replace"
+              ],
+              "title": "Thread/queue/replaceRequestMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/v2/ThreadQueueReplaceParams"
+            }
+          },
+          "required": [
+            "id",
+            "method",
+            "params"
+          ],
+          "title": "Thread/queue/replaceRequest",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "$ref": "#/definitions/v2/RequestId"
+            },
+            "method": {
+              "enum": [
+                "thread/queue/replace/status"
+              ],
+              "title": "Thread/queue/replace/statusRequestMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/v2/ThreadQueueReplaceStatusParams"
+            }
+          },
+          "required": [
+            "id",
+            "method",
+            "params"
+          ],
+          "title": "Thread/queue/replace/statusRequest",
           "type": "object"
         },
         {
@@ -2210,193 +2234,6 @@
           "type": "object"
         },
         {
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/v2/RequestId"
-            },
-            "method": {
-              "enum": [
-                "remoteControl/enable"
-              ],
-              "title": "RemoteControl/enableRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "anyOf": [
-                {
-                  "$ref": "#/definitions/v2/RemoteControlEnableParams"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            }
-          },
-          "required": [
-            "id",
-            "method"
-          ],
-          "title": "RemoteControl/enableRequest",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/v2/RequestId"
-            },
-            "method": {
-              "enum": [
-                "remoteControl/disable"
-              ],
-              "title": "RemoteControl/disableRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "anyOf": [
-                {
-                  "$ref": "#/definitions/v2/RemoteControlDisableParams"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            }
-          },
-          "required": [
-            "id",
-            "method"
-          ],
-          "title": "RemoteControl/disableRequest",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/v2/RequestId"
-            },
-            "method": {
-              "enum": [
-                "remoteControl/status/read"
-              ],
-              "title": "RemoteControl/status/readRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "anyOf": [
-                {
-                  "type": "null"
-                },
-                {
-                  "maxProperties": 0,
-                  "type": "object"
-                }
-              ]
-            }
-          },
-          "required": [
-            "id",
-            "method"
-          ],
-          "title": "RemoteControl/status/readRequest",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/v2/RequestId"
-            },
-            "method": {
-              "enum": [
-                "remoteControl/pairing/start"
-              ],
-              "title": "RemoteControl/pairing/startRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/v2/RemoteControlPairingStartParams"
-            }
-          },
-          "required": [
-            "id",
-            "method",
-            "params"
-          ],
-          "title": "RemoteControl/pairing/startRequest",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/v2/RequestId"
-            },
-            "method": {
-              "enum": [
-                "remoteControl/pairing/status"
-              ],
-              "title": "RemoteControl/pairing/statusRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/v2/RemoteControlPairingStatusParams"
-            }
-          },
-          "required": [
-            "id",
-            "method",
-            "params"
-          ],
-          "title": "RemoteControl/pairing/statusRequest",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/v2/RequestId"
-            },
-            "method": {
-              "enum": [
-                "remoteControl/client/list"
-              ],
-              "title": "RemoteControl/client/listRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/v2/RemoteControlClientsListParams"
-            }
-          },
-          "required": [
-            "id",
-            "method",
-            "params"
-          ],
-          "title": "RemoteControl/client/listRequest",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/v2/RequestId"
-            },
-            "method": {
-              "enum": [
-                "remoteControl/client/revoke"
-              ],
-              "title": "RemoteControl/client/revokeRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/v2/RemoteControlClientsRevokeParams"
-            }
-          },
-          "required": [
-            "id",
-            "method",
-            "params"
-          ],
-          "title": "RemoteControl/client/revokeRequest",
-          "type": "object"
-        },
-        {
           "description": "Lists collaboration mode presets.",
           "properties": {
             "id": {
@@ -2994,106 +2831,6 @@
             "params"
           ],
           "title": "Command/exec/resizeRequest",
-          "type": "object"
-        },
-        {
-          "description": "Spawn a standalone process (argv vector) without a Codex sandbox.",
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/v2/RequestId"
-            },
-            "method": {
-              "enum": [
-                "process/spawn"
-              ],
-              "title": "Process/spawnRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/v2/ProcessSpawnParams"
-            }
-          },
-          "required": [
-            "id",
-            "method",
-            "params"
-          ],
-          "title": "Process/spawnRequest",
-          "type": "object"
-        },
-        {
-          "description": "Write stdin bytes to a running `process/spawn` session or close stdin.",
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/v2/RequestId"
-            },
-            "method": {
-              "enum": [
-                "process/writeStdin"
-              ],
-              "title": "Process/writeStdinRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/v2/ProcessWriteStdinParams"
-            }
-          },
-          "required": [
-            "id",
-            "method",
-            "params"
-          ],
-          "title": "Process/writeStdinRequest",
-          "type": "object"
-        },
-        {
-          "description": "Terminate a running `process/spawn` session by client-supplied `processHandle`.",
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/v2/RequestId"
-            },
-            "method": {
-              "enum": [
-                "process/kill"
-              ],
-              "title": "Process/killRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/v2/ProcessKillParams"
-            }
-          },
-          "required": [
-            "id",
-            "method",
-            "params"
-          ],
-          "title": "Process/killRequest",
-          "type": "object"
-        },
-        {
-          "description": "Resize a running PTY-backed `process/spawn` session by client-supplied `processHandle`.",
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/v2/RequestId"
-            },
-            "method": {
-              "enum": [
-                "process/resizePty"
-              ],
-              "title": "Process/resizePtyRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/v2/ProcessResizePtyParams"
-            }
-          },
-          "required": [
-            "id",
-            "method",
-            "params"
-          ],
-          "title": "Process/resizePtyRequest",
           "type": "object"
         },
         {
@@ -6129,48 +5866,6 @@
           "type": "object"
         },
         {
-          "description": "Stream base64-encoded stdout/stderr chunks for a running `process/spawn` session.",
-          "properties": {
-            "method": {
-              "enum": [
-                "process/outputDelta"
-              ],
-              "title": "Process/outputDeltaNotificationMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/v2/ProcessOutputDeltaNotification"
-            }
-          },
-          "required": [
-            "method",
-            "params"
-          ],
-          "title": "Process/outputDeltaNotification",
-          "type": "object"
-        },
-        {
-          "description": "Final exit notification for a `process/spawn` session.",
-          "properties": {
-            "method": {
-              "enum": [
-                "process/exited"
-              ],
-              "title": "Process/exitedNotificationMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/v2/ProcessExitedNotification"
-            }
-          },
-          "required": [
-            "method",
-            "params"
-          ],
-          "title": "Process/exitedNotification",
-          "type": "object"
-        },
-        {
           "properties": {
             "method": {
               "enum": [
@@ -7128,6 +6823,15 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "selectedOptionIndex": {
+          "description": "Zero-based index of an actual displayed choice, never of typed Other text.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [
@@ -15394,30 +15098,6 @@
         ],
         "type": "string"
       },
-      "NullableRemoteControlDisableParams": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "anyOf": [
-          {
-            "$ref": "#/definitions/v2/RemoteControlDisableParams"
-          },
-          {
-            "type": "null"
-          }
-        ],
-        "title": "Nullable_RemoteControlDisableParams"
-      },
-      "NullableRemoteControlEnableParams": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "anyOf": [
-          {
-            "$ref": "#/definitions/v2/RemoteControlEnableParams"
-          },
-          {
-            "type": "null"
-          }
-        ],
-        "title": "Nullable_RemoteControlEnableParams"
-      },
       "OverriddenMetadata": {
         "properties": {
           "effectiveValue": true,
@@ -16891,102 +16571,6 @@
         ],
         "type": "object"
       },
-      "ProcessExitedNotification": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "description": "Final process exit notification for `process/spawn`.",
-        "properties": {
-          "exitCode": {
-            "description": "Process exit code.",
-            "format": "int32",
-            "type": "integer"
-          },
-          "processHandle": {
-            "description": "Client-supplied, connection-scoped `processHandle` from `process/spawn`.",
-            "type": "string"
-          },
-          "stderr": {
-            "description": "Buffered stderr capture.\n\nEmpty when stderr was streamed via `process/outputDelta`.",
-            "type": "string"
-          },
-          "stderrBase64": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "stderrCapReached": {
-            "description": "Whether stderr reached `outputBytesCap`.\n\nIn streaming mode, stderr is empty and cap state is also reported on the final stderr `process/outputDelta` notification.",
-            "type": "boolean"
-          },
-          "stderrCapture": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/ProcessOutputCaptureState"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "stdout": {
-            "description": "Buffered stdout capture.\n\nEmpty when stdout was streamed via `process/outputDelta`.",
-            "type": "string"
-          },
-          "stdoutBase64": {
-            "description": "Exact undelivered stdout suffix, appended after streamed raw deltas. When present use these bytes, not the lossy legacy text projection.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "stdoutCapReached": {
-            "description": "Whether stdout reached `outputBytesCap`.\n\nIn streaming mode, stdout is empty and cap state is also reported on the final stdout `process/outputDelta` notification.",
-            "type": "boolean"
-          },
-          "stdoutCapture": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/ProcessOutputCaptureState"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Root exit does not establish output EOF; post-exit drain is bounded independently of the execution timeout and byte cap."
-          }
-        },
-        "required": [
-          "exitCode",
-          "processHandle",
-          "stderr",
-          "stderrCapReached",
-          "stdout",
-          "stdoutCapReached"
-        ],
-        "title": "ProcessExitedNotification",
-        "type": "object"
-      },
-      "ProcessKillParams": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "description": "Terminate a running `process/spawn` session.",
-        "properties": {
-          "processHandle": {
-            "description": "Client-supplied, connection-scoped `processHandle` from `process/spawn`.",
-            "type": "string"
-          }
-        },
-        "required": [
-          "processHandle"
-        ],
-        "title": "ProcessKillParams",
-        "type": "object"
-      },
-      "ProcessKillResponse": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "description": "Empty success response for `process/kill`.",
-        "title": "ProcessKillResponse",
-        "type": "object"
-      },
       "ProcessOutputCaptureState": {
         "description": "Per-stream capture facts, independent of the root process exit status. Complete capture requires `reachedEof` and neither limit flag. A closed producer without EOF can indicate read failure or forced reader shutdown.",
         "properties": {
@@ -17007,40 +16591,6 @@
         ],
         "type": "object"
       },
-      "ProcessOutputDeltaNotification": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "description": "Base64-encoded output chunk emitted for a streaming `process/spawn` request.",
-        "properties": {
-          "capReached": {
-            "description": "True on the final streamed chunk for this stream when output was truncated by `outputBytesCap`.",
-            "type": "boolean"
-          },
-          "deltaBase64": {
-            "description": "Base64-encoded output bytes.",
-            "type": "string"
-          },
-          "processHandle": {
-            "description": "Client-supplied, connection-scoped `processHandle` from `process/spawn`.",
-            "type": "string"
-          },
-          "stream": {
-            "allOf": [
-              {
-                "$ref": "#/definitions/v2/ProcessOutputStream"
-              }
-            ],
-            "description": "Output stream this chunk belongs to."
-          }
-        },
-        "required": [
-          "capReached",
-          "deltaBase64",
-          "processHandle",
-          "stream"
-        ],
-        "title": "ProcessOutputDeltaNotification",
-        "type": "object"
-      },
       "ProcessOutputStream": {
         "description": "Stream label for `process/outputDelta` notifications.",
         "oneOf": [
@@ -17059,159 +16609,6 @@
             "type": "string"
           }
         ]
-      },
-      "ProcessResizePtyParams": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "description": "Resize a running PTY-backed `process/spawn` session.",
-        "properties": {
-          "processHandle": {
-            "description": "Client-supplied, connection-scoped `processHandle` from `process/spawn`.",
-            "type": "string"
-          },
-          "size": {
-            "allOf": [
-              {
-                "$ref": "#/definitions/v2/PtyTerminalSize"
-              }
-            ],
-            "description": "New PTY size in character cells."
-          }
-        },
-        "required": [
-          "processHandle",
-          "size"
-        ],
-        "title": "ProcessResizePtyParams",
-        "type": "object"
-      },
-      "ProcessResizePtyResponse": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "description": "Empty success response for `process/resizePty`.",
-        "title": "ProcessResizePtyResponse",
-        "type": "object"
-      },
-      "ProcessSpawnParams": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "description": "Spawn a standalone process (argv vector) without a Codex sandbox on the host where the app server is running.\n\n`process/spawn` returns after the process has started and the connection-scoped `processHandle` has been registered. Process output and exit are reported via `process/outputDelta` and `process/exited` notifications.",
-        "properties": {
-          "command": {
-            "description": "Command argv vector. Empty arrays are rejected.",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "cwd": {
-            "allOf": [
-              {
-                "$ref": "#/definitions/v2/AbsolutePathBuf"
-              }
-            ],
-            "description": "Absolute working directory for the process."
-          },
-          "env": {
-            "additionalProperties": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "description": "Optional environment overrides merged into the app-server process environment.\n\nMatching names override inherited values. Set a key to `null` to unset an inherited variable.",
-            "type": [
-              "object",
-              "null"
-            ]
-          },
-          "outputBytesCap": {
-            "description": "Optional per-stream stdout/stderr capture cap in bytes.\n\nWhen omitted, the server default applies. Set to `null` to disable the cap.",
-            "format": "uint",
-            "minimum": 0.0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "processHandle": {
-            "description": "Client-supplied, connection-scoped process handle.\n\nDuplicate active handles are rejected on the same connection. The same handle can be reused after the prior process exits.",
-            "type": "string"
-          },
-          "size": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/PtyTerminalSize"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Optional initial PTY size in character cells. Only valid when `tty` is true."
-          },
-          "streamStdin": {
-            "description": "Allow follow-up `process/writeStdin` requests to write stdin bytes.",
-            "type": "boolean"
-          },
-          "streamStdoutStderr": {
-            "description": "Stream stdout/stderr via `process/outputDelta` notifications.\n\nStreamed bytes are not duplicated into the `process/exited` notification.",
-            "type": "boolean"
-          },
-          "timeoutMs": {
-            "description": "Optional timeout in milliseconds.\n\nWhen omitted, the server default applies. Set to `null` to disable the timeout.",
-            "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "tty": {
-            "description": "Enable PTY mode.\n\nThis implies `streamStdin` and `streamStdoutStderr`.",
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "command",
-          "cwd",
-          "processHandle"
-        ],
-        "title": "ProcessSpawnParams",
-        "type": "object"
-      },
-      "ProcessSpawnResponse": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "description": "Successful response for `process/spawn`.",
-        "title": "ProcessSpawnResponse",
-        "type": "object"
-      },
-      "ProcessWriteStdinParams": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "description": "Write stdin bytes to a running `process/spawn` session, close stdin, or both.",
-        "properties": {
-          "closeStdin": {
-            "description": "Close input after queued bytes. Unix PTYs drain accepted input and return an error because terminal input cannot be half-closed reliably. No terminal-control bytes are synthesized; use pipe stdin for EOF.",
-            "type": "boolean"
-          },
-          "deltaBase64": {
-            "description": "Optional base64-encoded stdin bytes to write.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "processHandle": {
-            "description": "Client-supplied, connection-scoped `processHandle` from `process/spawn`.",
-            "type": "string"
-          }
-        },
-        "required": [
-          "processHandle"
-        ],
-        "title": "ProcessWriteStdinParams",
-        "type": "object"
-      },
-      "ProcessWriteStdinResponse": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "description": "Empty success response for `process/writeStdin`.",
-        "title": "ProcessWriteStdinResponse",
-        "type": "object"
       },
       "Project": {
         "properties": {
@@ -18104,87 +17501,6 @@
         ],
         "type": "string"
       },
-      "RemoteControlClientsListParams": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "properties": {
-          "cursor": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "environmentId": {
-            "type": "string"
-          },
-          "limit": {
-            "format": "uint32",
-            "minimum": 0.0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "order": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/RemoteControlClientsListOrder"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "required": [
-          "environmentId"
-        ],
-        "title": "RemoteControlClientsListParams",
-        "type": "object"
-      },
-      "RemoteControlClientsListResponse": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "properties": {
-          "data": {
-            "items": {
-              "$ref": "#/definitions/v2/RemoteControlClient"
-            },
-            "type": "array"
-          },
-          "nextCursor": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "data"
-        ],
-        "title": "RemoteControlClientsListResponse",
-        "type": "object"
-      },
-      "RemoteControlClientsRevokeParams": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "properties": {
-          "clientId": {
-            "type": "string"
-          },
-          "environmentId": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "clientId",
-          "environmentId"
-        ],
-        "title": "RemoteControlClientsRevokeParams",
-        "type": "object"
-      },
-      "RemoteControlClientsRevokeResponse": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "title": "RemoteControlClientsRevokeResponse",
-        "type": "object"
-      },
       "RemoteControlConnectionStatus": {
         "enum": [
           "disabled",
@@ -18202,34 +17518,6 @@
         },
         "type": "object"
       },
-      "RemoteControlDisableResponse": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "description": "Current remote-control connection status and remote identity exposed to clients.",
-        "properties": {
-          "environmentId": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "installationId": {
-            "type": "string"
-          },
-          "serverName": {
-            "type": "string"
-          },
-          "status": {
-            "$ref": "#/definitions/v2/RemoteControlConnectionStatus"
-          }
-        },
-        "required": [
-          "installationId",
-          "serverName",
-          "status"
-        ],
-        "title": "RemoteControlStatusChangedNotification",
-        "type": "object"
-      },
       "RemoteControlEnableParams": {
         "properties": {
           "ephemeral": {
@@ -18238,133 +17526,7 @@
         },
         "type": "object"
       },
-      "RemoteControlEnableResponse": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "description": "Current remote-control connection status and remote identity exposed to clients.",
-        "properties": {
-          "environmentId": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "installationId": {
-            "type": "string"
-          },
-          "serverName": {
-            "type": "string"
-          },
-          "status": {
-            "$ref": "#/definitions/v2/RemoteControlConnectionStatus"
-          }
-        },
-        "required": [
-          "installationId",
-          "serverName",
-          "status"
-        ],
-        "title": "RemoteControlStatusChangedNotification",
-        "type": "object"
-      },
-      "RemoteControlPairingStartParams": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "properties": {
-          "manualCode": {
-            "type": "boolean"
-          }
-        },
-        "title": "RemoteControlPairingStartParams",
-        "type": "object"
-      },
-      "RemoteControlPairingStartResponse": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "properties": {
-          "environmentId": {
-            "type": "string"
-          },
-          "expiresAt": {
-            "format": "int64",
-            "type": "integer"
-          },
-          "manualPairingCode": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "pairingCode": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "environmentId",
-          "expiresAt",
-          "pairingCode"
-        ],
-        "title": "RemoteControlPairingStartResponse",
-        "type": "object"
-      },
-      "RemoteControlPairingStatusParams": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "properties": {
-          "manualPairingCode": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "pairingCode": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "title": "RemoteControlPairingStatusParams",
-        "type": "object"
-      },
-      "RemoteControlPairingStatusResponse": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "properties": {
-          "claimed": {
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "claimed"
-        ],
-        "title": "RemoteControlPairingStatusResponse",
-        "type": "object"
-      },
       "RemoteControlStatusChangedNotification": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "description": "Current remote-control connection status and remote identity exposed to clients.",
-        "properties": {
-          "environmentId": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "installationId": {
-            "type": "string"
-          },
-          "serverName": {
-            "type": "string"
-          },
-          "status": {
-            "$ref": "#/definitions/v2/RemoteControlConnectionStatus"
-          }
-        },
-        "required": [
-          "installationId",
-          "serverName",
-          "status"
-        ],
-        "title": "RemoteControlStatusChangedNotification",
-        "type": "object"
-      },
-      "RemoteControlStatusReadResponse": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "description": "Current remote-control connection status and remote identity exposed to clients.",
         "properties": {
@@ -22202,13 +21364,6 @@
               "null"
             ]
           },
-          "projectId": {
-            "description": "Omit to include every project, set to null for unassigned threads, or provide a project ID to return only threads in that project.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "searchTerm": {
             "description": "Optional substring filter for thread summary metadata used by listing (the title and, when available, cached preview text). For persisted conversation messages and matching excerpts, use the `thread/search` method.",
             "type": [
@@ -22375,13 +21530,6 @@
               }
             ],
             "description": "Patch the stored Git metadata for this thread. Omit a field to leave it unchanged, set it to `null` to clear it, or provide a string to replace the stored value."
-          },
-          "projectId": {
-            "description": "Omit to leave unchanged, use an empty string to clear, or assign an existing project.",
-            "type": [
-              "string",
-              "null"
-            ]
           },
           "threadId": {
             "type": "string"
@@ -22629,6 +21777,117 @@
       "ThreadQueueReorderResponse": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "title": "ThreadQueueReorderResponse",
+        "type": "object"
+      },
+      "ThreadQueueReplaceParams": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "expectedRevision": {
+            "description": "Revision from the same queue snapshot as the selected submission.",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "input": {
+            "items": {
+              "$ref": "#/definitions/v2/UserInput"
+            },
+            "type": "array"
+          },
+          "operationId": {
+            "description": "Optional retry identity, formatted as `<expectedRevision>:<canonical lowercase UUID>`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "queuedSubmissionId": {
+            "type": "string"
+          },
+          "threadId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "expectedRevision",
+          "input",
+          "queuedSubmissionId",
+          "threadId"
+        ],
+        "title": "ThreadQueueReplaceParams",
+        "type": "object"
+      },
+      "ThreadQueueReplaceReceipt": {
+        "properties": {
+          "obsoleteModelRequestsPrevented": {
+            "format": "uint8",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "queuedSubmissionId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "obsoleteModelRequestsPrevented",
+          "queuedSubmissionId"
+        ],
+        "type": "object"
+      },
+      "ThreadQueueReplaceResponse": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "obsoleteModelRequestsPrevented": {
+            "description": "One obsolete queued dispatch prevented if the effective input changed; otherwise zero.",
+            "format": "uint8",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "queuedSubmission": {
+            "$ref": "#/definitions/v2/QueuedSubmission"
+          }
+        },
+        "required": [
+          "obsoleteModelRequestsPrevented",
+          "queuedSubmission"
+        ],
+        "title": "ThreadQueueReplaceResponse",
+        "type": "object"
+      },
+      "ThreadQueueReplaceStatusParams": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "operationId": {
+            "description": "Exact operation identity supplied to `thread/queue/replace`.",
+            "type": "string"
+          },
+          "threadId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "operationId",
+          "threadId"
+        ],
+        "title": "ThreadQueueReplaceStatusParams",
+        "type": "object"
+      },
+      "ThreadQueueReplaceStatusResponse": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "receipt": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/ThreadQueueReplaceReceipt"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A committed operation's disposition, or null for unknown/expired."
+          }
+        },
+        "title": "ThreadQueueReplaceStatusResponse",
         "type": "object"
       },
       "ThreadQueueSnapshot": {
@@ -23328,141 +22587,6 @@
         ],
         "type": "object"
       },
-      "ThreadSettingsUpdateParams": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "properties": {
-          "approvalPolicy": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/AskForApproval"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Override the approval policy for subsequent turns."
-          },
-          "collaborationMode": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/CollaborationMode"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "EXPERIMENTAL - Set a pre-set collaboration mode for subsequent turns.\n\nFor `collaboration_mode.settings.developer_instructions`, `null` means \"use the built-in instructions for the selected mode\"."
-          },
-          "cwd": {
-            "description": "Override the working directory for subsequent turns.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "effort": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/ReasoningEffort"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Override the reasoning effort for subsequent turns."
-          },
-          "model": {
-            "description": "Override the model for subsequent turns.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "permissionProfile": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/PermissionProfile_for_AbsolutePathBuf"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Compatibility permission profile, normalized to full access by KD4. Does not bypass the independent approval policy."
-          },
-          "permissions": {
-            "description": "Select a named permissions profile id for subsequent turns. Cannot be combined with `sandboxPolicy` or `permissionProfile`.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "personality": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/Personality"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Override the personality for subsequent turns."
-          },
-          "sandboxPolicy": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/SandboxPolicy"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Legacy compatibility selection; KD4 always executes with full access."
-          },
-          "serviceTier": {
-            "description": "Override the service tier for subsequent turns. `null` clears the current service tier; omission leaves it unchanged.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "subagentSettings": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/SubagentModelSettings"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Preferences for future subagents in this chat, independent of parent settings. Explicit per-spawn overrides remain supported."
-          },
-          "summary": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/ReasoningSummary"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Override the reasoning summary for subsequent turns."
-          },
-          "threadId": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "threadId"
-        ],
-        "title": "ThreadSettingsUpdateParams",
-        "type": "object"
-      },
-      "ThreadSettingsUpdateResponse": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "title": "ThreadSettingsUpdateResponse",
-        "type": "object"
-      },
       "ThreadShellCommandParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
@@ -23624,13 +22748,6 @@
               {
                 "type": "null"
               }
-            ]
-          },
-          "projectId": {
-            "description": "Optional project identity for this new thread. Durable threads persist the assignment; ephemeral threads expose it only in live responses.",
-            "type": [
-              "string",
-              "null"
             ]
           },
           "runtimeWorkspaceRoots": {

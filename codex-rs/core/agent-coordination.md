@@ -192,8 +192,18 @@ worker claims) and its limitations say it is host-synthesized, not worker
 analysis. Retrieve it like any partial result; it never accepts, seals or
 completes work, so a provider error, interruption or restart leaves the
 receipt and attempt state unchanged and the attempt still needs its own
-receipt or a decision. It is a checkpoint, not the full read history: the
-task record remains the source for the complete list of recorded calls.
+receipt or a decision. It stays in the partial-result journal and renews the
+worker's lease, but does not end a parent's `wait_agent` or request a model
+continuation. Worker-authored partial results still notify waiters. A host
+checkpoint is not the full read history: the task record remains the source
+for the complete list of recorded calls.
+
+An ordinary `wait_agent` does not redeliver a worker publication the same
+caller has already retrieved through the native partial-result tools, even
+after reconnecting. Consumption is tied to that exact version and producer
+attempt, not to the assignment's latest version or the wait cursor. Unread
+publications and later blockers still wake the parent. Exact journal reads
+and intentional cursor replay remain available.
 
 Host rows are numbered apart from a worker's own publications, from version
 1,000,001, and never advance the `expected_version` a worker holds: its first

@@ -1,0 +1,18 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "operationId": {
+      "description": "Exact operation identity supplied to `thread/queue/replace`.",
+      "type": "string"
+    },
+    "threadId": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "operationId",
+    "threadId"
+  ],
+  "title": "ThreadQueueReplaceStatusParams",
+  "type": "object"
+}

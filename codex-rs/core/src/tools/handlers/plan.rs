@@ -78,7 +78,7 @@ impl PlanToolOutput {
                 .collect(),
             message: self.message().to_string(),
             effect: self.effect.as_str().to_string(),
-            no_progress: self.effect == PlanUpdateEffect::NoOp,
+            no_progress: self.effect.is_no_progress(),
             current_plan: self.current_plan.clone(),
         })
     }
@@ -86,6 +86,7 @@ impl PlanToolOutput {
     fn message(&self) -> &'static str {
         match self.effect {
             PlanUpdateEffect::NoOp => PLAN_UNCHANGED_MESSAGE,
+            PlanUpdateEffect::AlreadySatisfied => "Plan update already satisfied",
             PlanUpdateEffect::Initial
             | PlanUpdateEffect::StructuralRevision
             | PlanUpdateEffect::StatusOnly => PLAN_UPDATED_MESSAGE,
@@ -113,7 +114,8 @@ impl ToolOutput for PlanToolOutput {
             "kind": "plan_update",
             "plan": self.current_plan,
             "effect": self.effect.as_str(),
-            "no_progress": self.effect == PlanUpdateEffect::NoOp,
+            "revision": crate::plan_store::plan_revision_with_lineage(Some(&self.current_plan), &self.lineage),
+            "no_progress": self.effect.is_no_progress(),
         }))
     }
 
@@ -325,6 +327,11 @@ impl PlanHandler {
                 }
             }
             let mutation_revision = tracker.lock().await.current_mutation_revision();
+            if measurements.is_none() {
+                requested_args.bind_closure_scope(
+                    &turn.sub_id, step_context.user_intent_epoch, mutation_revision,
+                );
+            }
             let staged = session
                 .services
                 .plan_store
@@ -334,6 +341,13 @@ impl PlanHandler {
             if cancellation_token.is_cancelled() {
                 return Err(no_effects(
                     "update_plan was cancelled before durable publication; no changes were made".into(),
+                ));
+            }
+            if staged.update.effect == PlanUpdateEffect::AlreadySatisfied
+                && session.input_queue.admit_code_mode_tool(step_context.user_intent_epoch, || ()).is_err()
+            {
+                return Err(no_effects(
+                    "stale plan revision; user intent changed; no changes were made".into(),
                 ));
             }
             crate::session::turn_execution::check_held_exact_read_plan_closure(
@@ -396,7 +410,7 @@ impl PlanHandler {
                 PlanUpdateEffect::StructuralRevision => {
                     turn.turn_timing_state.record_plan_revision_generation()
                 }
-                PlanUpdateEffect::StatusOnly | PlanUpdateEffect::NoOp => {}
+                PlanUpdateEffect::StatusOnly | PlanUpdateEffect::NoOp | PlanUpdateEffect::AlreadySatisfied => {}
             }
             session
                 .send_event(turn.as_ref(), EventMsg::PlanUpdate(output.current_plan.clone()))
@@ -420,6 +434,14 @@ impl CoreToolRuntime for PlanHandler {
         result: Option<&JsonValue>,
         error: Option<&str>,
     ) -> crate::tools::context::ToolEffectRecovery {
+        if let Some(observation) = result.filter(|value| value["effect"] == "already_satisfied") {
+            return crate::tools::context::ToolEffectRecovery {
+                committed_effects: Vec::new(),
+                uncertain_effects: Vec::new(),
+                safe_next_actions: vec!["Use the observed plan revision; do not replay the stale write.".into()],
+                observed_result: Some(observation.clone()),
+            };
+        }
         match result.filter(|value| value.get("current_plan").is_some() || value.get("receipt").and_then(JsonValue::as_str) == Some("status_v1")) {
             Some(result) => crate::tools::context::ToolEffectRecovery::committed(result.clone()),
             None => crate::tools::context::ToolEffectRecovery::unknown(result, error),

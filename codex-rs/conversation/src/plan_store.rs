@@ -24,6 +24,7 @@ pub enum PlanUpdateEffect {
     StructuralRevision,
     StatusOnly,
     NoOp,
+    AlreadySatisfied,
 }
 
 impl PlanUpdateEffect {
@@ -33,7 +34,12 @@ impl PlanUpdateEffect {
             Self::StructuralRevision => "structural_revision",
             Self::StatusOnly => "status_only",
             Self::NoOp => "no_op",
+            Self::AlreadySatisfied => "already_satisfied",
         }
+    }
+
+    pub fn is_no_progress(self) -> bool {
+        matches!(self, Self::NoOp | Self::AlreadySatisfied)
     }
 }
 
@@ -118,7 +124,7 @@ struct InventoryDisposition {
     validation_receipt_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct InventoryUpdate {
     #[serde(default)]
@@ -127,7 +133,7 @@ pub struct InventoryUpdate {
     dispositions: Vec<InventoryDispositionUpdate>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct InventoryEntry {
     id: String,
@@ -135,7 +141,7 @@ struct InventoryEntry {
     validation_argv: Option<Vec<String>>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct InventoryDispositionUpdate {
     id: String,
@@ -662,6 +668,9 @@ struct PlanState {
     /// The sampling step that made every change since its fence was captured,
     /// each with a status-only effect on the checklist. Any other change clears it.
     sampling_owner: Option<std::sync::Arc<()>>,
+    /// Exact closure accepted from the immediately preceding revision and still
+    /// owned by this live state. Never reconstructed from rollout prose.
+    last_closure: Option<[u8; 32]>,
 }
 
 /// Derived views share the immutable owner revision, never durable authority.
@@ -729,6 +738,8 @@ pub struct PlanToolArgs {
     expected_revision: Option<String>,
     #[serde(skip)]
     pub sampling_revision: Option<PlanSamplingRevision>,
+    #[serde(skip)]
+    closure_scope: Option<(String, u64, u64)>,
     pub plan: Option<Vec<PlanStepArg>>,
     pub set: Option<Vec<PlanStatusUpdate>>,
     #[serde(default)]
@@ -934,6 +945,48 @@ impl PlanScopeInputs {
 }
 
 impl PlanToolArgs {
+    pub fn bind_closure_scope(&mut self, turn_id: &str, intent_epoch: u64, mutation_revision: u64) {
+        self.closure_scope = Some((turn_id.to_owned(), intent_epoch, mutation_revision));
+    }
+
+    /// Only exact, identity-addressed completion is eligible. Explanation is
+    /// bound as payload, never used to identify scope or authorize completion.
+    fn closure_fingerprint(&self, current: &PlanState) -> Option<[u8; 32]> {
+        let expected_revision = self.expected_revision.as_ref()?;
+        let scope = self.closure_scope.as_ref()?;
+        let plan = current.plan.as_ref()?;
+        if self.expected_step_revisions.is_some()
+            || self.scope_change_reviewed_revision.is_some()
+            || !self.superseded.is_empty()
+            || !self.scope_change_instructions.is_empty()
+            || !self.scope_change_refs.is_empty()
+        {
+            return None;
+        }
+        match (&self.plan, &self.inventory) {
+            (Some(steps), None) if !self.resolve.is_empty()
+                && steps.len() == plan.plan.len()
+                && steps.iter().zip(&plan.plan).all(|(requested, prior)| {
+                    requested.status == StepStatus::Completed
+                        && requested.step == prior.step
+                        && requested.continues.len() == 1
+                        && requested.continues[0] == current.lineage.step_id(&prior.step)
+                }) => {}
+            (None, Some(inventory)) if inventory.required.is_empty()
+                && !inventory.dispositions.is_empty()
+                && inventory.dispositions.iter().all(|row| {
+                    matches!(row.status, InventoryStatus::Verified
+                        | InventoryStatus::NoDefect | InventoryStatus::NotApplicable)
+                }) => {}
+            _ => return None,
+        }
+        let binding = serde_json::to_vec(&(
+            expected_revision, scope, &self.plan, &self.resolve, &self.inventory,
+            &self.validated_receipts, &self.explanation,
+        )).ok()?;
+        Some(Sha256::digest(binding).into())
+    }
+
     pub fn needs_scope_inputs(&self, previous: Option<&UpdatePlanArgs>) -> bool {
         ((self.plan.is_some() || self.inventory.is_some()) && previous.is_none())
             || self.anchors_new_work(previous)
@@ -961,7 +1014,7 @@ impl PlanToolArgs {
 
 /// A submitted checklist step. `continues` names step IDs from the previous
 /// plan whose unfinished obligations this step carries forward.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanStepArg {
     pub step: String,
@@ -1143,7 +1196,11 @@ impl StagedPlanUpdate<'_> {
     }
 
     pub fn needs_publication(&self) -> bool {
-        self.update.effect != PlanUpdateEffect::NoOp || !self.current.durably_published
+        match self.update.effect {
+            PlanUpdateEffect::AlreadySatisfied => false,
+            PlanUpdateEffect::NoOp => !self.current.durably_published,
+            _ => true,
+        }
     }
 
     pub fn snapshot_item(&self) -> ResponseItem {
@@ -1290,6 +1347,7 @@ impl PlanStore {
                     durably_published: false,
                     derived: Default::default(),
                     sampling_owner: None,
+                    last_closure: None,
                 }
             })
             .unwrap_or_default();
@@ -1347,6 +1405,7 @@ impl PlanStore {
         }).clone();
         next.derived = Default::default();
         next.sampling_owner = None;
+        next.last_closure = None;
         let update = PlanStoreUpdate {
             current: plan,
             lineage: next.lineage.clone(),
@@ -1378,6 +1437,7 @@ impl PlanStore {
         next.plan = Some(plan.clone());
         next.derived = Default::default();
         next.sampling_owner = None;
+        next.last_closure = None;
         let update = PlanStoreUpdate {
             current: plan,
             lineage: next.lineage.clone(),
@@ -1390,10 +1450,12 @@ impl PlanStore {
     pub async fn stage_tool(&self, args: PlanToolArgs) -> Result<StagedPlanUpdate<'_>, String> {
         let guard = self.current.lock().await;
         let anchor_input = guard.plan.is_none() || args.anchors_new_work(guard.plan.as_ref());
+        let closure = args.closure_fingerprint(&guard);
         let PlanToolArgs {
             explanation,
             expected_revision,
             sampling_revision,
+            closure_scope: _,
             plan,
             set: statuses,
             pin,
@@ -1443,6 +1505,20 @@ impl PlanStore {
                 .as_deref()
                 .is_some_and(|expected| expected != revision)
         {
+            // The revision precondition still forbids applying the write. A
+            // matching live receipt only describes the plan already published.
+            if guard.durably_published
+                && closure.is_some()
+                && closure == guard.last_closure
+                && let Some(plan) = &guard.plan
+            {
+                let update = PlanStoreUpdate {
+                    current: plan.clone(),
+                    effect: PlanUpdateEffect::AlreadySatisfied,
+                    lineage: guard.lineage.clone(),
+                };
+                return Ok(StagedPlanUpdate { current: guard, next: None, update });
+            }
             let mut reconciliation = serde_json::json!({
                 "revision": revision,
                 "current_plan": guard.plan,
@@ -1675,6 +1751,11 @@ impl PlanStore {
             update.effect = PlanUpdateEffect::StructuralRevision;
         }
         if !std::sync::Arc::ptr_eq(&current.derived, &guard.derived) {
+            current.last_closure = closure.filter(|_| {
+                guard.plan.as_ref().is_some_and(|prior| {
+                    !guard.lineage.obligation_summary(prior).unresolved.is_empty()
+                }) && update.lineage.obligation_summary(&update.current).unresolved.is_empty()
+            });
             current.sampling_owner = sampling_revision
                 .filter(|_| {
                     update.effect == PlanUpdateEffect::StatusOnly

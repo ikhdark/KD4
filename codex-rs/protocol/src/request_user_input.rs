@@ -132,6 +132,10 @@ fn validate_request_user_input_questions(
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
 pub struct RequestUserInputAnswer {
     pub answers: Vec<String>,
+    /// Present only when the native client reports an actual built-in option selection.
+    #[serde(rename = "selectedOptionIndex", default, skip_serializing_if = "Option::is_none")]
+    #[ts(rename = "selectedOptionIndex", optional)]
+    pub selected_option_index: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
@@ -156,6 +160,10 @@ pub struct RequestUserInputResponse {
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
 pub struct RequestUserInputEvent {
+    /// Session-owned artifact picker deadline, independent of client reconnects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub artifact_picker_timeout_ms: Option<u64>,
     /// Responses API call id for the associated tool call, if available.
     pub call_id: String,
     /// Turn ID that this request belongs to.

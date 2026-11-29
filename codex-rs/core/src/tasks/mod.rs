@@ -165,6 +165,8 @@ pub(crate) struct TurnTaskResult {
     pub(crate) last_agent_message: Option<String>,
     pub(crate) accepted_final_message: Option<codex_protocol::protocol::AcceptedFinalMessage>,
     pub(crate) surfaced_result: Option<codex_protocol::protocol::SurfacedToolResult>,
+    /// Input epoch of an answer reused across the plan-only reconciliation sample.
+    pub(crate) reconciled_final_epoch: Option<u64>,
     pub(crate) completion_assessment: Option<codex_protocol::protocol::TurnCompletionAssessment>,
     pub(crate) required_tool_terminal: Option<RequiredToolTerminal>,
     /// Preserve already-accepted pending input for a fresh turn instead of folding it into a

@@ -1787,6 +1787,12 @@ pub(super) async fn handle_runtime_response(
         omitted_nested_result_count = packet.omitted_nested_result_count,
         "code-mode packet admission receipt"
     );
+    let quiet_code_mode_result = matches!(&response, RuntimeResponse::Result {
+        content_items, error_text: None, output_loss: None, ..
+    } if content_items.is_empty())
+        && packet.post_tool_use_feedback.is_empty()
+        && packet.unsettled_nested_calls.is_empty()
+        && packet.command_states.is_empty();
     let mut post_tool_use_feedback = packet.post_tool_use_feedback;
     if !packet.nested_call_transitions.is_empty() {
         let notice = match &response {
@@ -2067,6 +2073,9 @@ pub(super) async fn handle_runtime_response(
             .then_some(hard_limit.saturating_sub(control_tokens)),
         packet.nested_calls_admitted == 0,
     );
+    if quiet_code_mode_result {
+        output = merge_code_mode_signal(output, serde_json::json!({"quiet_code_mode_result": true}));
+    }
     // The cell budget is the only projection in-cell recovery crosses after
     // its own bounded read, so a truncated delivery reduced that evidence again.
     if packet.tool_output_recovery_count > 0

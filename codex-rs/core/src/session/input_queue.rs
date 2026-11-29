@@ -209,6 +209,25 @@ impl InputQueue {
             .incorporated
     }
 
+    pub(super) fn is_current_user_intent(&self, authoring_epoch: u64) -> bool {
+        self.user_intent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .accepted
+            == authoring_epoch
+    }
+
+    /// Both steering admission paths hold this queue lock through the epoch
+    /// advance, including durable receipt reservation. Keep it until the
+    /// reconciled answer commits, so input cannot slip between check and append.
+    pub(crate) async fn lock_reconciled_final_publication(
+        &self,
+        authoring_epoch: u64,
+    ) -> Option<tokio::sync::MutexGuard<'_, TurnInputQueue>> {
+        let guard = self.startup_recovery_items.lock().await;
+        self.is_current_user_intent(authoring_epoch).then_some(guard)
+    }
+
     /// True once a steer has committed to input custody but has not been drained.
     pub(super) fn has_pending_user_intent(&self) -> bool {
         let intent = self

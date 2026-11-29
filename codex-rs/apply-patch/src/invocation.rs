@@ -333,6 +333,14 @@ pub(crate) async fn validate_mutation_endpoints(
     let mut mutation_endpoints = HashMap::new();
     let mut previous_updates = vec![None; hunks.len()];
     for (hunk_index, hunk) in hunks.iter().enumerate() {
+        if hunk.has_exact_anchor()
+            && (!fs.uses_host_native_paths()
+                || matches!(hunk, Hunk::UpdateFile { move_path: Some(_), .. }))
+        {
+            return Err(ParseError::InvalidPatchError(
+                "codex-anchor-exact requires an in-place update on a local filesystem with patch endpoint leases".into(),
+            ).into());
+        }
         let source_path = hunk.resolve_path(cwd)?;
         let move_path = match hunk {
             Hunk::UpdateFile {

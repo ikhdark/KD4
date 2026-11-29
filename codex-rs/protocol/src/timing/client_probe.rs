@@ -82,7 +82,7 @@ fn encode_row(row: &[u64; 14]) -> serde_json::Result<Vec<u8>> {
 fn journal() -> Option<&'static Mutex<Journal>> {
     JOURNAL
         .get_or_init(|| {
-            if std::env::var_os("CODEX_CLIENT_OBSERVATIONS").is_some_and(|value| value != "1") {
+            if std::env::var("CODEX_CLIENT_OBSERVATIONS").as_deref() != Ok("1") {
                 return None;
             }
             let directory = PathBuf::from(std::env::var_os("CODEX_CLIENT_OBSERVATIONS_DIR")?);

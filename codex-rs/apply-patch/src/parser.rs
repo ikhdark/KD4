@@ -68,6 +68,12 @@ pub enum Hunk {
 }
 
 impl Hunk {
+    /// Whether this hunk carries an explicit exact-site guard.
+    pub fn has_exact_anchor(&self) -> bool {
+        matches!(self, Self::UpdateFile { chunks, .. }
+            if chunks.iter().any(crate::unique_anchor::is_exact_chunk))
+    }
+
     pub fn resolve_path(&self, cwd: &PathUri) -> Result<PathUri, PathUriParseError> {
         let path = match self {
             Hunk::UpdateFile { path, .. } => path,
@@ -97,7 +103,8 @@ impl Hunk {
 #[derive(Debug, Clone)]
 pub struct UpdateFileChunk {
     /// A source line immediately preceding the chunk, or a revision-bound
-    /// `codex-range`, `codex-replace`, `codex-json`, or `codex-anchor` descriptor.
+    /// `codex-range`, `codex-replace`, `codex-json`, or `codex-anchor` descriptor,
+    /// or a site-guarded `codex-anchor-exact` descriptor.
     /// A textual anchor is not a containing scope.
     pub change_context: Option<String>,
 

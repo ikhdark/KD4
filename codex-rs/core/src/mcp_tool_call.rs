@@ -1940,7 +1940,13 @@ fn request_user_input_response_from_elicitation_content(
                     .collect(),
                 _ => return None,
             };
-            Some((question_id.clone(), RequestUserInputAnswer { answers }))
+            Some((
+                question_id.clone(),
+                RequestUserInputAnswer {
+                    answers,
+                    selected_option_index: None,
+                },
+            ))
         })
         .collect();
 
