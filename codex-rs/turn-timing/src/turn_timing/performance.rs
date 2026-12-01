@@ -116,7 +116,8 @@ impl TurnTimingState {
             .and_then(|value| u64::try_from(value).ok());
         let completed = codex_protocol::timing::process_monotonic_ns_at(interval.1)
             .and_then(|value| u64::try_from(value).ok());
-        let valid = duration_ns.is_some() && interval.1 <= std::time::Instant::now() && supported
+        let same_clock = self.clock.domain_id() == Some(codex_protocol::timing::process_clock_domain_id());
+        let valid = same_clock && duration_ns.is_some() && interval.1 <= std::time::Instant::now() && supported
             && completed.zip(started).and_then(|(end, start)| end.checked_sub(start)) == duration_ns
             && !provenance.is_empty() && provenance.len() <= 256;
         let row = json!({"samplingRequestId":identity.0, "physicalAttemptId":identity.1,
@@ -127,7 +128,11 @@ impl TurnTimingState {
             "startedAtNs":started.filter(|_| valid), "completedAtNs":completed.filter(|_| valid),
             "durationNs":duration_ns.filter(|_| valid),
             "wireBytes":wire_bytes, "provenance":if provenance.len() <= 256 {provenance} else {"invalid_source_label"},
-            "available":valid, "unavailableReason":(!valid).then_some("invalid_connector_interval")});
+            "available":valid, "unavailableReason":(!valid).then_some(if same_clock {
+                "invalid_connector_interval"
+            } else {
+                "turn_clock_not_process_monotonic"
+            })});
         let mut state = self.state();
         let after_terminal = state.completed_snapshot.is_some();
         if !after_terminal {

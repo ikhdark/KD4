@@ -4,6 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use codex_code_mode::CellId;
+use codex_code_mode::CodeModeToolKind;
+use codex_protocol::tool_failure::ToolFailure;
+use codex_protocol::tool_failure::ToolFailureCode;
 use codex_tools::ToolName;
 use serde_json::Value as JsonValue;
 
@@ -26,7 +29,14 @@ pub(super) fn publish(
     // Keep the executed payload, including hook replacements, and the native
     // result before script-visible compaction. Neither JS prints nor cell/turn
     // completion can substitute for this receipt.
-    let payload = match payload {
+    publish_envelope(
+        exec, cell_id, call_id, parent_call_id, runtime_tool_call_id, tool_name,
+        payload_json(payload), result, failed, duration, preceding,
+    )
+}
+
+fn payload_json(payload: &ToolPayload) -> JsonValue {
+    match payload {
         ToolPayload::Function { arguments } => serde_json::json!({
             "type": "function", "arguments": arguments,
         }),
@@ -36,7 +46,56 @@ pub(super) fn publish(
         ToolPayload::Custom { input } => serde_json::json!({
             "type": "custom", "input": input,
         }),
-    };
+    }
+}
+
+/// The packet owner rejected this callback before the dispatch gate. A
+/// malformed or unexamined payload has no executed argument identity.
+pub(super) fn publish_rejection(
+    exec: &ExecContext,
+    cell_id: &CellId,
+    call_id: &str,
+    parent_call_id: Option<&str>,
+    runtime_tool_call_id: &str,
+    tool_name: &ToolName,
+    tool_kind: CodeModeToolKind,
+    payload: Option<&ToolPayload>,
+    message: &str,
+    duration: Duration,
+    preceding: Option<futures::future::BoxFuture<'static, ()>>,
+) -> Option<futures::future::Shared<futures::future::BoxFuture<'static, ()>>> {
+    let payload = payload.map_or_else(
+        || match tool_kind {
+            CodeModeToolKind::Function if tool_name == &ToolName::plain(codex_tools::TOOL_SEARCH_TOOL_NAME) =>
+                serde_json::json!({"type": "tool_search", "arguments": null}),
+            CodeModeToolKind::Function => serde_json::json!({"type": "function", "arguments": null}),
+            CodeModeToolKind::Freeform => serde_json::json!({"type": "custom", "input": null}),
+        },
+        payload_json,
+    );
+    let result = serde_json::json!({
+        "tool_failure": ToolFailure::no_effects(ToolFailureCode::InvalidInput, message),
+        "payload_authority": "requested",
+    });
+    publish_envelope(
+        exec, cell_id, call_id, parent_call_id, runtime_tool_call_id, tool_name,
+        payload, &result, true, duration, preceding,
+    )
+}
+
+fn publish_envelope(
+    exec: &ExecContext,
+    cell_id: &CellId,
+    call_id: &str,
+    parent_call_id: Option<&str>,
+    runtime_tool_call_id: &str,
+    tool_name: &ToolName,
+    payload: JsonValue,
+    result: &JsonValue,
+    failed: bool,
+    duration: Duration,
+    preceding: Option<futures::future::BoxFuture<'static, ()>>,
+) -> Option<futures::future::Shared<futures::future::BoxFuture<'static, ()>>> {
     let evidence = serde_json::json!({"payload": payload, "result": result});
     let arguments = serde_json::json!({
         "call_id": call_id, "parent_call_id": parent_call_id,

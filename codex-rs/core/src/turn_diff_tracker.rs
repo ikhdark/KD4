@@ -16,6 +16,7 @@ use sha1::digest::Output;
 use codex_apply_patch::AppliedPatchChange;
 use codex_apply_patch::AppliedPatchDelta;
 use codex_apply_patch::AppliedPatchFileChange;
+use codex_conversation::context::WorkflowCheckpointActivity;
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 const DEV_NULL: &str = "/dev/null";
@@ -107,6 +108,7 @@ pub struct TurnDiffTracker {
     origin_by_current_path: HashMap<TrackedPath, TrackedPath>,
     mutation_revision: u64,
     attributed_mutation_revision: u64,
+    observed_patch_mutation: bool,
     /// Command executions without admission proof that they were read-only.
     unproven_command_revision: u64,
     /// Commands classified as mutating from argv, for reporting only.
@@ -151,6 +153,7 @@ impl Default for TurnDiffTracker {
             origin_by_current_path: HashMap::new(),
             mutation_revision: 0,
             attributed_mutation_revision: 0,
+            observed_patch_mutation: false,
             unproven_command_revision: 0,
             command_mutation_intent_revision: 0,
             read_only_command_calls: HashSet::new(),
@@ -251,6 +254,7 @@ impl TurnDiffTracker {
     ) {
         self.retain_owned_operation(environment_id, delta, call_id, agent_id);
         if !delta.is_empty() {
+            self.observed_patch_mutation = true;
             self.record_mutation();
         } else if !delta.is_exact() {
             self.mutation_revision = self.mutation_revision.saturating_add(1);
@@ -724,16 +728,11 @@ impl TurnDiffTracker {
         Some(message)
     }
 
-    /// Conservative preservation reminders from this turn's owned effects.
-    pub(crate) fn workflow_checkpoint_activity(&self) -> (bool, bool) {
-        // Activity is observed, not an NLP classification of the user's task.
-        // Unknown effects conservatively remind both preservation policies.
-        let unknown = !self.valid
-            || self.unproven_command_revision != 0
-            || !self.unavailable_paths.is_empty();
-        let file_edits = unknown || self.attributed_mutation_revision != 0;
-        let guidance_edits = unknown
-            || self
+    /// Conservative preservation reminders without treating uncertainty as an edit.
+    pub(crate) fn workflow_checkpoint_activity(&self) -> WorkflowCheckpointActivity {
+        WorkflowCheckpointActivity {
+            file_edits_observed: self.observed_patch_mutation,
+            guidance_edits_observed: self
                 .baseline_by_path
                 .keys()
                 .chain(self.current_by_path.keys())
@@ -751,8 +750,11 @@ impl TurnDiffTracker {
                                 .iter()
                                 .any(|candidate| extension.eq_ignore_ascii_case(candidate))
                         })
-                });
-        (file_edits, guidance_edits)
+                }),
+            effects_unverified: !self.valid
+                || self.unproven_command_revision != 0
+                || !self.unavailable_paths.is_empty(),
+        }
     }
 
     /// The reported warning not yet delivered to the model, taken once.

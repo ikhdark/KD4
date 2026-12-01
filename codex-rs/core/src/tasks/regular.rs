@@ -92,6 +92,57 @@ impl SessionTask for RegularTask {
                     // already recorded a terminal error has no final; keep that cause.
                     validate_final_response(&ctx, &turn_result).await?;
                     let reconciled_epoch = turn_result.reconciled_final_epoch;
+                    // Recheck receipt-bound answers at their first client publication,
+                    // after schema validation and completion hooks. Order that check
+                    // and publication with any in-flight durable plan update.
+                    let plan_store = &sess.services.plan_store;
+                    let validation_publication = if reconciled_epoch.is_some() {
+                        let publication = tokio::select! {
+                            biased;
+                            _ = cancellation_token.cancelled() => return Err(codex_protocol::error::CodexErr::TurnAborted),
+                            guard = plan_store.publication_guard() => guard,
+                        };
+                        if let Some(mut plan) = plan_store.execution_snapshot().await
+                            && !plan.validation_receipts.is_empty()
+                        {
+                            tokio::select! {
+                                biased;
+                                _ = cancellation_token.cancelled() => return Err(codex_protocol::error::CodexErr::TurnAborted),
+                                () = crate::session::turn_execution::observe_plan_validation(&sess, &ctx, &mut plan) => {}
+                            }
+                            if !plan.stale_validation_ids.is_empty() {
+                                drop(publication);
+                                turn_result.accepted_final_message = None;
+                                turn_result.surfaced_result = None;
+                                turn_result.last_agent_message = None;
+                                turn_result.reconciled_final_epoch = None;
+                                ctx.extension_data.remove::<crate::stream_events_utils::DeferredFinalOutput>();
+                                let assessment = turn_result.completion_assessment.get_or_insert_with(Default::default);
+                                for id in &plan.stale_validation_ids {
+                                    let gap = format!("Declared plan requirement {id} is unresolved: retained native validation no longer matches the current inputs.");
+                                    if !assessment.verification_gaps.contains(&gap) {
+                                        assessment.verification_gaps.push(gap);
+                                    }
+                                }
+                                if let Some(disposition) = assessment.task_disposition.as_mut() {
+                                    disposition.plan_revision = Some(plan.revision.clone());
+                                    disposition.request_state = "incomplete".into();
+                                    disposition.terminal_action = "stopped_with_unresolved_obligations".into();
+                                    disposition.unmet_obligations = plan.obligations.unresolved;
+                                }
+                                crate::session::turn::emit_status_affecting_turn_error(
+                                    &sess, &ctx,
+                                    "Work stopped incomplete: retained native validation changed before final publication.",
+                                ).await;
+                                return Ok(turn_result);
+                            }
+                            Some(publication)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     let mut published = true;
                     if let Some(message) = turn_result.accepted_final_message.as_ref() {
                         // A withheld draft is already in canonical history;
@@ -138,6 +189,7 @@ impl SessionTask for RegularTask {
                             ctx.turn_timing_state.record_direct_final_content();
                         }
                     }
+                    drop(validation_publication);
                     if !published {
                         ctx.extension_data.remove::<crate::stream_events_utils::DeferredFinalOutput>();
                         if !turn_result.defer_pending_input {

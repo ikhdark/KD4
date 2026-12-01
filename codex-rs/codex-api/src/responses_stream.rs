@@ -475,6 +475,7 @@ struct ResponseEnvelope {
     id: Option<Value>,
     created_at: Option<Value>,
     completed_at: Option<Value>,
+    service_tier: Option<Value>,
     prompt_cache_diagnostics: Option<Value>,
     input_transformations: Option<Value>,
     reasoning: Option<Value>,
@@ -892,6 +893,16 @@ impl ResponsesStreamEvent<'_> {
         let completed = response.and_then(|v| v.completed_at.as_ref());
         let created_at = timestamp(created);
         let completed_at = timestamp(completed);
+        let raw_tier = response
+            .and_then(|response| response.service_tier.as_ref())
+            .filter(|tier| !tier.is_null());
+        let response_service_tier = raw_tier.and_then(Value::as_str).filter(|tier| {
+            !tier.is_empty()
+                && tier.len() <= 64
+                && tier.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+                })
+        });
         let raw_diagnostics = response.filter(|_| phase == "completed")
             .and_then(|response| response.prompt_cache_diagnostics.as_ref())
             .filter(|value| !value.is_null());
@@ -904,6 +915,8 @@ impl ResponsesStreamEvent<'_> {
             server_timing_invalid: phase == "server_timing" && server_timing.is_none(),
             server_timing,
             phase, response_id: response_id.map(str::to_owned), created_at, completed_at,
+            response_service_tier: response_service_tier.map(str::to_owned),
+            response_service_tier_invalid: raw_tier.is_some() && response_service_tier.is_none(),
             prompt_cache_diagnostics_invalid: raw_diagnostics.is_some()
                 && prompt_cache_diagnostics.is_none(),
             prompt_cache_diagnostics,

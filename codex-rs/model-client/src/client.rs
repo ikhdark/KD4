@@ -213,6 +213,12 @@ struct ProviderObservations {
     version: u32,
     response_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    response_service_tier: Option<String>,
+    response_service_tier_invalid: bool,
+    // Fixed-size per-attempt phase history; overflow isn't complete coverage.
+    service_tier_observations: Vec<ProviderTierObservation>,
+    service_tier_observations_dropped: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     prompt_cache_diagnostics: Option<serde_json::Value>,
     prompt_cache_diagnostics_invalid: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -240,12 +246,28 @@ struct ProviderObservations {
     reasoning_item_open_us: Option<u64>,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+struct ProviderTierObservation {
+    phase: &'static str,
+    at_us: u64,
+    response_id: Option<String>,
+    service_tier: Option<String>,
+    invalid: bool,
+}
+
+fn is_service_tier_label(tier: &str) -> bool {
+    !tier.is_empty()
+        && tier.len() <= 64
+        && tier.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
 #[derive(Debug, Default)]
 struct ModelAttemptOffsets {
     provider_observations: Option<ProviderObservations>,
     prompt_cache_comparison_response_id: Option<String>,
     request_model: Option<String>,
     request_dialect: Option<&'static str>,
+    requested_service_tier: Option<String>,
     /// Routing hint the carrying transport sent: the HTTP request's own header, or the
     /// handshake header of the WebSocket connection that carried this attempt.
     routing_hint_carrier: Option<&'static str>,
@@ -289,6 +311,9 @@ impl ModelAttemptClock {
     fn record_request_projection(&self, request: &ResponsesApiRequest, use_responses_lite: bool) {
         let mut offsets = self.offsets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         offsets.request_model = Some(request.model.clone());
+        offsets.requested_service_tier = request.service_tier.as_deref()
+            .filter(|tier| is_service_tier_label(tier))
+            .map(str::to_owned);
         offsets.request_dialect = Some(if use_responses_lite { "responses_lite" } else { "responses" });
         offsets.prompt_cache_comparison_response_id = request.prompt_cache_options.as_ref()
             .map(|options| options.comparison_response_id.clone());
@@ -300,7 +325,12 @@ impl ModelAttemptClock {
         offsets.routing_hint_carrier = Some(carrier);
         offsets.routing_hint = hint
             .and_then(|value| value.to_str().ok())
-            .map(|value| value.split(';').next().unwrap_or_default())
+            .map(|value| match value.split_once(';') {
+                Some((_, suffix))
+                    if suffix.strip_prefix("tier=").is_some_and(is_service_tier_label) => value,
+                Some((model, _)) => model,
+                None => value,
+            })
             .filter(|value| value.len() <= 256)
             .map(str::to_owned);
     }
@@ -371,6 +401,43 @@ impl ModelAttemptClock {
                 evidence.server_timing_invalid |= evidence.server_timing
                     .as_ref().is_some_and(|previous| previous != &timing);
                 evidence.server_timing.get_or_insert(timing);
+            }
+        }
+        if observation.response_service_tier.is_some() || observation.response_service_tier_invalid {
+            let id = observation.response_id.as_deref();
+            let invalid = observation.response_service_tier_invalid
+                || observation.invalid_source_fields
+                || now_us == u64::MAX
+                || id.is_none()
+                || evidence.response_id.as_deref().is_some_and(|previous| Some(previous) != id);
+            evidence.response_service_tier_invalid |= invalid
+                || evidence.service_tier_observations.iter().any(|previous| {
+                    previous.service_tier.as_deref().zip(observation.response_service_tier.as_deref())
+                        .is_some_and(|(earlier, current)| {
+                            earlier != current
+                                && (previous.phase == observation.phase
+                                    || (earlier != "auto" && current != "auto"))
+                        })
+                });
+            if !evidence.response_service_tier_invalid
+                && let Some(tier) = observation.response_service_tier.as_ref()
+                && (observation.phase == "completed" || evidence.response_service_tier.is_none())
+            {
+                evidence.response_service_tier = Some(tier.clone());
+            }
+            if evidence.service_tier_observations.len() < 16 {
+                evidence.service_tier_observations.push(ProviderTierObservation {
+                    phase: observation.phase,
+                    at_us: now_us,
+                    response_id: observation.response_id.clone(),
+                    service_tier: observation.response_service_tier,
+                    invalid,
+                });
+            } else {
+                // Dropped detail precludes a qualified completed tier; it
+                // does not turn a consistent raw label into a conflict.
+                evidence.service_tier_observations_dropped =
+                    evidence.service_tier_observations_dropped.saturating_add(1);
             }
         }
         if let Some(id) = observation.response_id {
@@ -720,6 +787,8 @@ struct ModelStreamDelivery {
     request_model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     request_dialect: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requested_service_tier: Option<String>,
     /// `http_request` or `websocket_handshake`; with no `routing_hint`, that carrier sent none.
     #[serde(skip_serializing_if = "Option::is_none")]
     routing_hint_carrier: Option<&'static str>,
@@ -913,6 +982,7 @@ impl ModelStreamDeliveryObserver {
         self.summary.provider_observations = offsets.provider_observations.clone();
         self.summary.request_model = offsets.request_model.clone();
         self.summary.request_dialect = offsets.request_dialect;
+        self.summary.requested_service_tier = offsets.requested_service_tier.clone();
         self.summary.prompt_cache_comparison_response_id = offsets.prompt_cache_comparison_response_id.clone();
         self.summary.routing_hint_carrier = offsets.routing_hint_carrier;
         self.summary.routing_hint = offsets.routing_hint.clone();
@@ -922,6 +992,21 @@ impl ModelStreamDeliveryObserver {
             receipts
         });
         self.summary.physical_attempt_id = identity.physical_attempt_id.clone();
+        let first_token_process_us = self.summary.token_receipts.as_ref().and_then(|receipts| {
+            if !receipts.complete || receipts.invalid || !self.summary.complete
+                || self.summary.saturated || receipts.token_count == 0
+                || (receipts.basis == "provider_output_text_logprobs" && !receipts.text_complete)
+            {
+                return None;
+            }
+            let first = receipts.first_token_us?;
+            let last = receipts.last_token_us?;
+            let dispatch = self.summary.dispatch_ready_us?;
+            if dispatch > first || first > last || last > self.summary.completed_us {
+                return None;
+            }
+            clock.started_at_us.checked_add(first)
+        });
         let json = self.summary.bounded_json();
         offsets.stream_delivery_json = Some(json.clone());
         drop(offsets);
@@ -932,6 +1017,7 @@ impl ModelStreamDeliveryObserver {
                 &identity.sampling_request_id,
                 &self.summary.physical_attempt_id,
                 &json,
+                first_token_process_us,
             );
         }
         tracing::info!(target: "codex_core::client",
@@ -2039,6 +2125,18 @@ impl RequestSchemaSerializationCache {
     }
 }
 
+fn base_developer_message(instructions: &str) -> ResponseItem {
+    ResponseItem::Message {
+        id: None,
+        role: "developer".to_string(),
+        content: vec![ContentItem::InputText {
+            text: instructions.to_owned(),
+        }],
+        phase: None,
+        internal_chat_message_metadata_passthrough: None,
+    }
+}
+
 /// The last immutable Lite envelope. Never holds conversation history or
 /// request settings. A different policy, tool artifact or ordering is a miss.
 #[derive(Debug, Default)]
@@ -2079,15 +2177,7 @@ impl ResponsesLitePrefixCache {
 
         let mut items = Vec::with_capacity(if instructions.is_empty() { 1 } else { 2 });
         if !instructions.is_empty() {
-            items.push(ResponseItem::Message {
-                id: None,
-                role: "developer".to_string(),
-                content: vec![ContentItem::InputText {
-                    text: instructions.to_owned(),
-                }],
-                phase: None,
-                internal_chat_message_metadata_passthrough: None,
-            });
+            items.push(base_developer_message(instructions));
         }
         items.push(ResponseItem::AdditionalTools {
             id: None,
@@ -2122,16 +2212,47 @@ impl CurrentClientSetup {
     ) -> Option<String> {
         use crate::responses_metadata::CodexResponsesRequestKind;
 
+        if !matches!(
+            metadata.request_kind,
+            Some(CodexResponsesRequestKind::Turn | CodexResponsesRequestKind::Compaction(_))
+        ) {
+            return None;
+        }
+        let (installation, identity) = self.shared_cache_scope(model, metadata)?;
+        let name = format!("codex:shared-prompt-cache:v1:{identity}");
+        Some(Uuid::new_v5(&installation, name.as_bytes()).to_string())
+    }
+
+    /// The `session-id` header. The provider routes prompt-cache lookups by this
+    /// header, not by `prompt_cache_key`: a thread that sends a new value reaches
+    /// a route that has not seen the shared policy and tool prefix, so its first
+    /// request is uncached even when the body repeats a warm one. Within the
+    /// shared accounting scope every thread therefore sends one value. A
+    /// connection keeps its handshake value, so this does not depend on the
+    /// request kind. `thread-id` and the request metadata still carry the
+    /// caller's own session and thread.
+    fn transport_session_id(&self, model: &str, metadata: &CodexResponsesMetadata) -> String {
+        match self.shared_cache_scope(model, metadata) {
+            Some((installation, identity)) => {
+                let name = format!("codex:shared-transport-session:v1:{identity}");
+                Uuid::new_v5(&installation, name.as_bytes()).to_string()
+            }
+            None => metadata.transport_session_id(),
+        }
+    }
+
+    /// The installation namespace and identity frame of shared default accounting.
+    fn shared_cache_scope(
+        &self,
+        model: &str,
+        metadata: &CodexResponsesMetadata,
+    ) -> Option<(Uuid, String)> {
         // Only the built-in Codex route with a known, directly authenticated
         // user/workspace uses shared default accounting. Do not infer support
         // from a compatible proxy, a model alias or delegated credentials.
         if self.api_provider.base_url.trim_end_matches('/')
             != codex_model_provider_info::CHATGPT_CODEX_BASE_URL
             || self.agent_identity_telemetry.is_some()
-            || !matches!(
-                metadata.request_kind,
-                Some(CodexResponsesRequestKind::Turn | CodexResponsesRequestKind::Compaction(_))
-            )
         {
             return None;
         }
@@ -2151,14 +2272,15 @@ impl CurrentClientSetup {
         let installation = Uuid::parse_str(&metadata.installation_id).ok()?;
         let account = auth.get_account_id().filter(|id| !id.is_empty())?;
         let user = auth.get_chatgpt_user_id().filter(|id| !id.is_empty())?;
-        // Length-frame the account before the user and domain-separate this
-        // key from named exec groups. Neither identity is sent in the key.
-        let name = format!(
-            "codex:shared-prompt-cache:v1:{}:{}:{account}{user}",
+        // Length-frame the account before the user. Callers domain-separate
+        // their value from each other and from named exec groups. Neither
+        // identity is sent in a derived value.
+        let identity = format!(
+            "{}:{}:{account}{user}",
             u8::from(auth.is_fedramp_account()),
             account.len(),
         );
-        Some(Uuid::new_v5(&installation, name.as_bytes()).to_string())
+        Some((installation, identity))
     }
 
     fn cache_comparison_scope(&self) -> Option<[u8; 32]> {
@@ -2336,7 +2458,7 @@ pub struct ModelClientSession {
     /// Keep HTTP recovery sticky across ambiguous or post-dispatch retries. A new logical request
     /// or pre-dispatch connection recovery may retry WebSockets after the shared cooldown.
     http_for_turn: bool,
-    effective_input: Option<Arc<[ResponseItem]>>,
+    effective_input: Option<codex_api::ResponsesInput>,
     /// Exact source of the selected full logical input, before lossless request-local
     /// body sharing. Transport suffixes and unselected fallbacks are not consumption.
     effective_consumption_input: Option<Arc<[ResponseItem]>>,
@@ -2509,6 +2631,8 @@ struct WebsocketSession {
     connected_at: Option<Instant>,
     /// `x-codex-routing-hint` sent in this connection's handshake (diagnostic receipt only).
     routing_hint: Option<HeaderValue>,
+    /// `session-id` sent in this connection's handshake.
+    transport_session_id: Option<String>,
     setup_fingerprint: Option<WebsocketSetupFingerprint>,
     last_request: Option<ResponsesApiRequest>,
     /// Set only for ancestry admitted to the shared cache after a completed turn.
@@ -3474,10 +3598,45 @@ impl ModelClient {
                     is_openai && named_cache_key.is_some(),
                 );
             trace!(target: "codex_core::client", reused, "assembled Responses Lite prefix");
+            // A new session's first request reuses the provider cache only
+            // through the tool catalog, and only when every item before it
+            // matches a recent request on the route. Send workspace-independent
+            // multi-agent context before the catalog so that reuse covers it;
+            // workspace-specific context stays after the catalog.
+            let hoisted = if matches!(
+                prefix.as_ref(),
+                [ResponseItem::Message { .. }, ResponseItem::AdditionalTools { .. }]
+            ) {
+                codex_conversation::stable_context::envelope_shared_context_indices(&input)
+            } else {
+                Vec::new()
+            };
             (
                 Arc::<str>::default(),
-                codex_api::ResponsesInput::with_shared_prefix(prefix, input),
+                codex_api::ResponsesInput::with_shared_prefix(prefix, input)
+                    .with_hoisted_history(1, hoisted),
                 None,
+            )
+        } else if is_openai
+            && setup.api_provider.base_url.trim_end_matches('/')
+                == codex_model_provider_info::CHATGPT_CODEX_BASE_URL
+            && model_info.slug == "gpt-6.2-sol"
+            && !prompt.base_instructions.is_empty()
+            && matches!(
+                responses_metadata.request_kind,
+                Some(crate::responses_metadata::CodexResponsesRequestKind::Turn)
+            )
+        {
+            // Standard GPT-6.2 puts top-level instructions after cacheable input.
+            // Keep the stable policy at the head of history, as with Lite. Its
+            // content now participates in the normal incremental prefix check.
+            (
+                Arc::<str>::default(),
+                codex_api::ResponsesInput::with_prefix(
+                    vec![base_developer_message(&prompt.base_instructions)],
+                    input,
+                ),
+                Some(tools),
             )
         } else {
             (Arc::clone(&prompt.base_instructions), input.into(), Some(tools))
@@ -3508,7 +3667,7 @@ impl ModelClient {
             instructions,
             input,
             tools,
-            tool_choice: if prompt.tool_calls_disabled {
+            tool_choice: if prompt.tool_calls_disabled && !prompt.tool_ban_local_only {
                 "none"
             } else {
                 "auto"
@@ -3666,8 +3825,11 @@ impl ModelClient {
         auth_context: AuthRequestTelemetryContext,
         request_route_telemetry: RequestRouteTelemetry,
         routing_hint: Option<HeaderValue>,
+        transport_session_id: &str,
     ) -> std::result::Result<ApiWebSocketConnection, ApiError> {
-        let mut headers = self.build_websocket_headers(responses_metadata).await;
+        let mut headers = self
+            .build_websocket_headers(responses_metadata, transport_session_id)
+            .await;
         if let Some(routing_hint) = routing_hint {
             headers.insert(X_CODEX_ROUTING_HINT_HEADER, routing_hint);
         }
@@ -3749,6 +3911,7 @@ impl ModelClient {
     async fn build_websocket_headers(
         &self,
         responses_metadata: &CodexResponsesMetadata,
+        transport_session_id: &str,
     ) -> ApiHeaderMap {
         let mut headers = build_responses_headers(
             self.state.beta_features_header.as_deref(),
@@ -3759,7 +3922,7 @@ impl ModelClient {
             headers.insert("x-client-request-id", header_value);
         }
         headers.extend(build_session_headers(
-            Some(responses_metadata.transport_session_id()),
+            Some(transport_session_id.to_string()),
             Some(responses_metadata.thread_id.to_string()),
         ));
         headers.extend(self.build_responses_compatibility_headers(responses_metadata));
@@ -3940,6 +4103,7 @@ impl ModelClientSession {
         }
         self.websocket_session.connected_at = None;
         self.websocket_session.routing_hint = None;
+        self.websocket_session.transport_session_id = None;
         self.websocket_session.setup_fingerprint = None;
         self.invalidate_incremental_history("websocket reset");
         self.websocket_session
@@ -4085,11 +4249,12 @@ impl ModelClientSession {
     async fn build_responses_options(
         &self,
         responses_metadata: &CodexResponsesMetadata,
+        transport_session_id: String,
         compression: Compression,
         use_responses_lite: bool,
     ) -> ApiResponsesOptions {
         ApiResponsesOptions {
-            session_id: Some(responses_metadata.transport_session_id()),
+            session_id: Some(transport_session_id),
             thread_id: Some(responses_metadata.thread_id.to_string()),
             session_source: Some(self.client.state.session_source.clone()),
             extra_headers: {
@@ -4327,7 +4492,8 @@ impl ModelClientSession {
         if !tool_history_substitutions.is_empty() && !tool_history_fail_open_pending {
             // Substitutions index the prepared conversation, not the wire input.
             // Formatting preserves item positions, but request composition can
-            // remove configuration updates and prepend the Responses Lite envelope.
+            // remove configuration updates and prepend the Responses Lite envelope,
+            // which can carry hoisted history items.
             let envelope_len = request.input.prepended_items().len();
             let mut removed_updates = Vec::new();
             if request.input.len() - envelope_len < prompt.input.len() {
@@ -4338,7 +4504,9 @@ impl ModelClientSession {
                 );
             }
             let wire_index = |index| {
-                envelope_len + (index - removed_updates.partition_point(|&update| update < index))
+                request.input.history_wire_index(
+                    index - removed_updates.partition_point(|&update| update < index),
+                )
             };
             if !codex_conversation::tool_history::substitutions_match_items(
                 tool_history_substitutions,
@@ -4828,6 +4996,8 @@ impl ModelClientSession {
                     .service_tier_for_request(service_tier.clone())
                     .as_deref(),
             );
+            let transport_session_id =
+                client_setup.transport_session_id(&model_info.slug, responses_metadata);
             match self
                 .websocket_connection(WebsocketConnectParams {
                     session_telemetry,
@@ -4839,6 +5009,7 @@ impl ModelClientSession {
                         RESPONSES_ENDPOINT,
                     ),
                     routing_hint,
+                    transport_session_id,
                 })
                 .await
             {
@@ -4927,6 +5098,7 @@ impl ModelClientSession {
             auth_context,
             request_route_telemetry,
             routing_hint,
+            transport_session_id,
         } = params;
         let setup_fingerprint = websocket_setup_fingerprint(&api_provider, api_auth.as_ref());
         self.failed_websocket_setup = None;
@@ -4934,6 +5106,9 @@ impl ModelClientSession {
             Some(conn) => {
                 setup_fingerprint.is_none()
                     || self.websocket_session.setup_fingerprint != setup_fingerprint
+                    // The provider routes by the handshake's session header.
+                    || self.websocket_session.transport_session_id.as_deref()
+                        != Some(transport_session_id.as_str())
                     // Preserve model routing, but service_tier is selected on each
                     // response.create, not inherited from the handshake hint.
                     || self.websocket_session.routing_hint.as_ref().map(routing_hint_model)
@@ -4972,6 +5147,7 @@ impl ModelClientSession {
                     auth_context,
                     request_route_telemetry,
                     routing_hint.clone(),
+                    &transport_session_id,
                 )
                 .await
             {
@@ -4988,6 +5164,7 @@ impl ModelClientSession {
             // The handshake header stays fixed for this connection's lifetime; reused
             // requests are attributed to it, not to the hint their own request would build.
             self.websocket_session.routing_hint = routing_hint;
+            self.websocket_session.transport_session_id = Some(transport_session_id);
             self.websocket_session.adopted_startup_dial = false;
             if let Some(observation) = self.websocket_session.startup_observation.take() {
                 observation.release("connection_replaced");
@@ -5090,6 +5267,7 @@ impl ModelClientSession {
                     let mut options = self
                         .build_responses_options(
                             responses_metadata,
+                            client_setup.transport_session_id(&model_info.slug, responses_metadata),
                             compression,
                             model_info.use_responses_lite,
                         )
@@ -5272,7 +5450,7 @@ impl ModelClientSession {
                             timing.mark_model_request_attempt_ended();
                         }
                     }
-                    self.effective_input = Some(Arc::clone(&request.input));
+                    self.effective_input = Some(request.input.clone());
                     self.effective_consumption_input = Some(selected_representation.source_input(prompt));
                     let prompt_cache_key = request.prompt_cache_key.clone();
                     let dispatched_request = dispatched_request.get().cloned();
@@ -5610,7 +5788,44 @@ impl ModelClientSession {
             let request_auth_snapshot = client_setup.auth.clone();
             let connection_started = Instant::now();
             let had_connection = self.websocket_session.connection.is_some();
-            let connection_result = self
+            // This scope only observes the foreground dial. Inherited, prewarmed
+            // and speculative transports must not be charged to this request.
+            let dial_observer = self
+                .turn_timing
+                .as_ref()
+                .map(Arc::downgrade)
+                .zip(attempt_identity.clone())
+                .map(|(timing, identity)| {
+                    Arc::new(move |observation: codex_http_client::TransportIntervalObservation| {
+                        if let Some(timing) = timing.upgrade() {
+                            if observation.phase == "websocket_warm_transport_acquire" {
+                                // Acquiring an established lower transport is not a DNS,
+                                // TCP, or TLS interval. The WebSocket upgrade still follows.
+                                timing.record_transport_phase(
+                                    &identity.sampling_request_id,
+                                    &identity.physical_attempt_id,
+                                    observation.phase,
+                                    observation.completed_at.checked_duration_since(observation.started_at),
+                                    None,
+                                    observation.provenance,
+                                    None,
+                                );
+                                return;
+                            }
+                            timing.record_transport_interval(
+                                (&identity.sampling_request_id, &identity.physical_attempt_id),
+                                observation.phase,
+                                (observation.started_at, observation.completed_at),
+                                observation.wire_bytes,
+                                observation.provenance,
+                                observation.connection_id,
+                                observation.connection_scoped,
+                                observation.outcome,
+                            );
+                        }
+                    }) as codex_http_client::TransportIntervalObserver
+                });
+            let connection_future = self
                 .websocket_connection(WebsocketConnectParams {
                     session_telemetry,
                     routing_hint: build_routing_hint_header(
@@ -5622,6 +5837,8 @@ impl ModelClientSession {
                         &request.model,
                         request.service_tier.as_deref(),
                     ),
+                    transport_session_id: client_setup
+                        .transport_session_id(&request.model, responses_metadata),
                     api_provider: client_setup.api_provider.clone(),
                     api_auth: Arc::clone(&client_setup.api_auth),
                     responses_metadata,
@@ -5629,8 +5846,18 @@ impl ModelClientSession {
                     request_route_telemetry: RequestRouteTelemetry::for_endpoint(
                         RESPONSES_ENDPOINT,
                     ),
-                })
-                .await.map(|_| ());
+                });
+            let connection_result = if let Some(observer) = dial_observer {
+                codex_http_client::capture_transport_timing_observed(
+                    connection_future,
+                    Some(observer),
+                )
+                .await
+                .0
+            } else {
+                connection_future.await
+            }
+            .map(|_| ());
             if let Some(clock) = attempt_clock.as_ref() {
                 clock.mark_connection_setup_finished();
                 if connection_result.is_ok() {
@@ -6196,7 +6423,7 @@ impl ModelClientSession {
                 // Bound to the returned stream; timing will require its send-entry callback.
                 self.stream_retry_source = attempt.as_ref().map(ModelAttemptState::response_identity);
             }
-            self.effective_input = Some(Arc::clone(&request.input));
+            self.effective_input = Some(request.input.clone());
             self.effective_consumption_input = Some(selected_representation.source_input(prompt));
             if may_have_sent {
                 self.remember_verified_request_history(
@@ -6562,11 +6789,17 @@ impl ModelClientSession {
     }
 
     pub fn effective_input(&self) -> Option<&[ResponseItem]> {
-        self.effective_input.as_deref()
+        self.effective_input.as_ref().map(|input| input.as_ref())
     }
 
     pub fn effective_input_shared(&self) -> Option<Arc<[ResponseItem]>> {
-        self.effective_input.as_ref().map(Arc::clone)
+        self.effective_input.as_ref().map(|input| Arc::clone(input))
+    }
+
+    /// The formatted provider history without synthetic policy or tool prefix
+    /// items. Calibration already accounts for those through the prompt recipe.
+    pub fn effective_history(&self) -> Option<&Arc<[ResponseItem]>> {
+        self.effective_input.as_ref().map(codex_api::ResponsesInput::history)
     }
 
     pub fn effective_consumption_input(&self) -> Option<&[ResponseItem]> {
@@ -7241,6 +7474,7 @@ struct WebsocketConnectParams<'a> {
     auth_context: AuthRequestTelemetryContext,
     request_route_telemetry: RequestRouteTelemetry,
     routing_hint: Option<HeaderValue>,
+    transport_session_id: String,
 }
 
 // Hints are constructed below as model=... with an optional ;tier=... suffix.
@@ -7975,8 +8209,25 @@ impl WebsocketTelemetry for ApiTelemetry {
     }
 
     fn on_ws_request(&self, duration: Duration, error: Option<&ApiError>, connection_reused: bool) {
-        if let Some((_, clock)) = &self.websocket_response {
+        if let Some((identity, clock)) = &self.websocket_response {
             clock.record_websocket_send(duration);
+            if let Some(timing) = self
+                .websocket_response_timing
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+            {
+                // This is the Responses send wait, including the pump and sink,
+                // not an isolated wire upload or provider acknowledgement.
+                timing.record_transport_phase(
+                    &identity.sampling_request_id,
+                    &identity.physical_attempt_id,
+                    "websocket_send_wait",
+                    Some(duration),
+                    None,
+                    "responses_websocket_send",
+                    None,
+                );
+            }
         }
         self.session_telemetry.record_model_transport_identity(
             &self.logical_request_id,

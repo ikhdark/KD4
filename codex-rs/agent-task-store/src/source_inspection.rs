@@ -129,7 +129,10 @@ pub(super) async fn assess_with_calls_tx(
                         .and_then(find_proof)
                 } else if allow_uncited {
                     calls.iter().rev().filter_map(find_proof)
-                        .find(|proof| expected.as_ref() == Some(&proof.argv) && !proof.input_fingerprints.is_empty())
+                        .find(|proof| expected.as_ref() == Some(&proof.argv)
+                            && root.as_deref().is_some_and(|root| proof
+                                .verify_source_operand_at(&proof.argv, std::path::Path::new(root))
+                                .is_ok()))
                 } else { None };
                 let outcome = match (proof, expected, root.as_deref()) {
                     (Some(proof), Some(expected), Some(root))
@@ -137,7 +140,8 @@ pub(super) async fn assess_with_calls_tx(
                             && assignment.required_evidence.iter().any(|required| required == requirement) =>
                     {
                         observes_live_source = true;
-                        proof.verify_current(&expected, std::path::Path::new(root), None).await
+                        let root = std::path::Path::new(root);
+                        proof.verify_current(&expected, root, root, None).await
                     }
                     _ => Err("missing cited successful attempt-owned native validation receipt or criterion binding"),
                 };

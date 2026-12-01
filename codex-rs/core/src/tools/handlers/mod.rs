@@ -99,7 +99,7 @@ pub(crate) use line_ending_diagnostics::LineEndingDiagnosticsHandler;
 pub(crate) use line_map::LineMapHandler;
 pub use list_available_plugins_to_install::ListAvailablePluginsToInstallHandler;
 pub(crate) use list_files::ListFilesHandler;
-pub(crate) use file_search::FileSearchHandler;
+pub(crate) use file_search::{FileSearchHandler, cancelled_before_launch as file_search_cancelled_before_launch};
 pub(crate) use list_processes::ListProcessesHandler;
 pub(crate) use lookup_executable::LookupExecutableHandler;
 pub use mcp::McpHandler;

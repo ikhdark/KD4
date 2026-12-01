@@ -361,7 +361,7 @@ async fn handle_submit_agent_receipt(
     // Order completed admission with that owner through the durable seal; a
     // durable plan update in flight must not be mistaken for an empty plan.
     let plan_store = &session.services.plan_store;
-    let plan_publication = if draft.status == AgentStatusClaim::Completed {
+    let (plan_publication, mut completed_plan) = if draft.status == AgentStatusClaim::Completed {
         let publication = tokio::select! {
             biased;
             _ = cancellation_token.cancelled() => return Err(FunctionCallError::RespondToModel(
@@ -369,25 +369,14 @@ async fn handle_submit_agent_receipt(
             )),
             guard = plan_store.publication_guard() => guard,
         };
-        if let Some(plan) = plan_store.execution_snapshot().await
-            && !plan.obligations.unresolved.is_empty()
-        {
-            let mut failure = codex_protocol::tool_failure::ToolFailure::no_effects(
-                codex_protocol::tool_failure::ToolFailureCode::InvalidInput,
-                format!(
-                    "{SUBMIT_AGENT_RECEIPT_TOOL}: no receipt was sealed. The worker's current plan (revision {}) still has unresolved requirement IDs: {}.",
-                    plan.revision,
-                    plan.obligations.unresolved.join(", "),
-                ),
-            );
-            failure.safe_next_actions = vec![
-                "Continue any unmet work. For a fulfilled original requirement or pin, complete all mapped steps and pass that exact requirement ID in update_plan resolve with the current expected_revision. For an unmapped fulfilled pin, submit the unchanged plan plus resolve. For an inventory ID, use update_plan inventory.dispositions instead of resolve. Resubmit completed only after the unresolved requirements are cleared. If genuinely blocked, keep the outstanding requirements open and submit a truthful blocked receipt.".into(),
-            ];
-            return Err(FunctionCallError::structured(failure));
+        let plan = plan_store.execution_snapshot().await;
+        if let Some(plan) = &plan {
+            // Persisted debt can refuse before waiting for workspace admission.
+            require_resolved_receipt_plan(plan)?;
         }
-        Some(publication)
+        (Some(publication), plan)
     } else {
-        None
+        (None, None)
     };
     // Same order as patch publication: workspace lease, then SQLite writer.
     // Cancellation/timeout withdraws this wait only; no other writer is interrupted.
@@ -410,6 +399,20 @@ async fn handle_submit_agent_receipt(
                 )))?,
         })
     } else { None };
+    if let Some(plan) = completed_plan.as_mut()
+        && !plan.validation_receipts.is_empty()
+    {
+        // The publication guard keeps this snapshot stable. Verify its claims
+        // after any workspace wait, before entering the durable receipt store.
+        tokio::select! {
+            biased;
+            _ = cancellation_token.cancelled() => return Err(FunctionCallError::RespondToModel(
+                "receipt cancelled before completed admission".into(),
+            )),
+            () = crate::session::turn_execution::observe_plan_validation(&session, &turn, plan) => {}
+        }
+        require_resolved_receipt_plan(plan)?;
+    }
     let receipt = store
         .submit_agent_receipt(binding.attempt_id, draft)
         .await
@@ -422,6 +425,32 @@ async fn handle_submit_agent_receipt(
         .maybe_emit_terminal_metrics(binding.assignment_id, &turn.session_telemetry)
         .await;
     Ok(boxed_tool_output(SubmitAgentReceiptResult { receipt }))
+}
+
+fn require_resolved_receipt_plan(
+    plan: &crate::plan_store::PlanExecutionSnapshot,
+) -> Result<(), FunctionCallError> {
+    if plan.obligations.unresolved.is_empty() {
+        return Ok(());
+    }
+    let mut failure = codex_protocol::tool_failure::ToolFailure::no_effects(
+        codex_protocol::tool_failure::ToolFailureCode::InvalidInput,
+        format!(
+            "{SUBMIT_AGENT_RECEIPT_TOOL}: no receipt was sealed. The worker's current plan (revision {}) still has unresolved requirement IDs: {}.",
+            plan.revision,
+            plan.obligations.unresolved.join(", "),
+        ),
+    );
+    failure.safe_next_actions = vec![
+        "Continue any unmet work. For a fulfilled original requirement or pin, complete all mapped steps and pass that exact requirement ID in update_plan resolve with the current expected_revision. For an unmapped fulfilled pin, submit the unchanged plan plus resolve. For an inventory ID, use update_plan inventory.dispositions instead of resolve. Resubmit completed only after the unresolved requirements are cleared. If genuinely blocked, keep the outstanding requirements open and submit a truthful blocked receipt.".into(),
+    ];
+    if !plan.stale_validation_ids.is_empty() {
+        failure.safe_next_actions.insert(
+            0,
+            "Rerun the exact native validation for stale inventory claims and record the current receipt in update_plan inventory.dispositions.".into(),
+        );
+    }
+    Err(FunctionCallError::structured(failure))
 }
 
 async fn build_evaluation_context(
@@ -2135,14 +2164,17 @@ fn get_agent_task_spec() -> ToolSpec {
                 ),
                 (
                     "observation_limit",
-                    JsonSchema::integer(Some(
-                        "Number of newest observations to return. Defaults to 20; capped at 100."
-                            .to_string(),
-                    )),
+                    JsonSchema {
+                        minimum: Some(0.into()),
+                        maximum: Some(usize::MAX.into()),
+                        ..JsonSchema::integer(Some(
+                            "Number of newest observations to return. Defaults to 20; capped at 100.".into(),
+                        ))
+                    }.allow_null(),
                 ),
                 (
                     "attempt_id",
-                    JsonSchema::string(Some("Optional exact producer attempt from a completion result_recovery reference.".into())),
+                    JsonSchema::string(Some("Optional exact producer attempt from a completion result_recovery reference.".into())).allow_null(),
                 ),
                 (
                     "compact_handoff",
@@ -2295,16 +2327,20 @@ fn submit_agent_receipt_spec() -> ToolSpec {
                 "evidence",
                 JsonSchema::string(Some(
                     "Optional short explanation when evidence needs interpretation. With no explicit evidence selection in a completed receipt, the harness can attach a unique owned source acquisition matching an inspect:path criterion. The store still validates its applicability; this does not infer execution coverage or correctness.".to_string(),
-                )),
+                )).allow_null(),
             ),
             (
                 "evidence_ref",
                 object_schema([
                     ("call_id", JsonSchema::string(Some("Successful owned validation ID; included automatically when validation_call_ids is omitted.".to_string()))),
-                    ("workspace_id", JsonSchema::string(Some("Omit to use the bound assignment's workspace.".to_string()))),
-                    ("evidence_epoch", JsonSchema::integer(Some("Omit to use the validation call's recorded end_epoch.".to_string()))),
-                    ("kind", enum_schema(["validation_execution", "source_inspection"], "Omit to use the recorded producer kind. Source inspection proves a complete hash-bound read, not semantic correctness; execution alone does not establish test coverage or deployment.")),
-                ], &["call_id"]),
+                    ("workspace_id", JsonSchema::string(Some("Omit to use the bound assignment's workspace.".to_string())).allow_null()),
+                    ("evidence_epoch", JsonSchema {
+                        minimum: Some(0.into()),
+                        maximum: Some(u64::MAX.into()),
+                        ..JsonSchema::integer(Some("Omit to use the validation call's recorded end_epoch.".into()))
+                    }.allow_null()),
+                    ("kind", enum_schema(["validation_execution", "source_inspection"], "Omit to use the recorded producer kind. Source inspection proves a complete hash-bound read, not semantic correctness; execution alone does not establish test coverage or deployment.").allow_null()),
+                ], &["call_id"]).allow_null(),
             ),
         ],
         &["criterion_id", "status"],
@@ -2365,7 +2401,7 @@ fn submit_agent_receipt_spec() -> ToolSpec {
                     "validation_call_ids",
                     string_array_schema(
                         "Completed validation tool-call ids owned by this attempt. Omit to use the distinct calls cited by criterion evidence_ref fields; include a list only to select additional or different calls.",
-                    ),
+                    ).allow_null(),
                 ),
                 (
                     "blockers",
@@ -2380,9 +2416,9 @@ fn submit_agent_receipt_spec() -> ToolSpec {
                     JsonSchema::string(Some(
                         "Include only when the root agent needs a concrete follow-up action."
                             .to_string(),
-                    )),
+                    )).allow_null(),
                 ),
-                ("architecture_contract", architecture_contract),
+                ("architecture_contract", architecture_contract.allow_null()),
             ],
             &["status", "summary", "criterion_results", "declared_changes"],
         ),

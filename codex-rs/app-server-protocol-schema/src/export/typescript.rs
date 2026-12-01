@@ -621,13 +621,47 @@ pub(super) fn ts_files_in_recursive(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-pub(super) fn trim_trailing_whitespace_in_ts_files(paths: &[PathBuf]) -> Result<()> {
+// ts-rs can print member JSDoc on the same line as the preceding property
+// separator. TypeScript then treats it as trivia instead of member docs.
+fn attach_member_jsdoc(content: &str) -> Option<String> {
+    if !content.contains("/**\n") {
+        return None;
+    }
+    let (declaration, _) = type_declaration_start(content)?;
+    let mut state = ScanState::default();
+    let mut output = None;
+    let mut start = 0;
+    for (offset, ch) in content[declaration..].char_indices() {
+        let index = declaration + offset;
+        if ch == '/'
+            && state.depth.brace > 0
+            && !state.in_ignored_syntax()
+            && content[index..].starts_with("/**\n")
+        {
+            let before = content[..index].trim_end_matches([' ', '\t']);
+            if before.ends_with(['{', ',', ';']) {
+                let output = output.get_or_insert_with(|| String::with_capacity(content.len()));
+                output.push_str(&content[start..before.len()]);
+                output.push('\n');
+                start = index;
+            }
+        }
+        state.observe(ch);
+    }
+
+    let mut output = output?;
+    output.push_str(&content[start..]);
+    Some(output)
+}
+
+pub(super) fn normalize_ts_files(paths: &[PathBuf]) -> Result<()> {
     for path in paths {
         let content = fs::read_to_string(path)
             .with_context(|| format!("Failed to read {}", path.display()))?;
-        let trimmed = trim_trailing_line_whitespace(&content);
-        if trimmed != content {
-            fs::write(path, trimmed)
+        let documented = attach_member_jsdoc(&content);
+        let normalized = trim_trailing_line_whitespace(documented.as_deref().unwrap_or(&content));
+        if normalized != content {
+            fs::write(path, normalized)
                 .with_context(|| format!("Failed to write {}", path.display()))?;
         }
     }

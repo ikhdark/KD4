@@ -247,6 +247,17 @@ pub trait ModelsManager: fmt::Debug + Send + Sync {
         })
     }
 
+    /// Resolve a model descriptor and picker projection from one catalog after applying
+    /// the requested refresh strategy. A failed refresh returns the current scoped pair
+    /// and its error, so callers can choose whether to continue without mixing catalogs.
+    fn get_model_info_and_available_models<'a>(
+        &'a self,
+        model: &'a str,
+        config: &'a ModelsManagerConfig,
+        refresh_strategy: RefreshStrategy,
+        http_client_factory: HttpClientFactory,
+    ) -> ModelsManagerFuture<'a, ModelCatalogSelection>;
+
     /// Return the active raw model catalog, refreshing according to the specified strategy.
     fn raw_model_catalog(
         &self,
@@ -345,6 +356,12 @@ pub trait ModelsManager: fmt::Debug + Send + Sync {
 }
 
 pub type ModelsManagerFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+pub struct ModelCatalogSelection {
+    pub model_info: ModelInfo,
+    pub available_models: Arc<Vec<ModelPreset>>,
+    pub refresh_error: Option<CodexErr>,
+}
 
 /// Shared model manager handle used across runtime services.
 pub type SharedModelsManager = Arc<dyn ModelsManager>;
@@ -462,6 +479,11 @@ impl ModelState {
             active_cache_identity,
             fresh_until: None,
         }
+    }
+
+    fn select_model_info(&self, model: &str) -> Result<Option<ModelInfo>, ()> {
+        select_model_info_with_rejections(model, &self.remote_models, &self.rejected_slugs)
+            .map(|info| info.cloned())
     }
 
     fn replace_remote_models(&mut self, remote_models: Vec<ModelInfo>) {
@@ -689,6 +711,60 @@ impl ModelsManager for OpenAiModelsManager {
         })
     }
 
+    fn get_model_info_and_available_models<'a>(
+        &'a self,
+        model: &'a str,
+        config: &'a ModelsManagerConfig,
+        refresh_strategy: RefreshStrategy,
+        http_client_factory: HttpClientFactory,
+    ) -> ModelsManagerFuture<'a, ModelCatalogSelection> {
+        Box::pin(
+            async move {
+                self.note_catalog_activity(refresh_strategy).await;
+                let refresh_error = self
+                    .refresh_available_models(refresh_strategy, &http_client_factory)
+                    .await
+                    .err();
+                loop {
+                    let snapshot = {
+                        let state = self.state.read().await;
+                        let uses_codex_backend = self
+                            .auth_manager()
+                            .is_some_and(AuthManager::current_auth_uses_codex_backend);
+                        self.cache_manager
+                            .identity_is_current(&state.active_cache_identity)
+                            .then(|| {
+                                (
+                                    state.active_cache_identity.clone(),
+                                    state.select_model_info(model),
+                                    state.available_models.for_auth(uses_codex_backend),
+                                )
+                            })
+                    };
+                    let Some((identity, selected, available_models)) = snapshot else {
+                        self.ensure_current_cache_identity().await;
+                        continue;
+                    };
+                    let model_info = self.construct_model_info(model, selected, config).await;
+                    // Descriptor construction may await local policy I/O. On a scope
+                    // change, recapture current memory without repeating the refresh.
+                    if self.cache_manager.identity_is_current(&identity) {
+                        return ModelCatalogSelection {
+                            model_info,
+                            available_models,
+                            refresh_error,
+                        };
+                    }
+                }
+            }
+            .instrument(tracing::info_span!(
+                "get_model_info_and_available_models",
+                model = model,
+                refresh_strategy = %refresh_strategy
+            )),
+        )
+    }
+
     fn raw_model_catalog(
         &self,
         refresh_strategy: RefreshStrategy,
@@ -737,24 +813,8 @@ impl ModelsManager for OpenAiModelsManager {
             async move {
                 self.note_catalog_activity(RefreshStrategy::Offline).await;
                 self.ensure_current_cache_identity().await;
-                let selected = {
-                    let state = self.state.read().await;
-                    select_model_info_with_rejections(
-                        model,
-                        &state.remote_models,
-                        &state.rejected_slugs,
-                    )
-                    .map(|info| info.cloned())
-                };
-                let mut info = construct_model_info_from_selected(model, selected, config).await;
-                if self.endpoint_client.has_authoritative_catalog()
-                    && info.used_fallback_model_metadata
-                {
-                    // Discovery membership does not establish image support for
-                    // an explicitly selected model missing from the snapshot.
-                    info.input_modalities = vec![codex_protocol::openai_models::InputModality::Text];
-                }
-                info
+                let selected = self.state.read().await.select_model_info(model);
+                self.construct_model_info(model, selected, config).await
             }
             .instrument(tracing::info_span!("get_model_info", model = model)),
         )
@@ -1027,6 +1087,21 @@ impl OpenAiModelsManager {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.active_etag = None;
         }
+    }
+
+    async fn construct_model_info(
+        &self,
+        model: &str,
+        selected: Result<Option<ModelInfo>, ()>,
+        config: &ModelsManagerConfig,
+    ) -> ModelInfo {
+        let mut info = construct_model_info_from_selected(model, selected, config).await;
+        if self.endpoint_client.has_authoritative_catalog() && info.used_fallback_model_metadata {
+            // Discovery membership does not establish image support for
+            // an explicitly selected model missing from the snapshot.
+            info.input_modalities = vec![codex_protocol::openai_models::InputModality::Text];
+        }
+        info
     }
 
     /// Refresh available models according to the specified strategy.
@@ -1548,6 +1623,32 @@ impl ModelsManager for StaticModelsManager {
                 .is_some_and(AuthManager::current_auth_uses_codex_backend);
             Ok(self.available_models.for_auth(uses_codex_backend))
         })
+    }
+
+    fn get_model_info_and_available_models<'a>(
+        &'a self,
+        model: &'a str,
+        config: &'a ModelsManagerConfig,
+        _refresh_strategy: RefreshStrategy,
+        _http_client_factory: HttpClientFactory,
+    ) -> ModelsManagerFuture<'a, ModelCatalogSelection> {
+        Box::pin(
+            async move {
+                let model_info = self.get_model_info(model, config).await;
+                let uses_codex_backend = self
+                    .auth_manager()
+                    .is_some_and(AuthManager::current_auth_uses_codex_backend);
+                ModelCatalogSelection {
+                    model_info,
+                    available_models: self.available_models.for_auth(uses_codex_backend),
+                    refresh_error: None,
+                }
+            }
+            .instrument(tracing::info_span!(
+                "get_model_info_and_available_models",
+                model = model
+            )),
+        )
     }
 
     fn get_default_model<'a>(

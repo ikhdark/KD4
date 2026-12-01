@@ -394,6 +394,8 @@ pub struct ToolCallObservation<'a> {
     pub wall_timed_out: Option<&'a AtomicBool>,
     /// Set before handing the request to the transport; not a wire receipt.
     pub dispatch_started: Option<&'a AtomicBool>,
+    /// Called at the same pre-transport boundary, even if the call is later cancelled.
+    pub on_dispatch: Option<&'a (dyn Fn() + Sync)>,
 }
 
 /// Only an incomplete transport attempt is evidence of a wall timeout.
@@ -573,7 +575,7 @@ async fn send_tracked_request(
     request: ClientRequest,
     options: rmcp::service::PeerRequestOptions,
 ) -> std::result::Result<ServerResult, rmcp::service::ServiceError> {
-    send_tracked_request_observed(service, tracker, request, options, None).await
+    send_tracked_request_observed(service, tracker, request, options, None, None).await
 }
 
 async fn send_tracked_request_observed(
@@ -582,6 +584,7 @@ async fn send_tracked_request_observed(
     request: ClientRequest,
     options: rmcp::service::PeerRequestOptions,
     attempted: Option<&AtomicBool>,
+    on_dispatch: Option<&(dyn Fn() + Sync)>,
 ) -> std::result::Result<ServerResult, rmcp::service::ServiceError> {
     let _pause_registration = tracker.pause_registry.register(tracker.pause_state.clone());
     let item_token = options
@@ -601,6 +604,9 @@ async fn send_tracked_request_observed(
     if let Some(attempted) = attempted {
         // From here a transport error or future drop does not prove no send.
         attempted.store(true, Ordering::Release);
+    }
+    if let Some(on_dispatch) = on_dispatch {
+        on_dispatch();
     }
     let handle = service
         .peer()
@@ -1322,6 +1328,7 @@ impl RmcpClient {
                             )),
                             options,
                             Some(attempted),
+                            observation.on_dispatch,
                         )
                         .await;
                         if let Some(guard) = &mut wall_guard {

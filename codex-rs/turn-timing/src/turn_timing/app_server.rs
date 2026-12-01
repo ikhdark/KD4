@@ -12,8 +12,9 @@ const TEXT_CONSUMER: &str = "kd4-harness-model-stream";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct TextDelivery {
+    started: bool,
     active_streams: usize,
-    budget_exhausted: bool,
+    stop_reason: Option<&'static str>,
     produced_bytes: usize,
     received_bytes: usize,
     events: Vec<Value>,
@@ -116,7 +117,7 @@ impl Capture {
         text: &str,
         at_ns: u128,
     ) -> Option<NonZeroU64> {
-        if self.closed.is_some() || self.text_delivery.budget_exhausted {
+        if self.closed.is_some() || self.text_delivery.stop_reason.is_some() {
             return None;
         }
         let bytes = if received_tag.is_some() {
@@ -128,7 +129,7 @@ impl Capture {
             || bytes.saturating_add(text.len()) > MAX_TEXT_BYTES_PER_BOUNDARY
             || self.sequence >= u64::MAX - 2
         {
-            self.text_delivery.budget_exhausted = true;
+            self.text_delivery.stop_reason = Some("chunk_capture_limit");
             return None;
         }
         *bytes += text.len();
@@ -180,14 +181,24 @@ impl Capture {
         {
             return None;
         }
-        // Scope the extra facts to observed, drained streams. Do not infer
-        // loss from a cancelled reader, an open stream or a capture limit.
-        let export_text = self.text_delivery.active_streams == 0
-            && !self.text_delivery.budget_exhausted
-            && !self.text_delivery.events.is_empty()
+        // Retain observed endpoints even when the inventory is incomplete.
+        // A cancelled/unclosed reader or capture limit cannot prove loss.
+        let mut text_gaps = Vec::new();
+        if self.text_delivery.active_streams != 0 {
+            text_gaps.push("stream_closure_unobserved");
+        }
+        text_gaps.extend(self.text_delivery.stop_reason);
+        let export_text = !self.text_delivery.events.is_empty()
             && self.events.len() + self.text_delivery.events.len() + 2 <= MAX_EVENTS;
-        let terminal_seq = self.sequence + u64::from(export_text);
-        if export_text {
+        if !export_text && !self.text_delivery.events.is_empty() {
+            text_gaps.push("trace_event_limit");
+        }
+        if self.text_delivery.started && self.text_delivery.events.is_empty() && text_gaps.is_empty() {
+            text_gaps.push("no_nonempty_text_observed");
+        }
+        let complete_text = export_text && text_gaps.is_empty();
+        let terminal_seq = self.sequence + u64::from(complete_text);
+        if complete_text {
             self.sequence = terminal_seq;
         }
         self.event(at_ns, "turn_closed", None);
@@ -228,22 +239,32 @@ impl Capture {
                 }
             }
             events.extend(delivery_events);
-            events.push(json!({
-                "id": format!("{}:{}", self.capture_id, terminal_seq), "seq": terminal_seq,
-                "at_ms": at_ns as f64 / 1e6, "kind": "turn_terminal", "turn_id": turn,
-                "outcome": outcome,
-            }));
+            if complete_text {
+                events.push(json!({
+                    "id": format!("{}:{}", self.capture_id, terminal_seq), "seq": terminal_seq,
+                    "at_ms": at_ns as f64 / 1e6, "kind": "turn_terminal", "turn_id": turn,
+                    "outcome": outcome,
+                }));
+            }
             events.sort_unstable_by_key(|event| event["seq"].as_u64());
             candidate["events"] = json!(events);
-            candidate["chunk_inventory_complete"] = json!(true);
+            candidate["chunk_inventory_complete"] = json!(complete_text);
             candidate["chunk_delivery"] = json!("at_most_once");
             candidate["delivery_contract"] = json!({
                 "version": 1, "consumer_id": TEXT_CONSUMER, "consumer_kind": "client",
                 "boundary": "received", "representation": "kd4-mapped-assistant-text-utf8-v1",
-                "ordered": true, "inventory_complete": true,
+                "ordered": true, "inventory_complete": complete_text,
             });
             if serde_json::to_vec(&candidate).ok()?.len() <= 2 * 1024 * 1024 {
                 packet = candidate;
+            } else {
+                text_gaps.push("trace_byte_limit");
+            }
+        }
+        if !text_gaps.is_empty() {
+            packet["text_delivery_gaps"] = json!(text_gaps);
+            if serde_json::to_vec(&packet).ok()?.len() > 2 * 1024 * 1024 {
+                packet.as_object_mut()?.remove("text_delivery_gaps");
             }
         }
         self.closed = Some(packet.clone());
@@ -258,6 +279,7 @@ impl TurnTimingState {
         if !capture.started || capture.closed.is_some() || capture.clock.is_none() {
             return false;
         }
+        capture.text_delivery.started = true;
         capture.text_delivery.active_streams += 1;
         true
     }
@@ -276,7 +298,7 @@ impl TurnTimingState {
             capture.text_chunk(tag, text, at_ns);
         } else {
             // Missing queue identity is not an attributable receipt.
-            capture.text_delivery.budget_exhausted = true;
+            capture.text_delivery.stop_reason.get_or_insert("unbound_chunk_receipt");
         }
     }
 

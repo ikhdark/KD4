@@ -14,23 +14,21 @@ pub(super) async fn spawn_review_thread(
         .review_model
         .clone()
         .unwrap_or_else(|| parent_turn_context.model_info.slug.clone());
-    let review_model_info = sess
+    let selection = sess
         .services
         .models_manager
-        .get_model_info(&model, &config.to_models_manager_config())
-        .await;
-    let available_models = sess
-        .services
-        .models_manager
-        .list_models_shared(
+        .get_model_info_and_available_models(
+            &model,
+            &config.to_models_manager_config(),
             RefreshStrategy::OnlineIfUncached,
             config.http_client_factory(),
         )
-        .await
-        .unwrap_or_else(|error| {
-            tracing::warn!(%error, "review model refresh failed; using the parent turn catalog");
-            Arc::clone(&parent_turn_context.available_models)
-        });
+        .await;
+    if let Some(error) = selection.refresh_error {
+        tracing::warn!(%error, "review model refresh failed; using the current scoped catalog");
+    }
+    let review_model_info = selection.model_info;
+    let available_models = selection.available_models;
     let review_prompt = resolved.prompt.clone();
     let provider = parent_turn_context.provider.clone();
     let auth_manager = parent_turn_context.auth_manager.clone();
@@ -158,6 +156,7 @@ pub(super) async fn spawn_review_thread(
         model_verification_emitted: AtomicBool::new(false),
         service_tier_warning: Arc::default(),
         dispatched_tool_names: Arc::new(std::sync::Mutex::new(Vec::new())),
+        dispatched_mcp_servers: Arc::default(),
         cancellation_cause: Arc::new(OnceLock::new()),
         runtime_identity_cache: Default::default(),
     };

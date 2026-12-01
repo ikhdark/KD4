@@ -42,11 +42,16 @@ fn embedded_base_index(request: &ResponsesApiRequest, base: &str) -> Option<usiz
     if base.is_empty() || !request.instructions.is_empty() {
         return None;
     }
-    request.input.prepended_items().iter().position(|item| {
-        matches!(item, ResponseItem::Message { role, content, .. }
-            if role == "developer" && matches!(content.as_slice(),
-                [ContentItem::InputText { text }] if text == base))
-    })
+    request
+        .input
+        .prepended_items()
+        .iter()
+        .position(|item| {
+            matches!(item, ResponseItem::Message { role, content, .. }
+                if role == "developer" && matches!(content.as_slice(),
+                    [ContentItem::InputText { text }] if text == base))
+        })
+        .map(|index| request.input.prepended_wire_index(index))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1146,6 +1151,11 @@ pub(super) fn measure_responses_request_after_dispatch(
                     prompt
                         .prompt_provenance
                         .for_reprojected_items(&prompt.input, &request.input)
+                } else if let Some(positions) = request.input.logical_positions() {
+                    // The Responses Lite envelope can carry hoisted history items.
+                    prompt
+                        .prompt_provenance
+                        .for_sent_order(&request.input, &positions)
                 } else {
                     prompt.prompt_provenance.clone()
                 };

@@ -239,7 +239,7 @@ pub(crate) struct ProcessOutputSnapshot {
 }
 
 impl ProcessOutputSnapshot {
-    pub(super) fn stream_chunks(&self, ranges: Option<&[std::ops::Range<u64>; 2]>) -> Option<[String; 2]> {
+    pub(crate) fn stream_chunks(&self, ranges: Option<&[std::ops::Range<u64>; 2]>) -> Option<[String; 2]> {
         if !self.streams_are_exact { return None; }
         let ranges = ranges?;
         if ranges.iter().try_fold(0u64, |total, range| total.checked_add(range.end.checked_sub(range.start)?))?

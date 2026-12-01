@@ -184,10 +184,20 @@ impl ToolExecutor<ToolInvocation> for BackendCapabilitiesHandler {
                     "backend_capabilities requires a selected execution environment".into(),
                 )
             })?;
+            let turn = &invocation.step_context.turn;
+            let mut configuration = turn_configuration(turn)?;
+            // The configured preference can change after turn creation. Use
+            // the sampling and transport rules without emitting their warnings.
+            let service_tier = crate::session::get_service_tier(
+                invocation.session.configured_service_tier().await,
+                turn.config.features.enabled(codex_features::Feature::FastMode),
+                &turn.model_info,
+            );
+            configuration["service_tier"] = json!(turn.model_info.service_tier_for_request(service_tier));
             let output = JsonToolOutput::new(effective_snapshot(
                 &environment, environment.cwd(),
-                invocation.step_context.turn.file_system_sandbox_context(None, environment.cwd()),
-                turn_configuration(&invocation.step_context.turn)?, query, args.preflight,
+                turn.file_system_sandbox_context(None, environment.cwd()),
+                configuration, query, args.preflight,
                 &invocation.cancellation_token,
             ).await?);
             crate::tools::context::ensure_exact_model_delivery(&output, &invocation)?;

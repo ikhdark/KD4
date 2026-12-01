@@ -2749,6 +2749,22 @@ pub(crate) fn attach_command_validation(
 
 
 impl ExecCommandToolOutput {
+    /// Project the closed owner snapshot, not the previously consumed pipe deltas.
+    /// No change to acknowledgement, the display cursor, or durable result recovery.
+    pub(crate) fn recover_terminal_streams(&mut self) {
+        if !self.process_exited || self.process_id.is_some() {
+            return;
+        }
+        let Some(snapshot) = self.process_output.as_ref().filter(|snapshot| snapshot.output_closed) else {
+            return;
+        };
+        let ranges = [0..snapshot.stdout.len() as u64, 0..snapshot.stderr.len() as u64];
+        if let Some(chunks) = snapshot.stream_chunks(Some(&ranges)) {
+            self.stream_chunks = Some(chunks);
+            self.stream_ranges = Some(ranges);
+        }
+    }
+
     pub(crate) fn withhold_unacknowledged_output(&mut self) {
         self.raw_output.clear();
         self.output_ranges = None;

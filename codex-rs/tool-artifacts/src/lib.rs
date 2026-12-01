@@ -8772,15 +8772,16 @@ pub fn select_file_snapshot_with_ceiling(
     token_ceiling: usize,
 ) -> Result<(ReadToolOutputResult, Option<ToolOutputSelector>), ReadToolOutputError> {
     let token_ceiling = token_ceiling.min(RECOVERY_AGGREGATE_TOKEN_CEILING.saturating_sub(1_000));
-    let metadata = producer_snapshot_metadata(canonical, uuid::Uuid::nil().to_string());
+    let artifact_id = uuid::Uuid::nil().to_string();
     if let Some(selectors) = selectors {
+        let metadata = producer_snapshot_metadata(canonical, artifact_id);
         return select_tool_output_snapshot(&metadata, &canonical.bytes, selectors, token_ceiling)
             .map(|result| (result, None));
     }
     // Leave room for the file-specific path, coverage, and continuation fields,
     // and the enclosing code-mode result, outside the shared recovery envelope.
     let page_bytes = largest_fitting_byte_prefix(
-        &metadata.artifact_id,
+        &artifact_id,
         canonical.exact_bytes,
         CanonicalByteRange::new(0, canonical.exact_bytes),
         &canonical.bytes,
@@ -8793,7 +8794,7 @@ pub fn select_file_snapshot_with_ceiling(
     });
     Ok((
         ReadToolOutputResult {
-            artifact_id: metadata.artifact_id,
+            artifact_id,
             canonical_sha256: canonical.sha256.clone(),
             canonical_bytes: canonical.exact_bytes,
             retained_bytes: canonical.exact_bytes,

@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use codex_app_server_protocol_types::DESKTOP_CLIENT_NAME;
 use codex_app_server_protocol_types::DESKTOP_RUNTIME_RECEIPT_RELATIVE_PATH;
+use codex_app_server_protocol_types::DesktopNativeDiagnostics;
+use codex_app_server_protocol_types::DesktopNativeDiagnosticsState;
 use codex_app_server_protocol_types::DesktopRuntimeReceipt;
 #[cfg(windows)]
 use codex_app_server_protocol_types::DesktopStdioPeer;
@@ -179,6 +181,14 @@ pub(crate) fn write_desktop_runtime_receipt(
     let published = expected_local_binary_path();
     let (published_executable_sha256, published_build_match, expected_codex_home, codex_home_match) =
         published_identity(published.as_ref(), &executable_sha256, codex_home);
+    let (requested, directory, lanes) = observations::startup_status();
+    let state = if !requested {
+        DesktopNativeDiagnosticsState::Disabled
+    } else if lanes.contains(&"runtime") {
+        DesktopNativeDiagnosticsState::Ready
+    } else {
+        DesktopNativeDiagnosticsState::Failed
+    };
     let receipt = DesktopRuntimeReceipt {
         schema_version: 3,
         pid: std::process::id(),
@@ -193,6 +203,13 @@ pub(crate) fn write_desktop_runtime_receipt(
         connection_id: Some(connection_id),
         enabled_features,
         stdio_peer: desktop_stdio_peer(process_rpc_transport, connection_id),
+        native_diagnostics: Some(DesktopNativeDiagnostics {
+            requested,
+            state,
+            directory,
+            lanes: lanes.into_iter().map(str::to_owned).collect(),
+            clock_id: codex_protocol::timing::process_clock_domain_id().to_owned(),
+        }),
         build_version: build_info.version.to_string(),
         build_commit: build_info.commit.to_string(),
         build_dirty: build_info.dirty.to_string(),

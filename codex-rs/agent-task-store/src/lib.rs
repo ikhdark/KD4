@@ -30,6 +30,8 @@ pub use local::AcceptanceSubscription;
 pub use local::AcceptanceTarget;
 pub use local::DependencyReadiness;
 pub use local::DependencySubscription;
+pub use local::PlanWorkerProofTarget;
+pub use local::VerifiedPlanWorkerProof;
 pub use local::{EditIntent, EditIntentRegion, EditIntentWarning};
 pub use local::LocalAgentTaskStore;
 pub use local::PartialResultDraft;

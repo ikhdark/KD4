@@ -126,8 +126,14 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
     fn spec(&self) -> ToolSpec {
         let strings = || JsonSchema::array(JsonSchema::string(None), None);
         let mut properties = BTreeMap::from([
-            ("paths".into(), strings()), ("patterns".into(), strings()), ("globs".into(), strings()),
-            ("max_count".into(), JsonSchema::integer(Some("JSON mode only: 1..1001 matching lines per file, including any caller lookahead.".into()))),
+            ("paths".into(), JsonSchema { min_items: Some(1), ..strings() }),
+            ("patterns".into(), JsonSchema { max_items: Some(64), ..strings() }),
+            ("globs".into(), strings()),
+            ("max_count".into(), JsonSchema {
+                minimum: Some(1.into()),
+                maximum: Some(1001.into()),
+                ..JsonSchema::integer(Some("JSON mode only: 1..1001 matching lines per file, including any caller lookahead.".into()))
+            }.allow_null()),
         ]);
         for name in [
             "fixed",
@@ -145,7 +151,24 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
             description: "Read-only search backend for search_files. Prefer that helper for parsed counts, coverage, hydration and pagination. Fixed ripgrep argv: nonempty paths, 1-64 patterns (none for inventory), and ordered globs; original helper path/glob cardinality is preserved. No shell, caller-selected executable, preprocessing, config file, or write options. Returns exact stdout/stderr and exit_code (0 matches, 1 no match, 2 partial/error), not a command handle. Local full-disk-read environments only, as for native Git inspection. Capture is bounded to 8 MiB per stream and 60 seconds; overflow, invalid UTF-8, cancellation and unsupported environments fail explicitly, never as complete search coverage. Does not grant worker command execution.".into(),
             strict: false, defer_loading: None,
             parameters: JsonSchema::object(properties, Some(vec!["paths".into()]), Some(false.into())),
-            output_schema: None,
+            output_schema: Some(json!({
+                "type":"object",
+                "properties":{
+                    "exit_code":{"type":"integer"},
+                    "stdout":{"type":"string"},
+                    "stderr":{"type":"string"},
+                    "search_backend":{"const":"native_file_search"},
+                    "streams_complete":{"const":true},
+                    "execution_state":{"const":"exited"},
+                    "process_exited":{"const":true},
+                    "environment_receipt":{
+                        "type":"object",
+                        "description":"Actual execution environment and resolution of the requested search roots."
+                    }
+                },
+                "required":["exit_code","stdout","stderr","search_backend","streams_complete","execution_state","process_exited","environment_receipt"],
+                "additionalProperties":false
+            }).into()),
         })
     }
 
@@ -166,11 +189,15 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                 None,
                 &invocation.cancellation_token,
             )
-            .await
-            .map_err(settled)?
-            .ok_or_else(|| {
-                settled(FunctionCallError::RespondToModel("file_search requires an environment".into()))
-            })?;
+            .await;
+            if invocation.cancellation_token.is_cancelled() {
+                return Err(cancelled_before_launch(&invocation));
+            }
+            let environment = environment
+                .map_err(settled)?
+                .ok_or_else(|| {
+                    settled(FunctionCallError::RespondToModel("file_search requires an environment".into()))
+                })?;
             if environment.environment.is_remote()
                 || !invocation
                     .step_context
@@ -180,7 +207,11 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
             {
                 return Err(settled(FunctionCallError::RespondToModel("file_search requires local full-disk read access; use read_file search selectors for known files".into())));
             }
-            crate::tools::parallel::wait_for_workspace_baseline().await;
+            tokio::select! {
+                biased;
+                _ = invocation.cancellation_token.cancelled() => return Err(cancelled_before_launch(&invocation)),
+                () = crate::tools::parallel::wait_for_workspace_baseline() => {}
+            }
             let cwd = environment
                 .cwd()
                 .to_abs_path()
@@ -203,11 +234,16 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
             };
             let executable = tokio::select! {
                 biased;
-                _ = invocation.cancellation_token.cancelled() => return Err(settled(FunctionCallError::RespondToModel("file search cancelled before lookup".into()))),
+                _ = invocation.cancellation_token.cancelled() => return Err(cancelled_before_launch(&invocation)),
                 result = environment.environment.lookup_executable(lookup) => result
                     .map_err(|e| settled(FunctionCallError::RespondToModel(e.to_string())))?
                     .path.ok_or_else(|| settled(FunctionCallError::RespondToModel("configured ripgrep executable unavailable".into())))?,
             }.inferred_native_path_string();
+            if invocation.cancellation_token.is_cancelled() {
+                return Err(cancelled_before_launch(&invocation));
+            }
+            // Once the spawn future can be polled, cancellation cannot prove
+            // that the process was never started.
             // Existing pipe owner contains descendants, drains exact split streams,
             // and retains failed cleanup custody on cancellation/drop. No new tasks
             // or locks outlive that owner, and no model-visible process is created.
@@ -262,9 +298,13 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                 }
                 Ok(code)
             };
+            let mut cancelled_after_launch = false;
             let result = tokio::select! {
                 biased;
-                _ = invocation.cancellation_token.cancelled() => Err("file search cancelled".to_owned()),
+                _ = invocation.cancellation_token.cancelled() => {
+                    cancelled_after_launch = true;
+                    Err("file search cancelled after launch".to_owned())
+                },
                 result = tokio::time::timeout(Duration::from_secs(60), collect) => result.unwrap_or_else(|_| Err("file search timed out".to_owned())),
             };
             // Confirm custody settlement even after a successful root exit; a PATH
@@ -320,6 +360,17 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
             if let Some(error) = cleanup_error {
                 return Err(FunctionCallError::RespondToModel(format!("file search cleanup failed: {error}")));
             }
+            if cancelled_after_launch {
+                let mut failure = ToolFailure::new(
+                    ToolFailureCode::Cancelled,
+                    "file search cancelled after launch",
+                );
+                failure.details = Some(json!({
+                    "call_id": invocation.call_id,
+                    "file_search_launch": "launched",
+                }));
+                return Err(FunctionCallError::structured(failure));
+            }
             let exit_code = result.map_err(FunctionCallError::RespondToModel)?;
             let stdout = String::from_utf8(stdout)
                 .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
@@ -368,7 +419,23 @@ async fn retain_capture(invocation: &ToolInvocation, stream: &str, bytes: Vec<u8
     receipt
 }
 
+pub(crate) fn cancelled_before_launch(invocation: &ToolInvocation) -> FunctionCallError {
+    let mut failure = ToolFailure::no_effects(
+        ToolFailureCode::Cancelled,
+        "file search cancelled before launching ripgrep",
+    );
+    failure.details = Some(json!({
+        "call_id": invocation.call_id,
+        "file_search_launch": "not_attempted",
+    }));
+    FunctionCallError::structured(failure)
+}
+
 impl CoreToolRuntime for FileSearchHandler {
+    fn waits_for_runtime_cancellation(&self) -> bool {
+        true
+    }
+
     fn cancellation_cleanup_policy(&self) -> crate::tools::registry::ToolCleanupPolicy {
         crate::tools::registry::ToolCleanupPolicy::ProcessTermination
     }

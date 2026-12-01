@@ -498,6 +498,8 @@ pub struct TurnContext {
     /// PreToolUse hooks receive it so advice the turn already acted on is not
     /// injected again.
     pub(crate) dispatched_tool_names: Arc<std::sync::Mutex<Vec<String>>>,
+    /// MCP targets with a transport attempt in this turn, including in-flight calls.
+    pub(crate) dispatched_mcp_servers: Arc<std::sync::Mutex<HashSet<String>>>,
     /// Write-once record of why this turn cancelled its in-flight tool calls.
     ///
     /// Recorded before the turn's cancellation token fires, so a tool aborted
@@ -636,6 +638,20 @@ impl TurnContext {
 
     pub(crate) fn dispatched_tool_names(&self) -> Vec<String> {
         self.dispatched_tool_names
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn record_dispatched_mcp_server(&self, server: &str) {
+        self.dispatched_mcp_servers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(server.to_owned());
+    }
+
+    pub(crate) fn dispatched_mcp_servers(&self) -> HashSet<String> {
+        self.dispatched_mcp_servers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -827,9 +843,19 @@ impl TurnContext {
     ) -> Self {
         let mut config = (*self.config).clone();
         config.model = Some(model.clone());
-        let model_info = models_manager
-            .get_model_info(model.as_str(), &config.to_models_manager_config())
+        let selection = models_manager
+            .get_model_info_and_available_models(
+                model.as_str(),
+                &config.to_models_manager_config(),
+                RefreshStrategy::OnlineIfUncached,
+                config.http_client_factory(),
+            )
             .await;
+        if let Some(error) = selection.refresh_error {
+            tracing::warn!(%error, "model refresh failed; using the current scoped catalog");
+        }
+        let model_info = selection.model_info;
+        let available_models = selection.available_models;
         let supported_reasoning_levels = model_info
             .supported_reasoning_levels
             .iter()
@@ -851,6 +877,30 @@ impl TurnContext {
                 .cloned()
                 .or_else(|| model_info.default_reasoning_level.clone())
         };
+        // The configured effort was selected for the current turn's model.
+        // For previous-model maintenance, use its resolved effort if a known
+        // ordinary preset is not in the previous model's authoritative catalog.
+        // Keep explicit custom/disabled settings and the request builder's
+        // existing Max/Ultra downgrade behavior.
+        let configured_reasoning_effort =
+            self.configured_reasoning_effort.clone().and_then(|effort| {
+                if !model_info.used_fallback_model_metadata
+                    && !supported_reasoning_levels.is_empty()
+                    && matches!(
+                        effort,
+                        ReasoningEffortConfig::Minimal
+                            | ReasoningEffortConfig::Low
+                            | ReasoningEffortConfig::Medium
+                            | ReasoningEffortConfig::High
+                            | ReasoningEffortConfig::XHigh
+                    )
+                    && !supported_reasoning_levels.contains(&effort)
+                {
+                    reasoning_effort.clone()
+                } else {
+                    Some(effort)
+                }
+            });
         config.model_reasoning_effort = reasoning_effort.clone();
 
         let collaboration_mode = self.collaboration_mode.with_updates(
@@ -858,16 +908,6 @@ impl TurnContext {
             Some(reasoning_effort.clone()),
             /*developer_instructions*/ None,
         );
-        let available_models = models_manager
-            .list_models_shared(
-                RefreshStrategy::OnlineIfUncached,
-                config.http_client_factory(),
-            )
-            .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(%error, "model refresh failed; retaining the current turn catalog");
-                Arc::clone(&self.available_models)
-            });
         let effective_workspace_roots = config.effective_workspace_roots().into();
 
         Self {
@@ -888,7 +928,7 @@ impl TurnContext {
                 .clone()
                 .with_model(model.as_str(), model_info.slug.as_str()),
             provider: self.provider.clone(),
-            configured_reasoning_effort: self.configured_reasoning_effort.clone(),
+            configured_reasoning_effort,
             reasoning_effort,
             reasoning_summary: self.reasoning_summary,
             session_source: self.session_source.clone(),
@@ -932,6 +972,7 @@ impl TurnContext {
             ),
             service_tier_warning: Arc::clone(&self.service_tier_warning),
             dispatched_tool_names: Arc::clone(&self.dispatched_tool_names),
+            dispatched_mcp_servers: Arc::clone(&self.dispatched_mcp_servers),
             cancellation_cause: Arc::new(OnceLock::new()),
             runtime_identity_cache: Default::default(),
         }
@@ -1465,6 +1506,7 @@ impl Session {
             model_verification_emitted: AtomicBool::new(false),
             service_tier_warning: Arc::default(),
             dispatched_tool_names: Arc::new(std::sync::Mutex::new(Vec::new())),
+            dispatched_mcp_servers: Arc::default(),
             cancellation_cause: Arc::new(OnceLock::new()),
             runtime_identity_cache: Default::default(),
         }
@@ -1584,12 +1626,15 @@ impl Session {
             &session_configuration, cwd.clone(), previous_config.as_ref(),
         );
         drop(previous_config);
-        // Only plugin discovery owns the skill-root dependency. Keep that
-        // chain intact while independent catalog/model leaves make progress.
+        // Keep the plugin/skill dependency chain independent of the catalog,
+        // but resolve model metadata and picker entries from one catalog snapshot.
         let models_config = per_turn_config.to_models_manager_config();
-        let (model_info, skills_snapshot, available_models) = tokio::join!(
-            self.services.models_manager.get_model_info(
-                session_configuration.collaboration_mode.model(), &models_config,
+        let (selection, skills_snapshot) = tokio::join!(
+            self.services.models_manager.get_model_info_and_available_models(
+                session_configuration.collaboration_mode.model(),
+                &models_config,
+                RefreshStrategy::Offline,
+                per_turn_config.http_client_factory(),
             ),
             async {
                 let plugins_input = per_turn_config.plugins_config_input();
@@ -1624,14 +1669,12 @@ impl Session {
                     .snapshot_for_config(&skills_input, fs, repository_sandbox.as_ref())
                     .await
             },
-            self.services.models_manager.list_models_shared(
-                RefreshStrategy::Offline, per_turn_config.http_client_factory(),
-            ),
         );
-        let available_models = available_models.unwrap_or_else(|error| {
-            tracing::warn!(%error, "failed to load the current turn model catalog");
-            Arc::new(Vec::new())
-        });
+        if let Some(error) = selection.refresh_error {
+            tracing::warn!(%error, "model refresh failed; using the current scoped turn catalog");
+        }
+        let model_info = selection.model_info;
+        let available_models = selection.available_models;
         self.services
             .thread_extension_data
             .insert(model_info.clone());

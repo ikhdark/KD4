@@ -291,6 +291,10 @@ pub(crate) fn create_write_stdin_tool_with_max_timeout(max_timeout_ms: u64) -> T
     let properties = BTreeMap::from([
         ("quiet_on_success".to_string(), quiet_on_success_schema()),
         (
+            "recover_streams".to_string(),
+            JsonSchema::boolean(Some("For ordinary polling only, without input, close_stdin, terminate, quiet_on_success or observation-only modes. On a drained exit, recover exact UTF-8 stdout/stderr from the same owner's bounded snapshot, including earlier polls. Check streams_complete; unavailable for retained-history-only results, PTYs, gaps, or more than 1 MiB total. Recovery does not replay input, relaunch, or change this poll's combined display cursor.".into())),
+        ),
+        (
             "__codex_record_build_wait_timeout".to_string(),
             JsonSchema::boolean(Some("Internal Code Mode acknowledgement of an expired managed-build wait; not a process observation or input operation.".into())),
         ),
@@ -556,11 +560,11 @@ fn unified_exec_output_schema() -> Value {
             },
             "stdout": {
                 "type": "string",
-                "description": "Exact UTF-8 stdout for this receipt's stream_ranges[0] when stream_chunks_complete is true; never repeats previously consumed producer ranges. Whole-command data only when streams_complete is true. Independent of display budget; both slices must fit 1 MiB."
+                "description": "Exact UTF-8 stdout for this receipt's stream_ranges[0] when stream_chunks_complete is true. Earlier ranges are not repeated unless recover_streams is requested. Whole-command data only when streams_complete is true. Independent of display budget; both slices must fit 1 MiB."
             },
             "stderr": {
                 "type": "string",
-                "description": "Exact UTF-8 stderr for this receipt's stream_ranges[1] when stream_chunks_complete is true; whole-command data only when streams_complete is true."
+                "description": "Exact UTF-8 stderr for this receipt's stream_ranges[1] when stream_chunks_complete is true. Earlier ranges are not repeated unless recover_streams is requested. Whole-command data only when streams_complete is true."
             },
             "retained_output": {
                 "type": "string",
@@ -572,12 +576,12 @@ fn unified_exec_output_schema() -> Value {
             },
             "stream_ranges": {
                 "type": "array", "minItems": 2, "maxItems": 2,
-                "description": "Independent zero-based half-open consumed producer byte ranges, stdout then stderr. Coordinates count bytes, not text equality; gaps/reduced display remain recoverable from the complete retained log. Absent when attribution is unknown.",
+                "description": "Independent zero-based half-open producer byte ranges, stdout then stderr. Normally consumed deltas; recover_streams may project the whole closed snapshot. Coordinates count bytes, not text equality; gaps/reduced display remain recoverable from the complete retained log. Absent when attribution is unknown.",
                 "items": {"type":"object", "properties":{"start":{"type":"integer","minimum":0},"end":{"type":"integer","minimum":0}},"required":["start","end"],"additionalProperties":false}
             },
             "stream_chunks_complete": {
                 "type": "boolean",
-                "description": "Both exact UTF-8 slices for this receipt's stream_ranges are present as stdout/stderr. Earlier polls' ranges are not replayed. False for unavailable, merged, oversized or non-UTF-8 streams."
+                "description": "Both exact UTF-8 slices for this receipt's stream_ranges are present as stdout/stderr. Earlier polls' ranges are not replayed unless recover_streams is requested. False for unavailable, merged, oversized or non-UTF-8 streams."
             },
             "streams_complete": {
                 "type": "boolean",
@@ -850,11 +854,11 @@ pub(crate) fn unified_exec_eager_output_schema() -> Value {
                     },
                     "stdout": {
                         "type": "string",
-                        "description": "Exact stdout, present when streams_complete is true."
+                        "description": "Exact stdout. It can be a slice; streams_complete identifies whole-command streams."
                     },
                     "stderr": {
                         "type": "string",
-                        "description": "Exact stderr, present when streams_complete is true."
+                        "description": "Exact stderr. It can be a slice; streams_complete identifies whole-command streams."
                     },
                     "streams_complete": {"type": "boolean"},
                     "session_id": {

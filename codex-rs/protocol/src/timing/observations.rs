@@ -51,17 +51,72 @@ struct Lane {
     previous_segment_last_id: Option<String>,
 }
 
+struct JournalSelection {
+    requested: bool,
+    directory: Option<PathBuf>,
+    create_at_home: bool,
+}
+
+static APP_SERVER_SELECTION: OnceLock<JournalSelection> = OnceLock::new();
+
+/// The standalone app-server owns recording from startup. Inherit an explicit
+/// destination from existing isolated recording workloads; absence of these
+/// variables (or a path alone) cannot disable or redirect automatic recording.
+pub fn configure_app_server(codex_home: &Path) {
+    let _ = APP_SERVER_SELECTION.get_or_init(|| {
+        let override_dir = legacy_selection()
+            .directory
+            .as_ref()
+            .filter(|path| path.is_absolute())
+            .cloned();
+        JournalSelection {
+            requested: true,
+            create_at_home: override_dir.is_none(),
+            directory: Some(override_dir.unwrap_or_else(|| codex_home.join("runtime/observations"))),
+        }
+    });
+}
+
+fn legacy_selection() -> &'static JournalSelection {
+    static LEGACY_SELECTION: OnceLock<JournalSelection> = OnceLock::new();
+    LEGACY_SELECTION.get_or_init(|| {
+        let requested = std::env::var("CODEX_RUNTIME_OBSERVATIONS").as_deref() == Ok("1");
+        JournalSelection {
+            requested,
+            directory: requested
+                .then(|| std::env::var_os("CODEX_RUNTIME_OBSERVATIONS_DIR"))
+                .flatten()
+                .map(PathBuf::from),
+            create_at_home: false,
+        }
+    })
+}
+
+fn selection() -> &'static JournalSelection {
+    APP_SERVER_SELECTION.get().unwrap_or_else(|| legacy_selection())
+}
+
+fn journal_directory() -> Option<&'static Path> {
+    let selection = selection();
+    let directory = selection.directory.as_deref().filter(|path| path.is_absolute())?;
+    static HOME_DIRECTORY_READY: OnceLock<bool> = OnceLock::new();
+    if selection.create_at_home
+        && !*HOME_DIRECTORY_READY.get_or_init(|| std::fs::create_dir_all(directory).is_ok())
+    {
+        return None;
+    }
+    Some(directory)
+}
+
 fn journal() -> Option<&'static Mutex<Journal>> {
+    let directory = journal_directory()?;
     static JOURNAL: OnceLock<Option<Mutex<Journal>>> = OnceLock::new();
     JOURNAL
         .get_or_init(|| {
-            if std::env::var("CODEX_RUNTIME_OBSERVATIONS").as_deref() != Ok("1") {
+            if !directory.is_dir() {
                 return None;
             }
-            let directory = PathBuf::from(std::env::var_os("CODEX_RUNTIME_OBSERVATIONS_DIR")?);
-            if !directory.is_absolute() || !directory.is_dir() {
-                return None;
-            }
+            let directory = directory.to_path_buf();
             let lanes = [
                 Some(Lane::open(&directory, "")?),
                 Lane::open(&directory, "-mobile"),
@@ -79,6 +134,26 @@ fn journal() -> Option<&'static Mutex<Journal>> {
 
 pub fn enabled() -> bool {
     journal().is_some()
+}
+
+/// Snapshot of the synchronous lanes that opened in this producer. It does
+/// not attest that anything was written or that asynchronous lanes drained.
+pub fn startup_status() -> (bool, Option<PathBuf>, Vec<&'static str>) {
+    let requested = selection().requested;
+    let directory = selection().directory.as_ref().filter(|path| path.is_absolute()).cloned();
+    let lanes = journal()
+        .and_then(|journal| journal.lock().ok())
+        .map(|journal| {
+            LANES
+                .into_iter()
+                .zip(&journal.lanes)
+                .filter_map(|(name, lane)| {
+                    lane.as_ref().filter(|lane| !lane.stopped).map(|_| name)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (requested, directory, lanes)
 }
 
 #[derive(Clone, Debug)]
@@ -325,13 +400,7 @@ struct RuntimeAsyncRow {
 pub fn prepare_runtime_async_lane() -> bool {
     RUNTIME_ASYNC
         .get_or_init(|| {
-            if std::env::var("CODEX_RUNTIME_OBSERVATIONS").as_deref() != Ok("1") {
-                return None;
-            }
-            let directory = PathBuf::from(std::env::var_os("CODEX_RUNTIME_OBSERVATIONS_DIR")?);
-            if !directory.is_absolute() {
-                return None;
-            }
+            let directory = journal_directory()?.to_path_buf();
             let _ = super::process_clock_domain_id();
             let rollover = rollover_enabled();
             let (sender, receiver) = mpsc::sync_channel(RUNTIME_ASYNC_QUEUE_CAPACITY);
@@ -624,13 +693,7 @@ struct TerminalRow {
 pub fn prepare_terminal_lane() -> bool {
     TERMINAL
         .get_or_init(|| {
-            if std::env::var("CODEX_RUNTIME_OBSERVATIONS").as_deref() != Ok("1") {
-                return None;
-            }
-            let directory = PathBuf::from(std::env::var_os("CODEX_RUNTIME_OBSERVATIONS_DIR")?);
-            if !directory.is_absolute() {
-                return None;
-            }
+            let directory = journal_directory()?.to_path_buf();
             // Even the first producer can read the initialized process clock.
             let _ = super::process_clock_domain_id();
             let rollover = rollover_enabled();

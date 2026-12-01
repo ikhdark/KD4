@@ -301,6 +301,12 @@ fn tool_dispatch_outcome_label(result: &Result<AnyToolResult, FunctionCallError>
     }
 }
 
+/// Refusal text for a tool call the model emitted during a tool-free terminal
+/// generation. The sampling loop recognizes it to retry with the provider
+/// enforcing the ban.
+pub(crate) const TERMINAL_ONLY_TOOL_CALL_REFUSAL: &str =
+    "tool execution is prohibited during a terminal-only generation";
+
 #[derive(Clone)]
 pub(crate) struct ToolCallRuntime {
     session: Arc<Session>,
@@ -1354,7 +1360,7 @@ impl ToolCallRuntime {
     pub(crate) fn ensure_execution_allowed(&self) -> Result<(), FunctionCallError> {
         if self.terminal_completion_only {
             Err(FunctionCallError::Fatal(
-                "tool execution is prohibited during a terminal-only generation".to_string(),
+                TERMINAL_ONLY_TOOL_CALL_REFUSAL.to_string(),
             ))
         } else {
             Ok(())
@@ -1697,6 +1703,14 @@ impl ToolCallRuntime {
         self.step_context
             .tool_router()
             .is_some_and(|router| router.has_registered_tool(name))
+    }
+
+    pub(super) fn is_native_file_read(&self, name: &codex_tools::ToolName) -> bool {
+        name.namespace.is_none()
+            && matches!(name.name.as_str(), "read_file" | "read_tool_output")
+            && self.step_context.tool_router().is_some_and(|router| {
+                router.classify_tool_name(&self.step_context.turn, name) == TypedToolClass::ReadSearch
+            })
     }
 
     pub(crate) fn resolve_tool_call(&self, call: ToolCall) -> Result<ToolCall, FunctionCallError> {
@@ -2381,7 +2395,7 @@ impl ToolCallRuntime {
             crate::tools::code_mode::is_orchestration_tool_name(&call.tool_name)
                 || (wait_for_runtime_cancellation
                     && matches!(router.semantic_tool_name(&call.tool_name).name.as_str(),
-                        "shell" | "shell_command" | "exec_command" | "write_stdin"));
+                        "shell" | "shell_command" | "exec_command" | "write_stdin" | "file_search"));
         let router = Arc::clone(router);
         let session = Arc::clone(&self.session);
         let step_context = Arc::clone(&self.step_context);
@@ -3211,6 +3225,7 @@ impl ToolCallRuntime {
                     measurement_timing.execution_id().0.as_str(),
                     &measurement_call_id,
                     &measurement_tool_name,
+                    dispatch_state.settled_history(&measurement_call_id),
                     &result,
                 );
                 result
@@ -3303,7 +3318,14 @@ async fn supervise_cancelled_dispatch_cleanup(
                 effects = recovery_for(None, Some(&error.to_string()));
                 // Only the process owner's typed settlement establishes that
                 // nothing was launched; elapsed time does not.
-                launch_refused_by_owner = owns_unified_exec_processes
+                let file_search_cancelled_before_launch = step_context.tool_router().is_some_and(|router| {
+                    router.semantic_tool_name(&tool_name) == codex_tools::ToolName::plain("file_search")
+                }) && failure.code == codex_protocol::tool_failure::ToolFailureCode::Cancelled
+                    && failure.details.as_ref().is_some_and(|details| {
+                        details["file_search_launch"] == "not_attempted"
+                            && details["call_id"].as_str() == Some(call_id.as_str())
+                    });
+                launch_refused_by_owner = (owns_unified_exec_processes || file_search_cancelled_before_launch)
                     && failure.execution_state
                         == codex_protocol::tool_failure::ToolExecutionState::NotStarted
                     && failure.effects == codex_protocol::tool_failure::ToolEffectsState::None

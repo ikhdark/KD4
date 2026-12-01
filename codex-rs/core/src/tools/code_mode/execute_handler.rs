@@ -702,6 +702,7 @@ impl CodeModeExecuteHandler {
                 Ok::<(), tokio::task::JoinError>(())
             }
         });
+        let retention_started = std::time::Instant::now();
         let retention_settled = exec
             .session
             .services
@@ -715,6 +716,8 @@ impl CodeModeExecuteHandler {
                 &cancellation_token,
             )
             .await;
+        let retention_elapsed = retention_started.elapsed();
+        let packaging_started = std::time::Instant::now();
         let (mut output, delivered_call_ids, delivery) =
             handle_runtime_response(&exec, response, max_output_tokens, context_token_limit, started_at)
                 .await
@@ -725,11 +728,20 @@ impl CodeModeExecuteHandler {
         attach_delivery_decision(&mut output, delivery);
         // Packaging and retention may overlap presentation, but accepted
         // finalization still joins every required lifecycle publication.
+        let packaging_elapsed = packaging_started.elapsed();
+        let publication_join_started = std::time::Instant::now();
         completed_publication.await.map_err(|error| {
             FunctionCallError::RespondToModel(format!("code-mode completed publication failed: {error}"))
         })?.map_err(|error| {
             FunctionCallError::RespondToModel(format!("code-mode started publication failed: {error}"))
         })?;
+        tracing::info!(event.name = "codex.code_mode.result_delivery",
+            turn_id = %exec.turn.sub_id, runtime_cell_id = %cell_id,
+            parent_tool_call_id = %call_id, retention_settled,
+            retention_ms = %retention_elapsed.as_millis(),
+            packaging_ms = %packaging_elapsed.as_millis(),
+            publication_join_ms = %publication_join_started.elapsed().as_millis(),
+            "code mode response packaged and lifecycle publication joined");
         exec.turn
             .turn_timing_state
             .record_code_mode_projection_delivery(&call_id, &delivered_call_ids);

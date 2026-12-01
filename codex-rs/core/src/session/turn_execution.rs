@@ -1615,6 +1615,15 @@ impl SamplingRequestSignalCollector {
         }
     }
 
+    pub(crate) fn has_native_completion_candidate(&self) -> bool {
+        self.explicit_completion().is_some()
+            || self.artifact_handoff_completion().is_some()
+            || self.authoritative_wait_observation().is_some_and(|observation| {
+                observation.disposition == AuthoritativeWaitDisposition::Terminal
+                    && observation.result.surfaceable_message.is_some()
+            })
+    }
+
     fn artifact_handoff_completion(&self) -> Option<AuthoritativeWaitOwnerResult> {
         let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (ordinal, message) = state.artifact_handoff_completion.as_ref()?;
@@ -3020,16 +3029,37 @@ pub(crate) async fn hold_exact_read_for_obligation(
     }
 }
 
-pub(crate) fn check_held_exact_read_plan_closure(
+pub(crate) fn check_exact_read_plan_closure(
     turn: &crate::session::turn_context::TurnContext,
-    staged: &codex_conversation::plan_store::PlanStoreUpdate,
+    staged: &codex_conversation::plan_store::StagedPlanUpdate<'_>,
     epoch: u64,
     mutation_revision: u64,
 ) -> Result<(), String> {
-    let Some(owner) = turn.extension_data.get::<ObligationPrerequisites>() else {
+    let owner = turn.extension_data.get::<ObligationPrerequisites>();
+    let state = owner.as_ref().map(|owner| {
+        owner.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    });
+    let witnessed = |path: &str| {
+        state.as_ref().is_some_and(|state| {
+            state.complete_reads.iter().any(|(observed_path, observed_epoch, revision)| {
+                observed_path == path && *observed_epoch == epoch && *revision == mutation_revision
+            })
+        })
+    };
+    let refusal = |path: &str| {
+        format!("The held exact-read obligation cannot be completed by a checklist edit alone. Read {path:?} through its native owner; no plan changes were made.")
+    };
+    if turn.config.features.enabled(codex_features::Feature::Kd4Runtime)
+        && let Some(path) = staged.newly_completed_exact_input_pins()
+            .filter_map(exact_user_read_path)
+            .find(|path| !witnessed(path))
+    {
+        return Err(refusal(path));
+    }
+    let staged = &staged.update;
+    let Some(state) = state.as_ref() else {
         return Ok(());
     };
-    let state = owner.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(held) = state.held_exact_read.as_ref().filter(|held| held.user_intent_epoch == epoch)
     else {
         return Ok(());
@@ -3038,13 +3068,8 @@ pub(crate) fn check_held_exact_read_plan_closure(
     if held.requirements.iter().any(|(id, text)| {
         !unresolved.contains(id)
             && !staged.lineage.compaction_anchor_closed(&format!("[{id}] {text}"), true)
-    }) && !state.complete_reads.iter().any(|(path, observed_epoch, revision)| {
-        path == &held.path && *observed_epoch == epoch && *revision == mutation_revision
-    }) {
-        return Err(format!(
-            "The held exact-read obligation cannot be completed by a checklist edit alone. Read {:?} through its native owner; no plan changes were made.",
-            held.path
-        ));
+    }) && !witnessed(&held.path) {
+        return Err(refusal(&held.path));
     }
     Ok(())
 }
@@ -3080,6 +3105,66 @@ fn declares_user_only_prerequisite(text: &str, path: &str) -> bool {
     })
 }
 
+pub(crate) async fn load_plan_validation_receipt(
+    session: &crate::session::Session,
+    turn: &crate::session::turn_context::TurnContext,
+    artifact_id: &str,
+) -> Option<codex_agent_task_store::NativeCommandResult> {
+    let value = crate::tools::command_output_artifact::load_durable_receipt(
+        turn.config.codex_home.as_path(),
+        &session.thread_id().to_string(),
+        artifact_id,
+    ).await?;
+    serde_json::from_value(value).ok()
+}
+
+pub(crate) async fn verify_plan_validation_receipt(
+    turn: &crate::session::turn_context::TurnContext,
+    proof: &codex_agent_task_store::NativeCommandResult,
+    argv: &[String],
+) -> Result<(), &'static str> {
+    let Some(environment) = turn.environments.primary().filter(|environment| {
+        environment.environment_id == codex_exec_server::LOCAL_ENVIRONMENT_ID
+    }) else {
+        return Err("local execution environment unavailable");
+    };
+    let sandbox = turn.file_system_sandbox_context(None, environment.cwd());
+    let cwd = environment.cwd().to_abs_path()
+        .map_err(|_| "validation working directory unavailable")?;
+    proof.verify_current(argv, cwd.as_path(), turn.config.cwd.as_path(), Some(&sandbox)).await
+}
+
+pub(crate) async fn observe_plan_validation(
+    session: &crate::session::Session,
+    turn: &crate::session::turn_context::TurnContext,
+    plan: &mut crate::plan_store::PlanExecutionSnapshot,
+) {
+    if plan.validation_receipts.is_empty() {
+        return;
+    }
+    let receipts = Arc::clone(&plan.validation_receipts);
+    let mut observed = BTreeMap::new();
+    for receipt in receipts.iter() {
+        // One native observation per exact proof/workload at this decision. Do
+        // not carry a positive result across decisions: the local edit counter
+        // misses outside writers and the native file revision is not a checksum.
+        let key = (receipt.artifact_id.as_str(), receipt.argv.as_slice());
+        let current = if let Some(current) = observed.get(&key) {
+            *current
+        } else {
+            let current = match load_plan_validation_receipt(session, turn, &receipt.artifact_id).await {
+                Some(proof) => verify_plan_validation_receipt(turn, &proof, &receipt.argv).await.is_ok(),
+                None => false,
+            };
+            observed.insert(key, current);
+            current
+        };
+        if !current {
+            plan.reopen_stale_validation(receipt);
+        }
+    }
+}
+
 /// Validate a model-issued report against the current plan owner, exact native
 /// read, and authentic user input. This reports an observed missing prerequisite
 /// only: it neither resolves plan IDs nor grants work or certifies other options.
@@ -3098,8 +3183,13 @@ pub(crate) async fn report_blocked_prerequisite(
         guard = session.services.plan_store.publication_guard() => guard,
         _ = invocation.cancellation_token.cancelled() => return Err("report_blocked cancelled".into()),
     };
-    let plan = session.services.plan_store.execution_snapshot().await
+    let mut plan = session.services.plan_store.execution_snapshot().await
         .ok_or("report_blocked requires an active unresolved plan")?;
+    tokio::select! {
+        biased;
+        () = invocation.cancellation_token.cancelled() => return Err("report_blocked cancelled".into()),
+        () = observe_plan_validation(session, turn, &mut plan) => {}
+    }
     args.obligation_ids.sort_unstable();
     let mut current_ids = plan.obligations.unresolved.clone();
     current_ids.sort_unstable();
@@ -3321,9 +3411,42 @@ impl TurnExecutionControl {
     pub(crate) fn refresh_plan(&mut self, plan: Option<crate::plan_store::PlanExecutionSnapshot>) {
         if self.plan != plan {
             self.plan_revision = self.plan_revision.saturating_add(1);
-            self.plan_updated_since_input = plan.is_some();
+            if self.plan.as_ref().map(|plan| &plan.revision) != plan.as_ref().map(|plan| &plan.revision) {
+                self.plan_updated_since_input = plan.is_some();
+            }
         }
         self.plan = plan;
+    }
+
+    pub(crate) async fn refresh_plan_for_settlement(
+        &mut self,
+        session: &crate::session::Session,
+        turn: &crate::session::turn_context::TurnContext,
+        mut plan: Option<crate::plan_store::PlanExecutionSnapshot>,
+        completion_possible: bool,
+    ) {
+        if let Some(current) = plan.as_mut() {
+            let reports_blocker = !current.validation_receipts.is_empty()
+                && turn.extension_data.get::<ObligationPrerequisites>().is_some_and(|owner| {
+                    owner.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).report.is_some()
+                });
+            if completion_possible || reports_blocker {
+                observe_plan_validation(session, turn, current).await;
+            } else if let Some(previous) = self.plan.as_ref()
+                && !previous.stale_validation_ids.is_empty()
+            {
+                // Nonterminal continuations need no new filesystem reads. Keep
+                // observed debt for the same claim until the next live decision.
+                let receipts = Arc::clone(&current.validation_receipts);
+                for receipt in receipts.iter().filter(|receipt| {
+                    previous.stale_validation_ids.contains(&receipt.obligation_id)
+                        && previous.validation_receipts.contains(receipt)
+                }) {
+                    current.reopen_stale_validation(receipt);
+                }
+            }
+        }
+        self.refresh_plan(plan);
     }
 
     /// Retain known check failures and declared scope debt at the terminal boundary.
@@ -3376,8 +3499,13 @@ impl TurnExecutionControl {
                         .unwrap_or("text unavailable in owner snapshot");
                     let end = text.char_indices().nth(320).map_or(text.len(), |(offset, _)| offset);
                     let suffix = if end == text.len() { "" } else { " (excerpt)" };
+                    let validation = if plan.stale_validation_ids.contains(id) {
+                        " The retained native validation receipt could not be verified against the current inputs."
+                    } else {
+                        ""
+                    };
                     format!(
-                        "Declared plan requirement {id} is unresolved (plan revision {}); requirement: {:?}{suffix}.",
+                        "Declared plan requirement {id} is unresolved (plan revision {}); requirement: {:?}{suffix}.{validation}",
                         plan.revision, &text[..end],
                     )
                 })
@@ -3463,6 +3591,24 @@ impl TurnExecutionControl {
         !self.pending_validation_processes.is_empty()
     }
 
+    pub(crate) fn pending_validation_process_ids(&self) -> Vec<u32> {
+        self.pending_validation_processes
+            .keys()
+            .filter_map(|id| u32::try_from(*id).ok())
+            .collect()
+    }
+
+    pub(crate) fn settle_pre_capture_validation(
+        &mut self,
+        receipts: &[(u32, crate::tools::context::ExecCommandToolOutput)],
+    ) {
+        if !receipts.is_empty() {
+            // The new provider request has not run any tools. Settle only
+            // observations of the original launches tracked on this turn.
+            self.settle(&SamplingRequestSignalCollector::default(), receipts);
+        }
+    }
+
     pub(crate) fn decide_obligation_stop(
         &mut self,
         turn: &crate::session::turn_context::TurnContext,
@@ -3482,10 +3628,13 @@ impl TurnExecutionControl {
         {
             return ObligationStoppingDecision::Suspend;
         }
-        let directive = format!(
+        let mut directive = format!(
             "Final answer deferred: unresolved requirement IDs {} (revision {}). Use the normal tools to advance the outstanding work, or recover an existing operation through its owner. Keep obligations not established as finished unresolved. Results already retained in this turn remain valid; do not repeat a completed read, search or check whose inputs have not changed. For a prerequisite explicitly reserved to the user, use update_plan.report_blocked with fresh native NotFound evidence and the authentic source. An unchanged failed attempt or generic blocker claim does not resolve this debt.",
             plan.obligations.unresolved.join(", "), plan.revision,
         );
+        if !plan.stale_validation_ids.is_empty() {
+            directive.push_str(" Retained native validation for some unresolved inventory IDs is not current; do not reuse those historical receipts.");
+        }
         // Save the last ordinary deferral's debt; spending the recovery clears
         // the checkpoint. Plan churn or another read cannot grant a fourth.
         let checkpoint = (self.obligation_final_deferrals + 1

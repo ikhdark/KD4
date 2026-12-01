@@ -13,6 +13,8 @@ pub(super) struct Capture {
     pub(super) performance: super::performance::Capture,
     pub(super) operations: super::operations::Capture,
     enabled: bool,
+    actual_quota_updates: u64,
+    quota_updates: Vec<Arc<Value>>,
     actual_attempts: u64,
     actual_logical_requests: u64,
     actual_outputs: u64,
@@ -70,6 +72,24 @@ impl Capture {
         self.input_prefixes.insert(attempt.to_owned(), evidence);
     }
 
+    pub(super) fn provider_quota_windows(
+        &mut self,
+        elapsed_ms: u64,
+        snapshot: &codex_protocol::protocol::RateLimitSnapshot,
+    ) {
+        if snapshot.primary.is_none() && snapshot.secondary.is_none() { return; }
+        self.enabled = true;
+        self.actual_quota_updates = self.actual_quota_updates.saturating_add(1);
+        const QUOTA_LIMIT: usize = 128;
+        if self.quota_updates.len() == QUOTA_LIMIT { return; }
+        self.quota_updates.push(Arc::new(json!({
+            "atMs": elapsed_ms,
+            "limitId": snapshot.limit_id.as_deref().filter(|id| !id.is_empty() && id.len() <= 128),
+            "primary": snapshot.primary,
+            "secondary": snapshot.secondary,
+        })));
+    }
+
     pub(super) fn logical_request(&mut self) {
         self.enabled = true;
         self.actual_logical_requests = self.actual_logical_requests.saturating_add(1);
@@ -117,6 +137,18 @@ impl Capture {
                 if usage.known_output() == Some(0) {
                     row["no_output"] = json!(true);
                 }
+            }
+        }
+    }
+
+    pub(super) fn first_token(&mut self, attempt: &str, elapsed_ns: u128) {
+        if let Some(row) = self.attempts.get_mut(attempt) {
+            // Keep the same millisecond precision as dispatch and completion.
+            let seconds = (elapsed_ns / NANOS_PER_MILLISECOND) as f64 / 1000.0;
+            if row["no_output"] != true
+                && row["start_time"].as_f64().is_some_and(|start| start <= seconds)
+            {
+                row["first_token_time"] = json!(seconds);
             }
         }
     }
@@ -188,6 +220,15 @@ impl Capture {
         let mut attempts = self.attempts.values().cloned().collect::<Vec<_>>();
         let mut events = Vec::new();
         for attempt in &mut attempts {
+            if let Some(first) = attempt["first_token_time"].as_f64() {
+                if attempt["no_output"] == true
+                    || !attempt["end_time"].as_f64().is_some_and(|end| first <= end)
+                {
+                    attempt["first_token_time"] = Value::Null;
+                } else {
+                    attempt["first_token_basis"] = json!("provider_identified_output_tokens_at_client");
+                }
+            }
             if let Some(annotation) = attempt["request_id"].as_str().and_then(|id| self.annotations.get(id)) {
                 for (from, to) in [("unnecessary","unnecessary"),("necessityEvidenceRef","necessity_evidence_ref"),
                                   ("operationId","operation_id"),("duplicateOf","duplicate_of"),
@@ -320,6 +361,10 @@ impl Capture {
                 }).collect::<Vec<_>>()},
             "causalAgents":{"complete":self.dropped_causal_records == 0,
                 "rows":self.causal_agents},
+            "providerQuotaWindows": {"schemaVersion":1,
+                "complete":self.quota_updates.len() as u64 == self.actual_quota_updates,
+                "actualCount":self.actual_quota_updates,
+                "rows":self.quota_updates.iter().map(Arc::as_ref).collect::<Vec<_>>()},
             "requests":{"complete":annotations.len() as u64 == self.actual_logical_requests,
                         "actualCount":self.actual_logical_requests, "rows":annotations},
             "outputs":{"complete":self.dropped_outputs == 0, "actualCount":self.actual_outputs,

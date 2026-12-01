@@ -1937,7 +1937,7 @@ impl McpConnectionManager {
     }
 
     /// Report when a transport attempt becomes possible for pre-dispatch
-    /// compensation. A set flag is not a wire receipt.
+    /// compensation and turn cleanup. This is not a wire receipt.
     pub async fn call_tool_observing_dispatch(
         &self,
         server: &str,
@@ -1945,6 +1945,7 @@ impl McpConnectionManager {
         arguments: Option<serde_json::Value>,
         meta: Option<serde_json::Value>,
         dispatch_started: &AtomicBool,
+        on_dispatch: &(dyn Fn() + Sync),
     ) -> Result<CallToolResult> {
         self.call_tool_inner(
             server,
@@ -1953,6 +1954,7 @@ impl McpConnectionManager {
             meta,
             ToolCallObservation {
                 dispatch_started: Some(dispatch_started),
+                on_dispatch: Some(on_dispatch),
                 ..Default::default()
             },
         )

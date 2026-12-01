@@ -547,6 +547,7 @@ pub(crate) fn record_tool_result_measurement(
     execution_id: &str,
     call_id: &str,
     tool_name: &str,
+    owner_history: Option<&Value>,
     result: &Result<AnyToolResult, FunctionCallError>,
 ) {
     use sha2::Digest;
@@ -554,7 +555,13 @@ pub(crate) fn record_tool_result_measurement(
     let name = tool_name.strip_prefix("functions.").unwrap_or(tool_name);
     if matches!(name, "read_file" | "read_tool_output" | "exec_command" | "shell_command" | "shell") {
         let signal = result.as_ref().ok().and_then(|result| result.result.sampling_request_signal());
-        let history = result.as_ref().ok().and_then(|result| result.operation_history.clone());
+        // Success often has no model-facing advisory. Use owner settlement;
+        // a synthetic cancellation can instead carry its own current history.
+        let history = owner_history.or_else(|| {
+            result.as_ref().ok()?.operation_history.as_ref().filter(|history| {
+                history.pointer("/instance/call_id").and_then(Value::as_str) == Some(call_id)
+            })
+        }).cloned();
         let receipt = signal.as_ref().and_then(|signal| signal.get("native_read"));
         let staged = name == "read_file"
             && turn.extension_data.get::<crate::session::turn::ProviderReadOffers>()
@@ -2782,6 +2789,13 @@ async fn handle_any_tool(
         crate::tools::parallel::wait_for_workspace_baseline().await;
     }
     if !dispatch_state.try_start_handler(attempt) {
+        // The dispatch gate is shared with cancellation. If cancellation won
+        // before handler entry, this search could not have reached spawn.
+        if !dispatch_state.handler_started()
+            && tool.semantic_tool_name() == ToolName::plain("file_search")
+        {
+            return Err(crate::tools::handlers::file_search_cancelled_before_launch(&invocation));
+        }
         return Err(FunctionCallError::RespondToModel(
             "tool cancelled before handler entry".into(),
         ));

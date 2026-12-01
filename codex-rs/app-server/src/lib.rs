@@ -628,6 +628,7 @@ async fn run_main_owned(
     let codex_home = tokio::task::spawn_blocking(find_codex_home)
         .await
         .map_err(std::io::Error::other)??;
+    codex_protocol::timing::observations::configure_app_server(codex_home.as_path());
     #[cfg(debug_assertions)]
     let stall_capture = if runtime_options.dev_stall_capture {
         if !matches!(&transport, AppServerTransport::Stdio)

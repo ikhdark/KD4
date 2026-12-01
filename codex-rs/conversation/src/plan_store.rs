@@ -97,12 +97,32 @@ struct PlanRequirement {
 const INVENTORY_ID_PREFIX: &str = "inventory:";
 const DELEGATION_ID_PREFIX: &str = "host-delegation-";
 
+use codex_agent_task_store::{AssignmentId, PlanWorkerProofTarget, VerifiedPlanWorkerProof};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerEvidenceRequirement {
+    assignment_id: AssignmentId,
+    criterion_id: String,
+    requirement: String,
+}
+
+impl WorkerEvidenceRequirement {
+    fn matches(&self, proof: &VerifiedPlanWorkerProof) -> bool {
+        self.assignment_id == proof.target.assignment_id
+            && self.criterion_id == proof.target.criterion_id
+            && self.requirement == proof.requirement
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct InventoryItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     disposition: Option<InventoryDisposition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     validation_argv: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worker_evidence: Option<WorkerEvidenceRequirement>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +142,8 @@ struct InventoryDisposition {
     evidence: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     validation_receipt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worker_proof: Option<VerifiedPlanWorkerProof>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -139,6 +161,7 @@ struct InventoryEntry {
     id: String,
     requirement: String,
     validation_argv: Option<Vec<String>>,
+    worker_evidence: Option<WorkerEvidenceRequirement>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -148,9 +171,19 @@ struct InventoryDispositionUpdate {
     status: InventoryStatus,
     evidence: String,
     validation_receipt_id: Option<String>,
+    worker_proof: Option<PlanWorkerProofTarget>,
 }
 
 impl InventoryUpdate {
+    pub fn has_worker_evidence(&self) -> bool {
+        self.required.iter().any(|row| row.worker_evidence.is_some())
+            || self.worker_proofs().next().is_some()
+    }
+
+    pub fn worker_proofs(&self) -> impl Iterator<Item = &PlanWorkerProofTarget> {
+        self.dispositions.iter().filter_map(|row| row.worker_proof.as_ref())
+    }
+
     pub fn validation_receipts(&self) -> impl Iterator<Item = &str> {
         self.dispositions.iter().filter_map(|update| update.validation_receipt_id.as_deref())
     }
@@ -277,6 +310,27 @@ impl PlanLineage {
         }).collect()
     }
 
+    fn completed_validation_receipts(
+        &self,
+    ) -> impl Iterator<Item = (&str, &PlanRequirement, &[String], &str)> {
+        self.requirements.iter().filter_map(|(id, requirement)| {
+            let item = requirement.inventory.as_ref()?;
+            let disposition = item.disposition.as_ref()?;
+            if requirement.status != StepStatus::Completed
+                || requirement.superseded_reason.is_some()
+                || disposition.status != InventoryStatus::Verified
+            {
+                return None;
+            }
+            Some((
+                id.as_str(),
+                requirement,
+                item.validation_argv.as_deref()?,
+                disposition.validation_receipt_id.as_deref()?,
+            ))
+        })
+    }
+
     /// Inventory rows are independent of the checklist and returned by exact external ID.
     pub fn inventory(&self) -> BTreeMap<&str, serde_json::Value> {
         self.requirements.iter().filter_map(|(id, requirement)| {
@@ -285,6 +339,9 @@ impl PlanLineage {
             let mut row = serde_json::json!({"requirement": requirement.text});
             if let Some(identity) = &item.validation_argv {
                 row["validation_argv"] = serde_json::json!(identity);
+            }
+            if let Some(requirement) = &item.worker_evidence {
+                row["worker_evidence"] = serde_json::json!(requirement);
             }
             if let Some(reference) = self.accepted_supersessions.get(id) {
                 row["disposition"] = serde_json::json!({
@@ -300,6 +357,7 @@ impl PlanLineage {
     fn reconcile_inventory(
         &mut self, update: InventoryUpdate,
         validated_receipts: &BTreeMap<String, Result<Vec<String>, String>>,
+        verified_worker_proof: Option<VerifiedPlanWorkerProof>,
     ) -> Result<(), String> {
         fn obligation_id(id: &str) -> Result<String, String> {
             if id.is_empty() || id.len() > 128
@@ -316,7 +374,7 @@ impl PlanLineage {
             return Err("inventory requires at least one required entry or disposition; no changes were made".into());
         }
         let mut seen = HashSet::new();
-        for InventoryEntry { id, requirement, validation_argv } in update.required {
+        for InventoryEntry { id, requirement, validation_argv, worker_evidence } in update.required {
             if id.starts_with(DELEGATION_ID_PREFIX) {
                 return Err("host delegation inventory IDs are registered by the harness; no changes were made".into());
             }
@@ -327,8 +385,16 @@ impl PlanLineage {
             if validation_argv.as_ref().is_some_and(|identity| identity.first().is_none_or(|arg| arg.trim().is_empty())) {
                 return Err(format!("inventory ID {id:?} has an invalid validation command; no changes were made"));
             }
+            if let Some(worker) = &worker_evidence
+                && (validation_argv.is_some() || !valid_text(&worker.criterion_id)
+                    || !valid_text(&worker.requirement)
+                    || worker.requirement.strip_prefix("inspect:").is_none_or(str::is_empty))
+            {
+                return Err(format!("inventory ID {id:?} requires a single inspect:path worker policy; no changes were made"));
+            }
             if let Some(prior) = self.requirements.get(&key) {
-                if prior.inventory.as_ref().is_none_or(|item| item.validation_argv != validation_argv)
+                if prior.inventory.as_ref().is_none_or(|item|
+                    item.validation_argv != validation_argv || item.worker_evidence != worker_evidence)
                     || prior.text != requirement {
                     return Err(format!("inventory ID {id:?} already has a different requirement; no changes were made"));
                 }
@@ -339,11 +405,11 @@ impl PlanLineage {
                 status: StepStatus::Pending,
                 source: None,
                 superseded_reason: None,
-                inventory: Some(InventoryItem { validation_argv, disposition: None }),
+                inventory: Some(InventoryItem { validation_argv, worker_evidence, disposition: None }),
             });
         }
-        seen.clear();
-        for InventoryDispositionUpdate { id, status, evidence, validation_receipt_id } in update.dispositions {
+        let declared_here = std::mem::take(&mut seen);
+        for InventoryDispositionUpdate { id, status, evidence, validation_receipt_id, worker_proof } in update.dispositions {
             let key = obligation_id(&id)?;
             if !valid_text(&evidence) || !seen.insert(key.clone()) {
                 return Err(format!("duplicate inventory ID or invalid evidence for {id:?}; no changes were made"));
@@ -353,6 +419,21 @@ impl PlanLineage {
             };
             let Some(item) = requirement.inventory.as_mut().filter(|_| requirement.superseded_reason.is_none()) else {
                 return Err(format!("inventory ID {id:?} is not active; no changes were made"));
+            };
+            let worker_proof = match (&item.worker_evidence, status, worker_proof) {
+                (Some(expected), InventoryStatus::Verified, Some(target))
+                    if !declared_here.contains(&key) && validation_receipt_id.is_none() =>
+                {
+                    let proof = verified_worker_proof.as_ref()
+                        .filter(|proof| proof.target == target && expected.matches(proof))
+                        .ok_or_else(|| format!("inventory ID {id:?}: the current worker proof does not match the declared criterion; no changes were made"))?;
+                    Some(proof.clone())
+                }
+                (Some(_), InventoryStatus::Verified | InventoryStatus::NoDefect | InventoryStatus::NotApplicable, _) =>
+                    return Err(format!("inventory ID {id:?} requires a previously declared, independently checked worker proof to close; no changes were made")),
+                (_, _, Some(_)) =>
+                    return Err(format!("inventory ID {id:?} cannot cite worker proof for this criterion or disposition; no changes were made")),
+                _ => None,
             };
             match (&item.validation_argv, status, &validation_receipt_id) {
                 (Some(expected), InventoryStatus::Verified, Some(call_id)) => {
@@ -373,7 +454,7 @@ impl PlanLineage {
                 InventoryStatus::Verified | InventoryStatus::NoDefect | InventoryStatus::NotApplicable => StepStatus::Completed,
                 InventoryStatus::Blocked | InventoryStatus::Unverified => StepStatus::Pending,
             };
-            item.disposition = Some(InventoryDisposition { status, evidence, validation_receipt_id });
+            item.disposition = Some(InventoryDisposition { status, evidence, validation_receipt_id, worker_proof });
         }
         Ok(())
     }
@@ -726,8 +807,31 @@ pub struct PlanExecutionSnapshot {
     /// Exact owner text for terminal diagnostics, including pinned obligations.
     pub requirement_texts: BTreeMap<String, String>,
     pub has_steps: bool,
+    /// Historical claims. The acceptance owner must verify them against the live inputs.
+    pub validation_receipts: std::sync::Arc<[PlanValidationReceipt]>,
+    pub stale_validation_ids: BTreeSet<String>,
+}
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanValidationReceipt {
+    pub obligation_id: String,
+    pub requirement: String,
+    pub argv: Vec<String>,
+    pub artifact_id: String,
+}
 
+impl PlanExecutionSnapshot {
+    /// Affect current acceptance only. Do not rewrite the published plan revision or
+    /// erase the original disposition/receipt from the durable plan lineage.
+    pub fn reopen_stale_validation(&mut self, receipt: &PlanValidationReceipt) {
+        let Err(index) = self.obligations.unresolved.binary_search(&receipt.obligation_id) else {
+            return;
+        };
+        self.obligations.completed -= 1;
+        self.obligations.unresolved.insert(index, receipt.obligation_id.clone());
+        self.requirement_texts.insert(receipt.obligation_id.clone(), receipt.requirement.clone());
+        self.stale_validation_ids.insert(receipt.obligation_id.clone());
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -755,6 +859,8 @@ pub struct PlanToolArgs {
     pub inventory: Option<InventoryUpdate>,
     #[serde(skip)]
     pub validated_receipts: BTreeMap<String, Result<Vec<String>, String>>,
+    #[serde(skip)]
+    pub verified_worker_proof: Option<VerifiedPlanWorkerProof>,
     expected_step_revisions: Option<BTreeMap<String, u64>>,
     #[serde(default)]
     pub superseded: Vec<SupersededStep>,
@@ -1203,6 +1309,23 @@ pub struct StagedPlanUpdate<'a> {
 }
 
 impl StagedPlanUpdate<'_> {
+    /// Match only new completions of exact, accepted input. Other pins may
+    /// summarize the source, and authorized supersession is not completion.
+    pub fn newly_completed_exact_input_pins(&self) -> impl Iterator<Item = &str> {
+        self.update.lineage.requirements.iter().filter_map(|(id, next)| {
+            let source = next.source.as_ref()?;
+            if next.status != StepStatus::Completed || next.superseded_reason.is_some()
+                || self.current.lineage.requirements.get(id).is_some_and(|previous| {
+                    previous.status == StepStatus::Completed && previous.superseded_reason.is_none()
+                })
+                || source.sha256 != hex::encode(Sha256::digest(next.text.as_bytes()))
+            {
+                return None;
+            }
+            Some(next.text.as_str())
+        })
+    }
+
     pub fn changed_step_states(&self) -> Vec<(String, StepStatus)> {
         self.current.plan.iter().flat_map(|old| old.plan.iter().zip(&self.update.current.plan))
             .filter(|(old, new)| old.status != new.status)
@@ -1309,6 +1432,15 @@ impl PlanStore {
                     obligations,
                     requirement_texts,
                     has_steps: !plan.plan.is_empty(),
+                    validation_receipts: lineage.completed_validation_receipts()
+                        .map(|(id, requirement, argv, artifact_id)| PlanValidationReceipt {
+                            obligation_id: id.to_string(),
+                            requirement: requirement.text.clone(),
+                            argv: argv.to_vec(),
+                            artifact_id: artifact_id.to_string(),
+                        })
+                        .collect(),
+                    stale_validation_ids: BTreeSet::new(),
                 })
             })
             .clone()
@@ -1421,6 +1553,7 @@ impl PlanStore {
                 status: InventoryStatus::Verified,
                 evidence: evidence.to_string(),
                 validation_receipt_id: None,
+                worker_proof: None,
             });
         }
         if next.lineage == current.lineage && current.durably_published {
@@ -1505,6 +1638,7 @@ impl PlanStore {
             pin,
             inventory,
             validated_receipts,
+            verified_worker_proof,
             expected_step_revisions,
             superseded,
             scope_change_instructions,
@@ -1541,6 +1675,9 @@ impl PlanStore {
             .as_ref()
             .zip(guard.sampling_owner.as_ref())
             .is_some_and(|(sampled, owner)| std::sync::Arc::ptr_eq(&sampled.1, owner));
+        if verified_worker_proof.is_some() && expected_revision.as_deref() != Some(revision.as_str()) {
+            return Err(format!("worker proof requires the exact current plan revision {revision}; no changes were made"));
+        }
         let missing_revision =
             (plan.is_some() || inventory.is_some())
                 && guard.plan.is_some()
@@ -1667,7 +1804,7 @@ impl PlanStore {
             }
         }
         let inventory_changed = if let Some(inventory) = inventory {
-            lineage.reconcile_inventory(inventory, &validated_receipts)?;
+            lineage.reconcile_inventory(inventory, &validated_receipts, verified_worker_proof)?;
             lineage != current.lineage
         } else {
             false

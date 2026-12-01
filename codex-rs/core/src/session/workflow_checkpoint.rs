@@ -1,3 +1,4 @@
+use codex_conversation::context::WorkflowCheckpointActivity;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::ResponseItem;
 
@@ -49,8 +50,7 @@ pub(super) async fn maybe_record_workflow_checkpoint(
     sess: &Session,
     turn_context: &TurnContext,
     base_policy: &str,
-    file_edits: bool,
-    guidance_edits: bool,
+    activity: WorkflowCheckpointActivity,
 ) -> CodexResult<()> {
     // Explicit authored policies retain their replacement semantics. Never load
     // canonical rules over an effective base that does not opt into policy IDs.
@@ -66,8 +66,7 @@ pub(super) async fn maybe_record_workflow_checkpoint(
                 crate::context::WorkflowCheckpoint::for_history(
                     state.history.raw_items(),
                     base_policy,
-                    file_edits,
-                    guidance_edits,
+                    activity,
                 )
             })
     };

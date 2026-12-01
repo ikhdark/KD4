@@ -53,6 +53,8 @@ export type Usage = {
 
 /** Authoritative owner-authored result, shared by turn and child completion. */
 export type SurfacedToolResult = {
+  /** The tool call that produced this result, when known. */
+  sourceCallId?: string;
   adapter: string;
   value: unknown;
   canonicalMessage?: string;

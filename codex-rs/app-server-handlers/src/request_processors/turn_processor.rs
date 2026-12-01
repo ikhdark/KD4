@@ -994,7 +994,7 @@ impl TurnRequestProcessor {
         if terminal.is_none() && let Some(snapshot) = active.as_ref()
             && snapshot.status != TurnStatus::InProgress
         {
-            self.outgoing.record_request_turn_id(request_id, &turn_id).await;
+            self.outgoing.record_turn_start_scope(request_id, thread_id, &turn_id).await;
             return Ok(TurnStartResponse { turn: snapshot.clone() });
         }
         match terminal {
@@ -1036,7 +1036,7 @@ impl TurnRequestProcessor {
                 return Err(error);
             }
         }
-        self.outgoing.record_request_turn_id(request_id, &turn_id).await;
+        self.outgoing.record_turn_start_scope(request_id, thread_id, &turn_id).await;
         Ok(TurnStartResponse { turn })
     }
 
@@ -1357,7 +1357,7 @@ impl TurnRequestProcessor {
         }
 
         self.outgoing
-            .record_request_turn_id(&request_id, &turn_id)
+            .record_turn_start_scope(&request_id, thread_id, &turn_id)
             .await;
         let turn = Turn {
             id: turn_id,

@@ -13,14 +13,17 @@ import type { AskForApproval } from "./AskForApproval";
 import type { SandboxPolicy } from "./SandboxPolicy";
 import type { ThreadSelectedEnvironment } from "./ThreadSelectedEnvironment";
 
-export type ThreadSettings = {/**
+export type ThreadSettings = {
+/**
  * Omitted on older servers; no selection means the SOL/high built-in default.
  */
-subagentSettings?: SubagentModelSettings, cwd: AbsolutePathBuf, /**
+subagentSettings?: SubagentModelSettings, cwd: AbsolutePathBuf,
+/**
  * Ordered applied selection; first is primary, empty disables environment access.
  * Absent only when restoring legacy settings without selection information.
  */
-environments?: Array<ThreadSelectedEnvironment>, approvalPolicy: AskForApproval, /**
+environments?: Array<ThreadSelectedEnvironment>, approvalPolicy: AskForApproval,
+/**
  * Reviewer currently used for approval requests on this thread.
  */
 approvalsReviewer: ApprovalsReviewer, sandboxPolicy: SandboxPolicy, activePermissionProfile: ActivePermissionProfile | null, model: string, modelProvider: string, serviceTier: string | null, effort: ReasoningEffort | null, summary: ReasoningSummary | null, collaborationMode: CollaborationMode, personality: Personality | null};

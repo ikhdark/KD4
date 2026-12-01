@@ -18,6 +18,8 @@ export type CommandExecutionItem = {
   stdout?: string;
   stderr?: string;
   output_metadata?: {
+    /** Identity of the process owner, absent in legacy records. */
+    incarnation?: string;
     process_exited: boolean;
     output_drained: boolean;
     aggregated_output_is_exact: boolean;

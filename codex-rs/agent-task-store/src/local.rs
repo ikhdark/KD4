@@ -19,6 +19,8 @@ pub use dependency_readiness::AcceptanceSubscription;
 pub use dependency_readiness::AcceptanceTarget;
 pub use dependency_readiness::DependencyReadiness;
 pub use dependency_readiness::DependencySubscription;
+pub use dependency_readiness::PlanWorkerProofTarget;
+pub use dependency_readiness::VerifiedPlanWorkerProof;
 pub use partial_results::WorkerFinding;
 
 use chrono::Utc;
@@ -3807,7 +3809,9 @@ impl LocalAgentTaskStore {
         let Some(requirement) = context.assignment.required_evidence.iter().find(|requirement|
             crate::required_command_argv(requirement).as_ref() == Some(&evidence.argv))
         else { return Ok(None); };
-        if evidence.verify_current(&evidence.argv, &context.repo_root, None).await.is_err() {
+        if evidence.verify_current(&evidence.argv, &context.repo_root, &context.repo_root, None)
+            .await.is_err()
+        {
             return Ok(None);
         }
         let call_id = format!("native-validation:{attempt_id}:{}", evidence.call_id);

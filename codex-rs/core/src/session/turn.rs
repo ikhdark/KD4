@@ -827,8 +827,15 @@ pub(crate) fn run_turn<'a>(
                 && allows_ordinary_final_reconciliation()
                 && !validation_stop_recovery_attempted
                 && turn_execution.has_pending_validation_for_stop();
-            if ((allows_ordinary_final_reconciliation() || gate_budget_final)
-                && turn_execution.unresolved_plan().is_some())
+            // A historical proof can become stale while the provider is sampling,
+            // even with no local tool mutation. Hold its candidate until settlement.
+            let has_validation_receipts = kd4_runtime && !authored_receipt_sealed()
+                && turn_execution.plan_snapshot().is_some_and(|plan| {
+                    !plan.validation_receipts.is_empty()
+                });
+            if has_validation_receipts
+                || ((allows_ordinary_final_reconciliation() || gate_budget_final)
+                    && turn_execution.unresolved_plan().is_some())
                 || hold_pending_validation_answer
             {
                 let _ = turn_context.extension_data.get_or_init(
@@ -860,7 +867,7 @@ pub(crate) fn run_turn<'a>(
                 }
                 // The partial/unavailable turn-diff warning tells the model not to claim
                 // unchanged files; deliver it once, at this request boundary, not only to the UI.
-                let (diff_warning, (file_edits, guidance_edits)) = {
+                let (diff_warning, checkpoint_activity) = {
                     let mut tracker = turn_diff_tracker.lock().await;
                     (tracker.take_pending_model_warning(), tracker.workflow_checkpoint_activity())
                 };
@@ -875,8 +882,7 @@ pub(crate) fn run_turn<'a>(
                     sess.as_ref(),
                     turn_context.as_ref(),
                     &base_instructions.text,
-                    file_edits,
-                    guidance_edits,
+                    checkpoint_activity,
                 )
                 .await?;
 
@@ -934,6 +940,14 @@ pub(crate) fn run_turn<'a>(
                 // notice before we snapshot and normalize history, so source changes
                 // cannot discard a prematurely prepared snapshot.
                 let sampling_request_input = Box::pin(async {
+                    if turn_execution.has_pending_validation_for_stop() {
+                        let receipts = collect_ready_validation_before_history(
+                            &sess,
+                            &turn_context,
+                            turn_execution.pending_validation_process_ids(),
+                        ).await?;
+                        turn_execution.settle_pre_capture_validation(&receipts);
+                    }
                     let history_snapshot_guard = turn_context
                         .turn_timing_state
                         .begin_local_phase(TurnLocalPhase::HistorySnapshot);
@@ -949,13 +963,13 @@ pub(crate) fn run_turn<'a>(
                     )
                     .await;
                     drop(normalization_guard);
-                    prepared
+                    Ok::<_, CodexErr>(prepared)
                 })
                 .instrument(trace_span!("run_turn.prepare_sampling_request_input"))
                 // A blocked history snapshot must not delay interruption until
                 // the task owner's forced-abort timeout.
                 .or_cancel(&cancellation_token)
-                .map_err(|_| CodexErr::TurnAborted);
+                .map(|result| result.unwrap_or(Err(CodexErr::TurnAborted)));
 
                 let responses_metadata = turn_context.turn_metadata_state.to_responses_metadata(
                     sess.installation_id.clone(),
@@ -1018,13 +1032,26 @@ pub(crate) fn run_turn<'a>(
                         required_tool_terminal,
                         background_completions,
                     } = sampling_request_output;
-                    turn_execution.refresh_plan(
-                        if turn_context.collaboration_mode.mode == ModeKind::Plan {
-                            None
-                        } else {
-                            sess.services.plan_store.execution_snapshot().await
-                        },
-                    );
+                    let plan = if turn_context.collaboration_mode.mode == ModeKind::Plan {
+                        None
+                    } else {
+                        sess.services.plan_store.execution_snapshot().await
+                    };
+                    if kd4_runtime && !authored_receipt_sealed()
+                        && plan.as_ref().is_some_and(|plan| !plan.validation_receipts.is_empty())
+                    {
+                        let completion_possible = required_tool_terminal.is_some()
+                            || generation_request.terminal_completion_only
+                            || !model_needs_follow_up
+                            || !logical_generation_budget.has_regular_generation_capacity()
+                            || prior_delivery.is_some()
+                            || request_signals.has_native_completion_candidate();
+                        turn_execution.refresh_plan_for_settlement(
+                            &sess, &turn_context, plan, completion_possible,
+                        ).or_cancel(&cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?;
+                    } else {
+                        turn_execution.refresh_plan(plan);
+                    }
                     turn_execution.settle(&request_signals, &background_completions);
                     let progress_kinds = turn_execution.observe_progress(
                         &request_baselines,
@@ -1355,7 +1382,7 @@ pub(crate) fn run_turn<'a>(
                         && retire_consumed_tool_outputs_before_limit(
                             sess.as_ref(),
                             turn_context.as_ref(),
-                            client_session.effective_input(),
+                            client_session.effective_history().map(Arc::as_ref),
                         )
                         .await
                     {
@@ -1526,7 +1553,26 @@ pub(crate) fn run_turn<'a>(
                     if !needs_follow_up {
                         // Gate ordinary completion before answer-only repair or effectful hooks.
                         // Terminal budgets, user Stop, and sealed receipts keep their authority.
-                        if allows_ordinary_final_reconciliation() {
+                        let ordinary_final_reconciliation = allows_ordinary_final_reconciliation();
+                        if !ordinary_final_reconciliation
+                            && turn_execution.plan_snapshot().is_some_and(|plan| {
+                                !plan.stale_validation_ids.is_empty()
+                            })
+                        {
+                            // A tool-free finalizer or schema repair may synthesize a
+                            // final, but cannot renew an invalidated native receipt.
+                            completion_assessment = Some(turn_execution.obligation_stop_assessment(
+                                settled_state.mutation_revision, None,
+                            ));
+                            last_agent_message = None;
+                            emit_status_affecting_turn_error(
+                                sess.as_ref(),
+                                turn_context.as_ref(),
+                                "Work stopped incomplete: retained native validation no longer matches the current inputs.",
+                            ).await;
+                            break 'sampling_loop;
+                        }
+                        if ordinary_final_reconciliation {
                             let user_intent_epoch = sess.input_queue.incorporated_user_intent_epoch();
                             let retry = match turn_execution.decide_obligation_stop(
                                 turn_context.as_ref(),
@@ -2010,6 +2056,10 @@ pub(crate) fn run_turn<'a>(
                             .await;
                             break 'sampling_loop;
                         }
+                        let legacy_hook_can_write = matches!(
+                            turn_context.config.after_agent_policy,
+                            AfterAgentPolicy::Legacy
+                        ) && sess.hooks().has_legacy_after_agent_hooks();
                         let after_agent_aborted = if matches!(
                             turn_context.config.after_agent_policy,
                             AfterAgentPolicy::Legacy
@@ -2035,6 +2085,23 @@ pub(crate) fn run_turn<'a>(
                                 defer_pending_input,
                             ));
                         }
+                        // If hooks ran a command, re-observe before publishing an
+                        // otherwise accepted answer. Neither hooks nor validation
+                        // are replayed, and pending steering still wins below.
+                        let mut validation_stale_after_hooks = false;
+                        if (legacy_hook_can_write || completion_stop_report.mutation_receipt.is_some())
+                            && ordinary_final_reconciliation
+                            && turn_execution.plan_snapshot().is_some_and(|plan| {
+                                !plan.validation_receipts.is_empty()
+                            })
+                        {
+                            let plan = sess.services.plan_store.execution_snapshot().await;
+                            turn_execution.refresh_plan_for_settlement(
+                                &sess, &turn_context, plan, true,
+                            ).or_cancel(&cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?;
+                            validation_stale_after_hooks = turn_execution.plan_snapshot()
+                                .is_some_and(|plan| !plan.stale_validation_ids.is_empty());
+                        }
                         match completion_pending_input_disposition(
                             *logical_generation_budget,
                             sess.input_queue.has_pending_input(&sess.active_turn).await,
@@ -2050,6 +2117,27 @@ pub(crate) fn run_turn<'a>(
                         }
                         let completion_mutation_revision =
                             turn_diff_tracker.lock().await.current_mutation_revision();
+                        if validation_stale_after_hooks {
+                            let mut assessment = turn_execution.obligation_stop_assessment(
+                                completion_mutation_revision, None,
+                            );
+                            if let Some(prior) = completion_assessment.take() {
+                                assessment.advisories = prior.advisories;
+                                for gap in prior.verification_gaps {
+                                    if !assessment.verification_gaps.contains(&gap) {
+                                        assessment.verification_gaps.push(gap);
+                                    }
+                                }
+                            }
+                            completion_assessment = Some(assessment);
+                            last_agent_message = None;
+                            emit_status_affecting_turn_error(
+                                sess.as_ref(),
+                                turn_context.as_ref(),
+                                "Work stopped incomplete: retained native validation no longer matches the inputs after completion hooks. The hooks and validation were not replayed.",
+                            ).await;
+                            break 'sampling_loop;
+                        }
                         // An approved Stop command always records one unknown
                         // mutation, even when it only reports a verdict. Its
                         // receipt may preserve this candidate, never validation
@@ -2089,9 +2177,15 @@ pub(crate) fn run_turn<'a>(
                         // A native picker dismissal has the same publish-time
                         // steering race as a carried delivery. The original input
                         // still owns its eligibility through the history append.
-                        if reused_final || candidate.as_ref().is_some_and(|result| {
-                            result.adapter == "artifact_handoff"
-                        }) {
+                        if reused_final || has_validation_receipts
+                            || turn_execution.plan_snapshot().is_some_and(|plan| {
+                                kd4_runtime && !authored_receipt_sealed()
+                                    && !plan.validation_receipts.is_empty()
+                            })
+                            || candidate.as_ref().is_some_and(|result| {
+                                result.adapter == "artifact_handoff"
+                            })
+                        {
                             reconciled_final_epoch = Some(step_context.user_intent_epoch);
                         }
                         surfaced_result = candidate;
@@ -2113,7 +2207,11 @@ pub(crate) fn run_turn<'a>(
                                 id: None,
                                 role: "developer".into(),
                                 content: vec![ContentItem::InputText {
-                                    text: "Native final delivery is held by open plan obligations. If the exact result is still final and the evidence already supports closing the remaining obligations, make only the native plan status update now (with no prose or cell output). The runtime can publish the original result after reconciliation. If evidence is missing, facts changed, or interpretation is needed, continue normally; do not close obligations just to release the result.".into(),
+                                    text: if turn_execution.plan_snapshot().is_some_and(|plan| !plan.stale_validation_ids.is_empty()) {
+                                        "Native final delivery is held: a retained validation receipt does not verify the current inputs. Keep the affected inventory IDs unresolved until current evidence is available."
+                                    } else {
+                                        "Native final delivery is held by open plan obligations. If the exact result is still final and the evidence already supports closing the remaining obligations, make only the native plan status update now (with no prose or cell output). The runtime can publish the original result after reconciliation. If evidence is missing, facts changed, or interpretation is needed, continue normally; do not close obligations just to release the result."
+                                    }.into(),
                                 }],
                                 phase: None,
                                 internal_chat_message_metadata_passthrough: None,
@@ -2857,7 +2955,7 @@ async fn record_sampling_notices(
     Ok(())
 }
 
-async fn emit_status_affecting_turn_error(
+pub(crate) async fn emit_status_affecting_turn_error(
     sess: &Session,
     turn_context: &TurnContext,
     message: impl Into<String>,
@@ -3035,8 +3133,13 @@ async fn run_completion_stop_hook<
         SessionSource::SubAgent(_) => None,
         _ => Some(codex_hooks::HookEventName::Stop),
     };
-    // Keep no-handler completion free of a workspace lease, task or scan.
-    let stop = if event.is_some_and(|event| sess.hooks().has_handler_for(event)) {
+    // Use the same hook registry and dispatch evidence for the workspace lease
+    // decision, the preview and execution.
+    let hooks = sess.hooks();
+    let dispatched_mcp_servers = turn_context.dispatched_mcp_servers();
+    let stop = if event.is_some_and(|event| {
+        hooks.has_terminal_handler_for(event, &dispatched_mcp_servers)
+    }) {
         let revision = tracker.lock().await.current_mutation_revision();
         let hook_session = Arc::clone(sess);
         let hook_turn = Arc::clone(turn_context);
@@ -3049,6 +3152,8 @@ async fn run_completion_stop_hook<
                 run_turn_stop_hooks(
                     &hook_session,
                     &hook_turn,
+                    &hooks,
+                    &dispatched_mcp_servers,
                     stop_hook_active,
                     last_agent_message,
                 )
@@ -3073,9 +3178,7 @@ async fn run_completion_stop_hook<
             },
         }
     } else {
-        run_turn_stop_hooks(sess, turn_context, stop_hook_active, last_agent_message)
-            .await
-            .stop
+        codex_hooks::StopOutcome::default()
     };
     if let Some(message) = completion_verification_warning(&assessment) {
         // A truthful limitation is allowed, but must not silently look like
@@ -6271,6 +6374,8 @@ fn run_sampling_request<'a>(
         let mut outer_attempt_ordinal = 0_u64;
         let mut outer_retry_reason = "initial";
         let mut accepted_attempt_input = prepared_input.shared_items();
+        // Set once a tool-free terminal request still produced a tool call.
+        let mut provider_enforced_tool_ban = false;
         let prompt_construction_guard = turn_context
             .turn_timing_state
             .begin_local_phase(TurnLocalPhase::PromptConstruction);
@@ -6279,7 +6384,11 @@ fn run_sampling_request<'a>(
             step_context.as_ref(),
             &request_scaffold,
         );
-        enforce_terminal_prompt_contract(&mut prompt, terminal_completion_only);
+        enforce_terminal_prompt_contract(
+            &mut prompt,
+            terminal_completion_only,
+            provider_enforced_tool_ban,
+        );
         prompt.soft_limit_waiver = soft_limit_waiver;
         drop(prompt_construction_guard);
         turn_context
@@ -6365,6 +6474,18 @@ fn run_sampling_request<'a>(
                 Err(CodexErr::ContextWindowExceeded) => {
                     sess.set_total_tokens_full(&turn_context).await;
                     return Err(CodexErr::ContextWindowExceeded);
+                }
+                Err(CodexErr::Fatal(message))
+                    if terminal_completion_only
+                        && !provider_enforced_tool_ban
+                        && message.contains(crate::tools::parallel::TERMINAL_ONLY_TOOL_CALL_REFUSAL) =>
+                {
+                    // The call was refused before it was recorded or run. Repeat
+                    // the terminal request once with the provider enforcing the
+                    // ban. The socket may still be draining the refused response.
+                    provider_enforced_tool_ban = true;
+                    client_session.replace_websocket_for_recovery();
+                    None
                 }
                 Err(CodexErr::UsageLimitReached(e)) => {
                     let rate_limits = e.rate_limits.clone();
@@ -6499,13 +6620,17 @@ fn run_sampling_request<'a>(
                     step_context.as_ref(),
                     &request_scaffold,
                 );
-                enforce_terminal_prompt_contract(&mut prompt, terminal_completion_only);
                 prompt.soft_limit_waiver = soft_limit_waiver;
             } else {
                 // Reuse the prompt and advertised capabilities, but refresh the
                 // physical attempt's output-context budget.
                 step_context = Arc::new(step_context.for_retry_attempt());
             }
+            enforce_terminal_prompt_contract(
+                &mut prompt,
+                terminal_completion_only,
+                provider_enforced_tool_ban,
+            );
             tool_runtime = ToolCallRuntime::new(
                 Arc::clone(&sess),
                 Arc::clone(&step_context),
@@ -6559,10 +6684,19 @@ pub(super) async fn persist_sampling_prefix_before_dispatch(
     Ok(())
 }
 
-fn enforce_terminal_prompt_contract(prompt: &mut Prompt, terminal_completion_only: bool) {
+fn enforce_terminal_prompt_contract(
+    prompt: &mut Prompt,
+    terminal_completion_only: bool,
+    provider_enforced: bool,
+) {
     // Dispatch also rejects unexpected calls; do not rewrite the cached schema
     // prefix or parallel-call setting just to request a final answer.
     prompt.tool_calls_disabled = terminal_completion_only;
+    // `tool_choice: none` makes the provider rebuild the prompt without earlier
+    // reasoning, which leaves everything after the first reasoning item
+    // uncached. Ask with `auto` first; the provider enforces the ban only on
+    // the retry after the model still emitted a call.
+    prompt.tool_ban_local_only = terminal_completion_only && !provider_enforced;
 }
 
 #[derive(Debug)]
@@ -6690,6 +6824,48 @@ fn background_completion_receipts(
         .collect()
 }
 
+/// A sampling boundary can follow a response with no tool relay, or a
+/// validation can become ready after the relay's final sweep. Commit these
+/// receipts before history capture, without waiting for running commands.
+async fn collect_ready_validation_before_history(
+    sess: &Arc<Session>,
+    turn_context: &Arc<TurnContext>,
+    process_ids: Vec<u32>,
+) -> std::io::Result<Vec<BackgroundCommandCompletion>> {
+    if process_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stop_collection = CancellationToken::new();
+    let _stop_collection_on_drop = stop_collection.clone().drop_guard();
+    let commit_owner = sess.retain_tool_dispatch_commit();
+    let sess = Arc::clone(sess);
+    let turn_context = Arc::clone(turn_context);
+    let terminal_tasks = sess.terminal_tasks.clone();
+    terminal_tasks
+        .spawn(async move {
+            let _commit_owner = commit_owner;
+            let mut receipts = Vec::with_capacity(BACKGROUND_COMPLETION_LIMIT);
+            tokio::select! {
+                biased;
+                _ = stop_collection.cancelled() => {}
+                () = sess.services.unified_exec_manager.collect_exited_background_results(
+                    turn_context.model_info.truncation_policy.into(),
+                    BACKGROUND_COMPLETION_OUTPUT_TOKENS,
+                    BACKGROUND_COMPLETION_LIMIT,
+                    Some(&process_ids),
+                    &mut receipts,
+                ) => {}
+            }
+            if !receipts.is_empty() {
+                let items = background_completion_receipts(&receipts);
+                sess.record_conversation_items(&turn_context, &items).await?;
+            }
+            Ok(receipts)
+        })
+        .await
+        .map_err(std::io::Error::other)?
+}
+
 #[instrument(level = "trace", skip_all)]
 async fn drain_in_flight_with_buffer(
     completed: &mut VecDeque<InFlightToolResult>,
@@ -6811,6 +6987,7 @@ async fn drain_in_flight_with_buffer(
                             turn_context.model_info.truncation_policy.into(),
                             BACKGROUND_COMPLETION_OUTPUT_TOKENS,
                             BACKGROUND_COMPLETION_LIMIT,
+                            None,
                             &mut receipts,
                         ) => {}
                     }
@@ -8476,7 +8653,7 @@ fn try_run_sampling_request<'a>(
                         let consumed = offers.as_ref().map_or(std::borrow::Cow::Borrowed(input), |offers| {
                             offers.observe_completion(
                                 input,
-                                client_session.effective_input(),
+                                client_session.effective_history().map(Arc::as_ref),
                                 &turn_context.turn_timing_state,
                             )
                         });
@@ -8514,22 +8691,13 @@ fn try_run_sampling_request<'a>(
                     }
                     // Train using the prepared content recipe; timing diagnostics
                     // continue to reject ambiguous attempts and missing metadata.
-                    let (effective_input, prefix) = client_session
-                        .effective_input_shared()
-                        .map(|input| {
-                            (
-                                input,
-                                if turn_context.model_info.use_responses_lite {
-                                    usize::from(!prompt.base_instructions.is_empty()) + 1
-                                } else {
-                                    0
-                                },
-                            )
-                        })
-                        .unwrap_or_else(|| (Arc::clone(&prompt.input), 0));
+                    let effective_history = client_session
+                        .effective_history()
+                        .unwrap_or(&prompt.input)
+                        .clone();
                     turn_context
                         .extension_data
-                        .insert(prompt.calibration_basis_for_provider(effective_input, prefix, turn_context.provider.info().is_openai()));
+                        .insert(prompt.calibration_basis_for_provider(effective_history, 0, turn_context.provider.info().is_openai()));
                     let budget_result = sess
                         .record_token_usage_info(&turn_context, token_usage.as_ref())
                         .await;

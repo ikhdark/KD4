@@ -13,30 +13,37 @@ import type { ThreadSource } from "./ThreadSource";
 import type { ThreadStartSource } from "./ThreadStartSource";
 import type { TurnEnvironmentParams } from "./TurnEnvironmentParams";
 
-export type ThreadStartParams = {model?: string | null, modelProvider?: string | null, /**
+export type ThreadStartParams = {model?: string | null, modelProvider?: string | null,
+/**
  * Allow a provider with an authoritative static model catalog to replace an unavailable
  * requested model with its default. Requested `gpt-5.6-sol` models remain pinned to Sol.
  */
-allowProviderModelFallback?: boolean, serviceTier?: string | null | null, cwd?: string | null, /**
+allowProviderModelFallback?: boolean, serviceTier?: string | null | null, cwd?: string | null,
+/**
  * Replace the thread's runtime workspace roots. Paths must be absolute.
  */
-runtimeWorkspaceRoots?: Array<AbsolutePathBuf> | null, approvalPolicy?: AskForApproval | null, sandbox?: SandboxMode | null, /**
+runtimeWorkspaceRoots?: Array<AbsolutePathBuf> | null, approvalPolicy?: AskForApproval | null, sandbox?: SandboxMode | null,
+/**
  * Exact permission profile for this thread. When both this and the legacy
  * `sandbox` projection are present, this field is authoritative.
  */
-permissionProfile?: PermissionProfile<AbsolutePathBuf> | null, /**
+permissionProfile?: PermissionProfile<AbsolutePathBuf> | null,
+/**
  * Named profile id for this thread. Cannot be combined with `sandbox` or
  * `permissionProfile`.
  */
-permissions?: string | null, config?: { [key in string]: JsonValue } | null, serviceName?: string | null, baseInstructions?: string | null, developerInstructions?: string | null, personality?: Personality | null, ephemeral?: boolean | null, /**
+permissions?: string | null, config?: { [key in string]: JsonValue } | null, serviceName?: string | null, baseInstructions?: string | null, developerInstructions?: string | null, personality?: Personality | null, ephemeral?: boolean | null,
+/**
  * Preferred persisted thread history contract for this new thread.
  * Local rollout-backed servers fall back to `legacy` for `paginated` requests.
  * The returned thread's `historyMode` reports the selected contract.
  */
-historyMode?: ThreadHistoryMode | null, sessionStartSource?: ThreadStartSource | null, /**
+historyMode?: ThreadHistoryMode | null, sessionStartSource?: ThreadStartSource | null,
+/**
  * Optional client-supplied analytics source classification for this thread.
  */
-threadSource?: ThreadSource | null, /**
+threadSource?: ThreadSource | null,
+/**
  * Optional sticky environments for this thread.
  *
  * Omitted selects the default environment when environment access is
@@ -44,10 +51,12 @@ threadSource?: ThreadSource | null, /**
  * provide a turn override. Non-empty selects the first environment as the
  * current turn environment.
  */
-environments?: Array<TurnEnvironmentParams> | null, /**
+environments?: Array<TurnEnvironmentParams> | null,
+/**
  * Capability roots selected for this thread by the hosting platform.
  */
-selectedCapabilityRoots?: Array<SelectedCapabilityRoot> | null, /**
+selectedCapabilityRoots?: Array<SelectedCapabilityRoot> | null,
+/**
  * If true, opt into emitting raw Responses API items on the event stream.
  * This is for internal use only (e.g. Codex Cloud).
  */

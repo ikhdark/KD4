@@ -1153,12 +1153,6 @@
           "type": "string"
         }
       },
-      "required": [
-        "default_wait_timeout_ms",
-        "max_concurrent_threads_per_session",
-        "max_wait_timeout_ms",
-        "min_wait_timeout_ms"
-      ],
       "type": "object"
     },
     "NetworkToml": {

@@ -476,6 +476,7 @@ pub(super) fn build_projected_prompt_from_scaffold(
         tools: Arc::clone(&scaffold.prefix.tools),
         parallel_tool_calls: step_context.turn.model_info.supports_parallel_tool_calls,
         tool_calls_disabled: false,
+        tool_ban_local_only: false,
         soft_limit_waiver: false,
         base_instructions: Arc::clone(&scaffold.prefix.base_instructions),
         output_schema: step_context

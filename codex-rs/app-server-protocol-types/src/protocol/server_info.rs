@@ -28,6 +28,8 @@ pub struct DesktopRuntimeReceipt {
     /// Windows stdio snapshot; consumers must recheck the live pipe endpoints.
     #[serde(default)]
     pub stdio_peer: Option<DesktopStdioPeer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_diagnostics: Option<DesktopNativeDiagnostics>,
     pub build_version: String,
     pub build_commit: String,
     pub build_dirty: String,
@@ -41,6 +43,24 @@ pub struct DesktopRuntimeReceipt {
     pub expected_codex_home: Option<PathBuf>,
     #[serde(default)]
     pub codex_home_match: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopNativeDiagnostics {
+    pub requested: bool,
+    pub state: DesktopNativeDiagnosticsState,
+    pub directory: Option<PathBuf>,
+    pub lanes: Vec<String>,
+    pub clock_id: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum DesktopNativeDiagnosticsState {
+    Disabled,
+    Ready,
+    Failed,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]

@@ -154,6 +154,13 @@
         },
         "threadSettings": {
           "$ref": "#/definitions/ThreadSettings"
+        },
+        "updateId": {
+          "description": "Only present on the confirmation for the requesting connection.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -314,6 +321,7 @@
     ]
   },
   "provenance": {
-    "experimental_bundle_sha256": "b9d4c8d4ce2358b72f5288b0eeba0115db26cf3b0450d80f997a8ef3636b909d"
+    "experimental_bundle_sha256": "e7bd7ccad0f5d076a92ac4e8013f372edbc206099b8e1c526b56b951a945edf1",
+    "stable_bundle_sha256": "1e495640ac1e0e33290bc0d0af7a575a6d8e93072caf2990dc279fa9d985dc5a"
   }
 }

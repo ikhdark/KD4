@@ -11,6 +11,9 @@ use std::time::Duration;
 use tokio::io::AsyncRead;
 
 use codex_http_client::OutboundProxyRoute;
+use codex_http_client::TransportIntervalObservation;
+use codex_http_client::TransportIntervalObserver;
+use codex_http_client::current_transport_interval_observer;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use rustls::ClientConfig;
@@ -188,7 +191,7 @@ fn schedule_warm_refill(
     runtime.spawn(async move {
         let Ok(Ok(stream)) = tokio::time::timeout(
             WARM_STREAM_REFILL_TIMEOUT,
-            connect_routed_stream(&target, &tls_config, route, tcp_nodelay),
+            connect_routed_stream(&target, &tls_config, route, tcp_nodelay, None),
         )
         .await
         else {
@@ -240,6 +243,7 @@ async fn connect_route(
         route => vec![route],
     };
 
+    let observer = current_transport_interval_observer();
     let mut routes = routes.into_iter().peekable();
     let stream = loop {
         let route = routes.next().ok_or_else(invalid_proxy_config)?;
@@ -261,14 +265,38 @@ async fn connect_route(
             }
         }
         let warm_key = warm_stream_key(&request, &tls_config, &route, tcp_nodelay);
+        let warm_acquire = observer
+            .as_ref()
+            .zip(warm_key.as_ref())
+            .map(|(observer, _)| (observer, std::time::Instant::now()));
         if let Some(stream) = warm_key.as_ref().and_then(take_warm_stream) {
+            if let Some((observer, started_at)) = warm_acquire {
+                observer(TransportIntervalObservation {
+                    phase: "websocket_warm_transport_acquire",
+                    started_at,
+                    completed_at: std::time::Instant::now(),
+                    wire_bytes: None,
+                    provenance: "websocket_warm_stream_pool",
+                    connection_id: None,
+                    connection_scoped: true,
+                    outcome: "success",
+                });
+            }
             // Transport setup only; the upgrade below still carries this request's headers.
             if let Some(key) = warm_key {
                 schedule_warm_refill(key, &request, &tls_config, route, tcp_nodelay);
             }
             break stream;
         }
-        match connect_routed_stream(&request, &tls_config, route.clone(), tcp_nodelay).await {
+        match connect_routed_stream(
+            &request,
+            &tls_config,
+            route.clone(),
+            tcp_nodelay,
+            observer.as_ref(),
+        )
+        .await
+        {
             Ok(stream) => {
                 if let Some(key) = warm_key {
                     schedule_warm_refill(key, &request, &tls_config, route, tcp_nodelay);
@@ -297,6 +325,7 @@ async fn connect_routed_stream(
     tls_config: &Arc<ClientConfig>,
     route: OutboundProxyRoute,
     tcp_nodelay: TcpNodelay,
+    observer: Option<&TransportIntervalObserver>,
 ) -> Result<Box<dyn AsyncIo>, WebSocketError> {
     let proxy_url = match route {
         OutboundProxyRoute::Direct => None,
@@ -314,7 +343,7 @@ async fn connect_routed_stream(
             let host = websocket_host(request)?;
             let port = websocket_port(request)?;
             Box::new(
-                connect_tcp(host_port(host, port), tcp_nodelay)
+                connect_tcp(host_port(host, port), tcp_nodelay, observer)
                     .await
                     .map_err(WebSocketError::Io)?,
             )
@@ -323,15 +352,19 @@ async fn connect_routed_stream(
             let proxy = ProxyEndpoint::parse(&url)?;
             let host = websocket_host(request)?;
             let port = websocket_port(request)?;
-            let stream = connect_tcp(proxy.config.authority(), tcp_nodelay)
+            let stream = connect_tcp(proxy.config.authority(), tcp_nodelay, observer)
                 .await
                 .map_err(WebSocketError::Io)?;
             let stream: Box<dyn AsyncIo> = if proxy.tls {
                 let server_name = proxy_server_name(&proxy.config.host)?;
-                let stream = TlsConnector::from(Arc::clone(tls_config))
-                    .connect(server_name, stream)
-                    .await
-                    .map_err(WebSocketError::Io)?;
+                let stream = observe_dial_interval(
+                    observer,
+                    "tls_handshake",
+                    "websocket_proxy_tls",
+                    TlsConnector::from(Arc::clone(tls_config)).connect(server_name, stream),
+                )
+                .await
+                .map_err(WebSocketError::Io)?;
                 Box::new(stream)
             } else {
                 Box::new(stream)
@@ -342,10 +375,14 @@ async fn connect_routed_stream(
 
     if request.uri().scheme_str() == Some("wss") {
         let server_name = proxy_server_name(websocket_host(request)?)?;
-        let stream = TlsConnector::from(Arc::clone(tls_config))
-            .connect(server_name, stream)
-            .await
-            .map_err(WebSocketError::Io)?;
+        let stream = observe_dial_interval(
+            observer,
+            "tls_handshake",
+            "websocket_destination_tls",
+            TlsConnector::from(Arc::clone(tls_config)).connect(server_name, stream),
+        )
+        .await
+        .map_err(WebSocketError::Io)?;
         Ok(Box::new(stream))
     } else {
         Ok(stream)
@@ -482,9 +519,73 @@ fn host_port(host: &str, port: u16) -> String {
     }
 }
 
-async fn connect_tcp(address: String, tcp_nodelay: TcpNodelay) -> io::Result<TcpStream> {
-    let addresses = tokio::net::lookup_host(address).await?.collect::<Vec<_>>();
-    let stream = connect_happy_eyeballs(addresses, TcpStream::connect).await?;
+async fn observe_dial_interval<T, E>(
+    observer: Option<&TransportIntervalObserver>,
+    phase: &'static str,
+    provenance: &'static str,
+    future: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    struct DialInterval<'a> {
+        observer: &'a TransportIntervalObserver,
+        phase: &'static str,
+        provenance: &'static str,
+        started_at: std::time::Instant,
+        outcome: &'static str,
+    }
+
+    impl Drop for DialInterval<'_> {
+        fn drop(&mut self) {
+            (self.observer)(TransportIntervalObservation {
+                phase: self.phase,
+                started_at: self.started_at,
+                completed_at: std::time::Instant::now(),
+                wire_bytes: None,
+                provenance: self.provenance,
+                connection_id: None,
+                connection_scoped: true,
+                outcome: self.outcome,
+            });
+        }
+    }
+
+    let mut interval = observer.map(|observer| DialInterval {
+        observer,
+        phase,
+        provenance,
+        started_at: std::time::Instant::now(),
+        outcome: "abandoned",
+    });
+    let result = future.await;
+    if let Some(interval) = &mut interval {
+        interval.outcome = if result.is_ok() { "success" } else { "failed" };
+    }
+    result
+}
+
+async fn connect_tcp(
+    address: String,
+    tcp_nodelay: TcpNodelay,
+    observer: Option<&TransportIntervalObserver>,
+) -> io::Result<TcpStream> {
+    // Numeric addresses do not run DNS. For names this measures resolver wall
+    // time (including cache/hosts-file resolution), not DNS packet time.
+    let resolver_observer = observer.filter(|_| address.parse::<SocketAddr>().is_err());
+    let addresses = observe_dial_interval(
+        resolver_observer,
+        "dns_lookup",
+        "websocket_host_resolver",
+        tokio::net::lookup_host(address),
+    )
+    .await?
+    .collect::<Vec<_>>();
+    // This is the elapsed Happy Eyeballs dial, not each parallel socket's RTT.
+    let stream = observe_dial_interval(
+        observer,
+        "tcp_connect",
+        "websocket_happy_eyeballs_dial",
+        connect_happy_eyeballs(addresses, TcpStream::connect),
+    )
+    .await?;
     if tcp_nodelay == TcpNodelay::Enabled {
         stream.set_nodelay(/*nodelay*/ true)?;
     }

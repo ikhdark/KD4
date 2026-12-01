@@ -4169,6 +4169,7 @@ impl UnifiedExecProcessManager {
         truncation_policy: codex_utils_output_truncation::TruncationPolicy,
         max_output_tokens: usize,
         limit: usize,
+        process_ids: Option<&[u32]>,
         results: &mut Vec<(u32, ExecCommandToolOutput)>,
     ) {
         let candidates = {
@@ -4177,7 +4178,8 @@ impl UnifiedExecProcessManager {
                 .processes
                 .values()
                 .filter(|entry| {
-                    Self::background_completion_ready(entry)
+                    process_ids.is_none_or(|ids| ids.contains(&entry.process_id))
+                        && Self::background_completion_ready(entry)
                         && entry.process.interaction_lock().try_lock().is_ok()
                 })
                 .map(|entry| (entry.last_used, entry.process_id))

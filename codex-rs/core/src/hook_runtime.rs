@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -309,28 +310,12 @@ pub(crate) async fn run_post_tool_use_hooks(
 pub(crate) async fn run_turn_stop_hooks(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
+    hooks: &codex_hooks::Hooks,
+    dispatched_mcp_servers: &HashSet<String>,
     stop_hook_active: bool,
     last_assistant_message: Option<String>,
 ) -> TurnStopHookOutcome {
-    // Resolve the stop hook kind from the session source before building the
-    // request. Root turns run Stop; thread-spawned child turns run SubagentStop.
-    let event_name = match &turn_context.session_source {
-        SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. }) => HookEventName::SubagentStop,
-        // Internal/synthetic subagents do not expose user-configured lifecycle
-        // hooks, so there is no Stop or SubagentStop request to dispatch.
-        SessionSource::SubAgent(_) => {
-            return TurnStopHookOutcome {
-                stop: StopOutcome::default(),
-            };
-        }
-        _ => HookEventName::Stop,
-    };
-    let hooks = sess.hooks();
-    if !hooks.has_handler_for(event_name) {
-        return TurnStopHookOutcome {
-            stop: StopOutcome::default(),
-        };
-    }
+    // Root turns run Stop; thread-spawned child turns run SubagentStop.
     let (target, transcript_path) = match &turn_context.session_source {
         SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
             agent_role,
@@ -368,7 +353,11 @@ pub(crate) async fn run_turn_stop_hooks(
                 parent_transcript_path,
             )
         }
-        SessionSource::SubAgent(_) => unreachable!("internal subagents returned before dispatch"),
+        SessionSource::SubAgent(_) => {
+            return TurnStopHookOutcome {
+                stop: StopOutcome::default(),
+            };
+        }
         _ => (StopHookTarget::Stop, sess.hook_transcript_path().await),
     };
     let request = codex_hooks::StopRequest {
@@ -382,9 +371,10 @@ pub(crate) async fn run_turn_stop_hooks(
         last_assistant_message,
         target,
     };
-    emit_hook_started_events(sess, turn_context, hooks.preview_stop(&request)).await;
+    let preview_runs = hooks.preview_stop(&request, dispatched_mcp_servers);
+    emit_hook_started_events(sess, turn_context, preview_runs).await;
 
-    let mut outcome = hooks.run_stop(request).await;
+    let mut outcome = hooks.run_stop(request, dispatched_mcp_servers).await;
     emit_hook_completed_events(sess, turn_context, std::mem::take(&mut outcome.hook_events)).await;
     TurnStopHookOutcome { stop: outcome }
 }
@@ -399,7 +389,12 @@ pub(crate) async fn run_turn_interrupt_hooks(sess: &Arc<Session>, turn_context: 
     }
 
     let hooks = sess.hooks();
-    let preview_runs = hooks.preview_interrupt(sess.session_id().into(), &turn_context.sub_id);
+    let dispatched_mcp_servers = turn_context.dispatched_mcp_servers();
+    let preview_runs = hooks.preview_interrupt(
+        sess.session_id().into(),
+        &turn_context.sub_id,
+        &dispatched_mcp_servers,
+    );
     if preview_runs.is_empty() {
         return;
     }
@@ -424,7 +419,7 @@ pub(crate) async fn run_turn_interrupt_hooks(sess: &Arc<Session>, turn_context: 
     }
 
     emit_hook_started_events(sess, turn_context, preview_runs).await;
-    let outcome = hooks.run_interrupt(request).await;
+    let outcome = hooks.run_interrupt(request, &dispatched_mcp_servers).await;
     emit_hook_completed_events(sess, turn_context, outcome.hook_events).await;
 }
 

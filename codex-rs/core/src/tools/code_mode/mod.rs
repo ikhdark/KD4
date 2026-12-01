@@ -176,6 +176,8 @@ struct CodeModePacketMetrics {
     delivery_recovery: HashMap<String, DeliveryArtifactCoverage>,
     command_states: Vec<JsonValue>,
     next_nested_ordinal: usize,
+    // Cumulative owner proof, independent of bounded packet presentation.
+    settled_no_effect_calls: usize,
     post_tool_use_feedback: Vec<FunctionCallOutputContentItem>,
     nested_results: Vec<CodeModeNestedResultEvidence>,
     nested_recovery: std::collections::BTreeMap<usize, JsonValue>,
@@ -204,6 +206,7 @@ struct PendingNestedCall {
     identity: JsonValue,
     dispatch: Arc<crate::tools::context::ToolDispatchState>,
     last_observation: Option<JsonValue>,
+    native_read_without_hooks: bool,
 }
 
 struct CodeModeDeliveryIntent {
@@ -258,6 +261,7 @@ struct CodeModePacketReceipt {
     omitted_unobserved_settlement_count: usize,
     /// Nested calls this cell has admitted so far; zero proves none ever started.
     nested_calls_admitted: usize,
+    settled_no_effect_calls: usize,
 }
 
 struct BoundedJsonWriter {
@@ -705,6 +709,7 @@ impl CodeModeService {
         parent_call_id: Option<&str>,
         runtime_tool_call_id: &str,
         dispatch: Arc<crate::tools::context::ToolDispatchState>,
+        native_read_without_hooks: bool,
     ) {
         if let Some(metrics) = self
             .packet_admission
@@ -723,6 +728,7 @@ impl CodeModeService {
                     }),
                     dispatch,
                     last_observation: None,
+                    native_read_without_hooks,
                 },
             );
         }
@@ -1424,6 +1430,7 @@ impl CodeModeService {
         &self,
         cell_id: &CellId,
         ordinal: usize,
+        settled_without_effects: bool,
         post_tool_use_feedback: Vec<FunctionCallOutputContentItem>,
         nested_result: Option<CodeModeNestedResultEvidence>,
         required_terminal: Option<(RequiredToolTerminalCause, String)>,
@@ -1448,8 +1455,14 @@ impl CodeModeService {
                 metrics.recovery_metadata_bytes.saturating_sub(reserved);
         }
         if let Some(pending) = metrics.pending_call_identities.remove(&ordinal) {
+            if settled_without_effects {
+                metrics.settled_no_effect_calls += 1;
+            }
             let mut entry = pending.identity;
             entry["execution"] = pending.dispatch.execution_observation();
+            if settled_without_effects {
+                entry["effects"] = "none".into();
+            }
             if entry["execution"]["state"] == "queued" {
                 // This packet owner rejected the call before dispatch. It
                 // cannot claim the dispatch owner admitted or ran anything.
@@ -1539,6 +1552,9 @@ impl CodeModeService {
                 let observation = pending.dispatch.execution_observation();
                 let mut entry = pending.identity.clone();
                 entry["execution"] = observation.clone();
+                if pending.native_read_without_hooks {
+                    entry["effects"] = "none".into();
+                }
                 if pending.last_observation.as_ref() != Some(&observation) {
                     nested_call_transitions.push(entry.clone());
                     pending.last_observation = Some(observation);
@@ -1575,6 +1591,7 @@ impl CodeModeService {
                 // Live output and steering can cross outstanding child calls.
                 // Drain response data, but keep registration order for the cell.
                 metrics.next_nested_ordinal = next_nested_ordinal;
+                metrics.settled_no_effect_calls = packet.settled_no_effect_calls;
                 metrics.output_budget = packet.output_budget;
                 metrics.output_budget_explicit = packet.output_budget_explicit;
                 metrics.turn_id = packet.turn_id.take();
@@ -1610,6 +1627,7 @@ impl CodeModeService {
             unobserved_settlements: metrics.unobserved_settlements,
             omitted_unobserved_settlement_count: metrics.omitted_unobserved_settlement_count,
             nested_calls_admitted: metrics.next_nested_ordinal,
+            settled_no_effect_calls: metrics.settled_no_effect_calls,
         }
     }
 
@@ -1820,12 +1838,18 @@ async fn handle_runtime_response(
         && packet.command_states.is_empty();
     let mut post_tool_use_feedback = packet.post_tool_use_feedback;
     if !packet.nested_call_transitions.is_empty() {
-        let notice = match &response {
-            RuntimeResponse::Yielded { .. } | RuntimeResponse::ExplicitYield { .. } => {
-                "Invocation state from the dispatch owner; terminal does not prove child-process exit or rollback. Resume this cell through its existing handle; do not relaunch its work."
-            }
-            RuntimeResponse::Result { .. } | RuntimeResponse::Terminated { .. } => {
-                "Invocation state from the dispatch owner; terminal does not prove child-process exit or rollback. The cell has ended. Inspect retained results and independently issued live handles; do not resume or replay the cell."
+        let notice = if runtime_response_is_terminal(&response)
+            && packet.nested_call_transitions.iter().all(|entry| entry["effects"] == "none")
+        {
+            "These invocations had no external effects. Reuse retained results and address only work still needed."
+        } else {
+            match &response {
+                RuntimeResponse::Yielded { .. } | RuntimeResponse::ExplicitYield { .. } => {
+                    "Invocation state from the dispatch owner; terminal does not prove child-process exit or rollback. Resume this cell through its existing handle; do not relaunch its work."
+                }
+                RuntimeResponse::Result { .. } | RuntimeResponse::Terminated { .. } => {
+                    "Invocation state from the dispatch owner; terminal does not prove child-process exit or rollback. The cell has ended. Inspect retained results and independently issued live handles; do not resume or replay the cell."
+                }
             }
         };
         post_tool_use_feedback.push(FunctionCallOutputContentItem::InputText {
@@ -1833,6 +1857,7 @@ async fn handle_runtime_response(
                 "notice": notice}).to_string(),
         });
     }
+    let pending_effects_possible = packet.unsettled_nested_calls.iter().any(|entry| entry["effects"] != "none");
     let cancelled_nested_calls = matches!(&response, RuntimeResponse::Terminated { .. }).then(|| {
         let mut calls = packet.nested_recovery.values().map(|entry| {
             // Reuse the existing exact-artifact index instead of placing a
@@ -2027,7 +2052,11 @@ async fn handle_runtime_response(
                     .take(MAX_LISTED_UNSETTLED_NESTED_CALLS)
                     .collect::<Vec<_>>(),
                 "retry_safe": false,
-                "notice": "These nested calls had not settled when the cell ended; the script saw at most a timeout or cancellation error. Their effects are unknown: inspect current state before retrying them, and do not replay the cell.",
+                "notice": if pending_effects_possible {
+                    "Some nested calls had not settled when the cell ended and may have effects. Inspect current state for calls not marked effects:none before retrying, and do not replay the cell."
+                } else {
+                    "These read-only calls had not returned when the cell ended. They had no external effects; reissue only reads still needed."
+                },
             }})
             .to_string(),
         });
@@ -2111,6 +2140,8 @@ async fn handle_runtime_response(
         (packet.tool_output_recovery_count > 0 && !packet.output_budget_explicit)
             .then_some(hard_limit.saturating_sub(control_tokens)),
         packet.nested_calls_admitted == 0,
+        !pending_effects_possible && canonical_states.is_empty()
+            && packet.settled_no_effect_calls + packet.unsettled_nested_calls.len() == packet.nested_calls_admitted,
     );
     if quiet_code_mode_result {
         output = merge_code_mode_signal(output, serde_json::json!({"quiet_code_mode_result": true}));
@@ -2792,7 +2823,17 @@ async fn retain_bulk_failed_cell_result(exec: &ExecContext, entry: &mut JsonValu
         _ => return,
     };
     let canonical = codex_tools::CanonicalToolResult::json(result.clone());
-    if canonical.exact_bytes <= 2048 {
+    // The operation-history envelope can push a plain NotFound beyond the
+    // generic spill threshold. Keep its small exact receipt in the packet
+    // rather than blocking error delivery on an artifact transaction.
+    let inline_limit = if entry["tool_name"] == "read_file"
+        && result["tool_failure"]["details"]["kind"] == "native_read_not_found"
+    {
+        4 * 1024
+    } else {
+        2048
+    };
+    if canonical.exact_bytes <= inline_limit {
         return;
     }
     let mut summary: serde_json::Map<String, JsonValue> = summary_keys
@@ -2910,6 +2951,7 @@ fn format_runtime_response(
     required_terminal: Option<CodeModeNestedTerminal>,
     recovery_whole_limit: Option<usize>,
     no_nested_calls: bool,
+    all_nested_calls_without_effects: bool,
 ) -> FunctionToolOutput {
     let continuation_owner_key = match &response {
         RuntimeResponse::Yielded { cell_id, .. }
@@ -2918,6 +2960,7 @@ fn format_runtime_response(
         | RuntimeResponse::Result { cell_id, .. } => cell_id.to_string(),
     };
     let execution_unknown = observation_failed(&response);
+    let observed_terminal_result = matches!(&response, RuntimeResponse::Result { .. });
     let script_status = format_script_status(&response);
     let output_loss = match &response {
         RuntimeResponse::Result { output_loss, .. } => output_loss.clone(),
@@ -3064,11 +3107,21 @@ fn format_runtime_response(
         && no_nested_calls
         && script_error.is_some()
         && store_commit_failure.is_none();
+    let without_nested_effects = observed_terminal_result
+        && !execution_unknown
+        && !no_nested_calls
+        && all_nested_calls_without_effects
+        && store_commit_failure.is_none();
     let cell_failure_recovery = (!success).then(|| {
         if failed_before_any_call {
             serde_json::json!({
                 "nested_effects": "none",
                 "next_action": "correct_script_then_resubmit_only_intended_work",
+            })
+        } else if without_nested_effects {
+            serde_json::json!({
+                "nested_effects": "none",
+                "next_action": "address_failure_and_continue_only_needed_work",
             })
         } else {
             serde_json::json!({
@@ -3098,6 +3151,8 @@ fn format_runtime_response(
     if let Some(recovery) = &cell_failure_recovery {
         let guidance = if failed_before_any_call {
             "No nested calls started. Correct the script and resubmit only the intended work."
+        } else if without_nested_effects {
+            "Nested calls had no external effects. Address the reported failure only if needed; reuse successful results."
         } else {
             "Inspect retained results and live command handles before resuming only failed or unresolved work. Preserve successful siblings; do not replay the cell."
         };
@@ -3724,6 +3779,7 @@ async fn call_nested_tool(
     cancellation: NestedCancellation,
 ) -> Result<JsonValue, FunctionCallError> {
     let cancellation_token = cancellation.token().clone();
+    let request_started_at = std::time::Instant::now();
     let CodeModeNestedToolCall {
         cell_id,
         parent_tool_call_id,
@@ -3758,6 +3814,13 @@ async fn call_nested_tool(
             ),
         ))?;
     let dispatch_state = Arc::new(crate::tools::context::ToolDispatchState::new());
+    // Hooks may perform effects independently of the selected handler. Only
+    // registered native file/artifact reads qualify before a result exists.
+    use codex_protocol::protocol::HookEventName;
+    let no_dispatch_hooks = !exec.session.hooks().has_handler_for(HookEventName::PreToolUse)
+        && !exec.session.hooks().has_handler_for(HookEventName::PostToolUse);
+    let native_read_without_hooks =
+        no_dispatch_hooks && tool_runtime.is_native_file_read(&tool_name);
     exec.session
         .services
         .code_mode_service
@@ -3769,15 +3832,27 @@ async fn call_nested_tool(
             parent_tool_call_id.as_deref(),
             &runtime_tool_call_id,
             Arc::clone(&dispatch_state),
+            native_read_without_hooks,
         );
     if is_exec_tool_name(&tool_name) {
         let message = format!("{PUBLIC_TOOL_NAME} cannot invoke itself");
+        if let Some(previous) = operation_evidence::publish_rejection(
+            &exec, &cell_id, &nested_call_id, parent_tool_call_id.as_deref(), &runtime_tool_call_id,
+            &tool_name, tool_kind, None, &message, request_started_at.elapsed(), None,
+        ) {
+            tokio::select! {
+                biased;
+                _ = previous => {}
+                _ = cancellation.token().cancelled() => {}
+            }
+        }
         exec.session
             .services
             .code_mode_service
             .complete_packet_call(
                 &cell_id,
                 packet_ordinal,
+                true,
                 Vec::new(),
                 None,
                 Some((RequiredToolTerminalCause::Failure, message.clone())),
@@ -3802,10 +3877,10 @@ async fn call_nested_tool(
             let retention = retain_failed_dispatch_result(&exec, &cell_id, packet_ordinal, &nested_call_id,
                 &tool_name, serde_json::json!({"tool_failure":failure.failure(),
                     "payload_authority":"requested"}), &error);
-            if let Some(retention) = retention
-                && let Some(previous) = exec.session.services.code_mode_service
-                    .queue_packet_retention(&exec.session, &cell_id, retention)
-            {
+            if let Some(previous) = operation_evidence::publish_rejection(
+                &exec, &cell_id, &nested_call_id, parent_tool_call_id.as_deref(), &runtime_tool_call_id,
+                &tool_name, tool_kind, None, &error, request_started_at.elapsed(), retention,
+            ) {
                 tokio::select! {
                     biased;
                     _ = previous => {}
@@ -3830,6 +3905,7 @@ async fn call_nested_tool(
                 .complete_packet_call(
                     &cell_id,
                     packet_ordinal,
+                    true,
                     Vec::new(),
                     Some(CodeModeNestedResultEvidence {
                         failed: true,
@@ -3856,6 +3932,16 @@ async fn call_nested_tool(
         &payload,
         tool_runtime.has_registered_tool(&ToolName::plain("apply_patch")),
     ) {
+        if let Some(previous) = operation_evidence::publish_rejection(
+            &exec, &cell_id, &nested_call_id, parent_tool_call_id.as_deref(), &runtime_tool_call_id,
+            &tool_name, tool_kind, Some(&payload), &message, request_started_at.elapsed(), None,
+        ) {
+            tokio::select! {
+                biased;
+                _ = previous => {}
+                _ = cancellation.token().cancelled() => {}
+            }
+        }
         tool_runtime
             .record_code_mode_failure(
                 cell_id.as_str(),
@@ -3873,6 +3959,7 @@ async fn call_nested_tool(
             .complete_packet_call(
                 &cell_id,
                 packet_ordinal,
+                true,
                 Vec::new(),
                 None,
                 // No effect was dispatched. A caught routing error can be
@@ -3894,6 +3981,8 @@ async fn call_nested_tool(
     let call = tool_runtime.resolve_tool_call(call.clone()).unwrap_or(call);
     let tool_name = call.tool_name.clone();
     let payload = call.payload.clone();
+    let native_read_without_hooks =
+        native_read_without_hooks && tool_runtime.is_native_file_read(&tool_name);
     // Filled by dispatch only after workspace admission, including any edits
     // that finish while this nested call waits for its lease.
     let admitted_revision = Arc::new(std::sync::Mutex::new(None));
@@ -3922,7 +4011,13 @@ async fn call_nested_tool(
     let mut result = match result {
         Ok(result) => result,
         Err(error) => {
+            use codex_protocol::tool_failure::{ToolEffectsState, ToolExecutionState};
             let owner_failure = error.failure();
+            let settled_without_effects = no_dispatch_hooks
+                && owner_failure.live_operations.is_empty()
+                && ((native_read_without_hooks && owner_failure.effects != ToolEffectsState::Reported)
+                    || (owner_failure.effects == ToolEffectsState::None
+                        && matches!(owner_failure.execution_state, ToolExecutionState::Completed | ToolExecutionState::NotStarted)));
             let message = owner_failure.model_message();
             // The error channel uses this serialized failure envelope, not
             // the recovery-only result with its payload-authority metadata.
@@ -3983,6 +4078,7 @@ async fn call_nested_tool(
                 .complete_packet_call(
                     &cell_id,
                     packet_ordinal,
+                    settled_without_effects,
                     Vec::new(),
                     Some(CodeModeNestedResultEvidence {
                         failed: true,
@@ -4034,6 +4130,13 @@ async fn call_nested_tool(
     }
     let post_tool_use_feedback = result.take_code_mode_feedback();
     let failure_is_error = result.code_mode_failure_is_error();
+    // Aborted reads may still carry an unresolved handler settlement. That is
+    // missing evidence, not an unfinished external effect.
+    let native_read_without_effects = native_read_without_hooks
+        && result.result.tool_failure().is_none_or(|failure| {
+            failure.live_operations.is_empty()
+                && failure.effects != codex_protocol::tool_failure::ToolEffectsState::Reported
+        });
     // Earlier prints must not erase a later command's JavaScript result. The
     // outer projection bounds and retains the combined printed output; shrinking
     // the tool result here can discard small, unspilled output before it reaches
@@ -4381,6 +4484,7 @@ async fn call_nested_tool(
         .complete_packet_call(
             &cell_id,
             packet_ordinal,
+            native_read_without_effects,
             post_tool_use_feedback,
             Some(nested_result),
             required_terminal,

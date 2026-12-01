@@ -53,16 +53,16 @@ pub struct MultiAgentV2ConfigToml {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
     pub enabled: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "multi_agent_v2_concurrency_schema")]
     pub max_concurrent_threads_per_session: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "multi_agent_wait_timeout_schema")]
     pub min_wait_timeout_ms: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "multi_agent_wait_timeout_schema")]
     pub max_wait_timeout_ms: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "multi_agent_wait_timeout_schema")]
     pub default_wait_timeout_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]

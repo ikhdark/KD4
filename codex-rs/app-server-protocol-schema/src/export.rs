@@ -16,7 +16,7 @@ use typescript::generate_index_ts;
 use typescript::prepend_header_if_missing;
 use typescript::prettier_file_arguments;
 use typescript::prettier_file_batches;
-use typescript::trim_trailing_whitespace_in_ts_files;
+use typescript::normalize_ts_files;
 use typescript::ts_files_in_recursive;
 
 use codex_app_server_protocol_types as types;
@@ -198,7 +198,7 @@ pub fn generate_ts_with_options(
         }
     }
 
-    trim_trailing_whitespace_in_ts_files(&ts_files)?;
+    normalize_ts_files(&ts_files)?;
 
     Ok(())
 }

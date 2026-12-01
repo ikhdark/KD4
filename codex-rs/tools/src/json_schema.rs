@@ -307,6 +307,31 @@ impl JsonSchema {
         }
     }
 
+    /// Accept explicit JSON null as well as the original schema. The enclosing
+    /// object's required set still controls whether omission is allowed.
+    pub fn allow_null(mut self) -> Self {
+        // Plain typed shapes keep properties/items at the original schema
+        // path, including focused Code Mode selector contracts.
+        if self.enum_values.is_none()
+            && self.schema_ref.is_none()
+            && self.any_of.is_none()
+            && self.one_of.is_none()
+            && self.all_of.is_none()
+            && let Some(JsonSchemaType::Single(kind)) = self.schema_type.as_ref()
+        {
+            let kind = *kind;
+            if kind != JsonSchemaPrimitiveType::Null {
+                self.schema_type = Some(JsonSchemaType::Multiple(vec![
+                    kind,
+                    JsonSchemaPrimitiveType::Null,
+                ]));
+            }
+            return self;
+        }
+        let description = self.description.take();
+        Self::any_of(vec![self, Self::null(None)], description)
+    }
+
     pub fn one_of(variants: Vec<JsonSchema>, description: Option<String>) -> Self {
         Self {
             description,

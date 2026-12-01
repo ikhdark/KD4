@@ -49,6 +49,8 @@ struct WriteStdinArgs {
     acknowledge_only: bool,
     #[serde(default)]
     status_only: bool,
+    #[serde(default)]
+    recover_streams: bool,
     #[serde(default, rename = "__codex_record_build_wait_timeout")]
     record_build_wait_timeout: bool,
     #[serde(default)]
@@ -185,6 +187,15 @@ impl WriteStdinHandler {
         };
 
         let args: WriteStdinArgs = parse_arguments(&arguments)?;
+        if args.recover_streams
+            && (!args.chars.is_empty() || args.terminate || args.close_stdin
+                || args.acknowledge_only || args.status_only || args.event_filter.is_some()
+                || args.record_build_wait_timeout || args.quiet_on_success)
+        {
+            return Err(argument_refusal(
+                "recover_streams is for ordinary polling without input, shutdown, quiet output or observation-only options",
+            ));
+        }
         if args.record_build_wait_timeout {
             if !matches!(source, ToolCallSource::CodeMode { .. }) {
                 return Err(argument_refusal("build wait acknowledgement is internal to Code Mode"));
@@ -611,6 +622,10 @@ impl WriteStdinHandler {
             // A passive wait may span several manager observation windows.
             // Report the entire owner wait, never just its final window.
             response.wall_time = passive_wait_started.elapsed();
+        }
+
+        if args.recover_streams {
+            response.recover_terminal_streams();
         }
 
         if response.process_id.is_none()

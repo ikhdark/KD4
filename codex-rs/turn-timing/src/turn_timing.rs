@@ -2237,6 +2237,20 @@ impl TurnTimingState {
         }
     }
 
+    pub fn record_provider_quota_windows(
+        &self,
+        snapshot: &codex_protocol::protocol::RateLimitSnapshot,
+    ) {
+        let sample = self.clock.sample();
+        let mut state = self.state();
+        if state.completed_snapshot.is_none()
+            && let Some(elapsed_ns) = state.elapsed_since_start(sample.time.monotonic_ns)
+            && let Ok(elapsed_ms) = u64::try_from(elapsed_ns / NANOS_PER_MILLISECOND)
+        {
+            state.measurements.provider_quota_windows(elapsed_ms, snapshot);
+        }
+    }
+
     pub fn observe_credits(&self, credits: Option<&codex_protocol::protocol::CreditsSnapshot>) {
         let Some(balance) = observed_credit_balance(credits) else {
             return;
@@ -2469,7 +2483,6 @@ impl TurnTimingState {
             .map(|fields| {
                 fields
                     .into_iter()
-                    .filter(|(key, _)| key != "service_tier")
                     .filter_map(|(key, value)| {
                         let digest = if key == "input" {
                             CanonicalInputSection::hash(
@@ -3976,6 +3989,7 @@ impl TurnTimingState {
         sampling_request_id: &str,
         physical_attempt_id: &str,
         summary: &str,
+        first_token_process_us: Option<u64>,
     ) {
         // One constant-size summary per retained attempt. No new retention
         // lifecycle, IO under the state lock, or model/transport work is added.
@@ -3990,6 +4004,14 @@ impl TurnTimingState {
             request
                 .stream_delivery_by_attempt
                 .insert(physical_attempt_id.to_string(), summary.to_string());
+            if self.clock.domain_id() == Some(codex_protocol::timing::process_clock_domain_id())
+                && let Some(process_us) = first_token_process_us
+                && let Some(start) = state.started_sample
+                && let Some(elapsed_ns) =
+                    (u128::from(process_us) * 1_000).checked_sub(start.time.monotonic_ns)
+            {
+                state.measurements.first_token(physical_attempt_id, elapsed_ns);
+            }
         }
         state.refresh_completed_request_diagnostics();
     }

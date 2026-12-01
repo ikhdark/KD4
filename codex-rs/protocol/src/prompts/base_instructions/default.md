@@ -41,6 +41,8 @@ Repair authorized workflow or infrastructure blockers at their existing owner, t
 
 ## Evidence and tools
 
+For routine execution, once an authoritative procedure, applicable safeguards and success criteria are known, run it and check its result. Do not investigate its implementation unless policy requires inspection or a concrete risk, mismatch or failure warrants it.
+
 Start with named paths or the owning component; consult its README or linked guide for applicable requirements or context. Follow documented tool contracts and resume live operations through their owners instead of duplicating them.
 <!-- policy:evidence.reuse -->
 Reuse source-matched reads and evidence unless relevant changes require refresh. Preserve successful work; retry only with changed inputs, new evidence or documented policy. Use relevant read-only Git inspection (status, diffs, prior-fix history); other Git operations need task authorization.

@@ -66,6 +66,19 @@ impl ConfiguredHandler {
     pub fn run_id(&self) -> String {
         hook_run_id(self.event_name, self.display_order, &self.source_path)
     }
+
+    fn applies_to_terminal_event(&self, dispatched_mcp_servers: &HashSet<String>) -> bool {
+        // The REPL turn_ended endpoints clean up per-turn runtime state.
+        // Browser and Chrome share node_repl; independent hook endpoints can
+        // still intentionally notify a service the turn did not call.
+        self.source != HookSource::Plugin
+            || self.mcp_tool.as_ref().is_none_or(|target| {
+                !matches!(
+                    (target.server.as_str(), target.tool.as_str()),
+                    ("node_repl" | "cua_repl", "turn_ended")
+                ) || dispatched_mcp_servers.contains(&target.server)
+            })
+    }
 }
 
 /// Stable handler identity shared by run summaries and per-scope run gating.
@@ -116,6 +129,7 @@ pub(crate) struct OncePerLimit {
 pub(crate) struct ScopedRunGate<'a> {
     once_per: &'a HashMap<String, OncePerLimit>,
     scoped_runs: &'a Mutex<HashSet<String>>,
+    terminal_mcp_servers: Option<&'a HashSet<String>>,
     session_id: String,
     turn_id: String,
 }
@@ -130,9 +144,20 @@ impl<'a> ScopedRunGate<'a> {
         Self {
             once_per,
             scoped_runs,
+            terminal_mcp_servers: None,
             session_id: session_id.to_string(),
             turn_id: turn_id.to_string(),
         }
+    }
+
+    fn with_terminal_mcp_servers(mut self, servers: &'a HashSet<String>) -> Self {
+        self.terminal_mcp_servers = Some(servers);
+        self
+    }
+
+    fn applies(&self, handler: &ConfiguredHandler) -> bool {
+        self.terminal_mcp_servers
+            .is_none_or(|servers| handler.applies_to_terminal_event(servers))
     }
 
     fn scope_key(&self, handler: &ConfiguredHandler) -> Option<String> {
@@ -148,6 +173,9 @@ impl<'a> ScopedRunGate<'a> {
     }
 
     pub(crate) fn admits(&self, handler: &ConfiguredHandler) -> bool {
+        if !self.applies(handler) {
+            return false;
+        }
         self.scope_key(handler).is_none_or(|key| {
             !self
                 .scoped_runs
@@ -160,6 +188,9 @@ impl<'a> ScopedRunGate<'a> {
     /// Admits and records a handler under one lock, so concurrent tool calls in
     /// the same scope cannot both run it.
     pub(crate) fn claim(&self, handler: &ConfiguredHandler) -> bool {
+        if !self.applies(handler) {
+            return false;
+        }
         self.scope_key(handler).is_none_or(|key| {
             self.scoped_runs
                 .lock()
@@ -262,6 +293,17 @@ impl ClaudeHooksEngine {
         self.handlers
             .iter()
             .any(|handler| handler.event_name == event_name)
+    }
+
+    pub(crate) fn has_terminal_handler_for(
+        &self,
+        event_name: HookEventName,
+        dispatched_mcp_servers: &HashSet<String>,
+    ) -> bool {
+        self.handlers.iter().any(|handler| {
+            handler.event_name == event_name
+                && handler.applies_to_terminal_event(dispatched_mcp_servers)
+        })
     }
 
     pub(crate) fn has_pre_tool_use_handler_for(
@@ -415,14 +457,26 @@ impl ClaudeHooksEngine {
         outcome
     }
 
-    pub(crate) fn preview_stop(&self, request: &StopRequest) -> Vec<HookRunSummary> {
-        let gate = self.scoped_run_gate(request.session_id, &request.turn_id);
+    pub(crate) fn preview_stop(
+        &self,
+        request: &StopRequest,
+        dispatched_mcp_servers: &HashSet<String>,
+    ) -> Vec<HookRunSummary> {
+        let gate = self
+            .scoped_run_gate(request.session_id, &request.turn_id)
+            .with_terminal_mcp_servers(dispatched_mcp_servers);
         crate::events::stop::preview(&self.handlers, request, &gate)
     }
 
-    pub(crate) async fn run_stop(&self, request: StopRequest) -> StopOutcome {
+    pub(crate) async fn run_stop(
+        &self,
+        request: StopRequest,
+        dispatched_mcp_servers: &HashSet<String>,
+    ) -> StopOutcome {
         let session_id = request.session_id;
-        let gate = self.scoped_run_gate(session_id, &request.turn_id);
+        let gate = self
+            .scoped_run_gate(session_id, &request.turn_id)
+            .with_terminal_mcp_servers(dispatched_mcp_servers);
         let mut outcome =
             crate::events::stop::run(&self.handlers, &self.shell, request, &gate).await;
         outcome.continuation_fragments = self
@@ -435,13 +489,22 @@ impl ClaudeHooksEngine {
         &self,
         session_id: ThreadId,
         turn_id: &str,
+        dispatched_mcp_servers: &HashSet<String>,
     ) -> Vec<HookRunSummary> {
-        let gate = self.scoped_run_gate(session_id, turn_id);
+        let gate = self
+            .scoped_run_gate(session_id, turn_id)
+            .with_terminal_mcp_servers(dispatched_mcp_servers);
         crate::events::interrupt::preview(&self.handlers, &gate)
     }
 
-    pub(crate) async fn run_interrupt(&self, request: InterruptRequest) -> InterruptOutcome {
-        let gate = self.scoped_run_gate(request.session_id, &request.turn_id);
+    pub(crate) async fn run_interrupt(
+        &self,
+        request: InterruptRequest,
+        dispatched_mcp_servers: &HashSet<String>,
+    ) -> InterruptOutcome {
+        let gate = self
+            .scoped_run_gate(request.session_id, &request.turn_id)
+            .with_terminal_mcp_servers(dispatched_mcp_servers);
         crate::events::interrupt::run(&self.handlers, &self.shell, request, &gate).await
     }
 

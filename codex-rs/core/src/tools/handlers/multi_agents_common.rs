@@ -339,15 +339,29 @@ pub(crate) async fn apply_spawn_agent_model_defaults_and_overrides(
         .await;
     // Resolved catalog limits are not configuration overrides. Bounded forks
     // resolve their admission budget from the selected model at admission.
-    let reasoning_effort = requested_reasoning_effort.or_else(|| {
-        preferred_effort.filter(|effort| selected_model_info.supported_reasoning_levels.iter()
-            .any(|preset| &preset.effort == effort))
-    }).or_else(|| {
-        default_spawn_reasoning_effort(
-            &selected_model_info.supported_reasoning_levels,
-            selected_model_info.default_reasoning_level.clone(),
-        )
-    });
+    let reasoning_effort = requested_reasoning_effort
+        .or_else(|| {
+            preferred_effort.filter(|effort| {
+                // Check advertised support with only the Ultra/Max alias, not the
+                // request normalizer's fallback to lower effort levels.
+                let equivalent_effort = match effort {
+                    ReasoningEffort::Ultra => &ReasoningEffort::Max,
+                    effort => effort,
+                };
+                crate::client::validate_reasoning_effort(
+                    &selected_model_info.slug,
+                    &selected_model_info.supported_reasoning_levels,
+                    equivalent_effort,
+                )
+                .is_ok()
+            })
+        })
+        .or_else(|| {
+            default_spawn_reasoning_effort(
+                &selected_model_info.supported_reasoning_levels,
+                selected_model_info.default_reasoning_level.clone(),
+            )
+        });
 
     if let Some(reasoning_effort) = reasoning_effort.as_ref() {
         let wire_effort = crate::client::request_effort_for_model(

@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use codex_config::ConfigLayerStack;
 use codex_plugin::PluginHookSource;
 use tokio::process::Command;
@@ -241,6 +243,16 @@ impl Hooks {
         self.engine.has_handler_for(event_name)
     }
 
+    /// Checks terminal-hook presence without counting unused plugin runtimes.
+    pub fn has_terminal_handler_for(
+        &self,
+        event_name: codex_protocol::protocol::HookEventName,
+        dispatched_mcp_servers: &HashSet<String>,
+    ) -> bool {
+        self.engine
+            .has_terminal_handler_for(event_name, dispatched_mcp_servers)
+    }
+
     /// Matcher-aware form of `has_handler_for(PreToolUse)` for one tool identity.
     pub fn has_pre_tool_use_handler_for(
         &self,
@@ -268,24 +280,37 @@ impl Hooks {
     pub fn preview_stop(
         &self,
         request: &StopRequest,
+        dispatched_mcp_servers: &HashSet<String>,
     ) -> Vec<codex_protocol::protocol::HookRunSummary> {
-        self.engine.preview_stop(request)
+        self.engine.preview_stop(request, dispatched_mcp_servers)
     }
 
-    pub async fn run_stop(&self, request: StopRequest) -> StopOutcome {
-        self.engine.run_stop(request).await
+    pub async fn run_stop(
+        &self,
+        request: StopRequest,
+        dispatched_mcp_servers: &HashSet<String>,
+    ) -> StopOutcome {
+        self.engine.run_stop(request, dispatched_mcp_servers).await
     }
 
     pub fn preview_interrupt(
         &self,
         session_id: codex_protocol::ThreadId,
         turn_id: &str,
+        dispatched_mcp_servers: &HashSet<String>,
     ) -> Vec<codex_protocol::protocol::HookRunSummary> {
-        self.engine.preview_interrupt(session_id, turn_id)
+        self.engine
+            .preview_interrupt(session_id, turn_id, dispatched_mcp_servers)
     }
 
-    pub async fn run_interrupt(&self, request: InterruptRequest) -> InterruptOutcome {
-        self.engine.run_interrupt(request).await
+    pub async fn run_interrupt(
+        &self,
+        request: InterruptRequest,
+        dispatched_mcp_servers: &HashSet<String>,
+    ) -> InterruptOutcome {
+        self.engine
+            .run_interrupt(request, dispatched_mcp_servers)
+            .await
     }
 }
 

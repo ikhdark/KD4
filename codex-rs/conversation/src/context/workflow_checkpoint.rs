@@ -3,6 +3,12 @@ use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use sha2::Digest;
 
+pub struct WorkflowCheckpointActivity {
+    pub file_edits_observed: bool,
+    pub guidance_edits_observed: bool,
+    pub effects_unverified: bool,
+}
+
 pub struct WorkflowCheckpoint {
     text: String,
 }
@@ -11,8 +17,7 @@ impl WorkflowCheckpoint {
     pub fn for_history(
         items: &[ResponseItem],
         base_policy: &str,
-        file_edits: bool,
-        guidance_edits: bool,
+        activity: WorkflowCheckpointActivity,
     ) -> Self {
         // Check the retained bytes, not a delivery flag: resume, rollback and
         // compaction can remove the policy without resetting reminder counters.
@@ -27,13 +32,22 @@ impl WorkflowCheckpoint {
                 if let Some(id) = line.strip_prefix("policy: ") {
                     Self::reference(&mut text, base_policy, id);
                 } else if let Some(id) = line.strip_prefix("policy-if-file-edits: ") {
-                    if file_edits {
+                    if activity.file_edits_observed {
                         text.push_str("Task activity: file edits observed.\n");
+                    }
+                    if activity.effects_unverified {
+                        text.push_str("Task activity: workspace effects are unverified; possible edits are not confirmed edits.\n");
+                    }
+                    if activity.file_edits_observed || activity.effects_unverified {
                         Self::reference(&mut text, base_policy, id);
                     }
                 } else if let Some(id) = line.strip_prefix("policy-if-guidance-edits: ") {
-                    if guidance_edits {
-                        text.push_str("Task activity: documentation/guidance edits or unknown mutation observed.\n");
+                    if activity.guidance_edits_observed {
+                        text.push_str("Task activity: documentation/guidance edits observed.\n");
+                    }
+                    // Keep preservation reminders for untracked effects without
+                    // asserting that documentation or guidance was changed.
+                    if activity.guidance_edits_observed || activity.effects_unverified {
                         Self::reference(&mut text, base_policy, id);
                     }
                 } else {

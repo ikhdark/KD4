@@ -1270,6 +1270,30 @@ impl OutgoingMessageSender {
         }
     }
 
+    /// Bind the admitted turn to the exact RPC occurrence. A trace span's turn
+    /// attribute is not retained in the diagnostic journal.
+    pub async fn record_turn_start_scope(
+        &self,
+        request_id: &ConnectionRequestId,
+        thread_id: ThreadId,
+        turn_id: &str,
+    ) {
+        if let Some(context) = self.request_context(request_id).await {
+            context.record_turn_id(turn_id);
+            if let Some(operation) = context.mobile_observation_id() {
+                let kind = if operation.starts_with("local:") {
+                    "local_rpc_turn_scope"
+                } else {
+                    "mobile_rpc_turn_scope"
+                };
+                let _ = codex_protocol::timing::observations::record(
+                    kind, &thread_id.to_string(), turn_id, operation,
+                    serde_json::json!({"connection_id": request_id.connection_id.0}),
+                );
+            }
+        }
+    }
+
     async fn request_context(
         &self,
         request_id: &ConnectionRequestId,

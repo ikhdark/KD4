@@ -122,7 +122,29 @@ impl NativeCommandResult {
             && self.argv.first().is_some_and(|arg| !arg.trim().is_empty())
     }
 
-    pub async fn verify_current(&self, argv: &[String], repository: &std::path::Path,
+    /// Bind the criterion's literal source operand separately from repository containment.
+    pub(crate) fn verify_source_operand_at(
+        &self, argv: &[String], cwd: &std::path::Path,
+    ) -> Result<(), &'static str> {
+        use codex_utils_absolute_path::AbsolutePathBuf;
+        let cwd = AbsolutePathBuf::from_absolute_path_checked(cwd)
+            .map_err(|_| "validation working directory unavailable")?;
+        // Closed syntax receipts bind one literal source operand. Equal argv
+        // alone cannot match relative operands launched from different directories.
+        let [binary, _, operand] = argv else {
+            return Err("receipt has no supported source operand binding");
+        };
+        let source = AbsolutePathBuf::resolve_literal_path_against_base(
+            std::path::Path::new(operand), cwd,
+        );
+        if source.as_path() == std::path::Path::new(binary) || !self.input_fingerprints.contains_key(source.as_path()) {
+            return Err("receipt source does not match the criterion; use an absolute operand for a different working directory");
+        }
+        Ok(())
+    }
+
+    pub async fn verify_current(
+        &self, argv: &[String], criterion_cwd: &std::path::Path, repository: &std::path::Path,
         sandbox: Option<&codex_file_system::FileSystemSandboxContext>,
     ) -> Result<(), &'static str> {
         use codex_file_system::ExecutorFileSystem;
@@ -132,6 +154,7 @@ impl NativeCommandResult {
         if !self.is_success(&self.call_id) || self.argv != argv {
             return Err("successful native receipt does not match the required command");
         }
+        self.verify_source_operand_at(argv, criterion_cwd)?;
         let binary = std::path::Path::new(&self.argv[0]);
         if !binary.is_absolute() || self.input_fingerprints.len() < 2
             || self.input_fingerprints.len() > 256 || !self.input_fingerprints.contains_key(binary)

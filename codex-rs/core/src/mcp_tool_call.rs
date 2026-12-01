@@ -770,6 +770,7 @@ async fn execute_mcp_tool_call(
     let request_meta =
         with_tool_call_progress_token_meta(request_meta, turn_context.sub_id.as_str(), call_id);
     let (arguments, upload_custody) = rewritten_arguments.into_dispatch(dispatched);
+    let on_dispatch = || turn_context.record_dispatched_mcp_server(&invocation.server);
     let result = manager
         .call_tool_observing_dispatch(
             &invocation.server,
@@ -777,6 +778,7 @@ async fn execute_mcp_tool_call(
             arguments,
             request_meta,
             dispatched,
+            &on_dispatch,
         )
         .await;
     drop(upload_custody);

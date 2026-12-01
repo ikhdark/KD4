@@ -1,6 +1,185 @@
 //! Live prerequisite authority, using the store's existing root revision owner.
 use super::*;
+use crate::CriterionEvidenceRef;
+use crate::CriterionEvidenceRequirement;
+use crate::EvidenceFreshness;
+use crate::SourceInspectionResult;
 use serde::Deserialize;
+
+/// Exact attempt-owned receipt evidence requested by a root plan disposition.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanWorkerProofTarget {
+    pub assignment_id: AssignmentId,
+    pub attempt_id: AttemptId,
+    pub criterion_id: String,
+}
+
+/// A completed worker's sealed citation whose source matched at observation.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifiedPlanWorkerProof {
+    pub target: PlanWorkerProofTarget,
+    pub requirement: String,
+    pub receipt_sha256: String,
+    pub evidence_ref: CriterionEvidenceRef,
+    pub source_sha256: String,
+    pub source_bytes: u64,
+}
+
+impl LocalAgentTaskStore {
+    /// Hold the task-store write reservation through the caller's durable plan
+    /// publication so an amendment or verdict cannot supersede the proof.
+    /// The caller takes its publication gate first and must not perform task
+    /// mutations while holding the returned read-only transaction.
+    pub async fn guard_plan_worker_proof(
+        &self,
+        root_session_id: &str,
+        repository_root: &Path,
+        target: &PlanWorkerProofTarget,
+    ) -> StoreResult<(VerifiedPlanWorkerProof, sqlx::Transaction<'static, sqlx::Sqlite>)> {
+        let repository = repository_identity_async(repository_root).await?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let assignment = load_assignment_tx(&mut transaction, target.assignment_id).await?;
+        if assignment.root_session_id != root_session_id {
+            return Err(StoreError::RootSessionMismatch {
+                expected: root_session_id.to_owned(),
+                requested: assignment.root_session_id,
+            });
+        }
+        if assignment.role != AgentRole::Worker {
+            return Err(StoreError::InvalidAssignment(
+                "plan worker proof requires a Worker assignment".into(),
+            ));
+        }
+        let root = sqlx::query_scalar::<_, String>(
+            "SELECT canonical_root FROM assignment_repositories WHERE assignment_id = ?",
+        )
+        .bind(target.assignment_id.to_string())
+        .fetch_optional(&mut *transaction)
+        .await?
+        .ok_or(StoreError::RepositoryBindingMissing(target.assignment_id))?;
+        if Path::new(&root) != repository.canonical_root.as_path()
+            || assignment.workspace_id != repository.workspace_id
+            || assignment.repository_id != repository.id
+        {
+            return Err(StoreError::RepositoryMismatch(target.assignment_id));
+        }
+
+        let attempt = load_current_attempt_tx(&mut transaction, target.assignment_id).await?;
+        if attempt.attempt_id != target.attempt_id {
+            return Err(StoreError::AttemptNotActive(target.attempt_id));
+        }
+        if attempt.state != AttemptState::Completed {
+            return Err(StoreError::InvalidAssignment(
+                "plan worker proof requires a completed current attempt".into(),
+            ));
+        }
+        let (receipt, receipt_body) = load_receipt_tx(&mut transaction, &attempt)
+            .await?
+            .filter(|(receipt, _)| receipt.status.is_success())
+            .ok_or_else(|| {
+                StoreError::InvalidAssignment(
+                    "plan worker proof requires a successful sealed receipt".into(),
+                )
+            })?;
+
+        let admissions = load_dependency_admissions_tx(&mut transaction, assignment.assignment_id).await?;
+        let blockers = dependency_authority_blockers_tx(&mut transaction, &assignment, &admissions).await?;
+        if !blockers.is_empty() {
+            return Err(StoreError::DependencyBlocked { blockers });
+        }
+
+        let invalid = |detail: &str| {
+            StoreError::CriterionResultsInvalid(format!("{}: {detail}", target.criterion_id))
+        };
+        let mut criteria = effective_criteria(&assignment, attempt.amendment.as_ref())
+            .iter()
+            .filter(|criterion| criterion.id == target.criterion_id);
+        let criterion = criteria
+            .next()
+            .ok_or_else(|| invalid("criterion is not in the current attempt contract"))?;
+        if criteria.next().is_some() {
+            return Err(invalid("criterion is ambiguous in the current attempt contract"));
+        }
+        let requirement = criterion
+            .evidence_policy
+            .as_ref()
+            .filter(|policy| {
+                policy.kind == CriterionEvidenceRequirement::SourceInspection
+                    && policy.freshness == EvidenceFreshness::Current
+            })
+            .and_then(|policy| policy.required_evidence.as_ref())
+            .ok_or_else(|| invalid("plan worker proof requires current source_inspection evidence"))?;
+        let mut results = receipt
+            .criterion_results
+            .iter()
+            .filter(|result| result.criterion_id == target.criterion_id);
+        let result = results
+            .next()
+            .filter(|result| result.status == CriterionStatus::Passed)
+            .ok_or_else(|| invalid("sealed receipt does not pass the selected criterion"))?;
+        if results.next().is_some() {
+            return Err(invalid("sealed receipt contains duplicate results for the selected criterion"));
+        }
+        let reference = result
+            .evidence_ref
+            .as_ref()
+            .ok_or_else(|| invalid("sealed criterion does not cite native evidence"))?;
+        let call_body = sqlx::query_scalar::<_, String>(
+            "SELECT body_json FROM validation_calls
+             WHERE call_id = ? AND attempt_id = ? AND status = ?",
+        )
+        .bind(&reference.call_id)
+        .bind(attempt.attempt_id.to_string())
+        .bind(encode(&ValidationCallStatus::Succeeded)?)
+        .fetch_optional(&mut *transaction)
+        .await?
+        .ok_or_else(|| invalid("citation does not name a successful call owned by this attempt"))?;
+        let call: ValidationCall = decode(&call_body)?;
+        // Supply only the selected result and call: unrelated criteria cannot
+        // select an uncited call or force extra live-source checks.
+        let (assessments, _) = source_inspection::assess_with_calls_tx(
+            &mut transaction,
+            &assignment,
+            &attempt,
+            std::slice::from_ref(result),
+            &receipt.validation_call_ids,
+            false,
+            std::slice::from_ref(&call),
+        )
+        .await?;
+        let assessment = assessments
+            .iter()
+            .find(|assessment| assessment.criterion_id == target.criterion_id)
+            .ok_or_else(|| invalid("selected criterion has no source assessment"))?;
+        if !assessment.satisfied {
+            return Err(invalid(&assessment.reason));
+        }
+        let inspection: SourceInspectionResult = serde_json::from_value(
+            call.evidence
+                .validation_result
+                .ok_or_else(|| invalid("successful assessment has no source evidence"))?,
+        )?;
+        // The native acquisition records a canonical repository-relative path.
+        // A redirected name does not become the same source by matching bytes.
+        let expected_path = repository.canonical_root.join(&inspection.path);
+        if tokio::fs::canonicalize(&expected_path).await.as_ref().ok() != Some(&expected_path) {
+            return Err(invalid("captured source path is no longer canonical in the bound repository"));
+        }
+        Ok((
+            VerifiedPlanWorkerProof {
+                target: target.clone(),
+                requirement: requirement.clone(),
+                receipt_sha256: hash_bytes(receipt_body.as_bytes()),
+                evidence_ref: reference.clone(),
+                source_sha256: inspection.source_sha256,
+                source_bytes: inspection.bytes,
+            },
+            transaction,
+        ))
+    }
+}
 
 /// Explicit, attempt-fenced selection; never shorthand for whole-task acceptance.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

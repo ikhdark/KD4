@@ -743,10 +743,9 @@ pub(crate) fn validate_replay_size(item: &RolloutItem) -> io::Result<()> {
     serde_json::to_writer(&mut Counter(0), item).map_err(io::Error::other)
 }
 
-/// Spool an immutable replay directly to the existing artifact owner before
-/// queue admission. Its body never becomes an unbounded pending-memory record.
-/// A terminal turn event is spooled the same way: its timing evidence is
-/// bounded by rows, not bytes, and the writer stores it as an artifact anyway.
+/// Spool an oversized replay, terminal timing event, or patch observation
+/// directly to the existing artifact owner. Its full body never enters the
+/// pending-memory queue.
 pub(crate) fn store_replay(
     path: &Path,
     item: &RolloutItem,
@@ -760,12 +759,8 @@ pub(crate) fn store_replay(
                     io::Error::other("spooled record exceeds rollout payload size limit")
                 });
         }
-        RolloutItem::EventMsg(EventMsg::TurnComplete(_) | EventMsg::TurnAborted(_)) => "event_msg",
-        _ => {
-            return Err(io::Error::other(
-                "expected context replay or terminal event payload",
-            ));
-        }
+        RolloutItem::EventMsg(event) if is_spooled_event(event) => "event_msg",
+        _ => return Err(io::Error::other("unsupported spooled rollout payload")),
     };
     store_serialized(
         path,
@@ -795,14 +790,23 @@ pub(crate) fn enroll_replay_reference(path: &Path, line: &str) -> io::Result<()>
     Ok(())
 }
 
-/// Records whose complete body may exceed queue admission. They are spooled to
-/// the artifact store before admission; refusing one would lose a turn boundary.
-pub(crate) fn is_spooled_before_admission(item: &RolloutItem) -> bool {
+/// A terminal profile is bounded by rows, not bytes. An aggregate diff can
+/// span multiple patch calls. Both can outgrow queue admission while still
+/// fitting in the payload store.
+fn is_spooled_event(event: &EventMsg) -> bool {
     matches!(
-        item,
-        RolloutItem::ContextReplay { .. }
-            | RolloutItem::EventMsg(EventMsg::TurnComplete(_) | EventMsg::TurnAborted(_))
+        event,
+        EventMsg::TurnComplete(_)
+            | EventMsg::TurnAborted(_)
+            | EventMsg::PatchApplyEnd(_)
+            | EventMsg::TurnDiff(_)
     )
+}
+
+/// Records whose complete body may exceed the pending queue's byte budget.
+pub(crate) fn is_spooled_before_admission(item: &RolloutItem) -> bool {
+    matches!(item, RolloutItem::ContextReplay { .. })
+        || matches!(item, RolloutItem::EventMsg(event) if is_spooled_event(event))
 }
 
 struct PayloadWriter<W> {

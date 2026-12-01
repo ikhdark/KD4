@@ -640,6 +640,47 @@ impl PromptProvenanceSidecar {
         }
     }
 
+    /// Re-align provenance to a dispatch that sends whole items out of their
+    /// logical order. `items` is the sent sequence and `logical_positions[i]`
+    /// is the position of `items[i]` in the logical sequence this sidecar
+    /// aligns as a suffix. Each aligned occurrence keeps its own provenance;
+    /// an unaligned message keeps fingerprint and current-input recovery, as
+    /// in `with_exact_fragments`.
+    pub fn for_sent_order(&self, items: &[ResponseItem], logical_positions: &[usize]) -> Self {
+        if items.len() != logical_positions.len() || self.aligned_items.len == 0 {
+            // Without alignment every item is recovered by fingerprint, which
+            // does not depend on order.
+            return self.clone();
+        }
+        let offset = items.len().saturating_sub(self.aligned_items.len);
+        let logical = self
+            .aligned_items_with_offset(offset)
+            .take(items.len())
+            .collect::<Vec<_>>();
+        let aligned_items = items
+            .iter()
+            .zip(logical_positions)
+            .map(|(item, &position)| {
+                if let Some(aligned) = logical.get(position).copied().flatten() {
+                    return aligned.clone();
+                }
+                let ResponseItem::Message { content, .. } = item else {
+                    return PromptItemProvenance::default();
+                };
+                PromptItemProvenance {
+                    categories: self
+                        .contributions(item)
+                        .map_or_else(|| vec![None; content.len()].into(), Arc::from),
+                    current_input: self.is_current_input(item),
+                }
+            })
+            .collect::<Vec<_>>();
+        Self {
+            aligned_items: aligned_items.into(),
+            ..self.clone()
+        }
+    }
+
     fn contributions(&self, item: &ResponseItem) -> Option<&[Option<PromptContextCategory>]> {
         if self.contributions_by_item.is_empty() {
             return None;

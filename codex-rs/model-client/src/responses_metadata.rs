@@ -187,8 +187,8 @@ impl CodexResponsesMetadata {
         }
     }
 
-    /// Transport session identity, sent as the `session-id` header. It stays the caller's
-    /// session, including its agent tree: installation identity is not session identity.
+    /// The `session-id` header for requests outside a supported shared accounting
+    /// scope. It follows the caller's session, including its agent tree.
     pub(crate) fn transport_session_id(&self) -> String {
         self.session_id.clone()
     }

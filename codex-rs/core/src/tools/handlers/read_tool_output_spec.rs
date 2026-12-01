@@ -217,30 +217,71 @@ pub(crate) fn create_read_tool_output_tool() -> ToolSpec {
         "Exact duplicates and overlapping or adjacent same-kind ranges are normalized into stable canonical source order.".to_string(),
     );
 
+    let flag = |value| JsonSchema {
+        enum_values: Some(vec![serde_json::json!(value)]),
+        ..JsonSchema::boolean(None)
+    };
+    let array = || JsonSchema::array(JsonSchema::default(), None);
+    let line = || bounded_integer(1, usize::MAX as u64, "One-based line in the retained artifact.".into());
+    // Null has the same effect as omission for the decoder's Option fields.
+    let content = JsonSchema {
+        one_of: Some(vec![
+            JsonSchema::object(BTreeMap::from([
+                ("selectors".into(), array()),
+                ("start_line".into(), JsonSchema::null(None)),
+                ("end_line".into(), JsonSchema::null(None)),
+                ("ranges".into(), JsonSchema::null(None)),
+            ]), Some(vec!["selectors".into()]), None),
+            JsonSchema::object(BTreeMap::from([
+                ("selectors".into(), JsonSchema::null(None)),
+                ("start_line".into(), JsonSchema::null(None)),
+                ("end_line".into(), JsonSchema::null(None)),
+                ("ranges".into(), array()),
+            ]), Some(vec!["ranges".into()]), None),
+            JsonSchema::object(BTreeMap::from([
+                ("selectors".into(), JsonSchema::null(None)),
+                ("ranges".into(), JsonSchema::null(None)),
+            ]), None, None),
+        ]),
+        ..JsonSchema::object(BTreeMap::from([("audit_only".into(), flag(false))]), None, None)
+    };
+    let audit = JsonSchema::object(BTreeMap::from([
+        ("audit_only".into(), flag(true)),
+        ("selectors".into(), JsonSchema::null(None)),
+        ("start_line".into(), JsonSchema::null(None)),
+        ("end_line".into(), JsonSchema::null(None)),
+        ("ranges".into(), JsonSchema::null(None)),
+        ("max_bytes".into(), JsonSchema::null(None)),
+        ("cell_recovery".into(), flag(false)),
+    ]), Some(vec!["audit_only".into()]), None);
+
     ToolSpec::Function(ResponsesApiTool {
         name: READ_TOOL_OUTPUT_TOOL_NAME.to_string(),
-        description: "Read a saved tool-output snapshot without rerunning the tool. Artifacts default to this thread. An ancestor may supply source_thread_id to read a verified descendant's retained evidence without waking it; peers, ancestors and unrelated threads remain inaccessible. Keep source_thread_id on every continuation. An ID alone grants no access. Batch known searches or selections in one call to share authenticated snapshot validation. Search results include matching text in results[].value.hydrated_ranges; a complete search page can still have more matches. Returns exact text or data_base64 for arbitrary bytes up to max_bytes plus continuation metadata; a selected line keeps its terminator (often CRLF on Windows), so trim it when the line itself is the value; complete indicates requested-selection delivery, not full capture or current workspace freshness. Command logs and indexed snapshots share bounded fixed-string/regex search, match coordinates, context and continuations. Command-log search is limited to 16 MiB retained bytes (regex: 1 MiB); larger logs retain streaming bytes, lines, bounded tail and structured extraction. tail selects the last lines within a byte cap; its exact canonical_range and partial-line metadata permit prefix recovery through child_selectors without automatic prefix reads. Command logs do not support section or json_pointer. A running command's artifact is not readable until it exits; resume its live handle first. A line that cannot fit returns an exact byte continuation for the remaining selection in this same artifact; use that continuation rather than read_file, which requires a bounded whole-file text snapshot. Source snapshots retain advanced selectors. UTF-16 read_file snapshots retain decoded UTF-8 without the BOM: every recovery selector and canonical_sha256/canonical_bytes addresses that decoded snapshot, not original UTF-16 bytes, code units or the original-byte source_sha256. Capture gaps and disk failures remain explicitly incomplete. A raw command log can still deliver retained bytes when canonical_sha256 is null; those bytes do not establish authenticated producer identity. Check retained_artifact_complete and continuation_stop.reason/resumable; remaining_selectors lists the exact unfinished selections across all siblings; preserve successful siblings and recover only required missing selections. For known records, select their ranges/searches directly; an advertised whole-log recovery is not a requirement to read unrelated bytes. Recover task-required missing selections in-cell before returning; follow their resumable continuations while ranges advance, and report non-resumable failures or gaps instead of looping. For a required full 753-line diff with lines 1-24 delivered, recover lines 25-753 from the saved artifact in that same cell. Consume pages in-script and print only needed evidence to avoid another enclosing display truncation; do not raise default limits or dump huge results. Never rerun the producer merely to recover output.".to_string(),
+        description: "Read a saved tool-output snapshot without rerunning the tool. Artifacts default to this thread. An ancestor may supply source_thread_id to read a verified descendant's retained evidence without waking it; peers, ancestors and unrelated threads remain inaccessible. Keep source_thread_id on every continuation. An ID alone grants no access. Batch known searches or selections in one call to share authenticated snapshot validation. With no selectors, audit or legacy range, read the bounded first line window. Search results include matching text in results[].value.hydrated_ranges; a complete search page can still have more matches. Returns exact text or data_base64 for arbitrary bytes up to max_bytes plus continuation metadata; a selected line keeps its terminator (often CRLF on Windows), so trim it when the line itself is the value; complete indicates requested-selection delivery, not full capture or current workspace freshness. Command logs and indexed snapshots share bounded fixed-string/regex search, match coordinates, context and continuations. Command-log search is limited to 16 MiB retained bytes (regex: 1 MiB); larger logs retain streaming bytes, lines, bounded tail and structured extraction. tail selects the last lines within a byte cap; its exact canonical_range and partial-line metadata permit prefix recovery through child_selectors without automatic prefix reads. Command logs do not support section or json_pointer. A running command's artifact is not readable until it exits; resume its live handle first. A line that cannot fit returns an exact byte continuation for the remaining selection in this same artifact; use that continuation rather than read_file, which requires a bounded whole-file text snapshot. Source snapshots retain advanced selectors. UTF-16 read_file snapshots retain decoded UTF-8 without the BOM: every recovery selector and canonical_sha256/canonical_bytes addresses that decoded snapshot, not original UTF-16 bytes, code units or the original-byte source_sha256. Capture gaps and disk failures remain explicitly incomplete. A raw command log can still deliver retained bytes when canonical_sha256 is null; those bytes do not establish authenticated producer identity. Check retained_artifact_complete and continuation_stop.reason/resumable; remaining_selectors lists the exact unfinished selections across all siblings; preserve successful siblings and recover only required missing selections. For known records, select their ranges/searches directly; an advertised whole-log recovery is not a requirement to read unrelated bytes. Recover task-required missing selections in-cell before returning; follow their resumable continuations while ranges advance, and report non-resumable failures or gaps instead of looping. For a required full 753-line diff with lines 1-24 delivered, recover lines 25-753 from the saved artifact in that same cell. Consume pages in-script and print only needed evidence to avoid another enclosing display truncation; do not raise default limits or dump huge results. Never rerun the producer merely to recover output.".to_string(),
         strict: false,
         defer_loading: None,
         parameters: JsonSchema {
-            one_of: Some(vec![
-                JsonSchema::object(BTreeMap::from([("audit_only".into(),
-                    JsonSchema { enum_values: Some(vec![serde_json::json!(false)]), ..JsonSchema::boolean(None) })]),
-                    Some(vec!["selectors".into()]), None),
-                JsonSchema::object(BTreeMap::from([("audit_only".into(),
-                    JsonSchema { enum_values: Some(vec![serde_json::json!(true)]), ..JsonSchema::boolean(None) })]),
-                    Some(vec!["audit_only".into()]), None),
-            ]),
+            one_of: Some(vec![content, audit]),
             ..JsonSchema::object(
             BTreeMap::from([
                 ("artifact_id".to_string(), artifact_id),
-                ("source_thread_id".into(), JsonSchema::string(Some("Optional artifact owner thread UUID. Only this thread or its verified descendants are authorized. No worker wake or permission transfer. Retain this argument on every continuation; foreign evidence does not acquire current-source inspection credit.".into()))),
+                ("source_thread_id".into(), JsonSchema::string(Some("Optional artifact owner thread UUID. Only this thread or its verified descendants are authorized. No worker wake or permission transfer. Retain this argument on every continuation; foreign evidence does not acquire current-source inspection credit.".into())).allow_null()),
                 ("audit_only".to_string(), JsonSchema::boolean(Some(
                     "Audit this handle without content: identity/authenticity, thread ownership/access, logical retained bytes versus unique physical file allocation (shared backing counted once within the thread/store), and known eviction reasons with affected recovery references/selectors. Eviction receipts cover only this process's last 128 evictions; missing reasons and remaining required work are unknown. Physical observations are non-atomic and exclude filesystem metadata/block-level sharing; artifact physical totals are not additive. Use alone with artifact_id; cannot combine with selectors or delivery controls. No retention lease, acquisition receipt or cross-thread access is created.".into(),
                 ))),
-                ("selectors".to_string(), selectors),
-                ("max_bytes".to_string(), bounded_integer(1, u64::MAX,
-                    format!("Maximum delivered source bytes. Direct calls default to and are capped at {READ_TOOL_OUTPUT_MAX_BYTES}. Code-mode scripts default to {READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES} bytes and automatically drain selected continuations within that source budget, a 1 MiB serialized payload cap, and 64 continuation pages; an explicit smaller limit is preserved. Print only needed evidence. Metadata/escaping can produce a smaller page with a structured resumable stop."))),
+                ("selectors".to_string(), selectors.allow_null()),
+                ("start_line".into(), line().allow_null()),
+                ("end_line".into(), line().allow_null()),
+                ("ranges".into(), bounded_array(
+                    JsonSchema::object(BTreeMap::from([
+                        ("start_line".into(), line()),
+                        ("end_line".into(), line()),
+                    ]), Some(vec!["start_line".into(), "end_line".into()]), Some(false.into())),
+                    1, READ_TOOL_OUTPUT_MAX_LEGACY_RANGES as u64,
+                    "Legacy bounded line ranges. Use instead of selectors or start_line/end_line; all lines are one-based and each end is inclusive.".into(),
+                ).allow_null()),
+                ("max_bytes".to_string(), bounded_integer(1, usize::MAX as u64,
+                    format!("Maximum delivered source bytes. Direct calls default to and are capped at {READ_TOOL_OUTPUT_MAX_BYTES}. Code-mode scripts default to {READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES} bytes and automatically drain selected continuations within that source budget, a 1 MiB serialized payload cap, and 64 continuation pages; an explicit smaller limit is preserved. Print only needed evidence. Metadata/escaping can produce a smaller page with a structured resumable stop.")).allow_null()),
                 ("cell_recovery".to_string(), JsonSchema::boolean(Some(
                     "Set by a truncated exec cell's recovery.arguments: the read gets room in its cell beyond the output budget, up to the exec ceiling.".to_string(),
                 ))),

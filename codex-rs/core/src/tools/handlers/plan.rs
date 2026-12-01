@@ -231,6 +231,11 @@ impl PlanHandler {
                 "provide exactly one of plan, set, a nonempty pin or inventory".to_string(),
             ));
         }
+        if requested_args.inventory.as_ref().is_some_and(|inventory| inventory.has_worker_evidence())
+            && turn.session_source.get_agent_path().is_some_and(|path| !path.is_root())
+        {
+            return Err(no_effects("worker evidence inventory is only available on the root thread".into()));
+        }
         let active = requested_args
             .plan
             .iter()
@@ -308,29 +313,50 @@ impl PlanHandler {
                     if index == 8 {
                         return Err(no_effects("cite at most eight native validation receipts per inventory update".into()));
                     }
-                    let Some(proof) = crate::tools::command_output_artifact::load_durable_receipt(
-                        turn.config.codex_home.as_path(), &session.thread_id().to_string(), call_id,
-                    ).await.and_then(|value| serde_json::from_value::<codex_agent_task_store::NativeCommandResult>(value).ok()) else {
+                    use crate::session::turn_execution::{
+                        load_plan_validation_receipt, verify_plan_validation_receipt,
+                    };
+                    let Some(proof) = load_plan_validation_receipt(&session, &turn, call_id).await else {
                         continue;
                     };
-                    let result = if let Some(environment) = turn.environments.primary()
-                        && environment.environment_id == codex_exec_server::LOCAL_ENVIRONMENT_ID
-                    {
-                        let sandbox = turn.file_system_sandbox_context(None, environment.cwd());
-                        proof.verify_current(&proof.argv, turn.config.cwd.as_path(), Some(&sandbox))
-                            .await.map(|()| proof.argv).map_err(str::to_owned)
-                    } else {
-                        Err("local execution environment unavailable".into())
-                    };
+                    let result = verify_plan_validation_receipt(&turn, &proof, &proof.argv)
+                        .await.map(|()| proof.argv).map_err(str::to_owned);
                     requested_args.validated_receipts.insert(call_id.to_string(), result);
                 }
             }
+            // Keep a guarded task-store observation current through durable
+            // plan publication. This locks no task-store state on other paths.
+            let worker_proof_guard = if let Some(inventory) = &requested_args.inventory {
+                let mut targets = inventory.worker_proofs();
+                if let Some(target) = targets.next().cloned() {
+                    if targets.next().is_some() {
+                        return Err(no_effects("cite at most one sealed worker proof per inventory update".into()));
+                    }
+                    let control = &session.services.agent_control;
+                    let coordinator = control.task_coordinator();
+                    let root = control.session_id().to_string();
+                    if coordinator.root_session_id().as_deref() != Some(root.as_str()) {
+                        return Err(no_effects("worker proof requires this root's durable task store".into()));
+                    }
+                    let store = coordinator.store()
+                        .ok_or_else(|| no_effects("worker proof requires initialized durable coordination".into()))?;
+                    let cwd = turn.environments.single_local_environment_cwd()
+                        .ok_or_else(|| no_effects("worker proof requires a local root workspace".into()))?;
+                    let cwd = cwd.to_path_buf();
+                    let repository = codex_git_utils::get_git_repo_root(&cwd).unwrap_or(cwd);
+                    let (verified, guard) = store.guard_plan_worker_proof(&root, &repository, &target)
+                        .await.map_err(|error| no_effects(format!("cannot bind sealed worker proof: {error}")))?;
+                    requested_args.verified_worker_proof = Some(verified);
+                    Some(guard)
+                } else { None }
+            } else { None };
             let mutation_revision = tracker.lock().await.current_mutation_revision();
             if measurements.is_none() {
                 requested_args.bind_closure_scope(
                     &turn.sub_id, step_context.user_intent_epoch, mutation_revision,
                 );
             }
+            let cites_native_validation = !requested_args.validated_receipts.is_empty();
             let staged = session
                 .services
                 .plan_store
@@ -349,9 +375,9 @@ impl PlanHandler {
                     "stale plan revision; user intent changed; no changes were made".into(),
                 ));
             }
-            crate::session::turn_execution::check_held_exact_read_plan_closure(
+            crate::session::turn_execution::check_exact_read_plan_closure(
                 turn.as_ref(),
-                &staged.update,
+                &staged,
                 step_context.user_intent_epoch,
                 mutation_revision,
             ).map_err(no_effects)?;
@@ -391,12 +417,14 @@ impl PlanHandler {
                     "durable plan publication failed: {error}; the previous plan and revision are unchanged"
                 )))?;
             let update = staged.commit_published();
+            drop(worker_proof_guard);
             if let Some(measurements) = measurements {
                 turn.turn_timing_state.record_measurement_annotations(measurements);
             }
             drop(scope_guard);
             if turn.config.features.enabled(codex_features::Feature::Kd4Runtime)
-                && !update.lineage.obligation_summary(&update.current).unresolved.is_empty()
+                && (cites_native_validation
+                    || !update.lineage.obligation_summary(&update.current).unresolved.is_empty())
             {
                 // Reuse turn-local state; a later resolution must not discard an
                 // already finalized candidate before the terminal owner accepts it.

@@ -36,8 +36,8 @@ impl Capture {
             row["outcome"] = json!(call.and_then(|call| call.outcome.as_deref()).and_then(
                 |outcome| match outcome {
                     "success" => Some("success"),
-                    "failed" | "failure" | "error" => Some("failed"),
-                    "aborted" | "cancelled" => Some("cancelled"),
+                    "failed" | "failure" | "error" | "timed_out" => Some("failed"),
+                    "aborted" | "cancelled" | "interrupted" => Some("cancelled"),
                     _ => None,
                 }
             ));
@@ -131,10 +131,26 @@ impl TurnTimingState {
         }
         if let Some(history) = history {
             let instance = &history["instance"];
+            row["effectiveInputKnown"] = instance["effective_input_known"].clone();
             row["observedInputSha256"] = instance["input_revision"].clone();
             row["observedStateSha256"] = instance["observed_state_revision"].clone();
             row["configurationSha256"] = instance["configuration_revision"].clone();
             row["stateCoverage"] = history["state_coverage"].clone();
+            // This is an owner-observed repeat candidate, not proof the
+            // external state stayed unchanged or an effects-safe retry.
+            let previous = &history["last_unsuccessful_attempt"];
+            if instance["effective_input_known"] == true
+                && previous["same_observed_state"] == true
+                && instance["thread_id"] == previous["thread_id"]
+                && instance["turn_id"] == previous["turn_id"]
+                && instance["strategy"] == previous["strategy"]
+                && instance["input_revision"].is_string()
+                && instance["input_revision"] == previous["parameters_revision"]
+                && let Some(previous_call) = previous["call_id"].as_str()
+                && previous_call != call
+            {
+                row["observedPreviousUnsuccessfulCallId"] = json!(previous_call);
+            }
         }
         capture.rows.insert(execution.to_owned(), row);
     }

@@ -157,6 +157,10 @@ pub struct Prompt {
 
     /// Keep schemas stable while forbidding calls on a terminal continuation.
     pub tool_calls_disabled: bool,
+    /// Leave the ban to local dispatch and send `tool_choice: auto`. Under
+    /// `tool_choice: none` the provider rebuilds the prompt without earlier
+    /// reasoning, so its prompt cache ends at the first reasoning item.
+    pub tool_ban_local_only: bool,
     /// One explicitly selected soft-limit deferral; never bypasses the hard window.
     pub soft_limit_waiver: bool,
 
@@ -191,6 +195,7 @@ impl Default for Prompt {
             tools: Arc::new(ToolSchemaArtifact::default()),
             parallel_tool_calls: false,
             tool_calls_disabled: false,
+            tool_ban_local_only: false,
             soft_limit_waiver: false,
             base_instructions: codex_protocol::models::default_base_instructions_shared(),
             output_schema: None,

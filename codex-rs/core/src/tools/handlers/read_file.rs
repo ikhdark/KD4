@@ -510,6 +510,19 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                 "description":"Diagnostic entries omitted only from direct delivery to fit its exact budget; omitted diagnostics are not complete selector coverage."});
         }
         output["properties"]["delivery_note"] = json!({"type":"string"});
+        output["properties"]["criterion_evidence"] = json!({
+            "type":"object",
+            "description":"Optional task-owned native proof of complete original-byte current source acquisition. Not semantic correctness or permission to write.",
+            "properties":{
+                "call_id":{"type":"string"}, "workspace_id":{"type":"string"},
+                "evidence_epoch":{"type":"integer","minimum":0,"maximum":u64::MAX},
+                "kind":{"const":"source_inspection"}
+            },
+            "required":["call_id","workspace_id","evidence_epoch","kind"], "additionalProperties":false
+        });
+        output["properties"]["inspection_proof_error"] = json!({
+            "type":"string", "description":"The source-proof owner did not record this acquisition. The returned content is separate."
+        });
         output["properties"]["continuation"] =
             serde_json::to_value(file_selector_schema()).unwrap_or_default();
         output["properties"]["recovery"] = json!({
@@ -578,13 +591,13 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                 ..JsonSchema::object(BTreeMap::from([
                 ("path".to_string(), JsonSchema::string(Some("File path, relative to the environment cwd or absolute, `skill:<name>` or a catalog `skill:` locator, `skill:catalog` for enabled skill metadata, `context:desktop` for Desktop guidance, `context:workflow-evidence` for diagnostic/evidence-role and metric-attribution guidance, `context:exec-reference` for the Code Mode helper and native-contract index, `context:resume-state` for a read-only durable-operation/process/artifact inventory, or the `context:unsettled-tools/<offset>` recovery_path from a resume notice. Omit environment_id for host-owned locators. Resume inventory supports conjunctive resume_filter selection by parent_cell_id, call_id, artifact_id, numeric session_id or unresolved_only; selected terminal metadata remains visible. It defaults to a bounded /outstanding summary; its full immutable inventory stays in this read's retained artifact. Recover exact JSON pointers or structured pages through read_tool_output, not another inventory call. Counts include omitted history; this grants no live control authority.".to_string()))),
                 ("file_path".to_string(), JsonSchema::string(Some("Legacy alias for path; use only one.".to_string()))),
-                ("offset".to_string(), JsonSchema { minimum: Some(1.into()), maximum: Some(usize::MAX.into()), ..JsonSchema::integer(Some("Legacy 1-based starting line; use instead of selectors, defaults to 1.".to_string())) }),
-                ("limit".to_string(), JsonSchema { minimum: Some(1.into()), maximum: Some(usize::MAX.into()), ..JsonSchema::integer(Some("Legacy positive line count; defaults to 2000 when offset is supplied.".to_string())) }),
-                ("environment_id".to_string(), JsonSchema::string(Some("Environment id; omit to use the primary environment.".to_string()))),
-                ("encoding".to_string(), JsonSchema { enum_values: Some(vec!["hex".into(), "base64".into()]), ..JsonSchema::string(Some("Explicit raw-byte output for filesystem bytes-only selectors at any file size. hex returns lowercase data_hex; base64 returns standard padded data_base64. No text decoding or execution. Uses bounded live ranges, not whole-file snapshots; cannot combine with revision or if_source_hash.".into())) }),
-                ("revision".to_string(), JsonSchema::string(Some("Read an exact Git blob at this commit revision instead of the workspace. Path is repository-root-relative (repository selected by environment cwd). Resolves once to immutable commit_oid/blob_oid in git_source; reuse returned commit_oid as revision to pin later selectors, or recover the retained snapshot. All source selectors and the 8 MiB UTF-8 limit apply. Local environments with full disk read access only; no fetching, filters, text conversion or replacement objects. Historical path/URI are distinct from workspace evidence. Omit for current contents.".into()))),
-                ("if_file_revision".to_string(), JsonSchema::string(Some("Opaque file_revision from a live filesystem byte-range read at any file size. Requires filesystem bytes-only selectors and refuses changed file identity or metadata. Not a hash, snapshot, or if_source_hash freshness shortcut. Cannot combine with revision or if_source_hash.".into()))),
-                ("if_source_hash".to_string(), JsonSchema { pattern: Some("^[0-9a-fA-F]{12,64}$".into()), ..JsonSchema::string(Some("Optional source_sha256 from a previous read, whole or a 12–64 character hexadecimal prefix: on a match returns unchanged:true without content or retention. Reacquire current contents through the same authorized owner and compare the whole selected representation, not just requested ranges. On a match and complete selector resolution, return unchanged:true without content or retention; invalid, missing or partial selections keep their normal results. Omit when you need content (including a new selection); a match is not evidence that you previously acquired these selectors. Default rendered HTML and explicit exact markup have different identities.".to_string())) }),
+                ("offset".to_string(), JsonSchema { minimum: Some(1.into()), maximum: Some(usize::MAX.into()), ..JsonSchema::integer(Some("Legacy 1-based starting line; use instead of selectors, defaults to 1.".to_string())) }.allow_null()),
+                ("limit".to_string(), JsonSchema { minimum: Some(1.into()), maximum: Some(usize::MAX.into()), ..JsonSchema::integer(Some("Legacy positive line count; defaults to 2000 when offset is supplied.".to_string())) }.allow_null()),
+                ("environment_id".to_string(), JsonSchema::string(Some("Environment id; omit to use the primary environment.".to_string())).allow_null()),
+                ("encoding".to_string(), JsonSchema { enum_values: Some(vec!["hex".into(), "base64".into()]), ..JsonSchema::string(Some("Explicit raw-byte output for filesystem bytes-only selectors at any file size. hex returns lowercase data_hex; base64 returns standard padded data_base64. No text decoding or execution. Uses bounded live ranges, not whole-file snapshots; cannot combine with revision or if_source_hash.".into())) }.allow_null()),
+                ("revision".to_string(), JsonSchema::string(Some("Read an exact Git blob at this commit revision instead of the workspace. Path is repository-root-relative (repository selected by environment cwd). Resolves once to immutable commit_oid/blob_oid in git_source; reuse returned commit_oid as revision to pin later selectors, or recover the retained snapshot. All source selectors and the 8 MiB UTF-8 limit apply. Local environments with full disk read access only; no fetching, filters, text conversion or replacement objects. Historical path/URI are distinct from workspace evidence. Omit for current contents.".into())).allow_null()),
+                ("if_file_revision".to_string(), JsonSchema::string(Some("Opaque file_revision from a live filesystem byte-range read at any file size. Requires filesystem bytes-only selectors and refuses changed file identity or metadata. Not a hash, snapshot, or if_source_hash freshness shortcut. Cannot combine with revision or if_source_hash.".into())).allow_null()),
+                ("if_source_hash".to_string(), JsonSchema { pattern: Some("^[0-9a-fA-F]{12,64}$".into()), ..JsonSchema::string(Some("Optional source_sha256 from a previous read, whole or a 12–64 character hexadecimal prefix: on a match returns unchanged:true without content or retention. Reacquire current contents through the same authorized owner and compare the whole selected representation, not just requested ranges. On a match and complete selector resolution, return unchanged:true without content or retention; invalid, missing or partial selections keep their normal results. Omit when you need content (including a new selection); a match is not evidence that you previously acquired these selectors. Default rendered HTML and explicit exact markup have different identities.".to_string())) }.allow_null()),
                 ("force_fresh".to_string(), JsonSchema::boolean(Some("Legacy compatibility option; every call reads current contents.".to_string()))),
                 ("full_snapshot".to_string(), JsonSchema::boolean(Some("Code Mode only, without selectors: use the bounded script payload for the first page of the default snapshot, with immutable continuation if needed. Prefer read_files(paths, {full:true}) to consume all pages.".into()))),
                 ("resume_filter".to_string(), JsonSchema::object(BTreeMap::from([
@@ -593,8 +606,8 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                     ("artifact_id".into(), JsonSchema::string(Some("Exact retained artifact identity.".into()))),
                     ("session_id".into(), JsonSchema { minimum: Some(0.into()), maximum: Some(u64::from(u32::MAX).into()), ..JsonSchema::integer(Some("Exact numeric process session ID. Selects recorded operations and current owner observations, not a live control handle.".into())) }),
                     ("unresolved_only".into(), JsonSchema::boolean(Some("Exclude durable terminal receipts and observed exits; defaults false.".into()))),
-                ]), None, Some(false.into()))),
-                ("selectors".to_string(), selectors),
+                ]), None, Some(false.into())).allow_null()),
+                ("selectors".to_string(), selectors.allow_null()),
                 ]), None, Some(false.into()))
             },
             output_schema: Some(output.into()),
@@ -1823,6 +1836,9 @@ async fn read_environment_file(
                     codex_protocol::tool_failure::ToolFailureCode::Failed,
                     format!("{}{note}", primary_error.unwrap_or_else(|| format!("unable to read {native_path}"))),
                 ).with_completed_execution();
+                error.safe_next_actions = vec![
+                    "If the file is required, verify the intended path and retry only that read; otherwise continue without it.".into(),
+                ];
                 error.details = Some(json!({
                     "kind": "native_read_not_found",
                     "receipt_call_id": invocation.call_id,

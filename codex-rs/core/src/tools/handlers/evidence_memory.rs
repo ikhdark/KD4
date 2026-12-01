@@ -503,13 +503,16 @@ impl EvidenceFile {
         if let Some((path, _)) = &stamp {
             self.last_path = Some(path.clone());
             match fresh {
-                Some((mut value, hash)) if validate(&value) => {
+                Some((mut value, mut hash)) if validate(&value) => {
                     if ignore_recording_time {
                         // Store the semantic input; a new recording timestamp
                         // alone does not change the work queue or its notices.
                         if let Some(view) = value.as_object_mut() {
                             view.remove("recorded_at_ns");
                         }
+                        // Use the queue content for the composite advisory identity,
+                        // including when a new turn has no previously loaded view.
+                        hash = hex::encode(Sha256::digest(value.to_string().as_bytes()));
                     }
                     if !same_path || !self.last_good.as_ref().is_some_and(|(old, _)| old == &value) {
                         self.last_good = Some((value, hash));
@@ -887,27 +890,36 @@ pub(super) async fn source_read(invocation: &ToolInvocation, packet: &Value) -> 
     let sandbox = turn.file_system_sandbox_context(None, environment.cwd());
     let ledger = turn.extension_data.get_or_init(EvidenceMemory::default);
     let started = Instant::now();
-    let current_history = invocation.session.clone_history().await;
-    let present_ids: HashSet<String> = current_history.raw_items().iter().filter_map(|item| {
-        let ResponseItem::Message { role, content, .. } = item else { return None; };
-        if role != "developer" { return None; }
-        let [ContentItem::InputText { text }] = content.as_slice() else { return None; };
-        text.strip_prefix("<evidence_memory_advisory id=\"")?
-            .split_once('"').map(|(id, _)| id.to_owned())
-    }).collect();
-    let pending_calls: HashSet<String> = turn.pending_post_tool_contexts.lock().await.keys().cloned().collect();
-    // No new tasks, processes, model calls or waits on optional evidence.
+    // No new tasks, processes or model calls for optional evidence.
     let found = tokio::time::timeout(Duration::from_millis(50), async {
         let mut state = ledger.0.lock().await;
-        // Same TurnContext can survive compaction. Release only reservations
-        // whose accepted notice was evicted; queued contexts remain reserved.
-        let evicted: Vec<String> = state.reservation_notices.iter().filter(|(_, id)|
-            !present_ids.contains(*id) && state.notices.get(*id).is_some_and(|notice|
-                matches!(notice["status"].as_str(), Some("context_recorded" | "context_reused"))
-                    || (notice["status"] == "context_queued"
-                        && !pending_calls.contains(notice["call_id"].as_str().unwrap_or("")))))
-            .map(|(key, _)| key.clone()).collect();
-        for key in evicted { state.shown.remove(&key); state.reservation_notices.remove(&key); }
+        let present = if !state.reservation_notices.is_empty() {
+            // Check under the same lock that installs reservations. Sample the
+            // completion queue first: a tool completion records the advisory in
+            // history before it removes that call's pending context.
+            let pending_calls: HashSet<String> = turn.pending_post_tool_contexts.lock().await
+                .keys().cloned().collect();
+            let current_history = invocation.session.clone_history().await;
+            let present_ids: HashSet<&str> = current_history.raw_items().iter().filter_map(|item| {
+                let ResponseItem::Message { role, content, .. } = item else { return None; };
+                if role != "developer" { return None; }
+                let [ContentItem::InputText { text }] = content.as_slice() else { return None; };
+                text.strip_prefix("<evidence_memory_advisory id=\"")?
+                    .split_once('"').map(|(id, _)| id)
+            }).collect();
+            // A turn can survive compaction. Keep pending deliveries reserved
+            // and release a reservation when its notice is no longer present.
+            let evicted: Vec<String> = state.reservation_notices.iter().filter(|(_, id)|
+                !present_ids.contains(id.as_str()) && state.notices.get(*id).is_some_and(|notice|
+                    matches!(notice["status"].as_str(), Some("context_recorded" | "context_reused"))
+                        || (notice["status"] == "context_queued"
+                            && !pending_calls.contains(notice["call_id"].as_str().unwrap_or("")))))
+                .map(|(key, _)| key.clone()).collect();
+            for key in evicted { state.shown.remove(&key); state.reservation_notices.remove(&key); }
+            Some(present_ids.len())
+        } else {
+            None
+        };
         // Acquisition is observable; model reading/understanding is not. Keep
         // only bounded provenance, never source bodies or a second file hash.
         if let Some(hash) = packet["source_sha256"].as_str() {
@@ -923,7 +935,7 @@ pub(super) async fn source_read(invocation: &ToolInvocation, packet: &Value) -> 
         let symbol = packet["selector_bindings"].as_array().filter(|rows| rows.len() == 1)
             .and_then(|rows| rows[0]["qualified_name"].as_str());
         let found = lookup(&mut state, fs.as_ref(), &PathUri::from_abs_path(&path), &sandbox, symbol, None).await;
-        tracing::debug!(present = present_ids.len(), shown = state.shown.len(), reservations = state.reservation_notices.len(), bytes = state.bytes, found = found.is_some(), "evidence advisory source lookup");
+        tracing::debug!(?present, shown = state.shown.len(), reservations = state.reservation_notices.len(), bytes = state.bytes, found = found.is_some(), "evidence advisory source lookup");
         let candidate = found?;
         // Consult accepted current history after lookup. Keep the lookup
         // serialized, but do not charge or install its keys before this await:

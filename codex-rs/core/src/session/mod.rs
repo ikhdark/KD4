@@ -2528,10 +2528,30 @@ impl Session {
             Arc::clone(&state.session_configuration.original_config_do_not_use)
         };
         let invalid = |reason: String| codex_config::ConstraintError::UpdateRejected { reason };
-        let models = self.services.models_manager
-            .list_models_shared(RefreshStrategy::Offline, config.http_client_factory())
-            .await
-            .map_err(|error| invalid(format!("could not read subagent model catalog: {error}")))?;
+        let models_manager = &self.services.models_manager;
+        let http_client_factory = config.http_client_factory();
+        let read_catalog_error =
+            |error| invalid(format!("could not read subagent model catalog: {error}"));
+        let (models, tier_and_model_info) = if let Some(tier) = settings.service_tier.as_deref() {
+            let selection = models_manager
+                .get_model_info_and_available_models(
+                    &settings.model,
+                    &config.to_models_manager_config(),
+                    RefreshStrategy::Offline,
+                    http_client_factory,
+                )
+                .await;
+            if let Some(error) = selection.refresh_error {
+                return Err(read_catalog_error(error));
+            }
+            (selection.available_models, Some((tier, selection.model_info)))
+        } else {
+            let models = models_manager
+                .list_models_shared(RefreshStrategy::Offline, http_client_factory)
+                .await
+                .map_err(read_catalog_error)?;
+            (models, None)
+        };
         let model = models.iter().find(|model| model.model == settings.model)
             .ok_or_else(|| invalid(format!("Unknown subagent model `{}`", settings.model)))?;
         if !model.supported_reasoning_efforts.iter()
@@ -2540,13 +2560,11 @@ impl Session {
             return Err(invalid(format!("Reasoning effort `{}` is not supported for subagent model `{}`",
                 settings.reasoning_effort, settings.model)));
         }
-        if let Some(tier) = settings.service_tier.as_deref() {
-            let model_info = self.services.models_manager
-                .get_model_info(&settings.model, &config.to_models_manager_config()).await;
-            if !model_info.accepts_configured_service_tier(tier) {
-                return Err(invalid(format!("Service tier `{tier}` is not supported for subagent model `{}`",
-                    settings.model)));
-            }
+        if let Some((tier, model_info)) = tier_and_model_info
+            && !model_info.accepts_configured_service_tier(tier)
+        {
+            return Err(invalid(format!("Service tier `{tier}` is not supported for subagent model `{}`",
+                settings.model)));
         }
         Ok(())
     }
@@ -8925,6 +8943,9 @@ impl Session {
         turn_context
             .turn_timing_state
             .observe_credits(new_rate_limits.credits.as_ref());
+        turn_context
+            .turn_timing_state
+            .record_provider_quota_windows(&new_rate_limits);
         // Quota changes are not model usage receipts. In particular, quota at
         // the start of a request must not publish the previous request's usage.
         let rate_limits = {

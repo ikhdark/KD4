@@ -793,7 +793,7 @@
     value: (() => {
       const implementation = async function read_files(
       paths,
-      { concurrency = 4, full = false, revision, source_hashes, refresh_hashes, environment_id, line_ranges } = {},
+      { concurrency = 4, full = false, revision, source_hashes, refresh_hashes, environment_id, line_ranges, selectors_by_path } = {},
       helper,
     ) {
       // Repeated exact paths share one observation within this batch; paths
@@ -812,6 +812,20 @@
       const requested = [...paths];
       const unique = [...new Set(requested)];
       const selected = new Map();
+      if (selectors_by_path !== undefined) {
+        if (full || refresh_hashes !== undefined || line_ranges !== undefined)
+          throw new TypeError("selectors_by_path cannot combine with full, refresh_hashes or line_ranges");
+        if (!selectors_by_path || typeof selectors_by_path !== "object" || nativeIsArray(selectors_by_path))
+          throw new TypeError("selectors_by_path must declare selectors for every requested path");
+        let count = 0;
+        for (const path of unique) {
+          const selectors = ownDescriptor(selectors_by_path, path)?.value;
+          if (!nativeIsArray(selectors) || !selectors.length || selectors.length > 64 - count)
+            throw new TypeError(`selectors_by_path requires selectors for every path and at most 64 total: ${path}`);
+          count += selectors.length;
+          selected.set(path, selectors);
+        }
+      }
       if (line_ranges !== undefined) {
         if (full || refresh_hashes !== undefined)
           throw new TypeError("line_ranges cannot combine with full or refresh_hashes");
@@ -970,7 +984,7 @@
           ) {
             fail("incomplete file read", evidence);
           }
-          if (selectors) {
+          if (line_ranges !== undefined) {
             const reject = message => fail("incomplete file selection: " + message, evidence);
             if (typeof initial.source_sha256 !== "string" || !/^[a-f0-9]{64}$/i.test(initial.source_sha256))
               reject("missing source identity");
@@ -1874,13 +1888,15 @@
   async function collectCommand(
       initial,
       { max_observations = 256, max_wait_ms = 300_000, max_bytes = 4 * 1024 * 1024,
-        on_progress, expected_exit_code } = {},
+        on_progress, expected_exit_code, recover_streams = false } = {},
       prior = [],
     ) {
       try {
         integer(max_observations, 1, 1024, "max_observations");
         integer(max_wait_ms, 5_000, 300_000, "max_wait_ms");
         integer(max_bytes, 1, 4 * 1024 * 1024, "max_bytes");
+        if (typeof recover_streams !== "boolean")
+          throw new TypeError("recover_streams must be a boolean");
         if (expected_exit_code !== undefined)
           integer(expected_exit_code, -2147483648, 4294967295, "expected_exit_code");
         // This is an evidence-collection bound, not a display budget. Keep room
@@ -2047,6 +2063,8 @@
             current.original_evidence.call_id.length > 0) {
           if (expected_exit_code !== undefined)
             reject("reused compilation evidence cannot satisfy an expected exit code; no command ran", evidence);
+          if (recover_streams)
+            reject("reused compilation evidence cannot recover command streams; no command ran", evidence);
           if (retainedBytes > max_bytes)
             reject("reused compilation evidence exceeded the byte limit; retain the original receipt", evidence);
           return current;
@@ -2077,6 +2095,9 @@
                 current.status_only !== true && current.completion_recovered !== true &&
                 current.tool_failure == null && !shutdownConfirmed;
             if (accepted) {
+              if (recover_streams && (current.status_only === true || current.completion_recovered === true ||
+                  shutdownConfirmed || current.output_drained !== true || evidence.streams_complete !== true))
+                reject("exact separate command streams are unavailable from the closed owner; retain these observations, do not restart the command", evidence);
               if (retainedBytes > max_bytes)
                 reject("command settled but its completed evidence exceeded the byte limit; retain these observations, do not restart the command", evidence);
               registerCommandEvidence(evidence, true);
@@ -2162,6 +2183,7 @@
             incarnation,
             wait_for_output: false,
             yield_time_ms: remaining,
+            ...(recover_streams ? { recover_streams: true } : {}),
           }, { timeout_ms: remaining + 2_000 });
         } catch (cause) {
           if (cause?.evidence === evidence) throw cause;

@@ -31,37 +31,45 @@ import type { ThreadResumeInitialTurnsPageParams } from "./ThreadResumeInitialTu
  *
  * Prefer using thread_id whenever possible.
  */
-export type ThreadResumeParams = {threadId: string, /**
+export type ThreadResumeParams = {threadId: string,
+/**
  * [UNSTABLE] FOR CODEX CLOUD - DO NOT USE.
  * If specified, the thread will be resumed with the provided history
  * instead of loaded from disk.
  */
-history?: Array<ResponseItem> | null, /**
+history?: Array<ResponseItem> | null,
+/**
  * [UNSTABLE] Specify the rollout path to resume from.
  * If specified for a non-running thread, the thread_id param will be ignored.
  * If thread_id identifies a running thread, the path must match the active
  * rollout path.
  */
-path?: string | null, /**
+path?: string | null,
+/**
  * Configuration overrides for the resumed thread, if any.
  */
-model?: string | null, modelProvider?: string | null, serviceTier?: string | null | null, cwd?: string | null, /**
+model?: string | null, modelProvider?: string | null, serviceTier?: string | null | null, cwd?: string | null,
+/**
  * Replace the thread's runtime workspace roots. Paths must be absolute.
  */
-runtimeWorkspaceRoots?: Array<AbsolutePathBuf> | null, approvalPolicy?: AskForApproval | null, sandbox?: SandboxMode | null, /**
+runtimeWorkspaceRoots?: Array<AbsolutePathBuf> | null, approvalPolicy?: AskForApproval | null, sandbox?: SandboxMode | null,
+/**
  * Exact permission profile for the resumed thread. When both this and the
  * legacy `sandbox` projection are present, this field is authoritative.
  */
-permissionProfile?: PermissionProfile<AbsolutePathBuf> | null, /**
+permissionProfile?: PermissionProfile<AbsolutePathBuf> | null,
+/**
  * Named profile id for the resumed thread. Cannot be combined with
  * `sandbox` or `permissionProfile`.
  */
-permissions?: string | null, config?: { [key in string]: JsonValue } | null, baseInstructions?: string | null, developerInstructions?: string | null, personality?: Personality | null, /**
+permissions?: string | null, config?: { [key in string]: JsonValue } | null, baseInstructions?: string | null, developerInstructions?: string | null, personality?: Personality | null,
+/**
  * When true, return only thread metadata and live-resume state without
  * populating `thread.turns`. This is useful when the client plans to call
  * `thread/turns/list` immediately after resuming.
  */
-excludeTurns?: boolean, /**
+excludeTurns?: boolean,
+/**
  * When present, include a `thread/turns/list` page in the resume response
  * so clients can bootstrap recent turns without a second request.
  * Set `excludeTurns: true` to avoid also populating the full `thread.turns` list;

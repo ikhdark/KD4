@@ -48,7 +48,16 @@ pub(super) async fn read_ranges(
         &invocation.cancellation_token,
         fs, path, sandbox, environment_id,
     ).await?;
+    // The range owner emits this digest only for one delivered original-byte
+    // selection from zero through EOF. A partial page cannot satisfy the pin.
+    let complete_primary_read = output["readback_sha256"].is_string()
+        && invocation.step_context.environments.primary().is_some_and(|primary| {
+            primary.environment_id == environment_id
+        });
     let result = JsonToolOutput::with_success(output.clone(), Some(true)).with_model_value(output);
     crate::tools::context::ensure_exact_model_delivery(&result, invocation)?;
+    if complete_primary_read {
+        crate::session::turn_execution::record_complete_obligation_read(invocation, &args.path).await;
+    }
     Ok(result)
 }

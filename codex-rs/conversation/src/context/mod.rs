@@ -72,6 +72,7 @@ pub use turn_aborted::{TurnAborted, append_retained_work};
 pub use user_instructions::UserInstructions;
 pub use user_shell_command::UserShellCommand;
 pub use workflow_checkpoint::WorkflowCheckpoint;
+pub use workflow_checkpoint::WorkflowCheckpointActivity;
 
 /// Preserve source syntax in model-facing prose while keeping embedded copies of
 /// the fragment's own delimiters from closing or reopening its sections.

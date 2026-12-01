@@ -679,8 +679,8 @@ fn task_name_alias_schema() -> JsonSchema {
 pub fn criterion_evidence_policy_schema() -> JsonSchema {
     JsonSchema::object(BTreeMap::from([
         ("kind".into(), JsonSchema::string_enum(vec![json!("report_only"), json!("source_inspection"), json!("validation_execution")], Some("Declared assurance, not inferred coverage. Omission of the entire policy leaves a legacy claim unverified.".into()))),
-        ("required_evidence".into(), JsonSchema::string(Some("Exact assignment required_evidence entry supporting this criterion; required for inspection/execution, omitted for report_only.".into()))),
-        ("freshness".into(), JsonSchema::string_enum(vec![json!("current"), json!("historical")], Some("Defaults to current. Current source acquisition is rehashed. Current validation_execution requires an exact required_evidence command and a matching native input-bound receipt. Parent exec attaches successful native evidence to matching active attempts; unbound receipts can only establish historical execution. Choose historical only for an explicitly historical execution requirement, never to weaken a current-correctness requirement.".into()))),
+        ("required_evidence".into(), JsonSchema::string(Some("Exact assignment required_evidence entry supporting this criterion; required for inspection/execution, omitted or null for report_only.".into())).allow_null()),
+        ("freshness".into(), JsonSchema::string_enum(vec![json!("current"), json!("historical")], Some("Defaults to current. Current source acquisition is rehashed. Current validation_execution requires an exact required_evidence command and a matching native input-bound receipt. Relative source operands are resolved from the assignment repository root; use an absolute operand for launches from another directory. Parent exec attaches successful native evidence to matching active attempts; unbound receipts can only establish historical execution. Choose historical only for an explicitly historical execution requirement, never to weaken a current-correctness requirement.".into()))),
     ]), Some(vec!["kind".into()]), Some(false.into()))
 }
 
@@ -690,6 +690,10 @@ fn writable_assignment_schema() -> JsonSchema {
         ("recursive".into(), JsonSchema::boolean(Some("False for one file; true includes a directory's descendants.".into()))),
     ]), Some(vec!["path".into(), "recursive".into()]), Some(false.into()));
     let scopes = JsonSchema::array(scope, None);
+    let nonempty_scopes = JsonSchema {
+        min_items: Some(1),
+        ..scopes.clone()
+    };
     let inspection = JsonSchema {
         pattern: Some(r"^inspect:[^\\]+$".into()),
         min_length: Some(8),
@@ -703,7 +707,7 @@ fn writable_assignment_schema() -> JsonSchema {
     ]), Some(vec!["kind".into(), "required_evidence".into()]), Some(false.into()));
     let validation_command = JsonSchema {
         pattern: Some(r"^\[".into()),
-        ..JsonSchema::string(Some("Exact argv encoded as a JSON array string. Include the identical string in required_evidence.".into()))
+        ..JsonSchema::string(Some("Exact argv encoded as a JSON array string. Relative source operands are resolved from the assignment repository root; use an absolute operand for launches from another directory. Include the identical string in required_evidence.".into()))
     };
     let validation_policy = JsonSchema::object(BTreeMap::from([
         ("kind".into(), JsonSchema::string_enum(vec![json!("validation_execution")], None)),
@@ -712,6 +716,8 @@ fn writable_assignment_schema() -> JsonSchema {
     ]), Some(vec!["kind".into(), "required_evidence".into()]), Some(false.into()));
     let report_policy = JsonSchema::object(BTreeMap::from([
         ("kind".into(), JsonSchema::string_enum(vec![json!("report_only")], None)),
+        ("required_evidence".into(), JsonSchema::null(Some("Report-only criteria do not bind native evidence.".into()))),
+        ("freshness".into(), JsonSchema::string_enum(vec![json!("current"), json!("historical")], None)),
     ]), Some(vec!["kind".into()]), Some(false.into()));
     let policy = JsonSchema::one_of(vec![source_policy, validation_policy, report_policy], Some(
         "Writable assignments must retain owned source_inspection. A current validation_execution criterion can additionally bind native input-bound validation evidence; other verification can be recorded as report_only.".into()));
@@ -722,7 +728,7 @@ fn writable_assignment_schema() -> JsonSchema {
     ]), Some(vec!["id".into(), "text".into(), "evidence_policy".into()]), Some(false.into()));
     let paths = JsonSchema::object(BTreeMap::from([
         ("kind".into(), JsonSchema::string_enum(vec![json!("paths")], None)),
-        ("scopes".into(), scopes.clone()),
+        ("scopes".into(), nonempty_scopes.clone()),
     ]), Some(vec!["kind".into(), "scopes".into()]), Some(false.into()));
     let operations = JsonSchema::object(BTreeMap::from([
         ("kind".into(), JsonSchema::string_enum(vec![json!("create"), json!("delete"), json!("move")], None)),
@@ -759,7 +765,7 @@ fn writable_assignment_schema() -> JsonSchema {
                 description: Some("Primary inputs and overlap identity for this assignment. Not a read restriction: the worker may read and search any other relevant, permitted file; only write_scope and prohibitions limit changes.".into()),
                 ..scopes.clone()
             }),
-            ("write_scope".into(), scopes),
+            ("write_scope".into(), nonempty_scopes),
             ("stop_condition".into(), JsonSchema::string(None)),
             ("required_evidence".into(), JsonSchema::array(JsonSchema::one_of(vec![inspection, validation_command], None), Some("Writable assignments must include owned source inspection. Each entry must bind an exact source_inspection or current validation_execution criterion; report_only does not bind entries.".into()))),
             ("prohibited_changes".into(), JsonSchema::array(JsonSchema::one_of(vec![paths, operations], None), Some("Typed prohibitions only, e.g. [{\"kind\":\"delete\"},{\"kind\":\"move\"}]; use [] when no extra prohibition is needed. Free-text strings are not valid write contracts.".into()))),
