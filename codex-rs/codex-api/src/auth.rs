@@ -51,6 +51,15 @@ pub trait AuthProvider: Send + Sync {
         None
     }
 
+    /// Project auth headers for a connection-reuse fingerprint, never for dispatch.
+    /// Providers with a stable connection identity can omit ephemeral credentials.
+    fn try_add_connection_fingerprint_headers(
+        &self,
+        headers: &mut HeaderMap,
+    ) -> Result<(), AuthError> {
+        self.try_add_auth_headers(headers)
+    }
+
     /// Adds any auth headers that are available without request body access.
     ///
     /// Implementations should be cheap and non-blocking. This method is also

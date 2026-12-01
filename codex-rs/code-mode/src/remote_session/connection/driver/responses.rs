@@ -75,6 +75,27 @@ impl ConnectionDriver {
                 self.delegates.cancel(id, cause);
                 true
             }
+            HostToClient::NestedParentJoined {
+                session_id,
+                cell_id,
+                runtime_tool_call_id,
+                observation,
+            } => {
+                if self.nested_parent_join
+                    && !runtime_tool_call_id.is_empty()
+                    && runtime_tool_call_id.len() <= 256
+                    && let Ok(target) = self.sessions.delegate_target(&session_id, &cell_id)
+                    && let Some((suspended_at, resumed_at)) = observation.to_local()
+                {
+                    target.delegate.nested_parent_joined(
+                        &target.cell_id,
+                        &runtime_tool_call_id,
+                        suspended_at,
+                        resumed_at,
+                    );
+                }
+                true
+            }
             HostToClient::CellClosed {
                 session_id,
                 cell_id,

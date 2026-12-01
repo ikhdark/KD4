@@ -12,29 +12,29 @@ $ProgressPreference = 'SilentlyContinue'
 
 # Long-lived PowerShell AST parser used by the Rust command-safety layer on Windows.
 # The caller starts one child process per trusted PowerShell language flavor and then sends
-# newline-delimited JSON requests over stdin:
-#   { "id": <u64>, "payload": "<base64-encoded UTF-16LE script>",
-#     "resolution": { "cwd": "...", "path": "...", "pathext": "..." } | null }
-# We answer with one compact JSON line per request:
-#   { "id": <same>, "status": "ok", "commands": [["Get-Content", "foo.txt"]],
-#     "standalone_command": true,
-#     "direct_argv": ["git", "status"], "native_argument_mode": "Standard",
-#     "inspection_argv": ["git", "status"],
-#     "powershell_version": "7.5.2",
-#     "resolved_application": "C:\\Program Files\\Git\\cmd\\git.exe" | null }
-# or:
+# newline-delimited JSON requests over stdin (256 KiB UTF-8 maximum, excluding LF):
+#   { "id": <u64>, "operation": "syntax", "payload": "<base64 UTF-16LE script>" }
+#   { "id": <u64>, "operation": "resolve", "command_name": "git",
+#     "native_argument_mode": "Standard", "powershell_version": "7.5.2",
+#     "resolution": { "cwd": "...", "path": "...", "pathext": "..." } }
+# Syntax replies describe AST evidence, never executable lookup:
+#   { "id": <same>, "status": "ok", "commands": [["git", "status"]],
+#     "standalone_command": true, "direct_argv": ["git", "status"],
+#     "inspection_argv": ["git", "status"], "native_argument_mode": "Standard",
+#     "powershell_version": "7.5.2" }
 #   { "id": <same>, "status": "parse_failed" | "parse_errors" | "unsupported",
 #     "syntax_error": "bounded parser diagnostics, only for parse_errors" }
-#
-# "unsupported" is intentional: it means the script parsed successfully, but the AST
-# included constructs that we conservatively refuse to lower into argv-like command words.
-# The Rust side treats that the same way as an unsafe command.
+# Resolution replies contain only the current application result (or null):
+#   { "id": <same>, "status": "resolved", "resolved_application": "C:\\Git\\bin\\git.exe" }
+# Unsupported or failed analysis cannot be used to prove direct execution.
 
-# Use BOM-free UTF-8 on the protocol stream so Rust sees clean JSON lines with no
-# leading BOM bytes on the first response.
+# Use BOM-free UTF-8 and one LF terminator. The solely authorized writer of
+# stdin is the Rust parent, which enforces the protocol cap before writing.
 $utf8 = [System.Text.UTF8Encoding]::new($false)
+$maxFrameBytes = 256 * 1024
 $stdin = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), $utf8, $false)
 $stdout = [System.IO.StreamWriter]::new([Console]::OpenStandardOutput(), $utf8)
+$stdout.NewLine = "`n"
 $stdout.AutoFlush = $true
 
 function Test-OrdinaryLocalBinding {
@@ -49,7 +49,7 @@ function Test-OrdinaryLocalBinding {
 }
 
 function Invoke-ParseRequest {
-    param($RequestId, $Source, $Resolution)
+    param($RequestId, $Source)
 
     $tokens = $null
     $errors = $null
@@ -227,6 +227,7 @@ function Invoke-ParseRequest {
                 $response['validation_argv'] = $argv
             }
         }
+        $response['context_network_selection'] = Get-KdrContextNetworkSelection $ast
         return $response
     }
 
@@ -258,11 +259,6 @@ function Invoke-ParseRequest {
         }
     }
 
-    $resolvedApplication = $null
-    if ($directArgv -ne $null -and $Resolution -ne $null) {
-        $resolvedApplication = Resolve-ApplicationAgainstState ($directArgv[0]) $Resolution
-    }
-
     return @{
         id = $RequestId
         status = 'ok'
@@ -272,7 +268,6 @@ function Invoke-ParseRequest {
         inspection_argv = $inspectionArgv
         native_argument_mode = $nativeArgumentMode
         powershell_version = $powershellVersion
-        resolved_application = $resolvedApplication
     }
 }
 
@@ -298,6 +293,57 @@ function New-UnsupportedResponse {
         $commands.Add($words.ToArray())
     }
     return @{ id = $requestId; status = 'unsupported'; commands = $commands.ToArray() }
+}
+
+# Reservation metadata only. Prove the entire supported launch shape, including
+# the two path bindings; merely finding selector flags after a dynamic argument
+# would let mixed or ambiguous scripts claim independent reservations.
+function Get-KdrContextNetworkSelection {
+    param($ast)
+
+    $statements = $ast.EndBlock.Statements
+    if ($statements.Count -ne 3 -or
+        $statements[0].Extent.Text -cnotmatch '\A\$d\s*=\s*\(Resolve-Path ''benchmarks[\\/][A-Za-z0-9_.\\/-]{1,300}''\)\.Path\z' -or
+        $statements[1].Extent.Text -cnotmatch '\A\$catalog\s*=\s*\(Resolve-Path ''benchmarks[\\/][A-Za-z0-9_.\\/-]{1,300}''\)\.Path\z') {
+        return $null
+    }
+
+    $command = Get-SinglePipelineCommand $statements[2]
+    if ($null -eq $command) { return $null }
+    $elements = $command.CommandElements
+    $prefix = @(
+        '.\kdr.cmd', 'benchmark', 'app-server', '--codex', '"$d\codex.exe"',
+        '--host', '"$d\codex-code-mode-host.exe"', '--catalog', '$catalog',
+        '--repo', '(Resolve-Path ''..\kd4'').Path', '--out'
+    )
+    $tail = @('--repetitions', '1', '--verified-workload', 'context_network', '--verified-context_network-kind')
+    $kindIndex = $prefix.Count + 1 + $tail.Count
+    $caseIndex = $kindIndex + 2
+    if ($elements.Count -lt ($caseIndex + 1) -or $elements.Count -gt ($caseIndex + 5)) {
+        return $null
+    }
+    for ($i = 0; $i -lt $prefix.Count; $i++) {
+        if ($elements[$i].Extent.Text -cne $prefix[$i]) { return $null }
+    }
+    if ($elements[$prefix.Count].Extent.Text -cnotmatch '\A''benchmarks[\\/][A-Za-z0-9_.\\/-]{1,300}''\z') {
+        return $null
+    }
+    for ($i = 0; $i -lt $tail.Count; $i++) {
+        if ($elements[$prefix.Count + 1 + $i].Extent.Text -cne $tail[$i]) { return $null }
+    }
+    $kind = $elements[$kindIndex].Extent.Text
+    if ($kind -cnotin @('context', 'steer') -or
+        $elements[$kindIndex + 1].Extent.Text -cne '--verified-context_network-case') {
+        return $null
+    }
+
+    $cases = [System.Collections.Generic.List[string]]::new()
+    for ($i = $caseIndex; $i -lt $elements.Count; $i++) {
+        $case = $elements[$i].Extent.Text
+        if ($case -cnotmatch '\A[a-z-]{1,32}\z') { return $null }
+        $cases.Add($case)
+    }
+    return ,@($kind, $cases.ToArray())
 }
 
 function Test-NativeExitGuard {
@@ -435,7 +481,54 @@ function Test-DataOutputLoop {
 function Write-Response {
     param($Response)
 
-    $stdout.WriteLine(($Response | ConvertTo-Json -Compress -Depth 3))
+    # Budget before allocating JSON, not after. The reply schema contains
+    # scalar fields and at most two nested arrays. Charge a worst-case six
+    # bytes per UTF-16 code unit plus separators; keys have a fixed small size.
+    # This also bounds expansion from repeated local constants on the wire.
+    $remaining = $maxFrameBytes - 512
+    foreach ($value in $Response.Values) {
+        if ($value -is [string]) {
+            $remaining -= 6 * $value.Length + 4
+        } elseif ($value -is [System.Collections.IList]) {
+            $remaining -= 4
+            foreach ($item in $value) {
+                if ($item -is [string]) {
+                    $remaining -= 6 * $item.Length + 4
+                } elseif ($item -is [System.Collections.IList]) {
+                    $remaining -= 4
+                    foreach ($argument in $item) {
+                        $remaining -= 6 * ([string]$argument).Length + 4
+                        if ($remaining -lt 0) { break }
+                    }
+                }
+                if ($remaining -lt 0) { break }
+            }
+        }
+        if ($remaining -lt 0) { break }
+    }
+    if ($remaining -lt 0) {
+        $Response = @{ id = $Response.id; status = 'parse_failed' }
+    }
+    $json = $Response | ConvertTo-Json -Compress -Depth 3
+    if ($utf8.GetByteCount($json) -gt $maxFrameBytes) {
+        $json = @{ id = $Response.id; status = 'parse_failed' } | ConvertTo-Json -Compress
+    }
+    $stdout.WriteLine($json)
+}
+
+function Invoke-ResolveRequest {
+    param($Request)
+
+    $application = $null
+    if ($PSVersionTable.PSVersion.Major -eq 7 -and
+        $PSVersionTable.PSVersion.ToString() -ceq $Request.powershell_version -and
+        $PSNativeCommandArgumentPassing -in @('Standard', 'Windows') -and
+        $PSNativeCommandArgumentPassing.ToString() -ceq $Request.native_argument_mode) {
+        # Accept only the literal name certified by syntax analysis, not script
+        # text. Resolution never evaluates it or imports modules.
+        $application = Resolve-ApplicationAgainstState $Request.command_name $Request.resolution
+    }
+    return @{ id = $Request.id; status = 'resolved'; resolved_application = $application }
 }
 
 function Resolve-ApplicationAgainstState {
@@ -744,7 +837,12 @@ function Get-StandaloneCommand {
         return $null
     }
 
-    $pipeline = $ast.EndBlock.Statements[0]
+    return (Get-SinglePipelineCommand $ast.EndBlock.Statements[0] $AllowCallOperator)
+}
+
+function Get-SinglePipelineCommand {
+    param($pipeline, [bool]$AllowCallOperator = $false)
+
     if (-not ($pipeline -is [System.Management.Automation.Language.PipelineAst])) {
         return $null
     }
@@ -960,6 +1058,7 @@ function Add-CommandsFromStatementBlock {
 while (($requestLine = $stdin.ReadLine()) -ne $null) {
     $request = $null
     try {
+        if ($utf8.GetByteCount($requestLine) -gt $maxFrameBytes) { break }
         $request = $requestLine | ConvertFrom-Json
     } catch {
         Write-Response @{ id = $null; status = 'parse_failed' }
@@ -969,8 +1068,12 @@ while (($requestLine = $stdin.ReadLine()) -ne $null) {
     # We process requests serially, but still echo the id back so the Rust side can
     # detect protocol desyncs instead of silently trusting mixed stdout.
     $requestId = $request.id
+    if ($request.operation -ceq 'resolve') {
+        Write-Response (Invoke-ResolveRequest $request)
+        continue
+    }
     $payload = $request.payload
-    if ([string]::IsNullOrEmpty($payload)) {
+    if ($request.operation -cne 'syntax' -or [string]::IsNullOrEmpty($payload)) {
         Write-Response @{ id = $requestId; status = 'parse_failed' }
         continue
     }
@@ -985,7 +1088,5 @@ while (($requestLine = $stdin.ReadLine()) -ne $null) {
         continue
     }
 
-    Write-Response (
-        Invoke-ParseRequest -RequestId $requestId -Source $source -Resolution $request.resolution
-    )
+    Write-Response (Invoke-ParseRequest -RequestId $requestId -Source $source)
 }

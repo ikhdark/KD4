@@ -738,14 +738,26 @@ where
 }
 
 fn serialize_jsonrpc_message(message: &JSONRPCMessage) -> Result<String, serde_json::Error> {
-    serialize_jsonrpc_message_with_limit(message, MAX_JSONRPC_MESSAGE_LEN)
+    let bytes = serialize_jsonrpc_message_with_headroom(message, MAX_JSONRPC_MESSAGE_LEN, 0)?;
+    String::from_utf8(bytes)
+        .map_err(|error| serde_json::Error::io(std::io::Error::other(error)))
 }
 
-pub(crate) fn serialize_jsonrpc_message_with_limit(message: &JSONRPCMessage, limit: usize) -> Result<String, serde_json::Error> {
+pub(crate) fn serialize_jsonrpc_message_with_headroom(
+    message: &JSONRPCMessage,
+    limit: usize,
+    headroom: usize,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let limit = limit.checked_add(headroom).ok_or_else(|| {
+        serde_json::Error::io(std::io::Error::other("JSON-RPC buffer length overflow"))
+    })?;
     let encode = |message: &JSONRPCMessage| {
-        let mut buffer = BoundedJsonBuffer { bytes: Vec::new(), limit };
+        let mut buffer = BoundedJsonBuffer {
+            bytes: vec![0; headroom],
+            limit,
+        };
         serde_json::to_writer(&mut buffer, message)?;
-        String::from_utf8(buffer.bytes).map_err(|error| serde_json::Error::io(std::io::Error::other(error)))
+        Ok(buffer.bytes)
     };
     match encode(message) {
         Ok(wire) => Ok(wire),

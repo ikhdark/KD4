@@ -199,6 +199,8 @@ pub struct W3cTraceContext {
 /// Config payload for refreshing MCP servers.
 #[derive(Debug, Clone, PartialEq)]
 pub struct McpServerRefreshConfig {
+    /// Correlation with an explicit app-server refresh, not a startup guarantee.
+    pub refresh_id: Option<String>,
     /// Complete runtime server map after source and thread-scoped resolution.
     pub mcp_servers: Value,
     /// OAuth credential store mode to use with this server snapshot.
@@ -359,7 +361,8 @@ pub enum Op {
 
     /// Resolve a request_user_input tool call.
     UserInputAnswer {
-        /// Turn id for the in-flight request.
+        /// Turn id with `call_id`, or the event's per-prompt `response_key`
+        /// without `call_id`. The first prompt also accepts a bare turn id.
         id: String,
         /// Request item identity. Legacy turn-only answers are accepted only
         /// while the turn has issued exactly one request.
@@ -1359,10 +1362,17 @@ pub struct HookRunSummary {
     pub display_order: i64,
     pub status: HookRunStatus,
     pub status_message: Option<String>,
+    /// Unix wall-clock timestamp in seconds. A start preview records the
+    /// preview time; a measured completion records when the runner began.
     #[ts(type = "number")]
     pub started_at: i64,
+    /// Unix wall-clock timestamp in seconds, or None if completion was not
+    /// observed. Do not subtract wall-clock timestamps to measure elapsed time.
     #[ts(type = "number | null")]
     pub completed_at: Option<i64>,
+    /// Nonnegative elapsed milliseconds from a monotonic clock, zero for a
+    /// pre-execution serialization failure, or None if unknown.
+    #[schemars(range(min = 0))]
     #[ts(type = "number | null")]
     pub duration_ms: Option<i64>,
     pub entries: Vec<HookOutputEntry>,
@@ -1807,6 +1817,131 @@ pub enum AcceptedFinalMessageOrigin {
     Plan,
 }
 
+// Schema views constrain the stable evidence boundary, while native and offline
+// producers can continue adding producer-specific extension records.
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+#[serde(untagged)]
+enum TurnTimingMeasurementEvidenceSchema {
+    Versioned(TurnTimingMeasurementEvidenceV1Schema),
+    // Older archive-only profiles were emitted without an envelope version.
+    Archive(TurnTimingLegacyArchiveEvidenceSchema),
+    ProcessWait(TurnTimingLegacyProcessWaitEvidenceSchema),
+}
+
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct TurnTimingMeasurementEvidenceV1Schema {
+    #[schemars(range(min = 1, max = 1))]
+    schema_version: u16,
+    causal_identity: Option<TurnTimingEvidenceIdentitySchema>,
+    requests: Option<TurnTimingEvidenceInventorySchema<TurnTimingEvidenceRequestSchema>>,
+    outputs: Option<TurnTimingEvidenceInventorySchema<BTreeMap<String, serde_json::Value>>>,
+    tool_timing_overflow: Option<BTreeMap<String, serde_json::Value>>,
+    process_wait_attribution: Option<BTreeMap<String, serde_json::Value>>,
+}
+
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct TurnTimingLegacyArchiveEvidenceSchema {
+    schema_version: Option<()>,
+    tool_timing_overflow: BTreeMap<String, serde_json::Value>,
+}
+
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct TurnTimingLegacyProcessWaitEvidenceSchema {
+    schema_version: Option<()>,
+    process_wait_attribution: BTreeMap<String, serde_json::Value>,
+}
+
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+struct TurnTimingEvidenceIdentitySchema {
+    #[schemars(length(min = 1))]
+    session: String,
+    #[schemars(length(min = 1))]
+    turn: String,
+}
+
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct TurnTimingEvidenceInventorySchema<T> {
+    complete: bool,
+    actual_count: u64,
+    rows: Vec<T>,
+}
+
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct TurnTimingEvidenceRequestSchema {
+    #[schemars(length(min = 1))]
+    sampling_request_id: String,
+}
+
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct TurnTimingPerformanceObservationsSchema {
+    #[schemars(range(min = 1, max = 1))]
+    schema_version: u16,
+    #[schemars(length(min = 1))]
+    clock_domain_id: Option<String>,
+    #[schemars(range(min = 0))]
+    observed_through_ms: f64,
+    connections: Vec<BTreeMap<String, serde_json::Value>>,
+    transport_phases: Vec<BTreeMap<String, serde_json::Value>>,
+    resources: Vec<BTreeMap<String, serde_json::Value>>,
+    capture: TurnTimingPerformanceCaptureSchema,
+}
+
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct TurnTimingPerformanceCaptureSchema {
+    complete: bool,
+    dropped_connections: u64,
+    dropped_transport_phases: u64,
+    resource_sample_available: bool,
+}
+
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+struct TurnTimingRecoveryTelemetrySchema {
+    #[schemars(range(min = 1, max = 1))]
+    schema_version: u16,
+    #[schemars(length(min = 1))]
+    scope_id: String,
+    #[schemars(length(min = 1))]
+    clock_id: Option<String>,
+    scope_complete: bool,
+    actual_request_count: u64,
+    counter_saturated: bool,
+    attempts: Vec<TurnTimingRecoveryAttemptSchema>,
+    events_complete: bool,
+    events: Vec<BTreeMap<String, serde_json::Value>>,
+}
+
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+struct TurnTimingRecoveryAttemptSchema {
+    #[schemars(length(min = 1))]
+    request_id: String,
+    #[schemars(length(min = 1))]
+    attempt_id: String,
+    #[schemars(range(min = 0))]
+    start_time: f64,
+    input_tokens: Option<u64>,
+    cached_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
+}
+
 /// Immutable wall-clock profile captured at the core terminal boundary.
 ///
 /// `exclusive` is the canonical elapsed-time partition. Values in `unions`
@@ -1849,16 +1984,19 @@ pub struct TurnTiming {
     /// Versioned identity-backed output/context evidence and explicit request
     /// classifications. Absence is legacy unknown, never a measured zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<TurnTimingMeasurementEvidenceSchema>")]
     #[ts(optional, type = "unknown")]
     pub measurement_evidence: Option<serde_json::Value>,
     /// Versioned physical-attempt capture and referenced recovery attribution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<TurnTimingRecoveryTelemetrySchema>")]
     #[ts(optional, type = "unknown")]
     pub recovery_telemetry: Option<serde_json::Value>,
     /// Same-clock native transport/connection observations and current-process
     /// resource accounting. Missing endpoints remain unknown. Explicit runner
     /// cohort labels do not independently certify matched workloads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<TurnTimingPerformanceObservationsSchema>")]
     #[ts(optional, type = "unknown")]
     pub performance_observations: Option<serde_json::Value>,
     /// Content identity of tracked and non-ignored untracked files captured
@@ -2328,6 +2466,67 @@ pub struct TurnTimingToolLifecycleEvent {
     pub reentry_count: u32,
 }
 
+/// Native-precision durations, alongside legacy millisecond projections.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct TurnTimingToolDurationsNs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub item_to_first_poll: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub parallel_gate_wait: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub authorization_state_coordination: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub first_poll_to_handler_entry: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub handler_duration: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workspace_evidence_before: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workspace_evidence_after: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pre_tool_hook: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub post_tool_hook: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub output_projection: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub history_persistence: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub first_poll_to_output_collected: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub exec_request_to_spawn: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub exec_spawn_to_exit: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub exec_exit_to_delivery: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub exec_spawn_to_delivery: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub post_handler: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub total_duration: Option<u64>,
+}
+
 /// Relay and persistence lifecycle for one model-issued or nested tool call.
 ///
 /// All `*_at_ms` values are monotonic offsets from turn start. A missing
@@ -2339,6 +2538,11 @@ pub struct TurnTimingToolLifecycleEvent {
 #[ts(export_to = "v2/")]
 pub struct TurnTimingToolCall {
     pub call_id: String,
+    #[serde(default)]
+    pub duration_ns: TurnTimingToolDurationsNs,
+    /// Non-coalescible timer-wait rows omitted from this tool's ledger.
+    #[serde(default)]
+    pub timer_waits_omitted_count: u32,
     /// Model-visible outer tool call that owns this nested call, when any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -2712,10 +2916,12 @@ pub struct TurnTimingModelRequest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub progress_kinds: Vec<TurnTimingProgressKind>,
     /// False only after the next completed continuation is observed choosing
-    /// the same complete ordered tool actions (names and arguments). True also
-    /// covers an unknown or unobserved next action; this is not a completion test.
-    #[serde(default)]
-    pub next_structured_action_changed: bool,
+    /// the same complete ordered tool actions (names and arguments). True may
+    /// cover an unknown or unobserved next action; absence is also unknown.
+    /// This is not a completion test.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub next_structured_action_changed: Option<bool>,
     #[serde(default)]
     pub unchanged_relevant_state: bool,
     #[serde(default)]
@@ -2751,8 +2957,20 @@ pub struct TurnTimingModelRequest {
     pub output_tokens: u64,
     #[serde(default)]
     pub reasoning_output_tokens: u64,
-    /// Provider-reported usage for this physical attempt. Missing usage stays
-    /// null, including failed attempts for which the provider reported none.
+    /// Provider-reported receipts keyed by retained physical attempt ID.
+    /// A missing key is unknown, not zero. Sum this map only with appropriate
+    /// receipt and attempt-retention coverage; never add the compatibility
+    /// receipt below.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub token_usage_by_attempt: BTreeMap<String, TurnTimingProviderTokenUsage>,
+    /// Owner of the compatibility `tokenUsage` receipt when observed.
+    /// Absent for legacy or unattributed usage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub token_usage_physical_attempt_id: Option<String>,
+    /// Compatibility view of one receipt, never a logical-request total.
+    /// For attributed usage, this is the last retained attempt in dispatch
+    /// order with a receipt and duplicates its entry in `tokenUsageByAttempt`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub token_usage: Option<TurnTimingProviderTokenUsage>,
@@ -3100,6 +3318,26 @@ pub struct TurnTimingProviderTokenUsage {
     pub total_tokens: u64,
 }
 
+impl From<&TokenUsage> for TurnTimingProviderTokenUsage {
+    fn from(usage: &TokenUsage) -> Self {
+        let output_tokens = u64::try_from(usage.output_tokens.max(0)).unwrap_or(u64::MAX);
+        let reasoning_tokens =
+            u64::try_from(usage.reasoning_output_tokens.max(0)).unwrap_or(u64::MAX);
+        Self {
+            coverage: usage.coverage,
+            output_excluding_reported_reasoning_tokens: usage
+                .known_visible_output()
+                .and_then(|tokens| u64::try_from(tokens).ok()),
+            input_tokens: u64::try_from(usage.input_tokens.max(0)).unwrap_or(u64::MAX),
+            cached_input_tokens: u64::try_from(usage.cached_input_tokens.max(0))
+                .unwrap_or(u64::MAX),
+            visible_output_tokens: output_tokens.saturating_sub(reasoning_tokens),
+            reasoning_tokens,
+            total_tokens: u64::try_from(usage.total_tokens.max(0)).unwrap_or(u64::MAX),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
@@ -3107,7 +3345,9 @@ pub struct TurnTimingDiagnosticTokenAggregate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub coverage: Option<TokenUsageCoverage>,
-    /// Expected physical usage reports; absent in legacy aggregates.
+    /// Expected physical usage reports. Absent in legacy aggregates and when
+    /// model request history is truncated; in that case token totals cover
+    /// retained history only, not the whole turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub expected_usage_count: Option<u64>,
@@ -3146,17 +3386,17 @@ pub struct TurnTimingDiagnosticLatencyAggregate {
 #[serde(rename_all = "snake_case")]
 #[ts(rename_all = "snake_case", export_to = "v2/")]
 pub enum TurnTimingProgressKind {
-    #[serde(
-        alias = "new_input",
-        alias = "plan_change",
-        alias = "completion_state",
-        alias = "structured_action_change"
-    )]
     WorkspaceMutation,
     ValidationResult,
     FailureObservation,
-    #[serde(alias = "new_named_evidence", alias = "source_closure")]
     NewSourceEvidence,
+    // Historical wire values are distinct evidence, not aliases for live progress.
+    NewInput,
+    PlanChange,
+    CompletionState,
+    StructuredActionChange,
+    NewNamedEvidence,
+    SourceClosure,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
@@ -3166,13 +3406,12 @@ pub enum TurnTimingGenerationReason {
     Initial,
     ToolContinuation,
     Compaction,
-    #[serde(alias = "completion_review")]
     Subagent,
     #[default]
-    // Do not assign a current continuation category to the retired repair
-    // reason. Its original value remains in the persisted rollout bytes.
-    #[serde(alias = "completion_repair_rereview")]
     Other,
+    // Historical wire values; neither was a subagent generation.
+    CompletionReview,
+    CompletionRepairRereview,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
@@ -3236,7 +3475,9 @@ pub struct TurnTimingGenerationPurposeAggregate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub coverage: Option<TokenUsageCoverage>,
-    /// Expected physical usage reports; absent in legacy aggregates.
+    /// Expected physical usage reports. Absent in legacy aggregates and when
+    /// model request history is truncated; in that case token totals cover
+    /// retained history only, not the whole turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub expected_usage_count: Option<u64>,
@@ -3610,7 +3851,7 @@ pub struct TurnTimingCounters {
 }
 
 /// Authoritative typed tool result surfaced as the terminal result of a turn.
-/// `canonical_message`, when present, is owner-authored and may be copied
+/// `canonicalMessage`, when present, is owner-authored and may be copied
 /// unchanged into legacy last-message consumers. `value` is never rendered into
 /// synthetic assistant prose by the host.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
@@ -3799,6 +4040,39 @@ pub struct TokenUsage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub coverage: Option<TokenUsageCoverage>,
+    /// Delta bookkeeping for mixed legacy/current totals. Their lifetime
+    /// coverage remains unknown, including to readers that do not know this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub interval_coverage: Option<Box<TokenUsageIntervalCoverage>>,
+}
+
+/// Coverage for the tracked part of a cumulative subtotal. An untracked
+/// addition is an opaque subtotal, not a provider receipt.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
+pub struct TokenUsageIntervalCoverage {
+    #[ts(type = "number")]
+    pub untracked_additions: u64,
+    pub tracked: TokenUsageCoverage,
+}
+
+impl TokenUsageIntervalCoverage {
+    fn tracked(coverage: TokenUsageCoverage) -> Self {
+        Self {
+            untracked_additions: 0,
+            tracked: coverage,
+        }
+    }
+
+    fn untracked() -> Self {
+        Self {
+            untracked_additions: 1,
+            tracked: TokenUsageCoverage {
+                reported_receipts: Some(0),
+                ..Default::default()
+            },
+        }
+    }
 }
 
 /// Constant-space receipt/component coverage. Counts add and subtract with the
@@ -3815,6 +4089,7 @@ pub struct TokenUsageCoverage {
     /// Interpret with cache_write_receipts; an absent class is never known zero.
     #[serde(default)]
     #[ts(type = "number")]
+    #[schemars(range(min = 0))]
     pub cache_write_input_tokens: i64,
     #[serde(default)]
     #[ts(type = "number")]
@@ -3868,34 +4143,29 @@ impl TokenUsageCoverage {
         self.saturated |= other.saturated;
     }
 
-    fn difference(&self, before: &Self) -> Self {
-        Self {
-            receipts: self.receipts.saturating_sub(before.receipts),
-            reported_receipts: self
-                .reported_receipts
-                .zip(before.reported_receipts)
-                .map(|(after, before)| after.saturating_sub(before)),
+    fn difference(&self, before: &Self) -> Option<Self> {
+        let reported_receipts = match self.reported_receipts.zip(before.reported_receipts) {
+            Some((after, before)) => Some(after.checked_sub(before)?),
+            None => None,
+        };
+        Some(Self {
+            receipts: self.receipts.checked_sub(before.receipts)?,
+            reported_receipts,
             cache_write_input_tokens: self
                 .cache_write_input_tokens
-                .saturating_sub(before.cache_write_input_tokens)
-                .max(0),
-            cache_write_receipts: self
-                .cache_write_receipts
-                .saturating_sub(before.cache_write_receipts),
-            input_tokens: self.input_tokens.saturating_sub(before.input_tokens),
-            cached_input_tokens: self
-                .cached_input_tokens
-                .saturating_sub(before.cached_input_tokens),
-            output_tokens: self.output_tokens.saturating_sub(before.output_tokens),
+                .checked_sub(before.cache_write_input_tokens)
+                .filter(|tokens| *tokens >= 0)?,
+            cache_write_receipts: self.cache_write_receipts.checked_sub(before.cache_write_receipts)?,
+            input_tokens: self.input_tokens.checked_sub(before.input_tokens)?,
+            cached_input_tokens: self.cached_input_tokens.checked_sub(before.cached_input_tokens)?,
+            output_tokens: self.output_tokens.checked_sub(before.output_tokens)?,
             reasoning_output_tokens: self
                 .reasoning_output_tokens
-                .saturating_sub(before.reasoning_output_tokens),
-            total_tokens: self.total_tokens.saturating_sub(before.total_tokens),
-            invalid_receipts: self
-                .invalid_receipts
-                .saturating_sub(before.invalid_receipts),
+                .checked_sub(before.reasoning_output_tokens)?,
+            total_tokens: self.total_tokens.checked_sub(before.total_tokens)?,
+            invalid_receipts: self.invalid_receipts.checked_sub(before.invalid_receipts)?,
             saturated: self.saturated || before.saturated,
-        }
+        })
     }
 }
 
@@ -3947,8 +4217,18 @@ impl TokenUsageInfo {
 
     pub fn append_last_usage(&mut self, last: &TokenUsage) {
         self.total_token_usage.add_assign(last);
+        if Self::reported_context_tokens(last).is_some() {
+            self.last_token_usage = last.clone();
+            self.estimated_context_tokens = None;
+        } else {
+            self.replace_last_usage_preserving_context(last);
+        }
+    }
+
+    /// Publish a receipt that cannot describe the current conversation context.
+    pub fn replace_last_usage_preserving_context(&mut self, last: &TokenUsage) {
+        self.estimated_context_tokens = self.context_baseline();
         self.last_token_usage = last.clone();
-        self.estimated_context_tokens = None;
     }
 
     pub fn fill_to_context_window(&mut self, context_window: i64) {
@@ -3957,8 +4237,28 @@ impl TokenUsageInfo {
     }
 
     pub fn context_tokens(&self) -> i64 {
+        self.context_baseline().unwrap_or(0)
+    }
+
+    fn context_baseline(&self) -> Option<i64> {
+        let last = &self.last_token_usage;
         self.estimated_context_tokens
-            .unwrap_or(self.last_token_usage.total_tokens)
+            .or_else(|| Self::reported_context_tokens(last))
+            .or_else(|| {
+                // Older snapshots lack coverage. Keep their nonempty historical
+                // estimate without treating a default zero as observed context.
+                (last.coverage.is_none()
+                    && last.interval_coverage.is_none()
+                    && last.total_tokens > 0)
+                    .then_some(last.total_tokens)
+            })
+    }
+
+    fn reported_context_tokens(last: &TokenUsage) -> Option<i64> {
+        if last.coverage.as_ref()?.receipts == 0 {
+            return None;
+        }
+        last.known_total()
     }
 
 
@@ -3988,6 +4288,18 @@ impl TokenUsageInfo {
 pub struct TokenCountEvent {
     pub info: Option<TokenUsageInfo>,
     pub rate_limits: Option<RateLimitSnapshot>,
+    /// Exact provider receipt for a conversational sampling attempt. Aggregate,
+    /// compaction, quota and imported estimates do not identify such an attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub sampling_attempt: Option<SamplingAttemptUsageReceipt>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
+pub struct SamplingAttemptUsageReceipt {
+    pub sampling_request_id: String,
+    pub physical_attempt_id: String,
+    pub usage: TokenUsage,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema, TS)]
@@ -4058,6 +4370,45 @@ pub struct SpendControlLimitSnapshot {
 }
 
 impl TokenUsage {
+    /// Normalize malformed absolute counts before publishing a usage snapshot.
+    /// Zero replaces an invalid subtotal, not a known measurement of that class.
+    pub fn discard_negative_counts(&mut self) {
+        let mut coverage = self.coverage.as_mut();
+        let mut tracked = self
+            .interval_coverage
+            .as_deref_mut()
+            .map(|interval| &mut interval.tracked);
+        let mut invalid = false;
+        macro_rules! discard {
+            ($($field:ident),* $(,)?) => {$(
+                if self.$field < 0 {
+                    self.$field = 0;
+                    invalid = true;
+                    for coverage in coverage.iter_mut().chain(tracked.iter_mut()) {
+                        coverage.$field = 0;
+                    }
+                }
+            )*};
+        }
+        discard!(
+            input_tokens,
+            cached_input_tokens,
+            output_tokens,
+            reasoning_output_tokens,
+            total_tokens,
+        );
+        for coverage in coverage.into_iter().chain(tracked) {
+            let invalid_cache_write = coverage.cache_write_input_tokens < 0;
+            if invalid_cache_write {
+                coverage.cache_write_input_tokens = 0;
+                coverage.cache_write_receipts = 0;
+            }
+            if invalid || invalid_cache_write {
+                coverage.invalid_receipts = coverage.invalid_receipts.max(1);
+            }
+        }
+    }
+
     pub fn empty_ledger() -> Self {
         Self {
             coverage: Some(TokenUsageCoverage {
@@ -4116,20 +4467,26 @@ impl TokenUsage {
 
     pub fn known_cache_write_input(&self) -> Option<i64> {
         let coverage = self.coverage.as_ref()?;
-        self.known(coverage.cache_write_input_tokens, |c| {
-            c.cache_write_receipts
-        })
+        if coverage.cache_write_receipts == 0 {
+            return None;
+        }
+        self.known(coverage.cache_write_input_tokens, |c| c.cache_write_receipts)
     }
 
 
     fn known(&self, value: i64, reported: impl FnOnce(&TokenUsageCoverage) -> u64) -> Option<i64> {
         let coverage = self.coverage.as_ref()?;
-        (!coverage.saturated && reported(coverage) == coverage.receipts && value >= 0)
+        (self.interval_coverage.is_none()
+            && !coverage.saturated
+            && reported(coverage) == coverage.receipts
+            && value >= 0)
             .then_some(value)
     }
 
+    /// Subtract snapshots from the same additive ledger, without combining
+    /// values across a reset, rollback, or unrelated ledger.
     pub fn difference(&self, before: &Self) -> Self {
-        Self {
+        let mut delta = Self {
             input_tokens: self.input_tokens.saturating_sub(before.input_tokens).max(0),
             cached_input_tokens: self
                 .cached_input_tokens
@@ -4144,32 +4501,78 @@ impl TokenUsage {
                 .saturating_sub(before.reasoning_output_tokens)
                 .max(0),
             total_tokens: self.total_tokens.saturating_sub(before.total_tokens).max(0),
-            coverage: match (&self.coverage, &before.coverage) {
-                (Some(after), Some(before)) => Some(after.difference(before)),
-                (Some(after), None)
-                    if before.input_tokens == 0
-                        && before.cached_input_tokens == 0
-                        && before.output_tokens == 0
-                        && before.reasoning_output_tokens == 0
-                        && before.total_tokens == 0 =>
-                {
-                    Some(*after)
-                }
-                _ => None,
-            },
+            ..Self::default()
+        };
+        let token_totals = self.token_totals();
+        let before_totals = before.token_totals();
+        if token_totals
+            .into_iter()
+            .zip(before_totals)
+            .any(|(after, before)| before < 0 || after < before)
+        {
+            return delta;
         }
+        if let Some(after) = self.tracked_coverage() {
+            if let Some(before) = before.tracked_coverage() {
+                if let Some(untracked_additions) =
+                    after.untracked_additions.checked_sub(before.untracked_additions)
+                    && let Some(tracked) = after.tracked.difference(&before.tracked)
+                {
+                    if untracked_additions == 0 {
+                        delta.coverage = Some(tracked);
+                    } else {
+                        delta.interval_coverage = Some(Box::new(TokenUsageIntervalCoverage {
+                            untracked_additions,
+                            tracked,
+                        }));
+                    }
+                }
+            } else if after.untracked_additions == 0 && before_totals == [0; 5] {
+                // Keep the empty-default baseline compatibility case for
+                // all-tracked usage. Without earlier interval bookkeeping,
+                // an opaque subtotal cannot otherwise be canceled safely.
+                delta.coverage = Some(after.tracked);
+            }
+        }
+        delta
     }
 
+    fn tracked_coverage(&self) -> Option<TokenUsageIntervalCoverage> {
+        self.interval_coverage
+            .as_deref()
+            .copied()
+            .or_else(|| self.coverage.map(TokenUsageIntervalCoverage::tracked))
+    }
+
+    fn token_totals(&self) -> [i64; 5] {
+        [
+            self.input_tokens,
+            self.cached_input_tokens,
+            self.output_tokens,
+            self.reasoning_output_tokens,
+            self.total_tokens,
+        ]
+    }
+
+    pub fn is_known_zero(&self) -> bool {
+        self.known_total() == Some(0)
+    }
+
+    #[deprecated(note = "checks the raw subtotal only; use is_known_zero for accounting")]
     pub fn is_zero(&self) -> bool {
         self.total_tokens == 0
     }
 
+    #[deprecated(note = "returns a raw subtotal; use known_cached_input for accounting")]
     pub fn cached_input(&self) -> i64 {
         self.cached_input_tokens.max(0)
     }
 
+    #[deprecated(note = "subtracts raw subtotals; use known_non_cached_input for accounting")]
     pub fn non_cached_input(&self) -> i64 {
-        self.input_tokens.saturating_sub(self.cached_input()).max(0)
+        self.input_tokens
+            .saturating_sub(self.cached_input_tokens.max(0))
+            .max(0)
     }
 
 
@@ -4177,20 +4580,37 @@ impl TokenUsage {
 
     /// In-place nonnegative, saturating element-wise sum, including restored DTOs.
     pub fn add_assign(&mut self, other: &TokenUsage) {
-        if let Some(coverage) = self.coverage.as_mut() {
-            if let Some(other_coverage) = &other.coverage {
-                coverage.add_assign(other_coverage);
-                coverage.saturated |= [
-                    (self.input_tokens, other.input_tokens),
-                    (self.cached_input_tokens, other.cached_input_tokens),
-                    (self.output_tokens, other.output_tokens),
-                    (self.reasoning_output_tokens, other.reasoning_output_tokens),
-                    (self.total_tokens, other.total_tokens),
-                ]
-                .into_iter()
-                .any(|(left, right)| left.max(0).checked_add(right.max(0)).is_none());
-            } else {
+        let saturated = self
+            .token_totals()
+            .into_iter()
+            .zip(other.token_totals())
+            .any(|(left, right)| left.max(0).checked_add(right.max(0)).is_none());
+        if let (Some(coverage), None, Some(other_coverage), None) = (
+            self.coverage.as_mut(),
+            &self.interval_coverage,
+            other.coverage.as_ref(),
+            &other.interval_coverage,
+        ) {
+            coverage.add_assign(other_coverage);
+            coverage.saturated |= saturated;
+        } else {
+            let left = self.tracked_coverage();
+            let right = other.tracked_coverage();
+            if left.is_some() || right.is_some() || saturated {
+                let mut left = left.unwrap_or_else(TokenUsageIntervalCoverage::untracked);
+                let right = right.unwrap_or_else(TokenUsageIntervalCoverage::untracked);
+                left.tracked.add_assign(&right.tracked);
+                left.tracked.saturated |= saturated
+                    || left.untracked_additions.checked_add(right.untracked_additions).is_none();
+                left.untracked_additions = left
+                    .untracked_additions
+                    .saturating_add(right.untracked_additions);
                 self.coverage = None;
+                if let Some(saved) = self.interval_coverage.as_deref_mut() {
+                    *saved = left;
+                } else {
+                    self.interval_coverage = Some(Box::new(left));
+                }
             }
         }
         self.input_tokens = self
@@ -4479,7 +4899,7 @@ pub struct ImageGenerationEndEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub revised_prompt: Option<String>,
-    pub result: Option<String>,
+    pub result: Option<Arc<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub error: Option<serde_json::Value>,
@@ -5448,8 +5868,14 @@ pub struct TurnContextItem {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comp_hash: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub personality: Option<Personality>,
+    /// A missing legacy field supplies no evidence; `null` clears the setting.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional)]
+    pub personality: Option<Option<Personality>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collaboration_mode: Option<CollaborationMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5466,8 +5892,14 @@ pub struct TurnContextItem {
     /// Settled admission identities, retained across compaction and recovery.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub validation_attempts: Vec<(String, String)>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effort: Option<ReasoningEffortConfig>,
+    /// A missing legacy field supplies no evidence; `null` clears the setting.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional)]
+    pub effort: Option<Option<ReasoningEffortConfig>>,
     /// Durable proof that this baseline was transmitted and accepted by the
     /// exact physical request named here. Legacy items omit this field and are
     /// reconstructed as an unknown baseline.
@@ -6162,8 +6594,21 @@ pub struct TurnDiffEvent {
     pub unified_diff: String,
 }
 
+/// Allocate a live startup identity without using a turn or refresh identifier.
+pub fn new_mcp_startup_attempt_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
 pub struct McpStartupUpdateEvent {
+    /// Opaque identity shared by all events emitted for one startup attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub startup_attempt_id: Option<String>,
+    /// The queued refresh that caused this attempt, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub refresh_id: Option<String>,
     /// Server name being started.
     pub server: String,
     /// Current startup status.
@@ -6194,6 +6639,14 @@ pub enum McpStartupFailureReason {
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS, Default)]
 pub struct McpStartupCompleteEvent {
+    /// Opaque identity shared by all events emitted for one startup attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub startup_attempt_id: Option<String>,
+    /// The queued refresh that caused this attempt, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub refresh_id: Option<String>,
     pub ready: Vec<String>,
     pub failed: Vec<McpStartupFailure>,
     pub cancelled: Vec<String>,
@@ -6202,7 +6655,12 @@ pub struct McpStartupCompleteEvent {
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
 pub struct McpStartupFailure {
     pub server: String,
+    /// Original diagnostic for this failed attempt. Its status update may use
+    /// a user-facing rendering of the same error.
     pub error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reason: Option<McpStartupFailureReason>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -6558,6 +7016,10 @@ pub enum FileChange {
     Update {
         unified_diff: String,
         move_path: Option<PathBuf>,
+        /// Canonical destination when the compatibility display path cannot round-trip.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        move_path_uri: Option<PathUri>,
     },
 }
 

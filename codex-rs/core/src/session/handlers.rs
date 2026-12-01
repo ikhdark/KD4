@@ -561,11 +561,14 @@ pub async fn resolve_elicitation(
 
 /// Propagate a user's exec approval decision to the session.
 /// Also optionally applies an execpolicy amendment.
-pub async fn exec_approval(
+type ExecApprovalTail = Option<tokio::sync::oneshot::Receiver<()>>;
+
+async fn exec_approval(
     sess: &Arc<Session>,
     approval_id: String,
     turn_id: Option<String>,
     decision: ReviewDecision,
+    tail: &mut ExecApprovalTail,
 ) {
     let Some((originating_turn_id, approval)) = sess
         .take_pending_approval(&approval_id, turn_id.as_deref())
@@ -574,10 +577,41 @@ pub async fn exec_approval(
         warn!(approval_id, "approval no longer belongs to the live turn");
         return;
     };
-    let event_turn_id = turn_id.unwrap_or_else(|| approval_id.clone());
+    if matches!(decision, ReviewDecision::Abort) {
+        let _ = sess.abort_turn_if_active(&originating_turn_id, TurnAbortReason::Interrupted).await;
+        return;
+    }
+    let previous = tail.take().and_then(|mut previous| {
+        matches!(previous.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty))
+            .then_some(previous)
+    });
+    if previous.is_none() && !matches!(decision, ReviewDecision::ApprovedExecpolicyAmendment { .. }) {
+        let _ = approval.send(decision);
+        return;
+    }
+    let event_turn_id = turn_id.unwrap_or(approval_id);
+    let (completed, next) = tokio::sync::oneshot::channel();
+    *tail = Some(next);
+    // Only a claimed live approval can enqueue work. Keep approvals ordered,
+    // but let Stop and other controls proceed while durable policy work runs.
+    sess.terminal_tasks.spawn({
+        let sess = Arc::clone(sess);
+        async move {
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            settle_exec_approval(&sess, &event_turn_id, &decision).await;
+            let _ = approval.send(decision);
+            let _ = completed.send(());
+        }
+        .in_current_span()
+    });
+}
+
+async fn settle_exec_approval(sess: &Arc<Session>, event_turn_id: &str, decision: &ReviewDecision) {
     if let ReviewDecision::ApprovedExecpolicyAmendment {
         proposed_execpolicy_amendment,
-    } = &decision
+    } = decision
     {
         match sess
             .persist_execpolicy_amendment(proposed_execpolicy_amendment)
@@ -585,7 +619,7 @@ pub async fn exec_approval(
         {
             Ok(()) => {
                 sess.record_execpolicy_amendment_message(
-                    &event_turn_id,
+                    event_turn_id,
                     proposed_execpolicy_amendment,
                 )
                 .await;
@@ -595,18 +629,12 @@ pub async fn exec_approval(
                 tracing::warn!("{message}");
                 let warning = EventMsg::Warning(WarningEvent { message });
                 sess.send_event_raw(Event {
-                    id: event_turn_id.clone(),
+                    id: event_turn_id.to_owned(),
                     msg: warning,
                 })
                 .await;
             }
         }
-    }
-    match decision {
-        ReviewDecision::Abort => {
-            let _ = sess.abort_turn_if_active(&originating_turn_id, TurnAbortReason::Interrupted).await;
-        }
-        other => { let _ = approval.send(other); }
     }
 }
 
@@ -619,7 +647,14 @@ pub async fn patch_approval(sess: &Arc<Session>, id: String, decision: ReviewDec
         ReviewDecision::Abort => {
             let _ = sess.abort_turn_if_active(&originating_turn_id, TurnAbortReason::Interrupted).await;
         }
-        other => { let _ = approval.send(other); }
+        ReviewDecision::ApprovedExecpolicyAmendment { .. }
+        | ReviewDecision::NetworkPolicyAmendment { .. } => {
+            warn!(id, "policy amendments do not apply to patch approval");
+            let _ = approval.send(ReviewDecision::Denied);
+        }
+        ReviewDecision::Approved | ReviewDecision::ApprovedForSession | ReviewDecision::Denied => {
+            let _ = approval.send(decision);
+        }
     }
 }
 
@@ -816,8 +851,19 @@ struct RuntimeShutdown {
     error: Option<CodexErr>,
     observation: super::ShutdownObservation,
     abort: Result<Option<tokio::task::JoinHandle<()>>, String>,
+    services: ShutdownServicesObservation,
     snapshot_pending: bool,
     tool_history_flush_timed_out: bool,
+}
+
+struct ShutdownServices {
+    processes: Result<(), String>,
+    code_mode: Result<(), String>,
+}
+
+enum ShutdownServicesObservation {
+    Complete(Result<ShutdownServices, String>),
+    Pending(tokio::task::JoinHandle<ShutdownServices>),
 }
 
 const TERMINAL_SHUTDOWN_PENDING: &str =
@@ -831,7 +877,11 @@ async fn shutdown_session_runtime(sess: &Arc<Session>) -> RuntimeShutdown {
     let admission_incomplete = tokio::time::timeout_at(terminal_deadline, sess.begin_shutdown())
         .await
         .is_err();
-    cancel_startup_work(sess).await;
+    sess.startup_cancellation.cancel();
+    let startup = sess.persistence_tasks.spawn({
+        let sess = Arc::clone(sess);
+        async move { cancel_startup_work(&sess).await }
+    });
     // The abort waiter and finalizer keep their own session ownership when the
     // shutdown observation expires. Accepted writes must not be cancelled.
     let mut abort = sess.terminal_tasks.spawn({
@@ -858,37 +908,68 @@ async fn shutdown_session_runtime(sess: &Arc<Session>) -> RuntimeShutdown {
     }
     // Match unpublished cleanup only after the admission/producer barrier has
     // actually drained. On uncertain finalization retain the conservative order.
-    let (snapshot, processes, code_mode) = if terminal_pending || abort.is_err() {
-        let snapshot = tokio::time::timeout_at(
+    let conservative_order = terminal_pending || abort.is_err();
+    let mut snapshot_pending = if conservative_order {
+        tokio::time::timeout_at(
             terminal_deadline,
             sess.services.turn_environments.finish_shutdown(),
         )
-        .await;
-        let processes = sess.services
-            .unified_exec_manager
-            .terminate_all_processes()
-            .await;
-        let code_mode = sess.services.code_mode_service.shutdown().await;
-        sess.services.shutdown_mcp_managers().await;
-        (snapshot, processes, code_mode)
+        .await
+        .is_err()
     } else {
-        let (snapshot, processes, code_mode, _) = tokio::join!(
-            tokio::time::timeout_at(
-                terminal_deadline,
-                sess.services.turn_environments.finish_shutdown()
-            ),
-            sess.services.unified_exec_manager.terminate_all_processes(),
-            sess.services.code_mode_service.shutdown(),
-            sess.services.shutdown_mcp_managers(),
-        );
-        (snapshot, processes, code_mode)
+        false
     };
-    let snapshot_pending = snapshot.is_err();
+    // Keep ownership of non-cancellation-safe shutdown operations after the
+    // observer's deadline. Retirement joins this exact task before proceeding.
+    let mut services = sess.persistence_tasks.spawn({
+        let sess = Arc::clone(sess);
+        async move {
+            let mcp_shutdown = async {
+                // Managers are the startup work's dependency; the command and
+                // code-mode shutdowns do not need to wait for startup cleanup.
+                let startup_result = startup.await;
+                sess.services.shutdown_mcp_managers().await;
+                startup_result
+            };
+            let (processes, code_mode, startup_result) = if conservative_order {
+                let processes = sess.services.unified_exec_manager.terminate_all_processes().await;
+                let code_mode = sess.services.code_mode_service.shutdown().await;
+                (processes, code_mode, mcp_shutdown.await)
+            } else {
+                tokio::join!(
+                    sess.services.unified_exec_manager.terminate_all_processes(),
+                    sess.services.code_mode_service.shutdown(),
+                    mcp_shutdown,
+                )
+            };
+            let code_mode = code_mode.map_err(|error| format!("failed to shutdown code mode session: {error}"));
+            let code_mode = match (startup_result, code_mode) {
+                (Ok(()), result) => result,
+                (Err(error), Ok(())) => Err(format!("startup cleanup task failed: {error}")),
+                (Err(error), Err(code_mode)) => Err(format!("startup cleanup task failed: {error}; {code_mode}")),
+            };
+            ShutdownServices { processes, code_mode }
+        }
+    });
+    let service_observation = tokio::time::timeout_at(terminal_deadline, &mut services);
+    let observed = if conservative_order {
+        service_observation.await
+    } else {
+        let (observed, snapshot) = tokio::join!(
+            service_observation,
+            tokio::time::timeout_at(terminal_deadline, sess.services.turn_environments.finish_shutdown()),
+        );
+        snapshot_pending = snapshot.is_err();
+        observed
+    };
+    let services = match observed {
+        Ok(result) => ShutdownServicesObservation::Complete(
+            result.map_err(|error| format!("runtime cleanup task failed: {error}")),
+        ),
+        Err(_) => ShutdownServicesObservation::Pending(services),
+    };
     if snapshot_pending {
         warn!("timed out waiting for remote snapshot cleanup during session shutdown");
-    }
-    if let Err(err) = &code_mode {
-        warn!("failed to shutdown code mode session: {err}");
     }
     // Accepted cleanup can remain owned and pending; do not turn that into a
     // confirmed shutdown merely because the final checkpoint can be flushed.
@@ -910,16 +991,25 @@ async fn shutdown_session_runtime(sess: &Arc<Session>) -> RuntimeShutdown {
     if let Err(error) = &abort {
         failures.push(error.clone());
     }
-    if let Err(error) = processes {
-        failures.push(error);
-    }
-    if let Err(error) = code_mode {
-        failures.push(format!("failed to shutdown code mode session: {error}"));
-    }
+    let process_failure = match &services {
+        ShutdownServicesObservation::Complete(Ok(cleanup)) => {
+            failures.extend(cleanup.code_mode.as_ref().err().cloned());
+            cleanup.processes.as_ref().err().cloned()
+        }
+        ShutdownServicesObservation::Complete(Err(error)) => {
+            failures.push(error.clone());
+            None
+        }
+        ShutdownServicesObservation::Pending(_) => None,
+    };
     let observation = if !failures.is_empty() {
         super::ShutdownObservation::Failed(failures.join("; "))
     } else if terminal_pending {
         super::ShutdownObservation::Pending(TERMINAL_SHUTDOWN_PENDING)
+    } else if process_failure.is_some() {
+        super::ShutdownObservation::Pending("initial process cleanup failed; the retained owner will retry")
+    } else if matches!(&services, ShutdownServicesObservation::Pending(_)) {
+        super::ShutdownObservation::Pending("runtime service cleanup remains owned and pending")
     } else if snapshot_pending {
         super::ShutdownObservation::Pending("remote snapshot cleanup remains pending")
     } else if tool_history_flush_timed_out {
@@ -932,12 +1022,13 @@ async fn shutdown_session_runtime(sess: &Arc<Session>) -> RuntimeShutdown {
         super::ShutdownObservation::Pending(message) if terminal_pending => {
             Some(CodexErr::Fatal((*message).to_string()))
         }
-        _ => None,
+        _ => process_failure.map(CodexErr::Fatal),
     });
     RuntimeShutdown {
         error,
         observation,
         abort,
+        services,
         snapshot_pending,
         tool_history_flush_timed_out,
     }
@@ -950,14 +1041,11 @@ async fn shutdown_thread_persistence(
     let RuntimeShutdown {
         mut observation,
         abort,
+        services,
         snapshot_pending,
         tool_history_flush_timed_out,
         ..
     } = runtime;
-    let runtime_failure = match &observation {
-        super::ShutdownObservation::Failed(error) => Some(error.clone()),
-        _ => None,
-    };
     let live_thread = sess.live_thread().cloned();
     // Never close the writer underneath accepted commits. This owner must be
     // outside terminal_tasks: it waits for that tracker itself to drain.
@@ -984,10 +1072,26 @@ async fn shutdown_thread_persistence(
             }
             sess.terminal_tasks.wait().await;
             sess.wait_for_ordered_history_commits().await;
+            let cleanup = match services {
+                ShutdownServicesObservation::Complete(result) => result,
+                ShutdownServicesObservation::Pending(task) => task
+                    .await
+                    .map_err(|error| format!("runtime cleanup task failed: {error}")),
+            };
+            let runtime_failure = match cleanup {
+                Ok(ShutdownServices { processes, code_mode }) => {
+                    if let Err(error) = processes {
+                        warn!(%error, "initial process cleanup failed; the retained owner will reconcile it");
+                    }
+                    code_mode.err()
+                }
+                Err(error) => Some(error),
+            };
             let mut snapshot_pending = snapshot_pending;
             let mut background_append_result = None;
             let mut history_retired = false;
             let mut rollout_checkpointed = false;
+            let mut rollout_materialized = false;
             let mut retry_delay = Duration::from_secs(1);
             loop {
                 // A returned shutdown error is not process-tree confirmation.
@@ -1025,6 +1129,13 @@ async fn shutdown_thread_persistence(
                     let Some(thread) = live_thread.as_ref() else {
                         return Ok(());
                     };
+                    if !rollout_materialized
+                        && sess.materialize_rollout_on_shutdown.load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        sess.try_ensure_rollout_materialized().await
+                            .map_err(|error| format!("failed to materialize rollout on agent shutdown: {error}"))?;
+                        rollout_materialized = true;
+                    }
                     if !rollout_checkpointed
                         && matches!(background_append_result.as_ref(), Some(Ok(())))
                     {
@@ -1229,6 +1340,7 @@ pub(super) async fn submission_loop(
     let mut ordered = std::collections::VecDeque::new();
     let mut pending: Option<(String, bool, futures::future::BoxFuture<'static, bool>)> = None;
     let mut shutdown_received = false;
+    let mut exec_approval_tail = None;
     let mut shutdown_runtime: Option<(
         String,
         futures::future::BoxFuture<'static, RuntimeShutdown>,
@@ -1258,7 +1370,7 @@ pub(super) async fn submission_loop(
                             | Op::UserInputAnswer { .. } | Op::RequestPermissionsResponse { .. }
                             | Op::DynamicToolResponse { .. } | Op::ResolveElicitation { .. })
                         {
-                            dispatch_submission(Arc::clone(&sess), Arc::clone(&config), queued).await;
+                            dispatch_submission(Arc::clone(&sess), Arc::clone(&config), queued, Some(&mut exec_approval_tail)).await;
                         } else {
                             let cancellable = matches!(queued.submission.op, Op::UserInput { .. } | Op::Review { .. });
                             cancel_queued_preparation(&sess, queued.submission.id, cancellable, TurnAbortReason::SessionShutdown).await;
@@ -1289,6 +1401,7 @@ pub(super) async fn submission_loop(
                     Arc::clone(&sess),
                     Arc::clone(&config),
                     queued,
+                    None,
                 )),
             ));
         }
@@ -1326,13 +1439,23 @@ pub(super) async fn submission_loop(
             } else {
                 TurnAbortReason::Interrupted
             };
-            if (shutting_down
-                || pending
-                    .as_ref()
-                    .is_some_and(|(_, cancellable, _)| *cancellable))
-                && let Some((id, cancellable, preparation)) = pending.take()
+            let cancelled_preparation = if shutting_down
+                || pending.as_ref().is_some_and(|(_, cancellable, _)| *cancellable)
             {
-                drop(preparation);
+                pending.take().map(|(id, cancellable, preparation)| {
+                    drop(preparation);
+                    (id, cancellable)
+                })
+            } else {
+                None
+            };
+            if !shutting_down {
+                // Drop preparation so it cannot install a successor. Claim the
+                // active stop before any queued abort is persisted or offered live.
+                let span = submission_dispatch_span(&queued.submission);
+                interrupt(&sess).instrument(span).await;
+            }
+            if let Some((id, cancellable)) = cancelled_preparation {
                 cancel_queued_preparation(&sess, id, cancellable, abort_reason.clone()).await;
             }
             let mut retained = std::collections::VecDeque::new();
@@ -1354,6 +1477,9 @@ pub(super) async fn submission_loop(
                 }
             }
             ordered = retained;
+            if !shutting_down {
+                continue;
+            }
         }
         if matches!(queued.submission.op, Op::Shutdown) {
             let session = Arc::clone(&sess);
@@ -1363,7 +1489,7 @@ pub(super) async fn submission_loop(
             ));
             continue;
         }
-        if dispatch_submission(Arc::clone(&sess), Arc::clone(&config), queued).await {
+        if dispatch_submission(Arc::clone(&sess), Arc::clone(&config), queued, Some(&mut exec_approval_tail)).await {
             shutdown_received = true;
             break;
         }
@@ -1458,6 +1584,7 @@ async fn dispatch_submission(
     sess: Arc<Session>,
     config: Arc<Config>,
     queued: super::QueuedSubmission,
+    exec_approval_tail: Option<&mut ExecApprovalTail>,
 ) -> bool {
     let super::QueuedSubmission {
         submission: sub,
@@ -1514,7 +1641,11 @@ async fn dispatch_submission(
                 turn_id,
                 decision,
             } => {
-                exec_approval(&sess, approval_id, turn_id, decision).await;
+                if let Some(tail) = exec_approval_tail {
+                    exec_approval(&sess, approval_id, turn_id, decision, tail).await;
+                } else {
+                    unreachable!("exec approvals are dispatched on the control lane");
+                }
                 false
             }
             Op::PatchApproval { id, decision } => {

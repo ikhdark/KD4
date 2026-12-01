@@ -99,21 +99,26 @@ impl ModelContextBudget {
     {
         let (start_marker, end_marker) = fragment.markers();
         let markers_len = start_marker.len().saturating_add(end_marker.len());
-        let body = fragment.body();
-        let body = if markers_len.saturating_add(body.len()) <= self.remaining_bytes {
-            body
-        } else {
-            if !fragment.can_truncate_body() {
-                return None;
+        let body_allowance = self.remaining_bytes.checked_sub(markers_len)?;
+        let body = if fragment.can_truncate_body() {
+            let body = fragment.body();
+            if body.len() <= body_allowance {
+                body
+            } else {
+                let mut body_budget = Self {
+                    remaining_bytes: body_allowance,
+                };
+                std::borrow::Cow::Owned(body_budget.take(&body)?.into_owned())
             }
-            let mut body_budget = Self {
-                remaining_bytes: self.remaining_bytes.checked_sub(markers_len)?,
-            };
-            std::borrow::Cow::Owned(body_budget.take(&body)?.into_owned())
+        } else {
+            fragment.body_if_fits(body_allowance)?
         };
-        let rendered = format!("{start_marker}{body}{end_marker}");
-        self.remaining_bytes -= rendered.len();
-        Some(rendered)
+        let rendered = if markers_len == 0 {
+            body.into_owned()
+        } else {
+            format!("{start_marker}{body}{end_marker}")
+        };
+        self.try_take_bytes(rendered.len()).then_some(rendered)
     }
 }
 
@@ -145,6 +150,10 @@ impl ContextualUserFragment for RenderedContextFragment {
 
     fn type_markers() -> (&'static str, &'static str) {
         ("", "")
+    }
+
+    fn can_truncate_body(&self) -> bool {
+        false
     }
 
     fn into(self) -> ResponseItem {

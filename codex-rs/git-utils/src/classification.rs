@@ -6,10 +6,12 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
-use crate::historical::ReadCancellation;
+use crate::historical::git_diagnostic;
 use crate::historical::read_git;
 use crate::historical::read_git_command_with_input;
 use crate::historical::relative_git_path;
+use crate::historical::spawn_git_read;
+use crate::historical::strip_git_line_ending;
 use crate::operations::GitCommandControl;
 
 const CAPTURE_LIMIT: usize = 8 * 1024 * 1024;
@@ -69,6 +71,9 @@ pub struct PathClassifications {
     pub labels_independent: bool,
     pub coherent_snapshot_verified: bool,
     pub paths: Vec<PathClassification>,
+    /// Shared diagnostics referenced by affected path records.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub observation_errors: BTreeMap<&'static str, String>,
 }
 
 /// Exact index membership, ignore rules evaluated independently of the index,
@@ -83,19 +88,19 @@ pub async fn classify_paths(
     let paths = paths
         .into_iter()
         .map(|path| {
-            if path.len() > 4096 || path.split(['/', '\\']).count() > 64 {
-                return Err(
-                    "classification paths must be at most 4096 bytes and 64 components".into(),
-                );
+            const PATH_LIMIT_ERROR: &str =
+                "classification paths must be at most 4096 bytes and 64 components";
+            if path.len() > 4096 {
+                return Err(PATH_LIMIT_ERROR.into());
             }
-            relative_git_path(&path)
+            let path = relative_git_path(&path)?;
+            if path.split('/').count() > 64 {
+                return Err(PATH_LIMIT_ERROR.into());
+            }
+            Ok(path)
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    let control = GitCommandControl::new();
-    let _cancellation = ReadCancellation(control.clone());
-    tokio::task::spawn_blocking(move || capture(&cwd, paths, &control))
-        .await
-        .map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, String>>()?;
+    spawn_git_read(move |control| capture(&cwd, paths, control)).await
 }
 
 fn capture(
@@ -104,11 +109,7 @@ fn capture(
     control: &GitCommandControl,
 ) -> Result<PathClassifications, String> {
     let root = read_git(cwd, &["rev-parse", "--show-toplevel"], 32 * 1024, control)?;
-    let root = root
-        .strip_suffix('\n')
-        .unwrap_or(&root)
-        .trim_end_matches('\r');
-    let root = PathBuf::from(root);
+    let root = PathBuf::from(strip_git_line_ending(&root));
     let mut records = paths
         .iter()
         .map(|path| PathClassification {
@@ -129,16 +130,7 @@ fn capture(
         .iter()
         .flat_map(|path| path.bytes().chain(std::iter::once(0)))
         .collect::<Vec<_>>();
-    let mut index_args = vec!["--literal-pathspecs", "ls-files", "--cached", "-z", "--"];
-    index_args.extend(paths.iter().map(String::as_str));
-    let index = command(&root, &index_args, None, false, control).and_then(|text| {
-        nul_fields(&text).map(|fields| {
-            fields
-                .into_iter()
-                .map(str::to_owned)
-                .collect::<BTreeSet<_>>()
-        })
-    });
+    let index = observe_index(&root, &paths, control);
     let ignored = command(
         &root,
         &[
@@ -183,7 +175,9 @@ fn capture(
                 record.tracked.observe(index.contains(&record.path), "git ls-files --cached -z",
                     "Exact path membership in the live index; directories themselves are not index entries");
             }
-            Err(error) => record.errors.push(format!("tracked: {error}")),
+            Err(_) => record
+                .errors
+                .push("tracked: see observation_errors.tracked".into()),
         }
         match &ignored {
             Ok(ignored) => {
@@ -208,7 +202,9 @@ fn capture(
                         .push("ignored: Git did not return the requested path".into());
                 }
             }
-            Err(error) => record.errors.push(format!("ignored: {error}")),
+            Err(_) => record
+                .errors
+                .push("ignored: see observation_errors.ignored".into()),
         }
         match &attributes {
             Ok(attributes) => {
@@ -241,18 +237,75 @@ fn capture(
                         .push("attributes: Git did not return the requested path".into());
                 }
             }
-            Err(error) => record.errors.push(format!("attributes: {error}")),
+            Err(_) => record
+                .errors
+                .push("attributes: see observation_errors.attributes".into()),
         }
         if let Err(error) = inspect_markers(&root, record, control) {
             record.errors.push(format!("markers: {error}"));
         }
     }
+    let observation_errors = [
+        ("tracked", index.err()),
+        ("ignored", ignored.err()),
+        ("attributes", attributes.err()),
+    ]
+    .into_iter()
+    .filter_map(|(label, error)| error.map(|error| (label, error)))
+    .collect();
     Ok(PathClassifications {
         repository_root: root.to_string_lossy().into_owned(),
         labels_independent: true,
         coherent_snapshot_verified: false,
         paths: records,
+        observation_errors,
     })
+}
+
+fn observe_index(
+    root: &Path,
+    paths: &[String],
+    control: &GitCommandControl,
+) -> Result<BTreeSet<String>, String> {
+    let mut remaining = paths;
+    let mut result_bytes = 0;
+    let mut index = BTreeSet::new();
+    while !remaining.is_empty() {
+        let (batch, tail) = literal_pathspec_batch(remaining);
+        remaining = tail;
+        let mut args = vec!["--literal-pathspecs", "ls-files", "--cached", "-z", "--"];
+        args.extend(batch.iter().map(String::as_str));
+        let text = command(root, &args, None, false, control)?;
+        for name in nul_fields(&text)? {
+            if !index.contains(name) {
+                result_bytes += name.len() + 1;
+                if result_bytes > CAPTURE_LIMIT {
+                    return Err("Git classification index exceeds the supported capture limit".into());
+                }
+                index.insert(name.to_owned());
+            }
+        }
+    }
+    Ok(index)
+}
+
+/// Bound multipath literal argv, including Windows quoting overhead; a lone
+/// argument must be passed intact for the OS and Git to accept or reject.
+pub(crate) fn literal_pathspec_batch(paths: &[String]) -> (&[String], &[String]) {
+    const ARGUMENT_BUDGET: usize = 24_000;
+    let mut cost = 0usize;
+    let mut count = 0;
+    for path in paths {
+        // UTF-8 byte length times two conservatively bounds UTF-16 encoding
+        // plus escaping; fixed arguments and the executable use the reserve.
+        let next = cost.saturating_add(path.len().saturating_mul(2).saturating_add(3));
+        if count > 0 && next > ARGUMENT_BUDGET {
+            break;
+        }
+        cost = next;
+        count += 1;
+    }
+    paths.split_at(count)
 }
 
 fn command(
@@ -269,7 +322,7 @@ fn command(
         return Err(format!(
             "Git classification observation failed ({}): {}",
             output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
+            git_diagnostic(&output.stderr)
         ));
     }
     String::from_utf8(output.stdout)

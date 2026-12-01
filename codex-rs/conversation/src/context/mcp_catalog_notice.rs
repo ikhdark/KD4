@@ -26,22 +26,65 @@ pub fn mcp_catalog_incomplete_notice<'a>(
 }
 
 fn normalize_incomplete_notice(body: &str) -> Option<String> {
-    let (pending, failed) = body
+    let lists = body
         .strip_prefix(LEGACY_PREFIX)?
-        .strip_suffix(LEGACY_SUFFIX)?
-        .split_once(LEGACY_SEPARATOR)?;
-    // The legacy producer rendered Rust debug arrays. Only normalize arrays
-    // we can decode and round-trip exactly; unfamiliar forms stay untouched.
-    fn decode(body: &str) -> Option<Vec<String>> {
-        let names: Vec<String> = serde_json::from_str(body).ok()?;
-        (format!("{names:?}") == body).then_some(names)
+        .strip_suffix(LEGACY_SUFFIX)?;
+    let (pending, rest) = decode_debug_names(lists)?;
+    let (failed, rest) = decode_debug_names(rest.strip_prefix(LEGACY_SEPARATOR)?)?;
+    if !rest.is_empty() {
+        return None;
     }
-    let pending = decode(pending)?;
-    let failed = decode(failed)?;
     mcp_catalog_incomplete_notice(
         pending.iter().map(String::as_str),
         failed.iter().map(String::as_str),
     )
+}
+
+/// Consume a Rust debug array without treating punctuation inside a quoted
+/// name as notice syntax. Rust string escapes are not all valid JSON escapes.
+fn decode_debug_names(input: &str) -> Option<(Vec<String>, &str)> {
+    let mut rest = input.strip_prefix('[')?;
+    let mut names = Vec::new();
+    if let Some(tail) = rest.strip_prefix(']') {
+        return Some((names, tail));
+    }
+
+    loop {
+        rest = rest.strip_prefix('"')?;
+        let mut name = String::new();
+        loop {
+            let special = rest.find(['\\', '"'])?;
+            name.push_str(&rest[..special]);
+            let (delimiter, tail) = rest[special..].split_at(1);
+            rest = tail;
+            if delimiter == "\"" {
+                break;
+            }
+            let escape = rest.chars().next()?;
+            rest = &rest[escape.len_utf8()..];
+            name.push(match escape {
+                '\\' | '"' => escape,
+                '0' => '\0',
+                't' => '\t',
+                'n' => '\n',
+                'r' => '\r',
+                'u' => {
+                    let (hex, tail) = rest.strip_prefix('{')?.split_once('}')?;
+                    rest = tail;
+                    char::from_u32(u32::from_str_radix(hex, 16).ok()?)?
+                }
+                _ => return None,
+            });
+        }
+        names.push(name);
+        if let Some(tail) = rest.strip_prefix(']') {
+            // Unknown or noncanonical notices must not be used to suppress a
+            // real catalog transition.
+            let consumed = &input[..input.len() - tail.len()];
+            return (format!("{names:?}") == consumed).then_some((names, tail));
+        }
+        rest = rest.strip_prefix(", ")?;
+    }
 }
 
 fn availability_text(item: &ResponseItem) -> Option<&str> {

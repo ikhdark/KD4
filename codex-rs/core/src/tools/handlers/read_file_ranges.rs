@@ -37,6 +37,7 @@ pub(super) async fn read_ranges(
             .clamp(1, 8_192)
     };
 
+    let fits = |value: &serde_json::Value| super::file_projection_fits(value, invocation);
     let output = codex_tool_artifacts::source::ranges::read_ranges(
         RangeReadOptions {
             selectors: args.selectors.as_deref(),
@@ -44,6 +45,7 @@ pub(super) async fn read_ranges(
             if_file_revision: args.if_file_revision.as_deref(),
             encoding: args.encoding,
             max_bytes: remaining,
+            delivery_fits: (!script).then_some(&fits as &(dyn Fn(&serde_json::Value) -> bool + Sync)),
         },
         &invocation.cancellation_token,
         fs, path, sandbox, environment_id,

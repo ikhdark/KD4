@@ -11,6 +11,10 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::value::RawValue;
+use sha2::Digest;
+use sha2::Sha256;
+
+use crate::digest_writer::DigestWriter;
 
 use super::ArtifactOrigin;
 use super::ToolHistoryMutation;
@@ -41,15 +45,6 @@ struct ToolHistoryJournalRecord {
     writer_id: String,
     sequence: u64,
     mutation: ToolHistoryMutation,
-    checksum_sha256: String,
-}
-
-#[derive(Serialize)]
-struct ToolHistoryJournalRecordRef<'a> {
-    version: u8,
-    writer_id: &'a str,
-    sequence: u64,
-    mutation: &'a ToolHistoryMutation,
     checksum_sha256: String,
 }
 
@@ -208,62 +203,22 @@ impl ToolHistoryLoadOutcome {
     }
 }
 
+enum ToolHistoryRecoverySource {
+    CorruptLedger(Option<Vec<u8>>),
+    JournalPrefix {
+        ledger: Option<Vec<u8>>,
+        journal: Vec<u8>,
+        sequences: BTreeMap<String, u64>,
+    },
+}
+
 /// Initialization owns validation after history reconstruction, immediately
 /// before its durable replacement. Do not hash the same set during loading.
 pub async fn load_tool_history_state_for_initialization(
     codex_home: &std::path::Path,
     thread_id: &str,
 ) -> ToolHistoryLoadOutcome {
-    match load_tool_history_state_for_fork(codex_home, thread_id).await {
-        ToolHistoryLoadOutcome::RecoveredJournalPrefix { state, path, error, .. } => {
-            // The source must survive until a durable checkpoint owns its valid
-            // prefix. A failed or cancelled recovery can then safely be retried.
-            let (error, source_retired) = match persist_tool_history_checkpoint(
-                codex_home,
-                thread_id,
-                &state,
-                Arc::default(),
-                true,
-            )
-            .await
-            {
-                Ok(()) => (
-                    format!("{error}; recovered prefix checkpointed and journal quarantined"),
-                    true,
-                ),
-                Err(commit_error) => (
-                    format!("{error}; failed to checkpoint recovered prefix: {commit_error}"),
-                    false,
-                ),
-            };
-            ToolHistoryLoadOutcome::RecoveredJournalPrefix {
-                state,
-                path,
-                error,
-                source_retired,
-            }
-        }
-        ToolHistoryLoadOutcome::Corrupt { path, error, .. } => {
-            let quarantine_path = corrupt_ledger_quarantine_path(&path);
-            match tokio::fs::rename(&path, &quarantine_path).await {
-                Ok(()) => ToolHistoryLoadOutcome::Corrupt {
-                    path: quarantine_path.clone(),
-                    error: format!(
-                        "{error}; quarantined from {} to {}",
-                        path.display(),
-                        quarantine_path.display()
-                    ),
-                    source_retired: true,
-                },
-                Err(rename_error) => ToolHistoryLoadOutcome::Corrupt {
-                    path,
-                    error: format!("{error}; failed to quarantine ledger: {rename_error}"),
-                    source_retired: false,
-                },
-            }
-        }
-        outcome => outcome,
-    }
+    load_tool_history_state(codex_home, thread_id, true).await
 }
 
 fn corrupt_ledger_quarantine_path(path: &std::path::Path) -> std::path::PathBuf {
@@ -282,26 +237,189 @@ pub async fn load_tool_history_state_for_fork(
     codex_home: &std::path::Path,
     thread_id: &str,
 ) -> ToolHistoryLoadOutcome {
+    load_tool_history_state(codex_home, thread_id, false).await
+}
+
+async fn load_tool_history_state(
+    codex_home: &Path,
+    thread_id: &str,
+    repair: bool,
+) -> ToolHistoryLoadOutcome {
     let path = ledger_path(codex_home, thread_id);
-    let lock_path = path.clone();
-    let transaction = tokio::task::spawn_blocking(move || {
-        codex_file_system::acquire_atomic_write_lock(&lock_path)
-    })
-    .await
-    .map_err(|error| error.to_string())
-    .and_then(|result| result.map_err(|error| error.to_string()));
-    let _transaction = match transaction {
-        Ok(owner) => owner,
-        Err(error) => return ToolHistoryLoadOutcome::IoFailure { path, error },
+    let journal_path = journal_path(codex_home, thread_id);
+    // The live-session lease already fences ordinary startup. Independent
+    // callers may race after the snapshot lock is released, including while
+    // artifact hydration/sync is in flight. Never write back a stale snapshot.
+    for _ in 0..3 {
+        let (mut outcome, recovery) = match tokio::task::spawn_blocking({
+            let path = path.clone();
+            let journal_path = journal_path.clone();
+            move || {
+                let mut recovery = None;
+                let outcome = load_tool_history_snapshot(path, journal_path, &mut recovery);
+                (outcome, recovery)
+            }
+        })
+        .await
+        {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                return ToolHistoryLoadOutcome::IoFailure {
+                    path,
+                    error: error.to_string(),
+                };
+            }
+        };
+        let recovery = recovery.filter(|_| repair);
+        match &mut outcome {
+            ToolHistoryLoadOutcome::Loaded(state)
+            | ToolHistoryLoadOutcome::RecoveredJournalPrefix { state, .. } => {
+                hydrate_legacy_artifact_directories(codex_home, thread_id, state).await;
+            }
+            _ => {}
+        }
+        let Some(source) = recovery else {
+            return outcome;
+        };
+        if let ToolHistoryRecoverySource::JournalPrefix { .. } = &source
+            && let Err(error) =
+                codex_tool_artifacts::sync_tool_output_artifacts(codex_home, thread_id).await
+        {
+            return repair_failure(outcome, format!("failed to sync checkpoint artifacts: {error}"));
+        }
+
+        let repaired = tokio::task::spawn_blocking({
+            let path = path.clone();
+            let journal_path = journal_path.clone();
+            move || repair_tool_history_snapshot(&path, &journal_path, outcome, source)
+        })
+        .await;
+        match repaired {
+            Ok(Some(outcome)) => return outcome,
+            Ok(None) => continue,
+            Err(error) => {
+                return ToolHistoryLoadOutcome::IoFailure {
+                    path,
+                    error: error.to_string(),
+                };
+            }
+        }
+    }
+    ToolHistoryLoadOutcome::IoFailure {
+        path,
+        error: "completed-tool history changed repeatedly during recovery".to_string(),
+    }
+}
+
+fn repair_tool_history_snapshot(
+    ledger_path: &Path,
+    journal_path: &Path,
+    mut outcome: ToolHistoryLoadOutcome,
+    source: ToolHistoryRecoverySource,
+) -> Option<ToolHistoryLoadOutcome> {
+    let _transaction = match codex_file_system::acquire_atomic_write_lock(ledger_path) {
+        Ok(lock) => lock,
+        Err(error) => return Some(repair_failure(outcome, error.to_string())),
     };
-    let (mut state, checkpoint_exists, mut journal_sequences) = match tokio::fs::read(&path).await {
-        Ok(bytes) => {
-            match decode_tool_history_version::<ToolHistoryLedgerFile>(&bytes, LEDGER_VERSION) {
+    let result = match (&mut outcome, source) {
+        (
+            ToolHistoryLoadOutcome::Corrupt { path, error, source_retired },
+            ToolHistoryRecoverySource::CorruptLedger(ledger),
+        ) => match read_tool_history_source(ledger_path) {
+            Ok(current) if current == ledger => {
+                let quarantine_path = corrupt_ledger_quarantine_path(path);
+                std::fs::rename(&*path, &quarantine_path).map(|()| {
+                    *error = format!(
+                        "{error}; quarantined from {} to {}",
+                        path.display(),
+                        quarantine_path.display()
+                    );
+                    *path = quarantine_path;
+                    *source_retired = true;
+                })
+            }
+            Ok(_) => return None,
+            Err(error) => Err(error),
+        }.map_err(|error| error.to_string()),
+        (
+            ToolHistoryLoadOutcome::RecoveredJournalPrefix { state, error, source_retired, .. },
+            ToolHistoryRecoverySource::JournalPrefix { ledger, journal, sequences },
+        ) => {
+            let current = read_tool_history_source(ledger_path)
+                .and_then(|current_ledger| {
+                    if current_ledger != ledger {
+                        return Ok(false);
+                    }
+                    read_tool_history_source(journal_path).map(|current| current == Some(journal))
+                });
+            match current {
+                Ok(false) => return None,
+                Ok(true) => commit_tool_history_checkpoint(ledger_path, journal_path, state, &sequences, true)
+                    .map(|()| {
+                        *error = format!("{error}; recovered prefix checkpointed and journal quarantined");
+                        *source_retired = true;
+                    }),
+                Err(error) => Err(error.to_string()),
+            }
+        }
+        _ => unreachable!("recovery sources belong to the corresponding load outcome"),
+    };
+    Some(match result {
+        Ok(()) => outcome,
+        Err(error) => repair_failure(outcome, error),
+    })
+}
+
+fn repair_failure(mut outcome: ToolHistoryLoadOutcome, failure: String) -> ToolHistoryLoadOutcome {
+    match &mut outcome {
+        ToolHistoryLoadOutcome::RecoveredJournalPrefix { error, .. } => {
+            *error = format!("{error}; failed to checkpoint recovered prefix: {failure}");
+        }
+        ToolHistoryLoadOutcome::Corrupt { error, .. } => {
+            *error = format!("{error}; failed to quarantine ledger: {failure}");
+        }
+        _ => {}
+    }
+    outcome
+}
+
+fn load_tool_history_snapshot(
+    path: std::path::PathBuf,
+    journal_path: std::path::PathBuf,
+    recovery: &mut Option<ToolHistoryRecoverySource>,
+) -> ToolHistoryLoadOutcome {
+    let transaction = match codex_file_system::acquire_atomic_write_lock(&path) {
+        Ok(owner) => owner,
+        Err(error) => {
+            return ToolHistoryLoadOutcome::IoFailure {
+                path,
+                error: error.to_string(),
+            };
+        }
+    };
+    let ledger = match read_tool_history_source(&path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return ToolHistoryLoadOutcome::IoFailure {
+                path,
+                error: error.to_string(),
+            };
+        }
+    };
+    // Ledger replacement and journal append/retirement share this transaction.
+    // Capture both inputs before releasing it; the child can replay the immutable
+    // bytes and read artifacts (which have their own verification) independently.
+    let journal = read_tool_history_source(&journal_path);
+    drop(transaction);
+    let checkpoint_exists = ledger.is_some();
+    let (mut state, mut journal_sequences) = match ledger.as_deref() {
+        Some(bytes) => {
+            match decode_tool_history_version::<ToolHistoryLedgerFile>(bytes, LEDGER_VERSION) {
                 Ok(mut file) => {
                     // Ordered recovery mutations need origins, not expensive
                     // receipt derivation. Derive final candidates after replay.
                     file.state.rebuild_artifact_index();
-                    (file.state, true, file.journal_sequences)
+                    (file.state, file.journal_sequences)
                 }
                 Err(ToolHistoryJournalLoadError::UnsupportedVersion(found)) => {
                     return ToolHistoryLoadOutcome::UnsupportedVersion {
@@ -311,6 +429,7 @@ pub async fn load_tool_history_state_for_fork(
                     };
                 }
                 Err(error) => {
+                    *recovery = Some(ToolHistoryRecoverySource::CorruptLedger(ledger));
                     return ToolHistoryLoadOutcome::Corrupt {
                         path,
                         error: format!("{error:?}"),
@@ -319,54 +438,68 @@ pub async fn load_tool_history_state_for_fork(
                 }
             }
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            (ToolHistoryState::default(), false, BTreeMap::new())
+        None => (ToolHistoryState::default(), BTreeMap::new()),
+    };
+    match journal {
+        Ok(Some(bytes)) => {
+            match replay_tool_history_journal_bytes(
+                &journal_path,
+                &bytes,
+                &mut state,
+                &mut journal_sequences,
+                true,
+                |_, _, _| {},
+            ) {
+                Ok(()) => {}
+                Err(ToolHistoryJournalLoadError::Corrupt(error)) => {
+                    // Replay applied each checksummed record before the invalid
+                    // one, a state that was durably reached, as with a torn tail.
+                    state.refresh_derived_and_indexes();
+                    *recovery = Some(ToolHistoryRecoverySource::JournalPrefix {
+                        ledger,
+                        journal: bytes,
+                        sequences: journal_sequences,
+                    });
+                    return ToolHistoryLoadOutcome::RecoveredJournalPrefix {
+                        state,
+                        path: journal_path,
+                        error,
+                        source_retired: false,
+                    };
+                }
+                Err(ToolHistoryJournalLoadError::UnsupportedVersion(found)) => {
+                    return ToolHistoryLoadOutcome::UnsupportedVersion {
+                        path: journal_path,
+                        found,
+                        supported: JOURNAL_VERSION,
+                    };
+                }
+                Err(ToolHistoryJournalLoadError::Io(error)) => {
+                    return ToolHistoryLoadOutcome::IoFailure {
+                        path: journal_path,
+                        error,
+                    };
+                }
+            }
         }
+        Ok(None) if !checkpoint_exists => return ToolHistoryLoadOutcome::Missing,
+        Ok(None) => {}
         Err(error) => {
             return ToolHistoryLoadOutcome::IoFailure {
-                path,
+                path: journal_path,
                 error: error.to_string(),
             };
         }
-    };
-    let journal_path = journal_path(codex_home, thread_id);
-    let journal_exists =
-        match replay_tool_history_journal(&journal_path, &mut state, &mut journal_sequences, true)
-            .await
-        {
-            Ok(exists) => exists,
-            Err(ToolHistoryJournalLoadError::Corrupt(error)) => {
-                // Replay applied each checksummed record before the invalid
-                // one, a state that was durably reached, as with a torn tail.
-                state.refresh_derived_and_indexes();
-                hydrate_legacy_artifact_directories(codex_home, thread_id, &mut state).await;
-                return ToolHistoryLoadOutcome::RecoveredJournalPrefix {
-                    state,
-                    path: journal_path,
-                    error,
-                    source_retired: false,
-                };
-            }
-            Err(ToolHistoryJournalLoadError::UnsupportedVersion(found)) => {
-                return ToolHistoryLoadOutcome::UnsupportedVersion {
-                    path: journal_path,
-                    found,
-                    supported: JOURNAL_VERSION,
-                };
-            }
-            Err(ToolHistoryJournalLoadError::Io(error)) => {
-                return ToolHistoryLoadOutcome::IoFailure {
-                    path: journal_path,
-                    error,
-                };
-            }
-        };
-    if !checkpoint_exists && !journal_exists {
-        ToolHistoryLoadOutcome::Missing
-    } else {
-        state.refresh_derived_and_indexes();
-        hydrate_legacy_artifact_directories(codex_home, thread_id, &mut state).await;
-        ToolHistoryLoadOutcome::Loaded(state)
+    }
+    state.refresh_derived_and_indexes();
+    ToolHistoryLoadOutcome::Loaded(state)
+}
+
+fn read_tool_history_source(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -414,19 +547,24 @@ async fn hydrate_legacy_artifact_directories(
     }
 }
 
-async fn replay_tool_history_journal(
-    path: &std::path::Path,
-    state: &mut ToolHistoryState,
+fn replay_tool_history_journal(
+    path: &Path,
     checkpoint_sequences: &mut BTreeMap<String, u64>,
-    apply: bool,
-) -> Result<bool, ToolHistoryJournalLoadError> {
-    let bytes = match tokio::fs::read(path).await {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(ToolHistoryJournalLoadError::Io(error.to_string())),
-    };
-    replay_tool_history_journal_bytes(path, &bytes, state, checkpoint_sequences, apply)?;
-    Ok(true)
+    on_record: impl FnMut(&str, u64, &str),
+) -> Result<(), ToolHistoryJournalLoadError> {
+    let bytes = read_tool_history_source(path)
+        .map_err(|error| ToolHistoryJournalLoadError::Io(error.to_string()))?;
+    if let Some(bytes) = bytes {
+        replay_tool_history_journal_bytes(
+            path,
+            &bytes,
+            &mut ToolHistoryState::default(),
+            checkpoint_sequences,
+            false,
+            on_record,
+        )?;
+    }
+    Ok(())
 }
 
 fn replay_tool_history_journal_bytes(
@@ -435,6 +573,7 @@ fn replay_tool_history_journal_bytes(
     state: &mut ToolHistoryState,
     checkpoint_sequences: &mut BTreeMap<String, u64>,
     apply: bool,
+    mut on_record: impl FnMut(&str, u64, &str),
 ) -> Result<(), ToolHistoryJournalLoadError> {
     let mut offset = 0_usize;
     let mut writer_sequences = BTreeMap::<String, u64>::new();
@@ -466,14 +605,14 @@ fn replay_tool_history_journal_bytes(
             )));
         }
         if let Some(previous) = writer_sequences.insert(record.writer_id.clone(), record.sequence)
-            && record.sequence != previous.saturating_add(1)
+            && previous.checked_add(1) != Some(record.sequence)
         {
             return Err(ToolHistoryJournalLoadError::Corrupt(format!(
                 "non-contiguous journal sequence for writer {}: {previous} then {}",
                 record.writer_id, record.sequence
             )));
         }
-        let checkpoint = checkpoint_sequences.entry(record.writer_id).or_default();
+        let checkpoint = checkpoint_sequences.entry(record.writer_id.clone()).or_default();
         if record.sequence > *checkpoint {
             if record.sequence != checkpoint.saturating_add(1) {
                 return Err(ToolHistoryJournalLoadError::Corrupt(format!(
@@ -490,6 +629,7 @@ fn replay_tool_history_journal_bytes(
             }
             *checkpoint = record.sequence;
         }
+        on_record(&record.writer_id, record.sequence, &checksum);
     }
     if offset != bytes.len() {
         tracing::warn!(target: "codex_core::tool_history",
@@ -534,14 +674,18 @@ fn tool_history_journal_checksum(
     sequence: u64,
     mutation: &(impl Serialize + ?Sized),
 ) -> Result<String, String> {
-    let bytes = serde_json::to_vec(&ToolHistoryJournalChecksumRef {
-        version: JOURNAL_VERSION,
-        writer_id,
-        sequence,
-        mutation,
-    })
+    let mut hasher = Sha256::new();
+    serde_json::to_writer(
+        DigestWriter(&mut hasher),
+        &ToolHistoryJournalChecksumRef {
+            version: JOURNAL_VERSION,
+            writer_id,
+            sequence,
+            mutation,
+        },
+    )
     .map_err(|error| format!("failed to serialize tool-history journal checksum: {error}"))?;
-    Ok(sha256(&bytes))
+    Ok(hex::encode(hasher.finalize()))
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -563,15 +707,40 @@ fn journal_stamp(path: &Path) -> std::io::Result<Option<JournalStamp>> {
     }
 }
 
+struct ValidatedJournalSources {
+    ledger: Option<JournalStamp>,
+    journal: Option<JournalStamp>,
+    sequences: BTreeMap<String, u64>,
+}
+
 /// Owned by the persistence worker, under the existing per-thread I/O permit.
-/// Unknown startup state or any observed external write invalidates the replay
-/// boundary; only a successful checkpoint establishes a trusted boundary.
 #[derive(Default)]
 pub struct ToolHistoryJournalWriter {
     file: Option<std::fs::File>,
-    journal_stamp: Option<JournalStamp>,
-    ledger_stamp: Option<JournalStamp>,
-    sequences: Option<BTreeMap<String, u64>>,
+    // Append admission can validate the sources without owning an open handle
+    // or trusting their sequence boundary for checkpoint publication.
+    validated_sources: Option<ValidatedJournalSources>,
+    // Only successful checkpoint publication establishes a trusted boundary
+    // for superseding existing journal mutations with the worker's mirror.
+    checkpoint_boundary_trusted: bool,
+}
+
+impl ToolHistoryJournalWriter {
+    fn invalidate_sources(&mut self) {
+        self.file = None;
+        self.validated_sources = None;
+        self.checkpoint_boundary_trusted = false;
+    }
+
+    fn sources_match(
+        &self,
+        ledger: Option<&Option<JournalStamp>>,
+        journal: &Option<JournalStamp>,
+    ) -> bool {
+        self.validated_sources
+            .as_ref()
+            .is_some_and(|sources| ledger == Some(&sources.ledger) && journal == &sources.journal)
+    }
 }
 
 pub async fn persist_tool_history_state(
@@ -588,159 +757,171 @@ pub async fn persist_tool_history_state_with_writer(
     state: &ToolHistoryState,
     writer: Arc<std::sync::Mutex<ToolHistoryJournalWriter>>,
 ) -> Result<(), String> {
-    persist_tool_history_checkpoint(codex_home, thread_id, state, writer, false).await
-}
-
-async fn persist_tool_history_checkpoint(
-    codex_home: &std::path::Path,
-    thread_id: &str,
-    state: &ToolHistoryState,
-    writer: Arc<std::sync::Mutex<ToolHistoryJournalWriter>>,
-    quarantine_corrupt_journal: bool,
-) -> Result<(), String> {
     codex_tool_artifacts::sync_tool_output_artifacts(codex_home, thread_id)
         .await
         .map_err(|error| format!("failed to sync checkpoint artifacts: {error}"))?;
     let path = ledger_path(codex_home, thread_id);
     let journal_path = journal_path(codex_home, thread_id);
-    let lock_path = path.clone();
-    let transaction_owner = tokio::task::spawn_blocking(move || {
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || {
         // The transaction lock lives in the ledger directory; report its
         // creation failure as the ledger-directory failure it is.
-        if let Some(directory) = lock_path.parent() {
+        if let Some(directory) = path.parent() {
             std::fs::create_dir_all(directory)
                 .map_err(|err| format!("failed to create tool-history ledger directory: {err}"))?;
         }
-        codex_file_system::acquire_atomic_write_lock(&lock_path).map_err(|error| error.to_string())
-    })
-    .await
-    .map_err(|error| error.to_string())??;
-    if state.is_persisted_empty()
-        && tool_history_storage_is_definitely_absent(&path, &journal_path).await
-    {
-        return Ok(());
-    }
-    // Production callers hold the per-thread I/O permit: this snapshot
-    // supersedes every record currently in the journal, including old writers.
-    let cached_boundary = {
-        let writer = Arc::clone(&writer);
-        let path = path.clone();
-        let journal_path = journal_path.clone();
-        tokio::task::spawn_blocking(move || {
-            let writer = writer
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (journal_stamp(&path).ok().as_ref() == Some(&writer.ledger_stamp)
-                && journal_stamp(&journal_path).ok().as_ref() == Some(&writer.journal_stamp))
-            .then(|| writer.sequences.clone())
-            .flatten()
-        })
-        .await
-        .map_err(|error| error.to_string())?
-    };
-    let journal_sequences = if let Some(sequences) = cached_boundary {
-        sequences
-    } else {
-        let mut journal_sequences = match tokio::fs::read(&path).await {
-            Ok(bytes) => {
-                decode_tool_history_version::<CheckpointSequences>(&bytes, LEDGER_VERSION)
-                    .map_err(|error| {
-                        format!("failed to read checkpoint journal boundary: {error:?}")
-                    })?
-                    .journal_sequences
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-            Err(error) => {
-                return Err(format!(
-                    "failed to read checkpoint journal boundary: {error}"
-                ));
-            }
-        };
-        match replay_tool_history_journal(
-            &journal_path,
-            &mut ToolHistoryState::default(),
-            &mut journal_sequences,
-            false,
-        )
-        .await
-        {
-            Ok(_) => {}
-            Err(ToolHistoryJournalLoadError::Corrupt(_)) if quarantine_corrupt_journal => {}
-            Err(error) => {
-                return Err(format!(
-                    "failed to validate checkpoint journal boundary: {error:?}"
-                ));
-            }
+        let _transaction = codex_file_system::acquire_atomic_write_lock(&path)
+            .map_err(|error| error.to_string())?;
+        if state.is_persisted_empty() && tool_history_storage_is_definitely_absent(&path, &journal_path) {
+            return Ok(());
         }
-        journal_sequences
-    };
-    let bytes = serde_json::to_vec(&ToolHistoryLedgerRef {
-        version: LEDGER_VERSION,
-        journal_sequences: &journal_sequences,
-        state,
-    })
-    .map_err(|err| format!("failed to serialize tool-history ledger: {err}"))?;
-    tokio::task::spawn_blocking(move || {
-        let _transaction_owner = transaction_owner;
         let mut writer = writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        writer.sequences = None;
-        // Close the retained handle before checkpoint compaction removes it.
-        writer.file = None;
-        let directory = path
-            .parent()
-            .ok_or_else(|| "tool-history ledger has no parent directory".to_string())?;
-        std::fs::create_dir_all(directory)
-            .map_err(|err| format!("failed to create tool-history ledger directory: {err}"))?;
-        let mut temp = tempfile::NamedTempFile::new_in(directory)
-            .map_err(|err| format!("failed to create tool-history ledger temporary: {err}"))?;
-        temp.write_all(&bytes)
-            .map_err(|err| format!("failed to write tool-history ledger: {err}"))?;
-        temp.as_file_mut()
-            .sync_all()
-            .map_err(|err| format!("failed to sync tool-history ledger: {err}"))?;
-        codex_file_system::persist_synced_file(temp, &path, directory)
-            .map_err(|err| format!("failed to commit tool-history ledger: {err}"))?;
-        // Commit first: a crash before retiring the source replays only records
-        // beyond this checkpoint's sequence boundary, never loses its prefix.
-        let retire = if quarantine_corrupt_journal {
-            std::fs::rename(&journal_path, corrupt_ledger_quarantine_path(&journal_path))
+        // Production callers hold the per-thread I/O permit: this snapshot
+        // supersedes every record currently in the journal, including old writers.
+        let ledger_stamp = journal_stamp(&path).ok();
+        let current_journal_stamp = journal_stamp(&journal_path).ok();
+        let trusted_boundary = current_journal_stamp
+            .as_ref()
+            .is_some_and(|journal| writer.sources_match(ledger_stamp.as_ref(), journal));
+        let journal_sequences = if let Some(sources) = writer
+            .validated_sources
+            .take()
+            .filter(|_| trusted_boundary && writer.checkpoint_boundary_trusted)
+        {
+            sources.sequences
         } else {
-            std::fs::remove_file(&journal_path)
+            let mut sequences = read_checkpoint_sequences(&path)
+                .map_err(|error| format!("failed to read checkpoint journal boundary: {error:?}"))?;
+            replay_tool_history_journal(&journal_path, &mut sequences, |_, _, _| {})
+                .map_err(|error| format!("failed to validate checkpoint journal boundary: {error:?}"))?;
+            sequences
         };
-        match retire {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(format!(
-                    "failed to clear compacted tool-history journal: {error}"
-                ));
-            }
-        }
-        sync_tool_history_ledger_directory(directory)?;
-        writer.ledger_stamp = journal_stamp(&path).map_err(|error| error.to_string())?;
-        writer.journal_stamp = None;
-        writer.sequences = Some(journal_sequences);
+        // Close the retained handle before compaction removes it. Partial
+        // publication must not leave either cache usable.
+        writer.invalidate_sources();
+        commit_tool_history_checkpoint(&path, &journal_path, &state, &journal_sequences, false)?;
+        writer.validated_sources = Some(ValidatedJournalSources {
+            ledger: journal_stamp(&path).map_err(|error| error.to_string())?,
+            journal: None,
+            sequences: journal_sequences,
+        });
+        writer.checkpoint_boundary_trusted = true;
         Ok(())
     })
     .await
     .map_err(|err| format!("tool-history ledger writer failed: {err}"))?
 }
 
-async fn tool_history_storage_is_definitely_absent(
-    ledger_path: &std::path::Path,
-    journal_path: &std::path::Path,
-) -> bool {
-    for path in [ledger_path, journal_path] {
-        match tokio::fs::try_exists(path).await {
-            Ok(false) => {}
-            Ok(true) | Err(_) => return false,
-        }
+fn read_checkpoint_sequences(path: &Path) -> Result<BTreeMap<String, u64>, ToolHistoryJournalLoadError> {
+    let bytes = read_tool_history_source(path)
+        .map_err(|error| ToolHistoryJournalLoadError::Io(error.to_string()))?;
+    match bytes {
+        Some(bytes) => Ok(decode_tool_history_version::<CheckpointSequences>(&bytes, LEDGER_VERSION)?
+            .journal_sequences),
+        None => Ok(BTreeMap::new()),
     }
-    true
 }
 
+fn commit_tool_history_checkpoint(
+    path: &Path,
+    journal_path: &Path,
+    state: &ToolHistoryState,
+    journal_sequences: &BTreeMap<String, u64>,
+    quarantine_corrupt_journal: bool,
+) -> Result<(), String> {
+    let bytes = serde_json::to_vec(&ToolHistoryLedgerRef {
+        version: LEDGER_VERSION,
+        journal_sequences,
+        state,
+    })
+    .map_err(|err| format!("failed to serialize tool-history ledger: {err}"))?;
+    let directory = path
+        .parent()
+        .ok_or_else(|| "tool-history ledger has no parent directory".to_string())?;
+    let mut temp = tempfile::NamedTempFile::new_in(directory)
+        .map_err(|err| format!("failed to create tool-history ledger temporary: {err}"))?;
+    temp.write_all(&bytes)
+        .map_err(|err| format!("failed to write tool-history ledger: {err}"))?;
+    temp.as_file_mut()
+        .sync_all()
+        .map_err(|err| format!("failed to sync tool-history ledger: {err}"))?;
+    codex_file_system::persist_synced_file(temp, path, directory)
+        .map_err(|err| format!("failed to commit tool-history ledger: {err}"))?;
+    // Commit first: a crash before retiring the source replays only records
+    // beyond this checkpoint's sequence boundary, never loses its prefix.
+    let retire = if quarantine_corrupt_journal {
+        std::fs::rename(journal_path, corrupt_ledger_quarantine_path(journal_path))
+    } else {
+        std::fs::remove_file(journal_path)
+    };
+    match retire {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "failed to clear compacted tool-history journal: {error}"
+            ));
+        }
+    }
+    sync_tool_history_ledger_directory(directory)
+}
+
+fn tool_history_storage_is_definitely_absent(ledger_path: &Path, journal_path: &Path) -> bool {
+    [ledger_path, journal_path]
+        .into_iter()
+        .all(|path| matches!(path.try_exists(), Ok(false)))
+}
+
+struct PreparedJournalRecord {
+    sequence: u64,
+    offset: usize,
+    checksum: String,
+}
+
+fn prepare_tool_history_mutations(
+    writer_id: &str,
+    mutations: &[(u64, ToolHistoryMutation)],
+) -> Result<(Vec<u8>, Vec<PreparedJournalRecord>), String> {
+    let mut bytes = Vec::new();
+    let mut records = Vec::<PreparedJournalRecord>::with_capacity(mutations.len());
+    for (sequence, mutation) in mutations {
+        if *sequence == 0
+            || records
+                .last()
+                .is_some_and(|last| last.sequence.checked_add(1) != Some(*sequence))
+        {
+            return Err(format!("non-contiguous tool-history append sequence {sequence}"));
+        }
+        let offset = bytes.len();
+        serde_json::to_writer(
+            &mut bytes,
+            &ToolHistoryJournalChecksumRef {
+                version: JOURNAL_VERSION,
+                writer_id,
+                sequence: *sequence,
+                mutation,
+            },
+        )
+        .map_err(|error| format!("failed to serialize tool-history journal: {error}"))?;
+        // The checksum envelope is the record without its final checksum
+        // field. Hash it before replacing the closing brace, keeping the exact
+        // v1 bytes without serializing the potentially large mutation twice.
+        let checksum = sha256(&bytes[offset..]);
+        bytes.truncate(bytes.len() - 1);
+        bytes.extend_from_slice(b",\"checksum_sha256\":\"");
+        bytes.extend_from_slice(checksum.as_bytes());
+        bytes.extend_from_slice(b"\"}\n");
+        records.push(PreparedJournalRecord { sequence: *sequence, offset, checksum });
+    }
+    Ok((bytes, records))
+}
+
+/// Append a contiguous sequence batch. A matching retry of records still in
+/// the validated journal is idempotent; compacted sequence numbers cannot be
+/// reused. After replacing a failed batch with a full checkpoint, callers
+/// must start a fresh writer identity before issuing different mutations.
 pub async fn persist_tool_history_mutations_with_writer(
     codex_home: &std::path::Path,
     thread_id: &str,
@@ -752,67 +933,63 @@ pub async fn persist_tool_history_mutations_with_writer(
         return Ok(0);
     }
     let path = journal_path(codex_home, thread_id);
-    let mut bytes = Vec::new();
-    for (sequence, mutation) in mutations {
-        let checksum_sha256 = tool_history_journal_checksum(writer_id, *sequence, mutation)?;
-        serde_json::to_writer(
-            &mut bytes,
-            &ToolHistoryJournalRecordRef {
-                version: JOURNAL_VERSION,
-                writer_id,
-                sequence: *sequence,
-                mutation,
-                checksum_sha256,
-            },
-        )
-        .map_err(|error| format!("failed to serialize tool-history journal: {error}"))?;
-        bytes.push(b'\n');
-    }
-    let persisted_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    let writer_id = writer_id.to_string();
-    let final_sequence = mutations
-        .last()
-        .map(|(sequence, _)| *sequence)
-        .unwrap_or_default();
     let ledger = ledger_path(codex_home, thread_id);
+    let writer_id = writer_id.to_owned();
+    let mutations = mutations.to_vec();
     tokio::task::spawn_blocking(move || {
+        let (bytes, records) = prepare_tool_history_mutations(&writer_id, &mutations)?;
+        drop(mutations);
         let _transaction = codex_file_system::acquire_atomic_write_lock(&ledger)
             .map_err(|error| error.to_string())?;
         let mut writer = writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let current_stamp = journal_stamp(&path).map_err(|error| error.to_string())?;
-        let unchanged = current_stamp == writer.journal_stamp;
-        if !unchanged || journal_stamp(&ledger).ok().as_ref() != Some(&writer.ledger_stamp) {
-            writer.sequences = None;
-            writer.file = None;
+        let ledger_stamp = journal_stamp(&ledger).ok();
+        if !writer.sources_match(ledger_stamp.as_ref(), &current_stamp) {
+            writer.invalidate_sources();
         }
-        if writer.file.is_none() {
-            // Validate an unknown or externally changed source before opening
-            // an append handle (including before repairing an incomplete tail).
-            // A journal may begin after records already compacted into the ledger.
-            let mut checkpoint_sequences = match std::fs::read(&ledger) {
-                Ok(bytes) => {
-                    decode_tool_history_version::<CheckpointSequences>(&bytes, LEDGER_VERSION)
-                        .map_err(|error| format!("tool-history writes disabled: {error:?}"))?
-                        .journal_sequences
+        // If the caller did not observe an earlier append, only the new suffix
+        // is writable. Verify the overlapping payloads from the journal itself;
+        // a checkpoint boundary alone cannot authenticate a reused sequence.
+        let matching = |sources: &ValidatedJournalSources| {
+            sources
+                .sequences
+                .get(writer_id.as_str())
+                .is_none_or(|sequence| records[0].sequence > *sequence)
+        };
+        let mut matched_records = 0;
+        let mut sequences = if let Some(sources) = writer.validated_sources.take().filter(matching) {
+            sources.sequences
+        } else {
+            let mut sequences = read_checkpoint_sequences(&ledger)
+                .map_err(|error| format!("tool-history writes disabled: {error:?}"))?;
+            replay_tool_history_journal(&path, &mut sequences, |source, sequence, checksum| {
+                if source == writer_id.as_str()
+                    && records.get(matched_records).is_some_and(|record| {
+                        record.sequence == sequence && record.checksum.as_str() == checksum
+                    })
+                {
+                    matched_records += 1;
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-                Err(error) => return Err(format!("failed to read tool-history ledger: {error}")),
-            };
-            match std::fs::read(&path) {
-                Ok(bytes) => replay_tool_history_journal_bytes(
-                    &path,
-                    &bytes,
-                    &mut ToolHistoryState::default(),
-                    &mut checkpoint_sequences,
-                    false,
-                )
-                .map_err(|error| format!("tool-history writes disabled: {error:?}"))?,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(format!("failed to read tool-history journal: {error}")),
-            }
+            })
+            .map_err(|error| format!("tool-history writes disabled: {error:?}"))?;
+            sequences
+        };
+        let Some(first_new) = records.get(matched_records) else {
+            // There was no append, so preserve the preceding durability and
+            // leave any torn suffix for the next append/checkpoint.
+            return Ok(0);
+        };
+        let boundary = sequences.get(writer_id.as_str()).copied().unwrap_or_default();
+        if boundary.checked_add(1) != Some(first_new.sequence) {
+            return Err(format!(
+                "tool-history append starts at sequence {} after boundary {boundary}; overlapping records must match the retained journal",
+                first_new.sequence
+            ));
         }
+        let bytes = &bytes[first_new.offset..];
+        let persisted_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         let directory = path
             .parent()
             .ok_or_else(|| "tool-history journal has no parent directory".to_string())?;
@@ -868,20 +1045,32 @@ pub async fn persist_tool_history_mutations_with_writer(
         let append_offset = file
             .seek(SeekFrom::End(0))
             .map_err(|error| format!("failed to seek tool-history journal append: {error}"))?;
-        file.write_all(&bytes)
-            .map_err(|error| format!("failed to append tool-history journal: {error}"))?;
-        writer.journal_stamp = journal_stamp(&path).map_err(|error| error.to_string())?;
-        if (retained && append_offset != existing_len)
-            || writer
-                .journal_stamp
-                .as_ref()
-                .is_none_or(|stamp| stamp.len != append_offset.saturating_add(persisted_bytes))
-        {
-            writer.sequences = None;
+        if retained && append_offset != existing_len {
+            writer.invalidate_sources();
+            return Err("tool-history journal changed before append".to_string());
         }
-        writer.file = Some(file);
-        if let Some(sequences) = &mut writer.sequences {
-            sequences.insert(writer_id, final_sequence);
+        file.write_all(bytes).map_err(|error| {
+            writer.invalidate_sources();
+            format!("failed to append tool-history journal: {error}")
+        })?;
+        // write_all under the transaction lock is the append acknowledgement.
+        // If the post-write metadata cannot validate the cache, discard only
+        // the cache rather than reporting a retryable error for accepted bytes.
+        let appended_stamp = journal_stamp(&path).ok().flatten();
+        if let Some(ledger) = ledger_stamp
+            && appended_stamp
+                .as_ref()
+                .is_some_and(|stamp| stamp.len == append_offset.saturating_add(persisted_bytes))
+        {
+            sequences.insert(writer_id, records.last().expect("nonempty batch").sequence);
+            writer.validated_sources = Some(ValidatedJournalSources {
+                ledger,
+                journal: appended_stamp,
+                sequences,
+            });
+            writer.file = Some(file);
+        } else {
+            writer.invalidate_sources();
         }
         // Appends must be visible to readers, but crash durability belongs to
         // the ordered terminal checkpoint, alongside the rollout flush.

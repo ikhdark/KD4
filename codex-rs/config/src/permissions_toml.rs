@@ -3,6 +3,10 @@ use std::collections::BTreeMap;
 use crate::merge::merge_owned_toml_values;
 use codex_protocol::permissions::FileSystemAccessMode;
 use schemars::JsonSchema;
+use schemars::r#gen::SchemaGenerator;
+use schemars::schema::Schema;
+use schemars::schema::SchemaObject;
+use schemars::schema::SubschemaValidation;
 use serde::Deserialize;
 use serde::Serialize;
 use thiserror::Error;
@@ -166,6 +170,8 @@ fn merge_permission_profiles(
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
+// Schemars 0.8 drops the flattened map's value constraint unless the base object is closed.
+#[schemars(deny_unknown_fields)]
 pub struct WorkspaceRootsToml {
     #[serde(flatten)]
     pub entries: BTreeMap<String, bool>,
@@ -180,6 +186,8 @@ impl WorkspaceRootsToml {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
+// As with workspace roots, keep the flattened map's value constraints in the schema.
+#[schemars(deny_unknown_fields)]
 pub struct FilesystemPermissionsToml {
     /// Optional maximum depth for expanding unreadable glob patterns on
     /// platforms that snapshot glob matches before sandbox startup.
@@ -198,8 +206,35 @@ impl FilesystemPermissionsToml {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
 #[serde(untagged)]
 pub enum FilesystemPermissionToml {
+    #[schemars(with = "FilesystemAccessModeInput")]
     Access(FileSystemAccessMode),
+    #[schemars(with = "BTreeMap<String, FilesystemAccessModeInput>")]
     Scoped(BTreeMap<String, FileSystemAccessMode>),
+}
+
+/// TOML still accepts the legacy `none` alias for `deny`.
+struct FilesystemAccessModeInput;
+
+impl JsonSchema for FilesystemAccessModeInput {
+    fn schema_name() -> String {
+        "FilesystemAccessModeInput".to_owned()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        Schema::Object(SchemaObject {
+            subschemas: Some(Box::new(SubschemaValidation {
+                any_of: Some(vec![
+                    generator.subschema_for::<FileSystemAccessMode>(),
+                    Schema::Object(SchemaObject {
+                        const_value: Some("none".into()),
+                        ..Default::default()
+                    }),
+                ]),
+                ..Default::default()
+            })),
+            ..Default::default()
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]

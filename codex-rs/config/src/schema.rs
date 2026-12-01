@@ -82,10 +82,91 @@ pub fn canonicalize(value: &Value) -> Value {
     }
 }
 
+/// Apply TOML-specific annotations to each Draft 7 schema node, not to values
+/// stored in examples, enums, or defaults.
+fn normalize_toml_schema(schema: &mut Value) {
+    let Some(schema) = schema.as_object_mut() else {
+        return;
+    };
+
+    if schema.get("type").and_then(Value::as_str) == Some("integer") {
+        let bounds = match schema.get("format").and_then(Value::as_str) {
+            Some("int8") => Some((Value::from(i8::MIN), Value::from(i8::MAX))),
+            Some("int16") => Some((Value::from(i16::MIN), Value::from(i16::MAX))),
+            Some("int32") => Some((Value::from(i32::MIN), Value::from(i32::MAX))),
+            Some("int64") => Some((Value::from(i64::MIN), Value::from(i64::MAX))),
+            Some("uint8") => Some((Value::from(0), Value::from(u8::MAX))),
+            Some("uint16") => Some((Value::from(0), Value::from(u16::MAX))),
+            Some("uint32") => Some((Value::from(0), Value::from(u32::MAX))),
+            Some("uint64") => Some((Value::from(0), Value::from(u64::MAX))),
+            // The widths of isize and usize depend on the target.
+            _ => None,
+        };
+        if let Some((min, max)) = bounds {
+            // Keep explicit field ranges. Work in JSON rather than the
+            // schemars f64 bounds so the 64-bit endpoints stay exact.
+            schema.entry("minimum").or_insert(min);
+            schema.entry("maximum").or_insert(max);
+        }
+    }
+
+    if let Some(mut default) = schema.remove("default") {
+        if normalize_toml_default(&mut default) {
+            schema.insert("default".to_string(), default);
+        }
+    }
+
+    for key in ["definitions", "properties", "patternProperties", "dependencies"] {
+        if let Some(children) = schema.get_mut(key).and_then(Value::as_object_mut) {
+            for child in children.values_mut() {
+                normalize_toml_schema(child);
+            }
+        }
+    }
+    for key in [
+        "additionalItems",
+        "additionalProperties",
+        "allOf",
+        "anyOf",
+        "contains",
+        "else",
+        "if",
+        "items",
+        "not",
+        "oneOf",
+        "propertyNames",
+        "then",
+    ] {
+        if let Some(child) = schema.get_mut(key) {
+            if let Some(children) = child.as_array_mut() {
+                for child in children {
+                    normalize_toml_schema(child);
+                }
+            } else {
+                normalize_toml_schema(child);
+            }
+        }
+    }
+}
+
+/// Serde serializes absent options as null; the equivalent TOML table omits
+/// those keys. A null at the root or in an array has no TOML representation.
+fn normalize_toml_default(value: &mut Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Object(entries) => {
+            entries.retain(|_, value| !value.is_null());
+            entries.values_mut().all(normalize_toml_default)
+        }
+        Value::Array(items) => items.iter_mut().all(normalize_toml_default),
+        _ => true,
+    }
+}
+
 /// Render the config schema as pretty-printed JSON.
 pub fn config_schema_json() -> anyhow::Result<Vec<u8>> {
-    let schema = config_schema();
-    let value = serde_json::to_value(schema)?;
+    let mut value = serde_json::to_value(config_schema())?;
+    normalize_toml_schema(&mut value);
     let value = canonicalize(&value);
     let json = serde_json::to_vec_pretty(&value)?;
     Ok(json)

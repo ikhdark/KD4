@@ -1,6 +1,8 @@
 //! Shared tool definitions and Responses API tool primitives that can live
 //! outside `codex-core`.
 
+#![recursion_limit = "256"]
+
 pub mod builtin_specs;
 mod code_mode;
 mod dynamic_tool;

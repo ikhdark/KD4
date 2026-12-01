@@ -4,17 +4,43 @@ use std::borrow::Cow;
 
 pub const LOCATOR: &str = "context:desktop";
 
-fn is_deferred_heading(heading: &str) -> bool {
-    matches!(
-        heading,
-        "Automations"
-            | "Thread Coordination"
-            | "Worktrees"
-            | "Sidebar Organization"
-            | "Pull request diff links"
-            | "Inline Code Comments"
-            | "Inline Artifact Follow-Ups"
-    )
+const SECTION_SEPARATOR: &str = "\n### ";
+
+/// The callable names in the supported Desktop guidance, by section. Do not
+/// infer tools from arbitrary backticked identifiers such as argument names.
+fn deferred_section(section: &str) -> Option<(&str, &'static [&'static str])> {
+    let heading = section.lines().next().unwrap_or_default().trim();
+    let tools: &[&str] = match heading {
+        "Automations" => &["automation_update", "set_thread_archived"],
+        "Thread Coordination" => &[
+            "create_thread",
+            "fork_thread",
+            "handoff_thread",
+            "list_archived_threads",
+            "list_threads",
+            "read_thread",
+            "send_message_to_thread",
+            "set_thread_archived",
+            "set_thread_pinned",
+            "set_thread_title",
+            "wait_threads",
+        ],
+        "Worktrees" => &["archive_worktree", "create_worktree", "restore_worktree"],
+        "Sidebar Organization" => &[
+            "create_sidebar_section",
+            "delete_sidebar_section",
+            "list_projects",
+            "list_threads",
+            "move_project_to_sidebar_section",
+            "move_thread_to_sidebar_section",
+            "rename_sidebar_section",
+            "reorder_sidebar_projects",
+            "reorder_sidebar_sections",
+        ],
+        "Pull request diff links" | "Inline Code Comments" | "Inline Artifact Follow-Ups" => &[],
+        _ => return None,
+    };
+    Some((heading, tools))
 }
 
 /// Appended to the deferred guidance when `read_file` serves it, so only a turn
@@ -23,29 +49,20 @@ pub fn unavailable_tools(
     instructions: &str,
     available: &std::collections::HashSet<&str>,
 ) -> String {
-    if matches!(project(instructions), Cow::Borrowed(_)) {
-        return String::new();
-    }
-    let Some(block) = full(instructions) else {
+    let Some((_, body)) = supported_body(instructions) else {
         return String::new();
     };
     let mut notes = Vec::new();
-    for section in block.split("\n### ").skip(1) {
-        let heading = section.lines().next().unwrap_or_default().trim();
-        if !is_deferred_heading(heading) {
+    for section in body.split(SECTION_SEPARATOR).skip(1) {
+        let Some((heading, tools)) = deferred_section(section) else {
             continue;
-        }
-        let mut missing = std::collections::BTreeSet::new();
-        for name in section.split('`').skip(1).step_by(2) {
-            // Desktop's callable references are backticked snake_case names,
-            // not arbitrary code snippets, arguments, paths or directives.
-            if name.contains('_')
-                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                && !available.contains(name)
-            {
-                missing.insert(name);
-            }
-        }
+        };
+        let missing = section
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|name| tools.contains(name) && !available.contains(name))
+            .collect::<std::collections::BTreeSet<_>>();
         if !missing.is_empty() {
             notes.push(format!(
                 "{heading}: {}",
@@ -109,47 +126,50 @@ pub fn project(instructions: &str) -> Cow<'_, str> {
     };
     let mut kept = String::new();
     let mut deferred = Vec::new();
-    for (index, section) in body.split("\n### ").enumerate() {
-        if index == 0 {
-            kept.push_str(section);
-            continue;
-        }
-        let heading = section.lines().next().unwrap_or_default().trim();
-        // Keep the prefix independent of the current request. Feature-specific
-        // guidance remains available through the locator before using a feature.
-        if is_deferred_heading(heading) {
+    let mut removed_bytes = 0;
+    let mut sections = body.split(SECTION_SEPARATOR);
+    kept.push_str(sections.next().unwrap_or_default());
+    for section in sections {
+        if let Some((heading, _)) = deferred_section(section) {
+            removed_bytes += SECTION_SEPARATOR.len() + section.len();
             deferred.push(heading);
         } else {
-            kept.push_str("\n### ");
+            kept.push_str(SECTION_SEPARATOR);
             kept.push_str(section);
         }
     }
     if deferred.is_empty() {
         return Cow::Borrowed(instructions);
     }
-    kept.push_str(&format!(
+    // Keep the choice independent of the request, and keep short guidance
+    // eager when loading it by locator would add bytes to the prefix.
+    let locator = format!(
         "\n\nAdditional Desktop guidance ({}) is retained at `read_file(path=\"{LOCATOR}\")`. Before using any of these features, read its guidance there. Availability does not authorize actions.\n",
         deferred.join(", ")
-    ));
+    );
+    if locator.len() >= removed_bytes {
+        return Cow::Borrowed(instructions);
+    }
+
+    kept.push_str(&locator);
     Cow::Owned(instructions.replacen(block, &format!("<app-context>{kept}</app-context>"), 1))
 }
 
-/// The locator supplies the deferred part of a supported envelope, not another
-/// copy of its eager ordinary/unknown sections. Unsupported shapes stay full.
+/// The locator supplies the recognized feature sections of a supported
+/// envelope, not another copy of its other sections. Unsupported shapes stay
+/// full; short recognized sections can still be reached through the locator.
 pub fn deferred(instructions: &str) -> Option<Cow<'_, str>> {
     let block = full(instructions)?;
     let Some((_, body)) = supported_body(instructions) else {
         return Some(Cow::Borrowed(block));
     };
-    let mut sections = body.split("\n### ");
+    let mut sections = body.split(SECTION_SEPARATOR);
     let mut retained = sections.next().unwrap_or_default().to_string();
     let mut found = false;
-    for section in sections {
-        if is_deferred_heading(section.lines().next().unwrap_or_default().trim()) {
-            retained.push_str("\n### ");
-            retained.push_str(section);
-            found = true;
-        }
+    for section in sections.filter(|section| deferred_section(section).is_some()) {
+        retained.push_str(SECTION_SEPARATOR);
+        retained.push_str(section);
+        found = true;
     }
     Some(if found {
         Cow::Owned(format!("<app-context>{retained}</app-context>"))

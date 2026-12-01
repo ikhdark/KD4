@@ -1,6 +1,7 @@
 use std::fmt;
 use std::future::Future;
 use std::time::Duration;
+use std::time::Instant;
 
 use codex_code_mode_protocol::NestedCancellation;
 use serde_json::Value as JsonValue;
@@ -139,6 +140,14 @@ pub(crate) trait SessionRuntimeDelegate: Send + Sync + 'static {
         text: String,
         cancellation_token: CancellationToken,
     ) -> impl Future<Output = Result<(), String>> + Send;
+
+    fn nested_parent_joined(
+        &self,
+        cell_id: &CellId,
+        runtime_tool_call_id: &str,
+        suspended_at: Instant,
+        resumed_at: Instant,
+    );
 
     fn cell_closed(&self, cell_id: &CellId);
 }

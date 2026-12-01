@@ -1461,13 +1461,14 @@ LIMIT 1
         if native_command_result(&call).is_some_and(|result| !result.input_fingerprints.is_empty()) {
             return Err(StoreError::InvalidAssignment("native syntax proof must come from the settled exec owner".into()));
         }
-        self.record_validation_call_transaction(call, false).await
+        self.record_validation_call_transaction(call, false, None).await
     }
 
     async fn record_validation_call_transaction(
         &self,
         mut call: ValidationCall,
         completed_native_observation: bool,
+        native_worker: Option<(&str, &str)>,
     ) -> StoreResult<()> {
         if call.call_id.trim().is_empty() {
             return Err(StoreError::InvalidAssignment(
@@ -1482,6 +1483,21 @@ LIMIT 1
         let mut transaction = self.pool.begin().await?;
         lock_attempt_tx(&mut transaction, call.attempt_id).await?;
         let attempt = load_attempt_tx(&mut transaction, call.attempt_id).await?;
+        if let Some((root, thread)) = native_worker {
+            let owns_attempt = sqlx::query_scalar::<_, i64>(
+                "SELECT EXISTS(SELECT 1 FROM agent_task_bindings
+                 WHERE assignment_id = ? AND attempt_id = ? AND root_session_id = ? AND thread_id = ?)",
+            )
+            .bind(attempt.assignment_id.to_string())
+            .bind(call.attempt_id.to_string())
+            .bind(root)
+            .bind(thread)
+            .fetch_one(&mut *transaction)
+            .await?;
+            if owns_attempt != 1 {
+                return Err(StoreError::AttemptNotActive(call.attempt_id));
+            }
+        }
         let current = load_current_attempt_tx(&mut transaction, attempt.assignment_id).await?;
         let attempt_is_active = current.attempt_id == call.attempt_id
             && attempt.state == AttemptState::Active
@@ -3761,7 +3777,7 @@ impl LocalAgentTaskStore {
             };
             // The read already completed. Publish its result atomically; a
             // cancelled publisher must never leave a durable Running row.
-            self.record_validation_call_transaction(call, true).await?;
+            self.record_validation_call_transaction(call, true, None).await?;
             let recorded = self
                 .get_validation_call(call_id.clone())
                 .await?
@@ -3800,12 +3816,23 @@ impl LocalAgentTaskStore {
             .collect()
     }
 
-    /// Attach an already settled, input-bound parent command observation.
+    /// Attach a settled input-bound command. Parent observations target a
+    /// same-root attempt; worker observations must also own its thread binding.
     pub async fn record_native_validation_evidence(
-        &self, root_session_id: &str, attempt_id: AttemptId, mut evidence: crate::NativeCommandResult,
+        &self,
+        root_session_id: &str,
+        worker_thread_id: Option<&str>,
+        attempt_id: AttemptId,
+        mut evidence: crate::NativeCommandResult,
     ) -> StoreResult<Option<crate::CriterionEvidenceRef>> {
         let context = validation_context(&self.pool, attempt_id).await?;
-        if context.assignment.root_session_id != root_session_id { return Ok(None); }
+        if context.assignment.root_session_id != root_session_id
+            || (worker_thread_id.is_some() && !matches!(
+                context.assignment.role, AgentRole::Worker | AgentRole::Verifier | AgentRole::Integrator
+            ))
+        {
+            return Ok(None);
+        }
         let Some(requirement) = context.assignment.required_evidence.iter().find(|requirement|
             crate::required_command_argv(requirement).as_ref() == Some(&evidence.argv))
         else { return Ok(None); };
@@ -3826,7 +3853,7 @@ impl LocalAgentTaskStore {
             },
             status: ValidationCallStatus::Succeeded,
             recorded_at: Utc::now(),
-        }, true).await?;
+        }, true, worker_thread_id.map(|thread| (root_session_id, thread))).await?;
         self.notify_wake_waiters();
         Ok(Some(crate::CriterionEvidenceRef {
             call_id,

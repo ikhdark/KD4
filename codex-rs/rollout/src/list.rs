@@ -37,11 +37,11 @@ use codex_protocol::protocol::user_message_preview;
 pub struct ThreadsPage {
     /// Thread summaries ordered newest first.
     pub items: Vec<ThreadItem>,
-    /// Opaque pagination token to resume after the last item, or `None` if end.
+    /// Opaque pagination token. Follow it even if the page is short or empty.
     pub next_cursor: Option<Cursor>,
     /// Total number of files touched while scanning this request.
     pub num_scanned_files: usize,
-    /// Compatibility field. Filesystem discovery no longer truncates at a scan cap.
+    /// Whether title filtering ended at its candidate-window limit.
     pub reached_scan_cap: bool,
 }
 
@@ -193,12 +193,38 @@ impl ListingAnchor {
 /// We need to apply different logic if we're ultimately going to be returning
 /// threads ordered by created_at or updated_at.
 trait RolloutFileVisitor {
+    fn includes(&self, _path: &Path) -> bool {
+        true
+    }
+
     fn visit(
         &mut self,
         ts: OffsetDateTime,
         id: Uuid,
         path: PathBuf,
     ) -> impl std::future::Future<Output = ControlFlow<()>> + Send;
+}
+
+pub(crate) type RolloutPathFilter<'a> = Option<&'a (dyn Fn(&Path) -> bool + Sync)>;
+
+struct FilteredRolloutVisitor<'a, V> {
+    visitor: &'a mut V,
+    path_filter: RolloutPathFilter<'a>,
+}
+
+impl<V: RolloutFileVisitor> RolloutFileVisitor for FilteredRolloutVisitor<'_, V> {
+    fn includes(&self, path: &Path) -> bool {
+        self.path_filter.is_none_or(|filter| filter(path))
+    }
+
+    fn visit(
+        &mut self,
+        ts: OffsetDateTime,
+        id: Uuid,
+        path: PathBuf,
+    ) -> impl std::future::Future<Output = ControlFlow<()>> + Send {
+        self.visitor.visit(ts, id, path)
+    }
 }
 
 /// Collects thread items during directory traversal in created_at order,
@@ -216,8 +242,7 @@ struct FilesByCreatedAtVisitor<'a> {
 
 impl<'a> RolloutFileVisitor for FilesByCreatedAtVisitor<'a> {
     async fn visit(&mut self, _ts: OffsetDateTime, _id: Uuid, path: PathBuf) -> ControlFlow<()> {
-        if self.items.len() == self.page_size {
-            self.more_matches_available = true;
+        if self.page_size == 0 {
             return ControlFlow::Break(());
         }
         let updated_at = file_modified_time(&path)
@@ -235,6 +260,10 @@ impl<'a> RolloutFileVisitor for FilesByCreatedAtVisitor<'a> {
         )
         .await
         {
+            if self.items.len() == self.page_size {
+                self.more_matches_available = true;
+                return ControlFlow::Break(());
+            }
             self.items.push(item);
         }
         ControlFlow::Continue(())
@@ -388,7 +417,7 @@ pub async fn get_threads_in_root(
     sort_key: ThreadSortKey,
     config: ThreadListConfig<'_>,
 ) -> io::Result<ThreadsPage> {
-    get_threads_in_root_by_summary(root, page_size, cursor, sort_key, config, false).await
+    get_threads_in_root_by_summary(root, page_size, cursor, sort_key, config, false, None).await
 }
 
 pub async fn get_threads_in_root_ascending(
@@ -398,16 +427,17 @@ pub async fn get_threads_in_root_ascending(
     sort_key: ThreadSortKey,
     config: ThreadListConfig<'_>,
 ) -> io::Result<ThreadsPage> {
-    get_threads_in_root_by_summary(root, page_size, cursor, sort_key, config, true).await
+    get_threads_in_root_by_summary(root, page_size, cursor, sort_key, config, true, None).await
 }
 
-async fn get_threads_in_root_by_summary(
+pub(crate) async fn get_threads_in_root_by_summary(
     root: PathBuf,
     page_size: usize,
     cursor: Option<&Cursor>,
     sort_key: ThreadSortKey,
     config: ThreadListConfig<'_>,
     ascending: bool,
+    path_filter: RolloutPathFilter<'_>,
 ) -> io::Result<ThreadsPage> {
     if !tokio::fs::try_exists(&root).await? {
         return Ok(ThreadsPage::default());
@@ -429,6 +459,7 @@ async fn get_threads_in_root_by_summary(
                     config.default_provider,
                     config.include_empty_preview,
                     ascending,
+                    path_filter,
                 )
                 .await
             }
@@ -443,6 +474,7 @@ async fn get_threads_in_root_by_summary(
                     config.default_provider,
                     config.include_empty_preview,
                     ascending,
+                    path_filter,
                 )
                 .await
             }
@@ -470,8 +502,16 @@ async fn get_threads_in_root_by_summary(
             .iter()
             .any(|path| path.starts_with(&root))
     {
-        walk_listing_rollout_files(&root, config.layout, &mut scanned_files, &mut selection)
-            .await?;
+        walk_listing_rollout_files(
+            &root,
+            config.layout,
+            &mut scanned_files,
+            &mut FilteredRolloutVisitor {
+                visitor: &mut selection,
+                path_filter,
+            },
+        )
+        .await?;
         return Ok(selection.finish(scanned_files));
     }
 
@@ -481,8 +521,14 @@ async fn get_threads_in_root_by_summary(
     } else {
         None
     };
-    let mut candidates =
-        collect_updated_candidates(&root, config.layout, &mut scanned_files, desc_anchor).await?;
+    let mut candidates = collect_updated_candidates(
+        &root,
+        config.layout,
+        &mut scanned_files,
+        desc_anchor,
+        path_filter,
+    )
+    .await?;
     // For UpdatedAt with representable mtimes the physical key cannot be changed
     // by summary hydration. Missing/unrepresentable mtimes still use the full
     // summary sort. The stored mtimes are UTC, so an RFC3339 round trip preserves
@@ -672,6 +718,7 @@ async fn traverse_directories_for_paths_created(
     default_provider: &str,
     include_empty_preview: bool,
     ascending: bool,
+    path_filter: RolloutPathFilter<'_>,
 ) -> io::Result<ThreadsPage> {
     let mut items: Vec<ThreadItem> = Vec::with_capacity(page_size);
     let mut scanned_files = 0usize;
@@ -689,7 +736,10 @@ async fn traverse_directories_for_paths_created(
     walk_rollout_files(
         &root,
         &mut scanned_files,
-        &mut visitor,
+        &mut FilteredRolloutVisitor {
+            visitor: &mut visitor,
+            path_filter,
+        },
         ascending,
         anchor.as_ref(),
     )
@@ -723,6 +773,7 @@ async fn traverse_flat_paths_created(
     default_provider: &str,
     include_empty_preview: bool,
     ascending: bool,
+    path_filter: RolloutPathFilter<'_>,
 ) -> io::Result<ThreadsPage> {
     let mut items: Vec<ThreadItem> = Vec::with_capacity(page_size);
     let mut scanned_files = 0usize;
@@ -733,7 +784,15 @@ async fn traverse_flat_paths_created(
         anchor: anchor.as_ref().map(ListingAnchor::from_cursor),
         ascending,
     };
-    walk_flat_rollout_files(&root, &mut scanned_files, &mut files).await?;
+    walk_flat_rollout_files(
+        &root,
+        &mut scanned_files,
+        &mut FilteredRolloutVisitor {
+            visitor: &mut files,
+            path_filter,
+        },
+    )
+    .await?;
     let paths = prepare_listing_candidates(files.paths, move |paths| {
         paths.sort_unstable_by_key(|(key, _)| *key);
         if ascending {
@@ -742,8 +801,7 @@ async fn traverse_flat_paths_created(
     })
     .await?;
     for (_, path) in paths {
-        if items.len() == page_size {
-            more_matches_available = true;
+        if page_size == 0 {
             break;
         }
         let updated_at = file_modified_time(&path)
@@ -761,6 +819,10 @@ async fn traverse_flat_paths_created(
         )
         .await
         {
+            if items.len() == page_size {
+                more_matches_available = true;
+                break;
+            }
             items.push(item);
         }
     }
@@ -841,7 +903,7 @@ async fn build_thread_item(
 ) -> Option<ThreadItem> {
     // Read head and detect preview-bearing events; goal previews can appear before
     // the first normal user message.
-    let summary = read_head_summary(&path, HEAD_RECORD_LIMIT, default_provider)
+    let summary = read_head_summary(&path, default_provider, /*require_strict*/ false)
         .await
         .unwrap_or_default();
     if !allowed_sources.is_empty()
@@ -966,7 +1028,7 @@ async fn read_single_thread_item(
         .ok()
         .flatten()
         .and_then(format_rfc3339);
-    let summary = read_head_summary(&path, HEAD_RECORD_LIMIT, /*default_provider*/ "").await?;
+    let summary = read_head_summary(&path, /*default_provider*/ "", /*require_strict*/ true).await?;
     Ok(thread_item_from_summary(
         path,
         summary,
@@ -979,16 +1041,21 @@ async fn read_single_thread_item(
 /// Keep the same preview window as summary extraction and verify its identity.
 pub async fn read_thread_preview_from_rollout(path: &Path) -> io::Result<Option<(ThreadId, String)>> {
     let mut lines = compression::open_rollout_line_reader(path).await?;
+    lines.exclude_context_replay();
     let mut thread_id = None;
     let mut preview = None;
     let mut record = 0;
     while record < HEAD_RECORD_LIMIT + USER_EVENT_SCAN_LIMIT {
         let Some(line) = lines.next_line().await? else { break };
-        if line.trim().is_empty() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
             continue;
         }
         record += 1;
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+        if is_inline_context_replay(trimmed) {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else { continue };
         if thread_id.is_none() {
             crate::recorder::reject_unknown_thread_history_mode(&value)?;
         }
@@ -1033,28 +1100,6 @@ where
     Ok(vec)
 }
 
-/// Collects files in a directory and parses them with `parse`.
-async fn collect_files<T, F>(parent: &Path, parse: F) -> io::Result<Vec<T>>
-where
-    F: Fn(&str, &Path) -> Option<T>,
-{
-    let mut dir = tokio::fs::read_dir(parent).await?;
-    let mut collected: Vec<T> = Vec::new();
-    while let Some(entry) = dir.next_entry().await? {
-        if entry
-            .file_type()
-            .await
-            .map(|ft| ft.is_file())
-            .unwrap_or(false)
-            && let Some(s) = entry.file_name().to_str()
-            && let Some(v) = parse(s, &entry.path())
-        {
-            collected.push(v);
-        }
-    }
-    Ok(collected)
-}
-
 type FlatCreatedKey = (Reverse<OffsetDateTime>, Reverse<Uuid>, usize);
 
 struct FlatCreatedCandidates {
@@ -1093,15 +1138,20 @@ async fn walk_flat_rollout_files(
         {
             continue;
         }
-        let Some(rollout_file) = compression::RolloutFile::from_path(entry.path()) else {
+        let Some(rollout_file) = compression::RolloutFile::from_path_async(entry.path()).await
+        else {
             continue;
         };
         let Some((ts, id)) = parse_timestamp_uuid_from_filename(rollout_file.plain_file_name())
         else {
             continue;
         };
+        let path = rollout_file.into_path();
+        if !visitor.includes(&path) {
+            continue;
+        }
         *scanned_files += 1;
-        if let ControlFlow::Break(()) = visitor.visit(ts, id, rollout_file.into_path()).await {
+        if let ControlFlow::Break(()) = visitor.visit(ts, id, path).await {
             break;
         }
     }
@@ -1110,15 +1160,31 @@ async fn walk_flat_rollout_files(
 
 async fn collect_rollout_day_files(
     day_path: &Path,
+    anchor: Option<ListingAnchor>,
+    ascending: bool,
 ) -> io::Result<Vec<(OffsetDateTime, Uuid, PathBuf)>> {
-    let mut day_files = collect_files(day_path, |_name_str, path| {
-        let rollout_file = compression::RolloutFile::from_path(path.to_path_buf())?;
-        parse_timestamp_uuid_from_filename(rollout_file.plain_file_name())
-            .map(|(ts, id)| (ts, id, rollout_file.into_path()))
-    })
-    .await?;
-    // Stable ordering within the same second: (timestamp desc, uuid desc)
-    day_files.sort_by_key(|(ts, sid, _path)| (Reverse(*ts), Reverse(*sid)));
+    let mut dir = tokio::fs::read_dir(day_path).await?;
+    let mut day_files = Vec::new();
+    while let Some(entry) = dir.next_entry().await? {
+        // The filename owns the cursor key. Reject excluded files before
+        // probing their type or compressed sibling, even in misplaced folders.
+        let name = entry.file_name();
+        let Some((ts, id)) = name.to_str().and_then(parse_timestamp_uuid_from_filename) else {
+            continue;
+        };
+        if anchor.is_some_and(|anchor| anchor.should_skip(ts, id, ascending))
+            || !entry
+                .file_type()
+                .await
+                .map(|kind| kind.is_file())
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        if let Some(file) = compression::RolloutFile::from_path_async(entry.path()).await {
+            day_files.push((ts, id, file.into_path()));
+        }
+    }
     Ok(day_files)
 }
 
@@ -1178,12 +1244,22 @@ async fn collect_updated_candidates(
     layout: ThreadListLayout,
     scanned_files: &mut usize,
     desc_anchor: Option<ListingAnchor>,
+    path_filter: RolloutPathFilter<'_>,
 ) -> io::Result<Vec<ThreadCandidate>> {
     let mut visitor = FilesByUpdatedAtVisitor {
         candidates: Vec::new(),
         desc_anchor,
     };
-    walk_listing_rollout_files(root, layout, scanned_files, &mut visitor).await?;
+    walk_listing_rollout_files(
+        root,
+        layout,
+        scanned_files,
+        &mut FilteredRolloutVisitor {
+            visitor: &mut visitor,
+            path_filter,
+        },
+    )
+    .await?;
     Ok(visitor.candidates)
 }
 
@@ -1225,14 +1301,17 @@ async fn walk_rollout_files(
                 day_dirs.reverse();
             }
             for (_day, day_path) in day_dirs.iter() {
-                let mut day_files = collect_rollout_day_files(day_path).await?;
-                if ascending {
-                    day_files.reverse();
-                }
-                for (ts, id, path) in day_files.into_iter() {
-                    if anchor.is_some_and(|anchor| anchor.should_skip(ts, id, ascending)) {
-                        continue;
+                let mut day_files = collect_rollout_day_files(day_path, anchor, ascending).await?;
+                day_files.retain(|(_ts, _id, path)| visitor.includes(path));
+                let day_files = prepare_listing_candidates(day_files, move |files| {
+                    // Preserve the stable order for duplicate physical copies.
+                    files.sort_by_key(|(ts, id, _path)| (Reverse(*ts), Reverse(*id)));
+                    if ascending {
+                        files.reverse();
                     }
+                })
+                .await?;
+                for (ts, id, path) in day_files {
                     *scanned_files += 1;
                     if let ControlFlow::Break(()) = visitor.visit(ts, id, path).await {
                         break 'outer;
@@ -1271,141 +1350,255 @@ impl<'a> ProviderMatcher<'a> {
     }
 }
 
-async fn read_head_summary(
-    path: &Path,
+struct HeadSummaryProjection {
     head_limit: usize,
-    default_provider: &str,
-) -> io::Result<HeadTailSummary> {
-    if head_limit == HEAD_RECORD_LIMIT
-        && let Some(summary) = crate::metadata::cached_head_summary(path, default_provider).await
-    {
-        return Ok(summary);
+    summary: HeadTailSummary,
+    canonical_session_id: Option<codex_protocol::SessionId>,
+    settings_reducer: PersistedThreadSettingsReducer,
+}
+
+impl HeadSummaryProjection {
+    fn new(head_limit: usize) -> Self {
+        Self {
+            head_limit,
+            summary: HeadTailSummary::default(),
+            canonical_session_id: None,
+            settings_reducer: PersistedThreadSettingsReducer::default(),
+        }
     }
-    let mut summary = HeadTailSummary::default();
-    let mut canonical_session_id = None;
-    let mut settings_reducer = PersistedThreadSettingsReducer::default();
-    let mut metadata_accumulator = RolloutMetadataAccumulator::default();
-    let extraction_cache_guard =
-        crate::metadata::extraction_cache_guard(path, default_provider).await;
 
-    let (thread_id, parse_errors, _, unresolved_payloads, payload_versions) =
-        crate::recorder::RolloutRecorder::for_each_rollout_item_with_versions_inner(
-            path,
-            false,
-            true,
-            // Diagnostic replay bodies do not contribute settings, recency or
-            // previews. Use the same exclusion as operational resume: missing
-            // diagnostic artifacts must not poison or repeatedly invalidate a
-            // sidebar summary, and large captures need not be hydrated here.
-            true,
-            |item, record_number| {
-                settings_reducer.apply_item(&item);
-                if let Some(recency_at) =
-                    codex_state::latest_rollout_recency_at(std::slice::from_ref(&item))
+    fn observe(&mut self, item: &RolloutItem, record_number: usize) {
+        let summary = &mut self.summary;
+        self.settings_reducer.apply_item(item);
+        if let Some(recency_at) =
+            codex_state::latest_rollout_recency_at(std::slice::from_ref(item))
+        {
+            summary.recency_at =
+                Some(recency_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        }
+        let may_collect_preview = record_number <= self.head_limit
+            || (summary.saw_session_meta
+                && (summary.preview.is_none() || summary.first_user_message.is_none())
+                && record_number <= self.head_limit + USER_EVENT_SCAN_LIMIT);
+
+        match item {
+            RolloutItem::SessionMeta(session_meta_line) => {
+                if !summary.saw_session_meta {
+                    summary.source = Some(session_meta_line.meta.source.clone());
+                    summary.history_mode = session_meta_line.meta.history_mode;
+                    summary.parent_thread_id = session_meta_line.meta.parent_thread_id;
+                    summary.agent_nickname = session_meta_line.meta.agent_nickname.clone();
+                    summary.agent_role = session_meta_line.meta.agent_role.clone();
+                    summary.model_provider = session_meta_line.meta.model_provider.clone();
+                    summary.thread_id = Some(session_meta_line.meta.id);
+                    summary.cwd = Some(session_meta_line.meta.cwd.clone());
+                    summary.cli_version = Some(session_meta_line.meta.cli_version.clone());
+                    summary.created_at = Some(session_meta_line.meta.timestamp.clone());
+                    self.canonical_session_id = Some(session_meta_line.meta.session_id);
+                    summary.saw_session_meta = true;
+                }
+                // The first record owns creation identity. Later Git
+                // snapshots for that same session replace the full tuple,
+                // including explicit clears. Missing Git is not a clear.
+                if summary.thread_id == Some(session_meta_line.meta.id)
+                    && self.canonical_session_id == Some(session_meta_line.meta.session_id)
+                    && let Some(git) = &session_meta_line.git
                 {
-                    summary.recency_at =
-                        Some(recency_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+                    summary.git_branch = git.branch.clone();
+                    summary.git_sha = git.commit_hash.as_ref().map(|sha| sha.0.clone());
+                    summary.git_origin_url = git.repository_url.clone();
                 }
-                let may_collect_preview = record_number <= head_limit
-                    || (summary.saw_session_meta
-                        && (summary.preview.is_none() || summary.first_user_message.is_none())
-                        && record_number <= head_limit + USER_EVENT_SCAN_LIMIT);
+            }
+            RolloutItem::ToolManifest(_) => {}
+            RolloutItem::SamplingBoundary(_) | RolloutItem::ContextReplay { .. } => {}
+            RolloutItem::ResponseItem(_) | RolloutItem::InterAgentCommunication(_) => {
+                // A listing requires SessionMeta, which supplies the canonical created_at.
+            }
+            RolloutItem::InterAgentCommunicationMetadata { .. } => {}
+            RolloutItem::TurnContext(_) => {
+                // Not included in `head`; skip.
+            }
+            RolloutItem::WorldState(_) | RolloutItem::AdditionalContextState { .. } => {
+                // Not included in `head`; skip.
+            }
+            RolloutItem::Compacted(_) => {
+                // Not included in `head`; skip.
+            }
+            RolloutItem::EventMsg(ev) => {
+                if may_collect_preview && let Some(preview) = event_msg_preview(ev) {
+                    // Legacy rollouts persist UserMessage while paginated rollouts persist
+                    // ItemCompleted(UserMessage), so summaries must recognize both formats.
+                    let is_user_message = match ev {
+                        EventMsg::UserMessage(_) => true,
+                        EventMsg::ItemCompleted(event) => {
+                            matches!(&event.item, TurnItem::UserMessage(_))
+                        }
+                        _ => false,
+                    };
+                    if summary.preview.is_none() {
+                        summary.preview = Some(preview.clone());
+                    }
+                    if is_user_message && summary.first_user_message.is_none() {
+                        summary.first_user_message = Some(preview);
+                    }
+                }
+            }
+        }
+    }
 
-                match &item {
-                    RolloutItem::SessionMeta(session_meta_line) => {
-                        if !summary.saw_session_meta {
-                            summary.source = Some(session_meta_line.meta.source.clone());
-                            summary.history_mode = session_meta_line.meta.history_mode;
-                            summary.parent_thread_id = session_meta_line.meta.parent_thread_id;
-                            summary.agent_nickname = session_meta_line.meta.agent_nickname.clone();
-                            summary.agent_role = session_meta_line.meta.agent_role.clone();
-                            summary.model_provider = session_meta_line.meta.model_provider.clone();
-                            summary.thread_id = Some(session_meta_line.meta.id);
-                            summary.cwd = Some(session_meta_line.meta.cwd.clone());
-                            summary.cli_version = Some(session_meta_line.meta.cli_version.clone());
-                            summary.created_at = Some(session_meta_line.meta.timestamp.clone());
-                            canonical_session_id = Some(session_meta_line.meta.session_id);
-                            summary.saw_session_meta = true;
-                        }
-                        // The first record owns creation identity. Later Git
-                        // snapshots for that same session replace the full tuple,
-                        // including explicit clears. Missing Git is not a clear.
-                        if summary.thread_id == Some(session_meta_line.meta.id)
-                            && canonical_session_id == Some(session_meta_line.meta.session_id)
-                            && let Some(git) = &session_meta_line.git
-                        {
-                            summary.git_branch = git.branch.clone();
-                            summary.git_sha = git.commit_hash.as_ref().map(|sha| sha.0.clone());
-                            summary.git_origin_url = git.repository_url.clone();
-                        }
-                    }
-                    RolloutItem::ToolManifest(_) => {}
-                    RolloutItem::SamplingBoundary(_) | RolloutItem::ContextReplay { .. } => {}
-                    RolloutItem::ResponseItem(_) | RolloutItem::InterAgentCommunication(_) => {
-                        // A listing requires SessionMeta, which supplies the canonical created_at.
-                    }
-                    RolloutItem::InterAgentCommunicationMetadata { .. } => {}
-                    RolloutItem::TurnContext(_) => {
-                        // Not included in `head`; skip.
-                    }
-                    RolloutItem::WorldState(_) | RolloutItem::AdditionalContextState { .. } => {
-                        // Not included in `head`; skip.
-                    }
-                    RolloutItem::Compacted(_) => {
-                        // Not included in `head`; skip.
-                    }
-                    RolloutItem::EventMsg(ev) => {
-                        if may_collect_preview && let Some(preview) = event_msg_preview(ev) {
-                            // Legacy rollouts persist UserMessage while paginated rollouts persist
-                            // ItemCompleted(UserMessage), so summaries must recognize both formats.
-                            let is_user_message = match ev {
-                                EventMsg::UserMessage(_) => true,
-                                EventMsg::ItemCompleted(event) => {
-                                    matches!(&event.item, TurnItem::UserMessage(_))
-                                }
-                                _ => false,
-                            };
-                            if summary.preview.is_none() {
-                                summary.preview = Some(preview.clone());
-                            }
-                            if is_user_message && summary.first_user_message.is_none() {
-                                summary.first_user_message = Some(preview);
-                            }
-                        }
-                    }
-                }
-                metadata_accumulator.push(item, path, default_provider);
-            },
+    fn finish(
+        self, path: &Path, thread_id: Option<ThreadId>, parse_errors: usize,
+    ) -> HeadTailSummary {
+        let mut summary = self.summary;
+        if !summary.saw_session_meta && parse_errors > 0 {
+            summary.thread_id = thread_id;
+            summary.created_at = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(parse_timestamp_uuid_from_filename)
+                .and_then(|(created_at, _)| format_rfc3339(created_at));
+        }
+        let settings = self.settings_reducer.into_settings();
+        if let Some(model_provider) = settings.model_provider_id {
+            summary.model_provider = Some(model_provider);
+        }
+        if let Some(environments) = settings.environments {
+            summary.cwd = Some(environments.legacy_fallback_cwd.into_path_buf());
+        }
+
+        summary
+    }
+}
+
+/// The fallback summary and operational history projected from one decoded rollout.
+pub struct RolloutHistoryWithSummary {
+    pub summary: Option<ThreadItem>,
+    pub items: Vec<RolloutItem>,
+    pub thread_id: Option<ThreadId>,
+    pub payload_versions: Vec<crate::PayloadDependencyVersion>,
+    pub diagnostic_origins: codex_protocol::protocol::DiagnosticOrigins,
+}
+
+pub async fn load_rollout_history_with_summary(
+    path: PathBuf,
+    capture_payload_versions: bool,
+) -> io::Result<RolloutHistoryWithSummary> {
+    let updated_at = file_modified_time(&path)
+        .await
+        .ok()
+        .flatten()
+        .and_then(format_rfc3339);
+    let mut projection = HeadSummaryProjection::new(HEAD_RECORD_LIMIT);
+    let (items, thread_id, parse_errors, payload_versions, diagnostic_origins) =
+        crate::recorder::RolloutRecorder::load_rollout_items_observed(
+            &path,
+            capture_payload_versions,
+            true,
+            |item, record_number| projection.observe(item, record_number),
         )
         .await?;
+    let summary = projection.finish(&path, thread_id, parse_errors);
+    Ok(RolloutHistoryWithSummary {
+        summary: thread_item_from_summary(path, summary, updated_at, /*include_empty_preview*/ true),
+        items,
+        thread_id,
+        payload_versions,
+        diagnostic_origins,
+    })
+}
 
-    if !summary.saw_session_meta && parse_errors > 0 {
-        summary.thread_id = thread_id;
-        summary.created_at = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(parse_timestamp_uuid_from_filename)
-            .and_then(|(created_at, _)| format_rfc3339(created_at));
-    }
-    let settings = settings_reducer.into_settings();
-    if let Some(model_provider) = settings.model_provider_id {
-        summary.model_provider = Some(model_provider);
-    }
-    if let Some(environments) = settings.environments {
-        summary.cwd = Some(environments.legacy_fallback_cwd.into_path_buf());
+async fn read_head_summary(
+    path: &Path,
+    default_provider: &str,
+    require_strict: bool,
+) -> io::Result<HeadTailSummary> {
+    let guard = crate::metadata::extraction_cache_guard(path, default_provider).await;
+    if let Some(summary) = crate::metadata::cached_head_summary(&guard, require_strict).await {
+        return Ok(summary);
     }
 
-    let mut outcome = metadata_accumulator
+    let mut projection = HeadSummaryProjection::new(HEAD_RECORD_LIMIT);
+    let (
+        projection,
+        accumulator,
+        thread_id,
+        parse_errors,
+        unresolved_payloads,
+        guard,
+        payload_versions,
+    ) = if require_strict {
+        // A known-path read retains operational errors even after a valid
+        // header. A selective catalog projection cannot certify this read.
+        let mut accumulator = RolloutMetadataAccumulator::default();
+        let (thread_id, parse_errors, _, unresolved_payloads, payload_versions) =
+            RolloutRecorder::for_each_rollout_item_with_versions_inner(
+                path,
+                false,
+                true,
+                /*exclude_context_replay*/ true,
+                |item, record_number| {
+                    projection.observe(&item, record_number);
+                    accumulator.push(item, path, default_provider);
+                },
+            )
+            .await?;
+        (
+            projection,
+            accumulator,
+            thread_id,
+            parse_errors,
+            unresolved_payloads,
+            guard,
+            payload_versions,
+        )
+    } else {
+        // Scan to EOF for later settings, Git and recency, but reuse the
+        // metadata projection's classification before accumulating bodies.
+        let (stop, _scope) = crate::metadata::BackfillReadStop::for_request();
+        let path = path.to_path_buf();
+        let default_provider = default_provider.to_owned();
+        let (projection, scan) = tokio::task::spawn_blocking(move || {
+            let scan = crate::metadata::scan_rollout_metadata(
+                &path,
+                &default_provider,
+                /*populate_cache*/ true,
+                Some(&stop),
+                /*tolerate_unknown_record_types*/ true,
+                |item, record_number| projection.observe(item, record_number),
+            )?;
+            Ok::<_, io::Error>((projection, scan))
+        })
+        .await
+        .map_err(io::Error::other)??;
+        (
+            projection,
+            scan.accumulator,
+            scan.thread_id,
+            scan.parse_errors,
+            scan.unresolved_payloads,
+            scan.cache_guard,
+            scan.payload_versions,
+        )
+    };
+
+    let summary = projection.finish(path, thread_id, parse_errors);
+    let mut outcome = accumulator
         .finish(path, default_provider, parse_errors)
         .await
         .map_err(io::Error::other)?;
     outcome.unresolved_payloads = unresolved_payloads;
-    crate::metadata::cache_extraction_outcome(
-        extraction_cache_guard,
-        outcome,
-        (head_limit == HEAD_RECORD_LIMIT).then(|| summary.clone()),
-        payload_versions,
-    ).await;
+    // Failure in a dependency required only by the strict reader cannot
+    // invalidate a catalog summary that does not consume that dependency.
+    if !require_strict || (parse_errors == 0 && unresolved_payloads == 0) {
+        crate::metadata::cache_extraction_outcome(
+            guard,
+            outcome,
+            Some(summary.clone()),
+            payload_versions,
+            /*summary_is_strict*/ require_strict,
+        )
+        .await;
+    }
 
     Ok(summary)
 }
@@ -1414,6 +1607,7 @@ async fn read_head_summary(
 /// This should be enough to produce a summary including the session meta line.
 pub async fn read_head_for_summary(path: &Path) -> io::Result<Vec<serde_json::Value>> {
     let mut lines = compression::open_rollout_line_reader(path).await?;
+    lines.exclude_context_replay();
     let mut head = Vec::new();
 
     for _ in 0..HEAD_RECORD_LIMIT {
@@ -1421,7 +1615,7 @@ pub async fn read_head_for_summary(path: &Path) -> io::Result<Vec<serde_json::Va
             break;
         };
         let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || is_inline_context_replay(trimmed) {
             continue;
         }
         if let Ok(rollout_line) = serde_json::from_str::<RolloutLine>(trimmed) {
@@ -1455,6 +1649,13 @@ pub async fn read_head_for_summary(path: &Path) -> io::Result<Vec<serde_json::Va
     }
 
     Ok(head)
+}
+
+fn is_inline_context_replay(line: &str) -> bool {
+    matches!(
+        crate::metadata::rollout_record_tag(line.as_bytes()),
+        Some((b"context_replay", _))
+    )
 }
 
 fn event_msg_preview(event: &EventMsg) -> Option<String> {
@@ -1525,6 +1726,7 @@ async fn find_thread_path_by_id_str_in_subdir(
     subdir: &str,
     id_str: &str,
     state_db_ctx: Option<&codex_state::StateRuntime>,
+    lookup: Option<&mut NameRolloutLookup>,
 ) -> io::Result<Option<(PathBuf, Option<SessionMetaLine>)>> {
     // Validate UUID format early.
     if Uuid::parse_str(id_str).is_err() {
@@ -1607,7 +1809,7 @@ async fn find_thread_path_by_id_str_in_subdir(
     if !tokio::fs::try_exists(&root).await? {
         return Ok(None);
     }
-    let found = find_rollout_location_by_id_from_filenames(root.as_path(), id_str).await?;
+    let found = find_rollout_location_by_id_from_filenames(root.as_path(), id_str, lookup).await?;
     if let Some((found_path, _)) = found.as_ref() {
         tracing::debug!("state db missing rollout path for thread {id_str}");
         tracing::warn!(
@@ -1666,13 +1868,35 @@ async fn verified_rollout_identity(path: &Path) -> io::Result<(ThreadId, Option<
 }
 
 
+/// Request-local cache of filenames for the active-collection name resolver.
+/// Header checks and DB authority remain per candidate and newest-first.
+#[derive(Default)]
+pub(crate) enum NameRolloutLookup {
+    #[default]
+    Unscanned,
+    Complete(HashMap<Uuid, Vec<PathBuf>>),
+    TooLarge,
+}
+
 async fn find_rollout_location_by_id_from_filenames(
     root: &Path,
     id_str: &str,
+    mut lookup: Option<&mut NameRolloutLookup>,
 ) -> io::Result<Option<(PathBuf, Option<SessionMetaLine>)>> {
     let Ok(target) = Uuid::parse_str(id_str) else {
         return Ok(None);
     };
+    if let Some(NameRolloutLookup::Complete(paths)) = lookup.as_deref_mut() {
+        let mut found = None;
+        for path in paths.remove(&target).unwrap_or_default() {
+            consider_rollout_location(path, target, &mut found).await;
+        }
+        return Ok(found);
+    }
+    const MAX_NAME_LOOKUP_PATHS: usize = 16_384;
+    let mut names = matches!(lookup.as_deref(), Some(NameRolloutLookup::Unscanned))
+        .then(HashMap::<Uuid, Vec<PathBuf>>::new);
+    let mut retained = 0;
     let mut stack = vec![root.to_path_buf()];
     let mut found: Option<(PathBuf, Option<SessionMetaLine>)> = None;
     while let Some(dir) = stack.pop() {
@@ -1691,26 +1915,55 @@ async fn find_rollout_location_by_id_from_filenames(
             if !file_type.is_file() {
                 continue;
             }
-            let Some(rollout_file) = compression::RolloutFile::from_path(path) else {
+            let Some(rollout_file) = compression::RolloutFile::from_path_async(path).await else {
                 continue;
             };
-            let id = rollout_filename_uuid(rollout_file.plain_file_name());
-            if id != Some(target) {
+            let Some(id) = rollout_filename_uuid(rollout_file.plain_file_name()) else {
                 continue;
+            };
+            let path = rollout_file.into_path();
+            if let Some(names) = names.as_mut() {
+                names.entry(id).or_default().push(path.clone());
+                retained += 1;
             }
-            let Some(path) = compression::existing_rollout_path(&rollout_file.into_path()).await
-            else {
-                continue;
-            };
-            if let Ok((id, header)) = verified_rollout_identity(&path).await
-                && id.to_string() == target.to_string()
-                && found.as_ref().is_none_or(|(current, _)| path < *current)
-            {
-                found = Some((path, header));
+            if retained == MAX_NAME_LOOKUP_PATHS {
+                // Keep exceptionally large collections on the original
+                // bounded-memory path; a partial inventory cannot prove absence.
+                names = None;
+            }
+            if id == target {
+                consider_rollout_location(path, target, &mut found).await;
             }
         }
     }
+    if let Some(lookup) = lookup
+        && matches!(lookup, NameRolloutLookup::Unscanned)
+    {
+        *lookup = match names {
+            Some(mut names) => {
+                names.remove(&target);
+                NameRolloutLookup::Complete(names)
+            }
+            None => NameRolloutLookup::TooLarge,
+        };
+    }
     Ok(found)
+}
+
+async fn consider_rollout_location(
+    candidate: PathBuf,
+    target: Uuid,
+    found: &mut Option<(PathBuf, Option<SessionMetaLine>)>,
+) {
+    let Some(path) = compression::existing_rollout_path(&candidate).await else {
+        return;
+    };
+    if let Ok((id, header)) = verified_rollout_identity(&path).await
+        && id.to_string() == target.to_string()
+        && found.as_ref().is_none_or(|(current, _)| path < *current)
+    {
+        *found = Some((path, header));
+    }
 }
 
 // Keep bulk absence checks equivalent to the single-ID lookup, including
@@ -1775,7 +2028,10 @@ impl ThreadRolloutInventory {
                         continue;
                     }
                     if !kind.is_file() { continue; }
-                    let Some(file) = compression::RolloutFile::from_path(entry.path()) else { continue; };
+                    let Some(file) = compression::RolloutFile::from_path_async(entry.path()).await
+                    else {
+                        continue;
+                    };
                     let id = rollout_filename_uuid(file.plain_file_name())
                         .and_then(|uuid| requested.get(&uuid).copied());
                     if let Some(id) = id {
@@ -1895,7 +2151,7 @@ pub async fn find_thread_path_by_id_str(
     id_str: &str,
     state_db_ctx: Option<&codex_state::StateRuntime>,
 ) -> io::Result<Option<PathBuf>> {
-    find_thread_path_by_id_str_in_subdir(codex_home, SESSIONS_SUBDIR, id_str, state_db_ctx)
+    find_thread_path_by_id_str_in_subdir(codex_home, SESSIONS_SUBDIR, id_str, state_db_ctx, None)
         .await.map(|found| found.map(|(path, _)| path))
 }
 
@@ -1903,8 +2159,9 @@ pub(crate) async fn find_thread_path_and_meta_by_id_str(
     codex_home: &Path,
     id_str: &str,
     state_db_ctx: Option<&codex_state::StateRuntime>,
+    lookup: &mut NameRolloutLookup,
 ) -> io::Result<Option<(PathBuf, Option<SessionMetaLine>)>> {
-    find_thread_path_by_id_str_in_subdir(codex_home, SESSIONS_SUBDIR, id_str, state_db_ctx).await
+    find_thread_path_by_id_str_in_subdir(codex_home, SESSIONS_SUBDIR, id_str, state_db_ctx, Some(lookup)).await
 }
 
 /// Locate an archived thread rollout file by its UUID string.
@@ -1913,7 +2170,7 @@ pub async fn find_archived_thread_path_by_id_str(
     id_str: &str,
     state_db_ctx: Option<&codex_state::StateRuntime>,
 ) -> io::Result<Option<PathBuf>> {
-    find_thread_path_by_id_str_in_subdir(codex_home, ARCHIVED_SESSIONS_SUBDIR, id_str, state_db_ctx)
+    find_thread_path_by_id_str_in_subdir(codex_home, ARCHIVED_SESSIONS_SUBDIR, id_str, state_db_ctx, None)
         .await.map(|found| found.map(|(path, _)| path))
 }
 

@@ -72,6 +72,7 @@ pub struct EventProcessorWithJsonOutput {
     final_message: Option<String>,
     streamed_final_message: crate::event_processor::FinalMessageSelection,
     completed_text_item_ids: HashSet<String>,
+    completed_plans: HashMap<String, (String, String)>,
     output: Box<dyn Write + Send>,
     output_error: Option<std::io::Error>,
     emit_final_message_on_shutdown: bool,
@@ -134,6 +135,7 @@ impl EventProcessorWithJsonOutput {
             final_message: None,
             streamed_final_message: Default::default(),
             completed_text_item_ids: HashSet::new(),
+            completed_plans: HashMap::new(),
             output: Box::new(std::io::stdout()),
             output_error: None,
             emit_final_message_on_shutdown: false,
@@ -531,6 +533,30 @@ impl EventProcessorWithJsonOutput {
         }
     }
 
+    fn completed_plan_event(&mut self, item: &ThreadItem) -> Option<ThreadEvent> {
+        let ThreadItem::Plan { id, text } = item else {
+            return None;
+        };
+        // A sampling retry uses the same logical plan ID. Replace a partial
+        // completion, but do not emit identical live and recovered completions.
+        let previous = self.completed_plans.get(id);
+        if previous.map_or(text.is_empty(), |(_, old_text)| old_text == text) {
+            return None;
+        }
+        let updated = previous.is_some();
+        let exec_id = previous
+            .map(|(exec_id, _)| exec_id.clone())
+            .unwrap_or_else(|| self.next_item_id());
+        let item = Self::map_item_with_id(item.clone(), || exec_id.clone())?;
+        self.completed_plans
+            .insert(id.clone(), (exec_id, text.clone()));
+        Some(if updated {
+            ThreadEvent::ItemUpdated(ItemUpdatedEvent { item })
+        } else {
+            ThreadEvent::ItemCompleted(ItemCompletedEvent { item })
+        })
+    }
+
     fn reconcile_unfinished_started_items(
         &mut self,
         turn_items: &[ThreadItem],
@@ -697,12 +723,21 @@ impl EventProcessorWithJsonOutput {
                 CodexStatus::Running
             }
             ServerNotification::ItemCompleted(notification) => {
-                if matches!(
-                    &notification.item,
-                    ThreadItem::AgentMessage { .. } | ThreadItem::Plan { .. }
-                ) && !self
-                    .completed_text_item_ids
-                    .insert(notification.item.id().to_string())
+                if matches!(&notification.item, ThreadItem::Plan { .. }) {
+                    if let Some(event) = self.completed_plan_event(&notification.item) {
+                        self.streamed_final_message.observe(&notification.item);
+                        self.final_message = self.streamed_final_message.message();
+                        events.push(event);
+                    }
+                    return CollectedThreadEvents {
+                        events,
+                        status: CodexStatus::Running,
+                    };
+                }
+                if matches!(&notification.item, ThreadItem::AgentMessage { .. })
+                    && !self
+                        .completed_text_item_ids
+                        .insert(notification.item.id().to_string())
                 {
                     return CollectedThreadEvents {
                         events,
@@ -845,10 +880,14 @@ impl EventProcessorWithJsonOutput {
                                 .or_else(|| notification.turn.items.iter().rev()
                                     .find(|item| matches!(item, ThreadItem::Plan { text, .. }
                                         if Some(text) == self.final_message.as_ref())))
-                                && self.completed_text_item_ids.insert(item.id().to_string())
-                                && let Some(item) = Self::map_item_with_id(item.clone(), || self.next_item_id())
                             {
-                                events.push(ThreadEvent::ItemCompleted(ItemCompletedEvent { item }));
+                                if matches!(item, ThreadItem::Plan { .. }) {
+                                    events.extend(self.completed_plan_event(item));
+                                } else if self.completed_text_item_ids.insert(item.id().to_string())
+                                    && let Some(item) = Self::map_item_with_id(item.clone(), || self.next_item_id())
+                                {
+                                    events.push(ThreadEvent::ItemCompleted(ItemCompletedEvent { item }));
+                                }
                             }
                         }
                         self.emit_final_message_on_shutdown = true;

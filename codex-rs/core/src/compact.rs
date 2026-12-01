@@ -1,24 +1,28 @@
 mod history;
 
+use history::COMPACT_TEXT_RECEIPT_MAX_TOKENS;
+use history::bind_omission_receipts_to_recovery;
 use history::build_bounded_input_history;
+use history::build_task_input_checkpoint_with_details;
 use history::can_reuse_previous_summary;
+use history::inherited_image_omission_count;
+use history::parse_image_omission_count;
 use history::compaction_image_omission_marker;
 use history::compaction_output_call_id;
 use history::compaction_summary_item_with_artifact_pins;
 use history::compaction_summary_items;
 use history::is_compaction_model_generated_item;
 use history::latest_summary_message;
+use history::new_omission_receipt_ids;
+use history::omission_receipt_envelope_tokens;
 
 pub use history::content_items_to_text;
-pub(crate) use history::bind_omission_receipts_to_recovery;
 pub(crate) use history::build_compacted_history;
-pub(crate) use history::build_task_input_checkpoint_with_details;
 pub(crate) use history::collect_user_messages;
 pub(crate) use history::compaction_context_message;
 pub(crate) use history::has_authoritative_task_state_context;
 pub(crate) use history::insert_compaction_initial_context;
 pub(crate) use history::is_compaction_summary_item;
-pub(crate) use history::new_omission_receipt_ids;
 pub(crate) use history::strip_compaction_startup_envelopes;
 pub(crate) use history::task_compaction_items;
 
@@ -640,47 +644,53 @@ async fn run_compact_task_inner_impl(
     let tokens_before = sess.get_total_token_usage().await;
     let mut history = sess.clone_history().await;
     let task_items = task_compaction_items(history.raw_items());
+    let summary_items = compaction_summary_items(history.raw_items());
+    let has_source_observations = summary_items.iter().any(|item| {
+        (is_compaction_model_generated_item(item)
+            && !matches!(item, ResponseItem::Reasoning { .. }))
+            || compaction_output_call_id(item).is_some()
+    });
     let (
         mut retained_history,
         retained_image_count,
         omitted_image_count,
-        omitted_user_text,
+        _omitted_user_text,
         omitted_text,
         overflow_omissions,
-    ) = build_bounded_input_history(&task_items, false);
+    ) = build_bounded_input_history(&task_items, false, has_source_observations);
     bound_compaction_tool_outputs(sess.as_ref(), &mut retained_history).await?;
     let omission_receipt_ids = new_omission_receipt_ids(&retained_history, history.raw_items());
     analytics_details.retained_image_count = Some(retained_image_count);
-    let summary_items = compaction_summary_items(history.raw_items());
     // A structurally valid summary cannot certify conservation of arbitrary
     // free-text uncertainty. Reuse the existing recovery artifact, retaining
     // the consumed source as well as bounded task-input omissions. This also
     // covers custom prompts; no classifier or extra model request is needed.
     let previous_summary = latest_summary_message(history.raw_items()).map(str::to_string);
     let reuse_previous_summary = previous_summary.is_some()
-        && can_reuse_previous_summary(history.raw_items(), omitted_user_text);
-    let image_omission_notice = if omitted_image_count > 0 {
-        Some(compaction_image_omission_marker(omitted_image_count))
-    } else if reuse_previous_summary {
-        // A model-free reuse still carries the last summary's separate warning.
+        && can_reuse_previous_summary(history.raw_items());
+    // A model-free reuse still carries the previous summary's warning. Standalone
+    // notices (including from remote compaction) are context, not user requests.
+    let previous_image_omissions = if reuse_previous_summary {
         summary_items
             .iter()
             .rev()
             .find(|item| is_compaction_summary_item(item))
             .and_then(|item| match item {
                 ResponseItem::Message { content, .. } => content.iter().find_map(|part| match part {
-                    ContentItem::InputText { text }
-                        if text.starts_with(COMPACT_IMAGE_OMISSION_MARKER) =>
-                    {
-                        Some(text.clone())
-                    }
+                    ContentItem::InputText { text } => parse_image_omission_count(text),
                     _ => None,
                 }),
                 _ => None,
             })
+            .unwrap_or(0)
     } else {
-        None
+        0
     };
+    let total_image_omissions = previous_image_omissions
+        .saturating_add(inherited_image_omission_count(&task_items))
+        .saturating_add(omitted_image_count);
+    let image_omission_notice =
+        (total_image_omissions > 0).then(|| compaction_image_omission_marker(total_image_omissions));
     let mut compaction_mode = if reuse_previous_summary {
         CompactionMode::Reuse
     } else if turn_context.config.compact_prompt.is_some() {
@@ -699,7 +709,7 @@ async fn run_compact_task_inner_impl(
     let source_recovery = local_compaction_source_recovery(
         task_items,
         &summary_items,
-        omitted_text || omitted_image_count > 0,
+        has_source_observations || omitted_text || omitted_image_count > 0,
         overflow_omissions,
     );
     let mut generated_summary_recovery = None;
@@ -832,7 +842,7 @@ async fn run_compact_task_inner_impl(
                     output_schema: local_compaction_output_schema(
                         turn_context.provider.info().is_openai(),
                         turn_context.config.compact_prompt.is_some(), rebase_enabled,
-                    ),
+                    ).map(|schema| Arc::new(crate::client_common::RequestOutputSchema::new(schema, true))),
                     output_schema_strict: true,
                     ..Default::default()
                 };
@@ -1057,10 +1067,9 @@ async fn run_compact_task_inner_impl(
         content.push(ContentItem::InputText { text });
     }
     if let Some(text) = text_recovery_sidecar {
-        bind_omission_receipts_to_recovery(&mut retained_history, &text, &omission_receipt_ids);
         // Source custody is separate from the generated summary, including
         // when a later compaction drops or rewrites that summary.
-        retained_history.push(compaction_context_message(text));
+        install_text_recovery_sidecar(&mut retained_history, text, &omission_receipt_ids)?;
     }
     if let Some(canonical) = generated_summary_recovery {
         let text = persist_compaction_recovery(sess.as_ref(), canonical).await?;
@@ -1788,10 +1797,9 @@ pub(crate) fn compaction_status_from_result<T>(result: &CodexResult<T>) -> Compa
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct CompactedUserMessage {
+pub(crate) struct CompactedUserMessage<'a> {
     source_item_id: Option<String>,
-    content: Vec<UserInput>,
+    content: Vec<&'a ContentItem>,
     internal_chat_message_metadata_passthrough: Option<InternalChatMessageMetadataPassthrough>,
 }
 
@@ -1809,13 +1817,11 @@ impl TaskInputCheckpoint {
     }
 }
 
-pub(crate) async fn persist_task_compaction_text_recovery(
+pub(crate) async fn prepare_remote_task_input_checkpoint(
     sess: &Session,
     source_items: &[ResponseItem],
     untrimmed_items: &[ResponseItem],
-    needs_source_recovery: bool,
-    overflow_omissions: Vec<serde_json::Value>,
-) -> CodexResult<Option<String>> {
+) -> CodexResult<TaskInputCheckpoint> {
     // Unlike the opaque provider output, these canonical observations can
     // be retrieved exactly. Previous remote windows already own their source
     // archives; don't treat their retained handoffs as newly consumed work.
@@ -1833,14 +1839,21 @@ pub(crate) async fn persist_task_compaction_text_recovery(
                 || compaction_output_call_id(item).is_some()
         })
         .collect::<Vec<_>>();
+    let task_items = task_compaction_items(source_items);
+    let mut retained =
+        build_task_input_checkpoint_with_details(&task_items, !observations.is_empty());
+    bound_compaction_tool_outputs(sess, &mut retained.items).await?;
+    let omission_receipt_ids = new_omission_receipt_ids(&retained.items, source_items);
+    let needs_source_recovery = retained.needs_source_recovery();
     if !needs_source_recovery && observations.is_empty() {
-        return Ok(None);
+        return Ok(retained);
     }
     let task_items = if needs_source_recovery {
-        task_compaction_items(source_items)
+        task_items
     } else {
         Vec::new()
     };
+    let overflow_omissions = std::mem::take(&mut retained.overflow_omissions);
     let canonical = tokio::task::spawn_blocking(move || {
         compaction_text_recovery_with_source(task_items, &observations, overflow_omissions)
     })
@@ -1848,7 +1861,9 @@ pub(crate) async fn persist_task_compaction_text_recovery(
     .map_err(|error| CodexErr::Fatal(format!(
         "Compaction source retention failed; original history was retained: {error}"
     )))?;
-    persist_compaction_recovery(sess, canonical).await.map(Some)
+    let sidecar = persist_compaction_recovery(sess, canonical).await?;
+    install_text_recovery_sidecar(&mut retained.items, sidecar, &omission_receipt_ids)?;
+    Ok(retained)
 }
 
 pub(crate) async fn retained_plan_context(sess: &Session) -> CodexResult<Option<ResponseItem>> {
@@ -2055,15 +2070,10 @@ async fn persist_compaction_recovery(
 fn local_compaction_source_recovery(
     task_items: Vec<ResponseItem>,
     summarized_items: &[ResponseItem],
-    omitted_text: bool,
+    needs_source_recovery: bool,
     overflow_omissions: Vec<serde_json::Value>,
 ) -> Option<tokio::task::JoinHandle<CanonicalToolResult>> {
-    let has_source = summarized_items.iter().any(|item| {
-        (is_compaction_model_generated_item(item)
-            && !matches!(item, ResponseItem::Reasoning { .. }))
-            || compaction_output_call_id(item).is_some()
-    });
-    (omitted_text || has_source).then(|| {
+    needs_source_recovery.then(|| {
         let summarized_items = summarized_items.to_vec();
         // Serialization is measurable for large consumed sources. Keep it off
         // the async executor and overlap it with the existing model request.
@@ -2114,41 +2124,97 @@ fn compaction_text_recovery_with_source(
     CanonicalToolResult::json(value)
 }
 
+fn install_text_recovery_sidecar(
+    history: &mut Vec<ResponseItem>,
+    sidecar: String,
+    omission_receipt_ids: &std::collections::HashSet<codex_protocol::ResponseItemId>,
+) -> CodexResult<()> {
+    bind_omission_receipts_to_recovery(history, &sidecar, omission_receipt_ids);
+    history.push(compaction_context_message(sidecar));
+    if omission_receipt_envelope_tokens(history) > COMPACT_TEXT_RECEIPT_MAX_TOKENS {
+        return Err(CodexErr::Fatal(
+            "Bound compaction omission receipts exceed their envelope; original history was retained."
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Canonical ToolOutputArtifactId display is a hyphenated UUID. Measure the
+/// actual receipt shape before the ID is known, and verify again at installation.
+const COMPACTION_RECOVERY_ARTIFACT_ID_ENVELOPE: &str = "00000000-0000-0000-0000-000000000000";
+
+fn compaction_text_recovery_sidecar_token_reserve() -> usize {
+    static RESERVE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *RESERVE.get_or_init(|| {
+        [false, true]
+            .into_iter()
+            .map(|has_summarized_items| {
+                approx_token_count(&compaction_text_recovery_sidecar_text(
+                    COMPACTION_RECOVERY_ARTIFACT_ID_ENVELOPE,
+                    &"0".repeat(64),
+                    u64::MAX,
+                    has_summarized_items,
+                    /*has_omissions*/ true,
+                ))
+            })
+            .max()
+            .expect("compaction recovery always has a sidecar shape")
+    })
+}
+
 fn compaction_text_recovery_sidecar(
     canonical: &CanonicalToolResult,
     artifact: &CanonicalOutputArtifact,
 ) -> Option<String> {
+    if !artifact.complete || !artifact.unavailable_ranges.is_empty() {
+        return None;
+    }
     let artifact_id = artifact.artifact_id()?;
+    let has_field = |name: &str| {
+        canonical
+            .value
+            .as_ref()
+            .is_some_and(|value| value.get(name).is_some())
+    };
+    Some(compaction_text_recovery_sidecar_text(
+        &artifact_id,
+        &canonical.sha256,
+        canonical.exact_bytes,
+        has_field("summarized_items"),
+        has_field("omissions"),
+    ))
+}
+
+fn compaction_text_recovery_sidecar_text(
+    artifact_id: &str,
+    canonical_sha256: &str,
+    canonical_bytes: u64,
+    has_summarized_items: bool,
+    has_omissions: bool,
+) -> String {
     let mut value = serde_json::json!({
         "version": 1,
         "kind": "local_compaction_text_recovery",
         "artifact_id": artifact_id,
-        "canonical_sha256": canonical.sha256,
-        "canonical_bytes": canonical.exact_bytes,
-        "complete": artifact.complete,
-        "unavailable_ranges": artifact.unavailable_ranges,
+        "canonical_sha256": canonical_sha256,
+        "canonical_bytes": canonical_bytes,
+        "complete": true,
+        "unavailable_ranges": [],
         "instruction": "Use read_tool_output with this artifact_id and json_pointer selectors under /items to recover exact omitted unresolved text; do not rerun work or ask the user to repeat it."
     });
-    if canonical
-        .value
-        .as_ref()
-        .is_some_and(|value| value.get("summarized_items").is_some())
-    {
+    if has_summarized_items {
         value["summary_is_lossless"] = false.into();
         value["source_selector"] =
             serde_json::json!({"kind":"json_pointer", "pointer":"/summarized_items"});
         value["instruction"] = "Generated summary completeness is unverified; omission is not resolution. Exact consumed assistant/tool text survives under /summarized_items; task input under /items. Recover only missing decision-relevant details with read_tool_output, not producers or irrelevant history.".into();
     }
-    if canonical
-        .value
-        .as_ref()
-        .is_some_and(|value| value.get("omissions").is_some())
-    {
+    if has_omissions {
         value["omission_selector"] =
             serde_json::json!({"kind":"json_pointer", "pointer":"/omissions"});
         value["omission_instruction"] = "Metadata for overflowed inline receipts only. For a matching record, read its recovery_selector using its artifact_id, or this artifact if null. An aggregate receipt is not an item selector.".into();
     }
-    serde_json::to_string(&value).ok()
+    value.to_string()
 }
 
 

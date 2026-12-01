@@ -1,4 +1,11 @@
-"""Own a command's descendants through completion and bounded cleanup."""
+"""Own a command through completion and bounded cleanup.
+
+A Windows job contains descendants; POSIX ownership covers only the original
+process group. Callers that require containment even when a child changes its
+group or session must set require_descendant_containment. On POSIX, keep
+SIGCHLD at its default disposition and let the owner reap the primary; use
+Popen's wait/poll/communicate rather than reaping it independently.
+"""
 
 from __future__ import annotations
 
@@ -14,6 +21,7 @@ import argparse
 import codecs
 import contextlib
 import ctypes
+import json
 import os
 import queue
 import signal
@@ -24,6 +32,7 @@ import time
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 from scripts.build.rust_tool_env import direct_compiler_env
@@ -80,15 +89,19 @@ class OwnedThreadPoolExecutor(ThreadPoolExecutor):
         context = copy_context()
 
         def execute():
-            self.operation.check()
+            token = _operation.set(self.operation)
             try:
-                return fn(*args, **kwargs)
-            except BaseException as error:
-                with self.operation.lock:
-                    if self.operation.error is None:
-                        self.operation.error = error
-                    self.operation.cancelled.set()
-                raise
+                self.operation.check()
+                try:
+                    return fn(*args, **kwargs)
+                except BaseException as error:
+                    with self.operation.lock:
+                        if self.operation.error is None:
+                            self.operation.error = error
+                        self.operation.cancelled.set()
+                    raise
+            finally:
+                _operation.reset(token)
 
         return super().submit(context.run, execute)
 
@@ -234,9 +247,273 @@ class WindowsJob:
             raise ctypes.WinError(ctypes.get_last_error())
 
 
+def _check_wait_disposition():
+    if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        raise CleanupFailed("POSIX process ownership requires default SIGCHLD and exclusive wait custody")
+
+
+@lru_cache(maxsize=1)
+def _darwin_waitid():
+    # macOS has waitid in libSystem, but Python exposed it only in 3.13.
+    # Use the public Darwin sys/signal.h siginfo_t and sys/wait.h values
+    # for the project's Python 3.11 and 3.12 interpreters.
+    class Siginfo(ctypes.Structure):
+        _fields_ = [
+            ("si_signo", ctypes.c_int),
+            ("si_errno", ctypes.c_int),
+            ("si_code", ctypes.c_int),
+            ("si_pid", ctypes.c_int),
+            ("si_uid", ctypes.c_uint),
+            ("si_status", ctypes.c_int),
+            ("si_addr", ctypes.c_void_p),
+            ("si_value", ctypes.c_void_p),  # sigval union has pointer size/alignment
+            ("si_band", ctypes.c_long),
+            ("_pad", ctypes.c_ulong * 7),
+        ]
+
+    waitid = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True).waitid
+    waitid.argtypes = (ctypes.c_int, ctypes.c_uint, ctypes.POINTER(Siginfo), ctypes.c_int)
+    waitid.restype = ctypes.c_int
+
+    def read_status(pid):
+        info = Siginfo()
+        # P_PID, WNOHANG | WEXITED | WNOWAIT.
+        if waitid(1, pid, ctypes.byref(info), os.WNOHANG | 0x04 | 0x20) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+        return _decode_exit_status(info, exited=1, killed=2, dumped=3)
+
+    return read_status
+
+
+def _decode_exit_status(info, *, exited, killed, dumped):
+    if info is None or info.si_pid == 0:
+        return None
+    if info.si_code == exited:
+        return info.si_pid, info.si_status
+    if info.si_code in (killed, dumped):
+        return info.si_pid, -info.si_status
+    raise CleanupFailed(f"unexpected wait status for process {info.si_pid}")
+
+
+def _exit_status(pid):
+    if sys.platform == "darwin" and not hasattr(os, "waitid"):
+        return _darwin_waitid()(pid)
+    info = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    return _decode_exit_status(info, exited=os.CLD_EXITED, killed=os.CLD_KILLED, dumped=os.CLD_DUMPED)
+
+
+def _check_posix_support():
+    python_waitid = all(
+        hasattr(os, name) for name in (
+            "waitid", "P_PID", "WEXITED", "WNOHANG", "WNOWAIT", "CLD_EXITED", "CLD_KILLED", "CLD_DUMPED",
+        )
+    )
+    native_darwin = sys.platform == "darwin" and not hasattr(os, "waitid")
+    if not hasattr(signal, "SIGCHLD") or not hasattr(os, "killpg") or not (python_waitid or native_darwin):
+        raise ValueError("POSIX process ownership requires waitid(WNOWAIT) and killpg")
+    _check_wait_disposition()
+    try:
+        # Our own PID is never waitable. ECHILD confirms this host supports
+        # the required waitid options before starting a command.
+        _exit_status(os.getpid())
+    except ChildProcessError:
+        return
+    except (AttributeError, OSError) as error:
+        raise CleanupFailed(f"cannot initialize POSIX wait custody: {error}") from error
+    raise CleanupFailed("unexpected waitid result for the current PID")
+
+
+def _linux_fork_count():
+    # A procfs walk is not itself a snapshot. A fork could put a child behind
+    # the walk's cursor, so only use a census bracketed by a stable fork count.
+    with open("/proc/stat", "rb") as stream:
+        for row in stream:
+            if row.startswith(b"processes "):
+                return int(row.split()[1])
+    raise ValueError("/proc/stat does not expose the fork count")
+
+
+def _linux_proc_usable():
+    with open("/proc/self/status", "rb") as stream:
+        namespace_pids = next((row.split()[1:] for row in stream if row.startswith(b"NSpid:")), [])
+    if namespace_pids != [str(os.getpid()).encode()]:
+        return False
+    proc_root = False
+    for row in Path("/proc/self/mountinfo").read_bytes().splitlines():
+        mount, filesystem = row.split(b" - ", 1)
+        fields = mount.split()
+        target = fields[4]
+        if target == b"/proc":
+            if proc_root or fields[3] != b"/":
+                return False
+            fs, _, options = filesystem.split()
+            if fs != b"proc" or any(
+                opt.startswith(b"hidepid=") and opt not in (b"hidepid=0", b"hidepid=off")
+                for opt in options.split(b",")
+            ):
+                return False
+            proc_root = True
+        elif target.startswith(b"/proc/"):
+            # An overmount must not mask a PID, its stat, or the proof inputs.
+            first = target.split(b"/")[2]
+            if first.isdigit() or first in (b"self", b"stat"):
+                return False
+    return proc_root
+
+
+def _linux_group_stopped(pgid, deadline):
+    try:
+        if not _linux_proc_usable():
+            return False
+        before = _linux_fork_count()
+        found_group = False
+        with os.scandir("/proc") as entries:
+            for entry in entries:
+                if time.monotonic() >= deadline:
+                    return False
+                if not entry.name.isascii() or not entry.name.isdecimal():
+                    continue
+                try:
+                    stat = Path(entry.path, "stat").read_bytes().rsplit(b")", 1)[1].split()
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                if int(stat[3]) != pgid:  # session ID; only this session can join the original group
+                    continue
+                # A zombie thread-group leader can still have running threads.
+                # A live member of this session in another group could join the
+                # original group during the walk. Do not infer absence then.
+                if stat[0] not in (b"Z", b"X") or int(stat[17]) != 1:
+                    return False
+                found_group |= int(stat[2]) == pgid
+        return found_group and _linux_fork_count() == before
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def _confirm_posix_group_exit(pgid, deadline):
+    # After reaping the anchor this phase only probes, never signals. A
+    # recycled live group could delay success but is not a cleanup target.
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pass
+        # A Linux orphan zombie can keep killpg(0) positive even after
+        # all execution has finished.
+        if sys.platform == "linux" and _linux_group_stopped(pgid, deadline):
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise CleanupFailed(f"owned process group {pgid} still has unconfirmed exits")
+        time.sleep(min(0.02, remaining))
+
+
+class _PosixOwnedProcess(subprocess.Popen):
+    """Expose Popen exit/output normally while retaining the waitable leader."""
+
+    _anchor_released = False
+
+    def __init__(self, *args, start_new_session, **kwargs):
+        if start_new_session is not True:
+            raise ValueError("owned POSIX processes must start a new session")
+        super().__init__(*args, start_new_session=True, **kwargs)
+
+    def _observe_exit_locked(self):
+        _check_wait_disposition()
+        try:
+            status = _exit_status(self.pid)
+        except OSError as error:
+            raise CleanupFailed(f"cannot confirm wait custody of process group {self.pid}: {error}") from error
+        if status is not None:
+            pid, code = status
+            if pid != self.pid:
+                raise CleanupFailed(f"unexpected wait identity for process group {self.pid}")
+            self.returncode = code
+        return status is not None
+
+    def _internal_poll(self, _deadstate=None):
+        if (self.returncode is None or _deadstate is not None) and self._waitpid_lock.acquire(False):
+            try:
+                if not self._anchor_released:
+                    if _deadstate is not None:
+                        # Popen's destructor (and its later _active cleanup):
+                        # the owner is gone, so only reap this child when ready;
+                        # never send a group signal or claim cleanup here.
+                        try:
+                            pid, status = os.waitpid(self.pid, os.WNOHANG)
+                        except OSError:
+                            self._anchor_released = True
+                            if self.returncode is None:
+                                self.returncode = _deadstate
+                        else:
+                            if pid == self.pid:
+                                self._anchor_released = True
+                                if self.returncode is None:
+                                    self._handle_exitstatus(status)
+                    elif self.returncode is None:
+                        self._observe_exit_locked()
+            finally:
+                self._waitpid_lock.release()
+        return self.returncode
+
+    def _wait(self, timeout):
+        deadline = None if timeout is None else time.monotonic() + timeout
+        delay = 0.001
+        while (code := self._internal_poll()) is None:
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                raise subprocess.TimeoutExpired(self.args, timeout)
+            time.sleep(delay if remaining is None else min(delay, remaining))
+            delay = min(delay * 2, 0.05)
+        return code
+
+    def send_signal(self, sig):
+        # Serialize direct Popen signals with the final reap too.
+        with self._waitpid_lock:
+            if not self._anchor_released and self.returncode is None and not self._observe_exit_locked():
+                try:
+                    os.kill(self.pid, sig)
+                except ProcessLookupError:
+                    pass
+
+    def finish_owned(self, deadline, *, preserve):
+        """Stop the original group while its leader's PID is still reserved."""
+        with self._waitpid_lock:
+            if self._anchor_released:
+                return
+            # Validate wait custody even if Popen already reported a return code.
+            self._observe_exit_locked()
+            if not preserve:
+                try:
+                    os.killpg(self.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    # Neither result is proof of group exit. Confirm it below.
+                    pass
+        self.wait(timeout=max(0, deadline - time.monotonic()))
+        with self._waitpid_lock:
+            _check_wait_disposition()
+            pid, _ = os.waitpid(self.pid, os.WNOHANG)
+            if pid != self.pid:
+                raise CleanupFailed(f"could not reap owned process {self.pid}")
+            self._anchor_released = True
+        if not preserve:
+            _confirm_posix_group_exit(self.pid, deadline)
+
+
 @contextlib.contextmanager
 def owned_process(args, *, preserve_descendants_on_success=False, on_spawn=None, on_spawn_error=None,
-                  job_name=None, on_job_ready=None, on_job_stopped=None, **kwargs):
+                  job_name=None, on_job_ready=None, on_job_stopped=None,
+                  require_descendant_containment=False, **kwargs):
+    """Yield the primary; confirm exit of its job or original POSIX group."""
+    if require_descendant_containment and os.name != "nt":
+        raise ValueError("full descendant containment is unavailable on POSIX; cleanup is process-group-only")
+    if preserve_descendants_on_success and subprocess.PIPE in (kwargs.get("stdout"), kwargs.get("stderr")):
+        raise ValueError("preserving descendants requires stdout/stderr without captured pipes")
+    if os.name != "nt":
+        _check_posix_support()
     job = WindowsJob(name=job_name) if os.name == "nt" else None
     process = None
     preserve = False
@@ -244,7 +521,8 @@ def owned_process(args, *, preserve_descendants_on_success=False, on_spawn=None,
         kwargs.pop("start_new_session", None)
         flags = kwargs.pop("creationflags", 0)
         try:
-            process = subprocess.Popen(
+            launch = subprocess.Popen if job else _PosixOwnedProcess
+            process = launch(
                 args,
                 start_new_session=os.name != "nt",
                 creationflags=(flags | 0x4 | subprocess.CREATE_NO_WINDOW) if job else flags,
@@ -281,12 +559,10 @@ def owned_process(args, *, preserve_descendants_on_success=False, on_spawn=None,
                         job.release()
                 elif job:
                     job.stop(deadline)
+                if job:
+                    process.wait(timeout=max(0.01, deadline - time.monotonic()))
                 else:
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                process.wait(timeout=max(0.01, deadline - time.monotonic()))
+                    process.finish_owned(deadline, preserve=preserve)
         except (OSError, subprocess.SubprocessError) as error:
             raise CleanupFailed(
                 f"cleanup_failed for process {process.pid if process else 'unstarted'}"
@@ -310,7 +586,7 @@ def run_owned(
     on_poll=None,
     **kwargs,
 ):
-    """Run once; reap owned descendants before draining terminal output.
+    """Run once; settle the job or POSIX group before draining terminal output.
 
     Timeout/cancellation exceptions retain captured ``output`` and ``stderr``.
     They remain failures even when cleanup successfully closes both pipes.
@@ -343,14 +619,9 @@ def run_owned(
                     )
                     break
                 except subprocess.TimeoutExpired:
-                    code = process.poll()
-                    if code is not None and not (
-                        code == 0
-                        and kwargs.get("preserve_descendants_on_success", False)
-                    ):
+                    if process.poll() is not None:
                         # communicate waits for pipe EOF, not just primary exit.
-                        # Reap the tree before draining inherited pipes; never
-                        # replay the command or discard its buffered output.
+                        # Finish owned cleanup before draining inherited pipes.
                         drain_after_cleanup = True
                         break
     except (
@@ -361,7 +632,7 @@ def run_owned(
     ) as error:
         if process is None:
             raise
-        # The context has confirmed tree cleanup. Finish the existing readers,
+        # The context has confirmed owned cleanup. Finish the existing readers,
         # retaining diagnostics even on Windows where TimeoutExpired has none.
         failure = error
         drain_after_cleanup = True
@@ -409,12 +680,22 @@ def run_finite(
 
     `observe` receives decoded chunks before diagnostic-tail truncation. Full logs
     are deliberately not persisted; callers must reject truncated machine output.
-    The deadline covers the primary command. Once it exits, owned descendants
-    are stopped before the remaining output is drained, so inherited pipes
-    cannot keep an already completed command waiting until its deadline.
+    The deadline covers the primary command. Once it exits, the job or POSIX
+    group is settled before the remaining output is drained. Capture uses one
+    buffered binary pipe; stderr can be merged, inherited, or redirected.
     """
     if timeout <= 0 or output_limit <= 0:
         raise ValueError("timeout and output_limit must be positive")
+    if stderr == subprocess.PIPE:
+        raise ValueError("run_finite requires stderr to be merged, inherited, or redirected")
+    if (
+        kwargs.get("text")
+        or kwargs.get("universal_newlines")
+        or kwargs.get("encoding") is not None
+        or kwargs.get("errors") is not None
+        or kwargs.get("bufsize") == 0
+    ):
+        raise ValueError("run_finite requires buffered binary output")
     started = time.monotonic()
     tail = bytearray()
     total = 0
@@ -471,6 +752,8 @@ def run_finite(
             reader.start()
             while process.poll() is None:
                 check_operation()
+                if reader_error is not None:
+                    break
                 if time.monotonic() - started >= timeout:
                     status, code = "timed_out", 124
                     break
@@ -495,11 +778,13 @@ def run_finite(
             "could_not_start",
             127 if isinstance(error, FileNotFoundError) else 1,
         )
-        tail = bytearray(str(error).encode("utf-8")[-output_limit:])
+        diagnostic = str(error).encode("utf-8")
+        total = len(diagnostic)
+        tail = bytearray(diagnostic[-output_limit:])
     finally:
         if reader is not None:
-            # owned_process has stopped the tree, including inherited pipe
-            # handles. Drain the bounded queue before stopping its producer;
+            # owned_process has settled the job or group. Drain the bounded
+            # queue before stopping its producer;
             # otherwise timeout/cancellation can discard the final diagnostic.
             drain_deadline = time.monotonic() + 5
             try:
@@ -548,7 +833,7 @@ def _cancel_after_exit(pid, owned):
 
 
 def main(argv=None):
-    """Run one command as an owned process tree (used by cargo-lane.ps1)."""
+    """Run one command in an owned Windows job or POSIX process group."""
     parser = argparse.ArgumentParser(description=main.__doc__)
     parser.add_argument(
         "--parent-pid",
@@ -570,12 +855,31 @@ def main(argv=None):
     parser.add_argument(
         "--cleanup-failed-marker",
         type=Path,
-        help="Write this file if the tree's exit cannot be confirmed.",
+        help="Write this file if exit of the owned job or original process group cannot be confirmed.",
+    )
+    parser.add_argument(
+        "--command-json",
+        type=Path,
+        help="Read a UTF-8 JSON array containing the executable and its literal argv.",
     )
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
-    if not command:
+    if args.command_json is not None:
+        if args.command:
+            parser.error("--command-json cannot be combined with positional arguments")
+        try:
+            command = json.loads(args.command_json.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError) as error:
+            parser.error(f"could not read --command-json: {error}")
+        if (
+            not isinstance(command, list)
+            or not command
+            or not all(isinstance(arg, str) and "\x00" not in arg for arg in command)
+            or not command[0]
+        ):
+            parser.error("--command-json must contain a nonempty string executable followed by string arguments")
+    elif not command:
         parser.error("a command is required after --")
     with operation() as owned:
         if args.parent_pid is not None:
@@ -609,7 +913,6 @@ def main(argv=None):
             return 1
         except RuntimeError as error:
             if args.cargo_resources and isinstance(error, BuildResourcesBusy):
-                import json
                 print(json.dumps({"kind": "codex_rust_admission_v1", "status": "busy",
                     "exit_code": 75, "resource": "global_build_budget", "validation_status": "pending",
                     "executed": False, "queued": False, "automatic_retry": False,

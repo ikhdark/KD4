@@ -4,13 +4,15 @@ use base64::engine::general_purpose::STANDARD;
 use codex_file_system::ExecutorFileSystem;
 use codex_file_system::FileSystemSandboxContext;
 use codex_utils_path_uri::PathUri;
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::structure::FileSelector;
 use crate::ToolOutputSelector;
 use codex_tools::FunctionCallError;
 use tokio_util::sync::CancellationToken;
+
+const MAX_SERIALIZED_RANGE_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -45,6 +47,8 @@ pub struct RangeReadOptions<'a> {
     pub if_file_revision: Option<&'a str>,
     pub encoding: Option<ByteEncoding>,
     pub max_bytes: usize,
+    /// Additional exact delivery check for direct model responses.
+    pub delivery_fits: Option<&'a (dyn Fn(&Value) -> bool + Sync)>,
 }
 
 pub async fn read_ranges(
@@ -82,7 +86,6 @@ pub async fn read_ranges(
     let mut file_bytes = None;
     let mut readback_sha256 = None;
     let mut results = Vec::new();
-    let mut pending = Vec::new();
     let mut cursor = 0;
     while cursor < requested.len() && remaining > 0 {
         // Fit whole selectors together; the first oversized selector gets its
@@ -121,64 +124,39 @@ pub async fn read_ranges(
             acquired.push((start, end, read.bytes));
         }
         for (selector_index, start, end, planned_end) in group {
-            let (base, _, bytes) = acquired.iter()
-                .find(|(base, limit, _)| *base <= start && *limit >= planned_end)
-                .expect("normalized range covers each admitted selector");
+            // This union is ascending and nonoverlapping (all merges fit).
+            // Look up the sole possible owner without rescanning the list.
+            let owner = acquired.partition_point(|(base, _, _)| *base <= start);
+            let (base, limit, bytes) = &acquired[owner - 1];
+            debug_assert!(*limit >= planned_end);
             let offset = (start - base).min(bytes.len() as u64) as usize;
             let len = (planned_end - start).min(bytes.len().saturating_sub(offset) as u64) as usize;
             let bytes = &bytes[offset..offset + len];
-            let delivered_end = start + len as u64;
             let selected_end = end.min(file_bytes.expect("range acquired")).max(start);
-            let complete = delivered_end == selected_end;
-            remaining -= len;
+            let row = range_row(
+                selector_index, (start, end), bytes, selected_end, args.encoding,
+                path, environment_id, revision.as_deref(),
+            );
+            let delivered = row["exact_bytes"].as_u64().expect("row length") as usize;
+            remaining -= delivered;
             // Hash one delivered original-byte body, not a union of live reads.
             if args.encoding.is_some() && requested.len() == 1 && start == 0
-                && complete && file_bytes == Some(delivered_end)
+                && row["complete"] == true && file_bytes == Some(delivered as u64)
             {
                 readback_sha256 = Some(hex::encode(Sha256::digest(bytes)));
             }
-            let mut result = json!({
-                "selector":{"kind":"bytes", "start":start, "end":end},
-                "selector_index":selector_index,
-                "canonical_range":{"start":start, "end":delivered_end},
-                "exact_bytes":len, "status":"ok", "complete":complete,
-            });
-            match args.encoding {
-                Some(ByteEncoding::Hex) => result["data_hex"] = json!(hex::encode(bytes)),
-                Some(ByteEncoding::Base64) => result["data_base64"] = json!(STANDARD.encode(bytes)),
-                None => {
-                    if let Some(classification) = super::encoding::classify_page(bytes, start == 0) {
-                        result["classification"] = json!(classification);
-                        result["binary_recovery"] = binary_recovery(
-                            path, environment_id, start, delivered_end, revision.as_deref(),
-                        );
-                        result["data_base64"] = json!(STANDARD.encode(bytes));
-                    } else if let Ok(text) = std::str::from_utf8(bytes) {
-                        result["text"] = json!(text);
-                    }
-                }
-            }
-            if !complete {
-                let next = json!({"kind":"bytes", "start":delivered_end, "end":end});
-                result["continuation"] = next.clone();
-                pending.push(next);
-            }
-            results.push(result);
+            results.push(row);
         }
     }
-    pending.extend(requested[cursor..].iter().map(|&(start, end)| json!({"kind":"bytes","start":start,"end":end})));
     if cancellation_token.is_cancelled() {
         return Err(error("read_file cancelled".into()));
     }
-    let complete = pending.is_empty();
     let mut output = json!({
         "path":path.inferred_native_path_string(), "canonical_uri":path.to_string(),
         "environment_id":environment_id, "read_mode":"byte_ranges",
         "selector_coordinate_space":"source_bytes",
         "file_revision":revision, "file_bytes":file_bytes,
-        "complete":complete, "delivered_selection_complete":complete,
-        "selection_status":if complete { "complete" } else { "partial" },
-        "file_complete":false, "retained_bytes":0, "retained_artifact_complete":false,
+        "retained_bytes":0, "retained_artifact_complete":false,
         "results":results,
         "delivery_note":"Live byte ranges, not a retained snapshot. file_revision guards later pages against metadata changes; it is not a content hash.",
     });
@@ -188,14 +166,156 @@ pub async fn read_ranges(
     if let Some(encoding) = args.encoding {
         output["encoding"] = json!(encoding);
     }
-    if !pending.is_empty() {
-        output["range_recovery"] = json!({"tool":"read_file", "arguments":{
-            "path":path.inferred_native_path_string(), "environment_id":environment_id,
-            "if_file_revision":revision, "selectors":pending,
-        }});
-        if let Some(encoding) = args.encoding {
-            output["range_recovery"]["arguments"]["encoding"] = json!(encoding);
+    let update = |output: &mut Value| {
+        update_range_coverage(output, &requested, file_bytes, revision.as_deref(), args.encoding);
+    };
+    update(&mut output);
+    let fits = |output: &Value| {
+        serde_json::to_vec(output).is_ok_and(|bytes| bytes.len() <= MAX_SERIALIZED_RANGE_BYTES)
+            && args.delivery_fits.is_none_or(|fits| fits(output))
+    };
+    if fits(&output) {
+        return Ok(output);
+    }
+
+    // Tight delivery budgets are independent of the raw I/O cap. Refit from
+    // acquired data (no reread), keeping the exact remainder in the original
+    // request order and unchanged revision. Each candidate includes metadata,
+    // encoding/escaping, and the complete recovery selector list.
+    output.as_object_mut().expect("range output object").remove("readback_sha256");
+    let mut keep = output["results"].as_array().expect("range rows").len();
+    while keep > 1 {
+        if cancellation_token.is_cancelled() {
+            return Err(error("read_file cancelled".into()));
+        }
+        keep = keep.div_ceil(2).min(keep - 1);
+        output["results"].as_array_mut().expect("range rows").truncate(keep);
+        update(&mut output);
+        if fits(&output) {
+            return Ok(output);
         }
     }
-    Ok(output)
+
+    if let Some(first) = output["results"].get(0) {
+        let start = requested[0].0;
+        let selected_end = requested[0].1.min(file_bytes.expect("range acquired")).max(start);
+        let bytes = if let Some(body) = first["text"].as_str() {
+            body.as_bytes().to_vec()
+        } else if let Some(body) = first["data_hex"].as_str() {
+            hex::decode(body).expect("range hex round-trip")
+        } else {
+            STANDARD.decode(first["data_base64"].as_str().expect("range base64 body"))
+                .expect("range base64 round-trip")
+        };
+        let mut len = bytes.len();
+        while len > 1 {
+            if cancellation_token.is_cancelled() {
+                return Err(error("read_file cancelled".into()));
+            }
+            len = len.div_ceil(2).min(len - 1);
+            output["results"][0] = range_row(
+                0, requested[0], &bytes[..len], selected_end, args.encoding,
+                path, environment_id, revision.as_deref(),
+            );
+            update(&mut output);
+            if fits(&output) {
+                return Ok(output);
+            }
+        }
+    }
+    Err(error("Exact byte range and its recovery metadata cannot fit the delivery budget. Request fewer or narrower selectors; no complete-range claim was delivered.".into()))
+}
+
+fn range_row(
+    selector_index: usize,
+    (start, end): (u64, u64),
+    bytes: &[u8],
+    selected_end: u64,
+    encoding: Option<ByteEncoding>,
+    path: &PathUri,
+    environment_id: &str,
+    revision: Option<&str>,
+) -> Value {
+    let mut row = json!({
+        "selector":{"kind":"bytes", "start":start, "end":end},
+        "selector_index":selector_index,
+        "status":"ok",
+    });
+    let mut len = bytes.len();
+    match encoding {
+        Some(ByteEncoding::Hex) => row["data_hex"] = json!(hex::encode(bytes)),
+        Some(ByteEncoding::Base64) => row["data_base64"] = json!(STANDARD.encode(bytes)),
+        None => {
+            use super::encoding::{DisplayPage, display_page};
+            match display_page(bytes, start == 0, start + (len as u64) < selected_end) {
+                DisplayPage::Text(text) => {
+                    len = text.len();
+                    row["text"] = json!(text);
+                }
+                DisplayPage::Unsupported(classification) => {
+                    row["classification"] = json!(classification);
+                    row["binary_recovery"] = binary_recovery(
+                        path, environment_id, start, start + len as u64, revision,
+                    );
+                    row["data_base64"] = json!(STANDARD.encode(bytes));
+                }
+            }
+        }
+    }
+    let delivered_end = start + len as u64;
+    let complete = delivered_end == selected_end;
+    row["canonical_range"] = json!({"start":start, "end":delivered_end});
+    row["exact_bytes"] = json!(len);
+    row["complete"] = json!(complete);
+    if !complete {
+        row["continuation"] = json!({"kind":"bytes", "start":delivered_end, "end":end});
+    }
+    row
+}
+
+fn update_range_coverage(
+    output: &mut Value,
+    requested: &[(u64, u64)],
+    file_bytes: Option<u64>,
+    revision: Option<&str>,
+    encoding: Option<ByteEncoding>,
+) {
+    let results = output["results"].as_array().expect("range rows");
+    let mut pending = results.iter().filter_map(|row| row.get("continuation").cloned())
+        .collect::<Vec<_>>();
+    pending.extend(requested[results.len()..].iter().map(|&(start, end)| {
+        json!({"kind":"bytes", "start":start, "end":end})
+    }));
+
+    let mut delivered = results.iter().map(|row| {
+        let range = &row["canonical_range"];
+        (range["start"].as_u64().expect("range start"), range["end"].as_u64().expect("range end"))
+    }).collect::<Vec<_>>();
+    delivered.sort_unstable();
+    let file_complete = delivered.first().is_some_and(|&(start, _)| start == 0)
+        && file_bytes.is_some_and(|size| {
+            let mut covered = 0;
+            for (start, end) in delivered {
+                if start > covered { break; }
+                covered = covered.max(end);
+            }
+            covered == size
+        });
+    let complete = pending.is_empty();
+    output["complete"] = json!(complete);
+    output["delivered_selection_complete"] = json!(complete);
+    output["selection_status"] = json!(if complete { "complete" } else { "partial" });
+    output["file_complete"] = json!(file_complete);
+    if !complete {
+        let mut arguments = json!({
+            "path":output["path"], "environment_id":output["environment_id"],
+            "if_file_revision":revision, "selectors":pending,
+        });
+        if let Some(encoding) = encoding {
+            arguments["encoding"] = json!(encoding);
+        }
+        output["range_recovery"] = json!({"tool":"read_file", "arguments":arguments});
+    } else {
+        output.as_object_mut().expect("range output object").remove("range_recovery");
+    }
 }

@@ -13,60 +13,85 @@ use std::time::Duration;
 const BACKUP_DIR_NAME: &str = "db-backups";
 const INITIALIZATION_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
-/// All initializers and quarantine operations acquire the same per-database
-/// owners in stable order. A deterministic application-owned cache namespace
-/// avoids requiring writes to the SQLite home's parent. It also survives
-/// quarantining a file that blocks the home directory. Never fall back to a
-/// different namespace after a permission failure: that would split ownership.
+/// Initializers and quarantine operations use per-database locks in the SQLite
+/// home. Hold the former cache-scoped lock as well when available, so existing
+/// launchers with the same cache keep coordinating during upgrades.
 pub(super) async fn lock_runtime_initialization(
     home: &Path,
+    database: Option<&Path>,
 ) -> std::io::Result<Vec<std::fs::File>> {
+    // No database can be opened until the home is a directory. In particular,
+    // normal startup never moves a file obstructing the home.
+    tokio::fs::create_dir_all(home).await?;
+    lock_initializers(home, database, true).await
+}
+
+async fn lock_initializers(
+    home: &Path,
+    database: Option<&Path>,
+    shared_home: bool,
+) -> std::io::Result<Vec<std::fs::File>> {
+    let database = database.map(file_name).transpose()?.map(ToOwned::to_owned);
     let home = home.to_path_buf();
     let paths = tokio::task::spawn_blocking(move || {
         let home = initialization_home_identity(&home)?;
-        let parent = initialization_lock_directory(&home)?;
-        std::fs::create_dir_all(&parent)?;
-        let mut paths = super::runtime_db_paths(&home)
+        let mut names = super::runtime_db_paths(&home)
             .into_iter()
-            .map(|db| {
-                let mut name = std::ffi::OsString::new();
-                name.push(file_name(&db.path)?);
-                name.push(".initialize.lock");
-                Ok(parent.join(name))
-            })
+            .map(|db| file_name(&db.path).map(ToOwned::to_owned))
             .collect::<std::io::Result<Vec<_>>>()?;
-        paths.sort();
+        if let Some(database) = database
+            && names.contains(&database)
+        {
+            names.retain(|name| *name == database);
+        }
+        names.sort();
+        for name in &mut names {
+            name.push(".initialize.lock");
+        }
+        let mut paths = Vec::new();
+        if let Some(legacy) = initialization_lock_directory(&home) {
+            std::fs::create_dir_all(&legacy)?;
+            paths.extend(names.iter().map(|name| legacy.join(name)));
+        }
+        if shared_home {
+            let shared = home.join(".sqlite-initialization-v1");
+            std::fs::create_dir_all(&shared)?;
+            paths.extend(names.iter().map(|name| shared.join(name)));
+        }
         Ok::<_, std::io::Error>(paths)
     })
     .await
     .map_err(std::io::Error::other)??;
 
-    // Keep the contention wait in the caller's future, with no native blocking
-    // lock that would outlive cancellation or keep Tokio from shutting down.
     let mut owners = Vec::with_capacity(paths.len());
     for path in paths {
-        let file = tokio::task::spawn_blocking(move || {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(path)
-        })
-        .await
-        .map_err(std::io::Error::other)??;
-        loop {
-            match file.try_lock() {
-                Ok(()) => break,
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    tokio::time::sleep(INITIALIZATION_LOCK_RETRY_INTERVAL).await;
-                }
-                Err(std::fs::TryLockError::Error(err)) => return Err(err),
-            }
-        }
-        owners.push(file);
+        owners.push(lock_initializer_file(path).await?);
     }
     Ok(owners)
+}
+
+async fn lock_initializer_file(path: PathBuf) -> std::io::Result<std::fs::File> {
+    let file = tokio::task::spawn_blocking(move || {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)
+    })
+    .await
+    .map_err(std::io::Error::other)??;
+    // Keep lock contention in the cancellable future, rather than blocking a
+    // Tokio shutdown on a native blocking lock.
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                tokio::time::sleep(INITIALIZATION_LOCK_RETRY_INTERVAL).await;
+            }
+            Err(std::fs::TryLockError::Error(err)) => return Err(err),
+        }
+    }
 }
 
 fn initialization_home_identity(home: &Path) -> std::io::Result<PathBuf> {
@@ -87,12 +112,11 @@ fn initialization_home_identity(home: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
-fn initialization_lock_directory(home: &Path) -> std::io::Result<PathBuf> {
+fn initialization_lock_directory(home: &Path) -> Option<PathBuf> {
     use sha2::Digest;
     let key = sha2::Sha256::digest(home.as_os_str().as_encoded_bytes()).iter()
         .map(|byte| format!("{byte:02x}")).collect::<String>();
-    let cache = dirs::cache_dir().ok_or_else(|| std::io::Error::other("application cache directory is unavailable for SQLite initialization locks"))?;
-    Ok(cache.join("codex").join("sqlite-initialization-v1").join(key))
+    dirs::cache_dir().map(|cache| cache.join("codex").join("sqlite-initialization-v1").join(key))
 }
 
 
@@ -191,37 +215,50 @@ pub async fn backup_runtime_db_for_fresh_start(
     let home = path
         .parent()
         .ok_or_else(|| std::io::Error::other("database has no parent"))?;
-    let owners = lock_runtime_initialization(home).await?;
+    if let Some(backups) = repair_obstructed_sqlite_home(home).await? {
+        return Ok(backups);
+    }
+    let owners = lock_runtime_initialization(home, Some(&path)).await?;
     tokio::spawn(async move {
-        // Once backup starts, keep the locks through the last filesystem move.
+        // Once backup starts, keep ownership through the last filesystem move.
         let _owners = owners;
-        backup_runtime_db_owned(&path).await
+        backup_runtime_db_files(&path).await
     })
     .await
     .map_err(std::io::Error::other)?
 }
 
-pub(super) async fn backup_runtime_db_owned(
-    db_path: &Path,
-) -> std::io::Result<Vec<RuntimeDbBackup>> {
-    let sqlite_home = db_path.parent().ok_or_else(|| {
-        std::io::Error::other(format!(
-            "database path does not have a parent directory: {}",
-            db_path.display()
-        ))
-    })?;
-    match tokio::fs::metadata(sqlite_home).await {
-        Ok(metadata) if metadata.is_dir() => backup_runtime_db_files(db_path).await,
-        Ok(_) => backup_blocking_sqlite_home(sqlite_home).await,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            tokio::fs::create_dir_all(sqlite_home).await?;
-            Err(std::io::Error::other(format!(
-                "no Codex runtime database files were found to back up for {}",
-                db_path.display()
-            )))
-        }
-        Err(err) => Err(err),
+/// An obstructing file can't contain the normal lock directory. Use a lock in
+/// its backup directory (which recovery already needs to create) and recheck
+/// the obstruction under that lock. No database can be open at the file.
+/// `Some` means this path observed an obstruction, even if another owner
+/// moved it first. A force-backup caller must not then move the fresh database.
+pub(super) async fn repair_obstructed_sqlite_home(
+    home: &Path,
+) -> std::io::Result<Option<Vec<RuntimeDbBackup>>> {
+    match tokio::fs::metadata(home).await {
+        Ok(metadata) if !metadata.is_dir() => {}
+        Ok(_) => return Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
     }
+    let legacy_owners = lock_initializers(home, None, false).await?;
+    let home = home.to_path_buf();
+    let backup_root = obstructed_home_backup_parent(&home)?;
+    tokio::fs::create_dir_all(&backup_root).await?;
+    let obstruction_owner =
+        lock_initializer_file(backup_root.join(".initialize-home.lock")).await?;
+    tokio::spawn(async move {
+        let _owners = (legacy_owners, obstruction_owner);
+        match tokio::fs::metadata(&home).await {
+            Ok(metadata) if !metadata.is_dir() => backup_blocking_sqlite_home(&home).await.map(Some),
+            Ok(_) => Ok(Some(Vec::new())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Some(Vec::new())),
+            Err(err) => Err(err),
+        }
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 pub fn runtime_db_path_for_corruption_error(err: &anyhow::Error) -> Option<PathBuf> {
@@ -274,7 +311,7 @@ pub fn sqlite_error_detail_is_lock(detail: &str) -> bool {
     detail.contains("database is locked") || detail.contains("database is busy")
 }
 
-async fn backup_runtime_db_files(db_path: &Path) -> std::io::Result<Vec<RuntimeDbBackup>> {
+pub(super) async fn backup_runtime_db_files(db_path: &Path) -> std::io::Result<Vec<RuntimeDbBackup>> {
     let sqlite_home = db_path.parent().ok_or_else(|| {
         std::io::Error::other(format!(
             "database path does not have a parent directory: {}",
@@ -333,7 +370,7 @@ async fn backup_sqlite_paths(
     Ok(backups)
 }
 
-async fn backup_blocking_sqlite_home(sqlite_home: &Path) -> std::io::Result<Vec<RuntimeDbBackup>> {
+fn obstructed_home_backup_parent(sqlite_home: &Path) -> std::io::Result<PathBuf> {
     let parent = sqlite_home.parent().ok_or_else(|| {
         std::io::Error::other(format!(
             "cannot create a backup folder for {}",
@@ -342,7 +379,11 @@ async fn backup_blocking_sqlite_home(sqlite_home: &Path) -> std::io::Result<Vec<
     })?;
     let mut backup_dir_name = file_name(sqlite_home)?.to_os_string();
     backup_dir_name.push(format!(".{BACKUP_DIR_NAME}"));
-    let backup_parent = parent.join(backup_dir_name);
+    Ok(parent.join(backup_dir_name))
+}
+
+async fn backup_blocking_sqlite_home(sqlite_home: &Path) -> std::io::Result<Vec<RuntimeDbBackup>> {
+    let backup_parent = obstructed_home_backup_parent(sqlite_home)?;
     let backup_dir = create_unique_backup_dir(backup_parent.as_path()).await?;
     let backup_path = backup_dir.join(file_name(sqlite_home)?);
     tokio::fs::rename(sqlite_home, backup_path.as_path()).await?;

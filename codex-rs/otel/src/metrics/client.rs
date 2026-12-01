@@ -4,10 +4,10 @@ use crate::metrics::MetricsError;
 use crate::metrics::Result;
 use crate::metrics::config::MetricsConfig;
 use crate::metrics::config::MetricsExporter;
+use crate::metrics::names;
 use crate::metrics::timer::Timer;
 use crate::metrics::validation::validate_metric_name;
-use crate::metrics::validation::validate_tag_key;
-use crate::metrics::validation::validate_tag_value;
+use crate::metrics::validation::validate_tag;
 use crate::metrics::validation::validate_tags;
 use codex_utils_string::sanitize_metric_tag_value;
 use opentelemetry::KeyValue;
@@ -49,10 +49,39 @@ const MILLISECOND_DURATION_BOUNDARIES: &[f64] = &[
     0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0, 5000.0, 7500.0,
     10000.0,
 ];
+// Preserve the existing boundaries for comparable buckets; extend each family
+// in the range where the previous histogram lost resolution.
+const PHASE_DURATION_BOUNDARIES_MS: &[f64] = &[
+    0.0, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0,
+    500.0, 750.0, 1000.0, 2500.0, 5000.0, 7500.0, 10000.0,
+];
+const OPERATION_DURATION_BOUNDARIES_MS: &[f64] = &[
+    0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0, 5000.0, 7500.0,
+    10000.0, 15000.0, 30000.0, 60000.0, 120000.0, 300000.0, 600000.0,
+];
 const SECOND_DURATION_UNIT: &str = "s";
 const SECOND_DURATION_BOUNDARIES: &[f64] = &[
-    0.0, 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0,
+    0.0, 0.00001, 0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.075,
+    0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0,
 ];
+
+fn millisecond_duration_boundaries(name: &str) -> &'static [f64] {
+    match name {
+        names::SSE_PHASE_DURATION_METRIC
+        | names::TRANSPORT_PHASE_DURATION_METRIC
+        | names::STARTUP_PHASE_DURATION_METRIC
+        | names::TOOL_LIFECYCLE_PHASE_DURATION_METRIC => PHASE_DURATION_BOUNDARIES_MS,
+        names::API_CALL_DURATION_METRIC
+        | names::WEBSOCKET_REQUEST_DURATION_METRIC
+        | names::TOOL_CALL_DURATION_METRIC
+        | names::TURN_E2E_DURATION_METRIC
+        | names::TURN_TTFT_DURATION_METRIC
+        | names::TURN_TTFM_DURATION_METRIC
+        | names::RESPONSES_API_OVERHEAD_DURATION_METRIC
+        | names::RESPONSES_API_INFERENCE_TIME_DURATION_METRIC => OPERATION_DURATION_BOUNDARIES_MS,
+        _ => MILLISECOND_DURATION_BOUNDARIES,
+    }
+}
 
 #[derive(Debug, Eq, Hash, PartialEq)]
 struct InstrumentKey<'a> {
@@ -330,7 +359,7 @@ impl MetricsClientInner {
             (duration.as_secs_f64() * 1000.0).min(i64::MAX as f64),
             MILLISECOND_DURATION_UNIT,
             MILLISECOND_DURATION_DESCRIPTION,
-            MILLISECOND_DURATION_BOUNDARIES,
+            millisecond_duration_boundaries(duration_name),
             &attributes,
         );
         Ok(())
@@ -347,8 +376,7 @@ impl MetricsClientInner {
             .map(|(key, value)| (key.as_str(), value.as_str()))
             .collect();
         for (key, value) in tags {
-            validate_tag_key(key)?;
-            validate_tag_value(value)?;
+            validate_tag(key, value)?;
             merged.insert(key, value);
         }
 
@@ -361,11 +389,10 @@ impl MetricsClientInner {
     }
 
     fn shutdown(&self) -> Result<()> {
-        debug!("flushing OTEL metrics");
-        let flushed = self.meter_provider.force_flush();
-        let stopped = self.meter_provider.shutdown();
-        flushed
-            .and(stopped)
+        debug!("shutting down OTEL metrics");
+        // PeriodicReader collects and exports the final interval on shutdown.
+        self.meter_provider
+            .shutdown()
             .map_err(|source| MetricsError::ProviderShutdown { source })
     }
 }
@@ -498,7 +525,7 @@ impl MetricsClient {
             (duration.as_secs_f64() * 1000.0).min(i64::MAX as f64),
             MILLISECOND_DURATION_UNIT,
             MILLISECOND_DURATION_DESCRIPTION,
-            MILLISECOND_DURATION_BOUNDARIES,
+            millisecond_duration_boundaries(name),
             tags,
         )
     }
@@ -514,6 +541,37 @@ impl MetricsClient {
     ) -> Result<()> {
         self.0
             .counter_and_duration(count_name, duration_name, inc, duration, tags)
+    }
+
+    /// Increment a counter by one and record a duration in seconds using shared attributes.
+    ///
+    /// Each instrument is provided as a (name, description) pair. A validation error
+    /// records neither sample.
+    pub fn record_count_and_duration_seconds_with_descriptions(
+        &self,
+        (count_name, count_description): (&str, &str),
+        (duration_name, duration_description): (&str, &str),
+        duration: Duration,
+        tags: &[(&str, &str)],
+    ) -> Result<()> {
+        validate_metric_name(count_name)?;
+        validate_metric_name(duration_name)?;
+        let attributes = self.0.attributes(tags)?;
+        self.0.record_counter(
+            count_name,
+            Some(count_description),
+            /*inc*/ 1,
+            &attributes,
+        );
+        self.0.record_duration_histogram(
+            duration_name,
+            duration.as_secs_f64(),
+            SECOND_DURATION_UNIT,
+            duration_description,
+            SECOND_DURATION_BOUNDARIES,
+            &attributes,
+        );
+        Ok(())
     }
 
     /// Record a duration in seconds using a histogram with an instrument description.
@@ -541,8 +599,7 @@ impl MetricsClient {
     ) -> std::result::Result<Timer, MetricsError> {
         validate_metric_name(name)?;
         for (key, value) in tags {
-            validate_tag_key(key)?;
-            validate_tag_value(value)?;
+            validate_tag(key, value)?;
         }
         Ok(Timer::new(name, tags, self))
     }

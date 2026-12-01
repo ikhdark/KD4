@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use ts_rs::TS;
 
@@ -131,8 +132,8 @@ pub struct ExecApprovalRequestEvent {
     pub additional_permissions: Option<AdditionalPermissionProfile>,
     /// Ordered list of decisions the client may present for this prompt.
     ///
-    /// When absent, clients should derive the legacy default set from the
-    /// other fields on this request.
+    /// An explicit list should be nonempty. An empty list is normalized to
+    /// denial/cancellation only. Absence keeps the legacy default choices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub available_decisions: Option<Vec<ReviewDecision>>,
@@ -147,9 +148,10 @@ impl ExecApprovalRequestEvent {
     }
 
     pub fn effective_available_decisions(&self) -> Vec<ReviewDecision> {
-        // available_decisions is a new field that may not be populated by older
-        // senders, so we fall back to the legacy logic if it's not present.
         match &self.available_decisions {
+            Some(decisions) if decisions.is_empty() => {
+                vec![ReviewDecision::Denied, ReviewDecision::Abort]
+            }
             Some(decisions) => decisions.clone(),
             None => Self::default_available_decisions(
                 self.network_approval_context.as_ref(),
@@ -181,7 +183,7 @@ impl ExecApprovalRequestEvent {
             return decisions;
         }
 
-        if additional_permissions.is_some() {
+        if additional_permissions.is_some_and(|profile| !profile.is_empty()) {
             return vec![ReviewDecision::Approved, ReviewDecision::Abort];
         }
 
@@ -237,6 +239,114 @@ impl ElicitationRequest {
 
 }
 
+/// Check invariants that plain decoding of the restricted MCP form dialect
+/// cannot express. Callers still decode the schema's types and omit absent
+/// optional keywords; this does not validate arbitrary `openai/form` schemas.
+pub fn validate_mcp_elicitation_form_schema(schema: &JsonValue) -> Result<(), String> {
+    let properties = schema
+        .get("properties")
+        .and_then(JsonValue::as_object)
+        .ok_or_else(|| "MCP form schema must have an object of properties".to_string())?;
+
+    let mut required_names = HashSet::new();
+    if let Some(required) = schema.get("required").and_then(JsonValue::as_array) {
+        required_names.reserve(required.len());
+        for name in required {
+            let name = name
+                .as_str()
+                .ok_or_else(|| "MCP form required property names must be strings".to_string())?;
+            if !required_names.insert(name) {
+                return Err(format!("MCP form repeats required property {name:?}"));
+            }
+            if !properties.contains_key(name) {
+                return Err(format!("MCP form does not define required property {name:?}"));
+            }
+        }
+    }
+
+    for (name, property) in properties {
+        let invalid = |reason| format!("MCP form property {name:?}: {reason}");
+        validate_mcp_elicitation_choices(property).map_err(invalid)?;
+        let items = property.get("items");
+        if let Some(items) = items {
+            validate_mcp_elicitation_choices(items).map_err(invalid)?;
+        }
+        // An optional field can be omitted even when no value satisfies it.
+        if !required_names.contains(name.as_str()) {
+            continue;
+        }
+        let bounds = match property.get("type").and_then(JsonValue::as_str) {
+            Some("string") => ("minLength", "maxLength"),
+            Some("array") => ("minItems", "maxItems"),
+            Some("number" | "integer") => ("minimum", "maximum"),
+            _ => continue,
+        };
+        if let (Some(min), Some(max)) = (property.get(bounds.0), property.get(bounds.1)) {
+            let as_integer = |bound: &JsonValue| {
+                bound
+                    .as_i64()
+                    .map(i128::from)
+                    .or_else(|| bound.as_u64().map(i128::from))
+            };
+            let inverted = match (as_integer(min), as_integer(max)) {
+                (Some(min), Some(max)) => min > max,
+                _ => matches!((min.as_f64(), max.as_f64()), (Some(min), Some(max)) if min > max),
+            };
+            if inverted {
+                return Err(format!(
+                    "MCP form property {name:?}: {} exceeds {}",
+                    bounds.0, bounds.1
+                ));
+            }
+        }
+        if let Some(items) = items {
+            if property
+                .get("minItems")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0)
+                > 0
+                && items
+                    .get("enum")
+                    .and_then(JsonValue::as_array)
+                    .is_some_and(Vec::is_empty)
+            {
+                return Err(invalid("minItems is positive but no choices are defined"));
+            }
+        } else if property
+            .get("enum")
+            .and_then(JsonValue::as_array)
+            .is_some_and(Vec::is_empty)
+        {
+            return Err(invalid("enum must contain at least one choice"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_mcp_elicitation_choices(schema: &JsonValue) -> Result<(), &'static str> {
+    if let Some(options) = schema.get("oneOf").and_then(JsonValue::as_array) {
+        if options.is_empty() {
+            return Err("oneOf must contain at least one choice");
+        }
+        let mut constants = HashSet::with_capacity(options.len());
+        for option in options {
+            if let Some(constant) = option.get("const").and_then(JsonValue::as_str)
+                && !constants.insert(constant)
+            {
+                return Err("oneOf choices must have distinct constants");
+            }
+        }
+    }
+    if schema
+        .get("anyOf")
+        .and_then(JsonValue::as_array)
+        .is_some_and(Vec::is_empty)
+    {
+        return Err("anyOf must contain at least one choice");
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, JsonSchema, TS)]
 pub struct ElicitationRequestEvent {
     /// Turn ID that this elicitation belongs to, when known.
@@ -271,7 +381,8 @@ pub struct ApplyPatchApprovalRequestEvent {
     /// Optional explanatory reason (e.g. request for extra write access).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// When set, the agent is asking the user to allow writes under this root for the remainder of the session.
+    /// Legacy root hint. Current patch approvals do not grant writes under
+    /// this root; session reuse is keyed by the approved files and approval scope.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grant_root: Option<PathBuf>,
 }

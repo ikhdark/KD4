@@ -1,9 +1,8 @@
-use codex_plugin::PluginId;
-
 use crate::plugins::PluginCapabilitySummary;
 
 pub(crate) fn render_explicit_plugin_instructions(
     plugin: &PluginCapabilitySummary,
+    skill_namespace: Option<&str>,
     available_mcp_servers: &[String],
     available_apps: &[String],
 ) -> Option<String> {
@@ -12,12 +11,18 @@ pub(crate) fn render_explicit_plugin_instructions(
         plugin.display_name
     )];
 
-    if plugin.has_skills {
-        let plugin_id = PluginId::parse(&plugin.config_name).ok()?;
-        lines.push(format!(
-            "- Skills from this plugin are prefixed with `{}:`.",
-            plugin_id.plugin_name()
-        ));
+    if let Some(namespace) = skill_namespace {
+        // The manifest name is not the validated config ID. Do not let it break
+        // the inline code span or turn a single catalog hint into new lines.
+        if namespace.contains(['`', '\u{2028}', '\u{2029}'])
+            || namespace.chars().any(char::is_control)
+        {
+            lines.push("- This plugin supplies skills in the active skills catalog.".to_string());
+        } else {
+            lines.push(format!(
+                "- Skills from this plugin are prefixed with `{namespace}:`."
+            ));
+        }
     }
 
     if !available_mcp_servers.is_empty() {

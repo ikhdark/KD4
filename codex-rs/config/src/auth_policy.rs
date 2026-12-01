@@ -20,9 +20,7 @@ impl ManagedAuthPolicy {
                 .as_ref()
                 .is_none_or(|allowed| allowed.contains(&method))
             && (method != ForcedLoginMethod::Chatgpt
-                || self
-                    .effective_chatgpt_workspaces(forced_workspaces)
-                    .is_none_or(|workspaces| !workspaces.is_empty()))
+                || self.has_eligible_chatgpt_workspace(forced_workspaces))
     }
 
     pub fn allowed_login_methods(
@@ -36,6 +34,19 @@ impl ManagedAuthPolicy {
                 self.allows_login_method(*method, forced_login_method, forced_workspaces)
             })
             .collect()
+    }
+
+    fn has_eligible_chatgpt_workspace(&self, forced_workspaces: Option<&[String]>) -> bool {
+        match (
+            forced_workspaces,
+            self.allowed_chatgpt_workspaces.as_deref(),
+        ) {
+            (Some(forced), Some(allowed)) => {
+                forced.iter().any(|workspace| allowed.contains(workspace))
+            }
+            (Some(workspaces), None) | (None, Some(workspaces)) => !workspaces.is_empty(),
+            (None, None) => true,
+        }
     }
 
     pub fn effective_chatgpt_workspaces(

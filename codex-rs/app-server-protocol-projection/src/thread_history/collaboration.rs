@@ -183,43 +183,9 @@ impl ThreadHistoryBuilder {
         // Modern item events carry an explicit terminal outcome that this legacy
         // event cannot represent (for example, a failed wait with no receivers).
         // A terminal snapshot also covers waits reconciled by TurnAborted.
-        let wait_status = |item: &ThreadItem| match item {
-            ThreadItem::CollabAgentToolCall {
-                id,
-                tool: CollabAgentTool::Wait,
-                status,
-                ..
-            } if id == &payload.call_id => Some(status.clone()),
-            _ => None,
-        };
-        let current_owner = self.current_turn.as_ref().filter(|turn| self.retained_turn_override.as_ref().is_none_or(|id| id == &turn.id)).and_then(|turn| {
-            turn.item_indexes.get(&payload.call_id).and_then(|&index| {
-                wait_status(&turn.items[index]).map(|status| (turn.id.clone(), status))
-            })
-        });
-        let owner = {
-            let mut owners = current_owner.into_iter().chain(self.turns.iter().filter(|turn| self.retained_turn_override.as_ref().is_none_or(|id| id == &turn.id)).filter_map(|turn| {
-                turn.items
-                    .iter()
-                    .find_map(&wait_status)
-                    .map(|status| (turn.id.clone(), status))
-            }));
-            let first = owners.next();
-            // An unscoped legacy event cannot disambiguate reused historical IDs.
-            if owners.next().is_some() {
-                return;
-            }
-            first
-        };
-        if owner.is_none() && self.rolled_back_wait_ids.contains(&payload.call_id) {
+        let Ok(owner) = self.legacy_collab_end_owner(&payload.call_id, CollabAgentTool::Wait) else {
             return;
-        }
-        if owner
-            .as_ref()
-            .is_some_and(|(_, status)| *status != CollabAgentToolCallStatus::InProgress)
-        {
-            return;
-        }
+        };
         let status = if payload
             .statuses
             .values()
@@ -231,11 +197,7 @@ impl ThreadHistoryBuilder {
         };
         if self.omit_tool_payloads {
             let item = Self::omitted_collab_item(&payload.call_id, CollabAgentTool::Wait, status);
-            if let Some((turn_id, _)) = owner {
-                self.upsert_item_in_turn_id(&turn_id, item);
-            } else {
-                self.upsert_item_in_current_turn(item);
-            }
+            self.store_legacy_collab_end(owner, item);
             return;
         }
         let mut receiver_thread_ids: Vec<String> =
@@ -257,11 +219,7 @@ impl ThreadHistoryBuilder {
             reasoning_effort: None,
             agents_states,
         };
-        if let Some((turn_id, _)) = owner {
-            self.upsert_item_in_turn_id(&turn_id, item);
-        } else {
-            self.upsert_item_in_current_turn(item);
-        }
+        self.store_legacy_collab_end(owner, item);
     }
 
     pub(super) fn handle_collab_close_begin(

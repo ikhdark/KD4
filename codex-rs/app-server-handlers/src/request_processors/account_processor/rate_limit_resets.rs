@@ -130,6 +130,9 @@ impl AccountRequestProcessor {
 fn rate_limit_reset_credits_from_backend(
     details: BackendRateLimitResetCreditsDetails,
 ) -> Result<RateLimitResetCreditsSummary, String> {
+    if details.available_count < 0 {
+        return Err("negative available reset credit count".to_owned());
+    }
     let credits = details
         .credits
         .into_iter()

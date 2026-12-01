@@ -354,6 +354,7 @@ fn collect_resume_override_mismatches(
 fn collect_resume_ignored_overrides(
     request: &ThreadResumeParams,
     config_snapshot: &ThreadConfigSnapshot,
+    base_instructions_match: bool,
 ) -> Vec<&'static str> {
     let mut ignored = Vec::new();
     // Desktop can resend legacy permission defaults when attaching to a live
@@ -396,10 +397,14 @@ fn collect_resume_ignored_overrides(
     {
         ignored.push("config");
     }
-    if request.base_instructions.is_some() {
+    if request.base_instructions.is_some() && !base_instructions_match {
         ignored.push("baseInstructions");
     }
-    if request.developer_instructions.is_some() {
+    if request
+        .developer_instructions
+        .as_ref()
+        .is_some_and(|requested| config_snapshot.developer_instructions.as_ref() != Some(requested))
+    {
         ignored.push("developerInstructions");
     }
     ignored
@@ -460,6 +465,8 @@ fn persisted_settings_override_mask(
         || has_override("permissions")
         || has_override("sandbox_mode");
     PersistedThreadSettingsOverrideMask {
+        // Worker preferences are set through thread/settings/update, not resume/fork config.
+        subagent_settings: false,
         model: typesafe_overrides.model.is_some() || has_override("model"),
         model_provider_id: typesafe_overrides.model_provider.is_some()
             || has_override("model_provider"),
@@ -697,6 +704,18 @@ impl ParsedThreadId {
     }
 }
 
+fn verify_prepared_thread_identity(
+    expected: Option<ThreadId>,
+    actual: ThreadId,
+) -> Result<(), JSONRPCErrorError> {
+    if expected.is_some_and(|expected| expected != actual) {
+        let mut error = invalid_request("thread request source changed after admission; retry the request");
+        error.data = Some(serde_json::json!({"reason": "threadChanged", "retryable": true}));
+        return Err(error);
+    }
+    Ok(())
+}
+
 impl ThreadRequestProcessor {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -787,6 +806,7 @@ impl ThreadRequestProcessor {
         let Some(name) = codex_thread_store::normalize_thread_name(&name) else {
             return Err(invalid_request("thread name must not be empty"));
         };
+        let delivery = self.thread_list_state_permit.acquire_mutation_delivery().await;
         let permit = self.acquire_owned_thread_list_state_permit().await;
         let processor = self.clone();
         // Admission stays cancellable; an admitted durable mutation owns its
@@ -794,9 +814,10 @@ impl ThreadRequestProcessor {
         self.background_tasks
             .spawn(
                 async move {
-                    let _thread_list_state_permit = permit;
+                    let _delivery = delivery;
                     let (response, notification) =
                         processor.thread_set_name_response_inner(thread_id, name).await?;
+                    drop(permit);
                     processor.outgoing.send_response(request_id, response).await;
                     processor
                         .outgoing
@@ -817,13 +838,15 @@ impl ThreadRequestProcessor {
         request_id: ConnectionRequestId,
         params: ThreadUnarchiveParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        let delivery = self.thread_list_state_permit.acquire_mutation_delivery().await;
         let permit = self.acquire_owned_thread_list_state_permit().await;
         let processor = self.clone();
         self.background_tasks
             .spawn(
                 async move {
-                    let _thread_list_state_permit = permit;
+                    let _delivery = delivery;
                     let (response, notification) = processor.thread_unarchive_inner(params).await?;
+                    drop(permit);
                     processor.outgoing.send_response(request_id, response).await;
                     processor
                         .outgoing
@@ -1053,10 +1076,10 @@ impl ThreadRequestProcessor {
     }
 
     pub(super) async fn prepare_thread_for_removal(&self, thread_id: ThreadId) {
-        // The deletion caller still holds the subtree publication fence from
-        // before quiescence through this post-commit cleanup. A loaded member
-        // can have disappeared but cannot have been replaced across the commit.
-        if let Ok(thread) = self.thread_manager.get_thread(thread_id).await {
+        // The durable commit permanently fences this ID before handing its
+        // physical owner to the post-commit retirement task. It can disappear,
+        // but no replacement can be installed.
+        if let Some(thread) = self.thread_manager.committed_thread_cleanup_owner(thread_id).await {
             if !retry_owned_thread_retirement(thread_id, || {
                 self.retire_subtree_thread_runtime(thread_id, &thread)
             })
@@ -1283,7 +1306,7 @@ impl ThreadRequestProcessor {
     }
 
     pub(crate) async fn drain_background_tasks(&self) {
-        self.background_tasks.close();
+        self.close_background_tasks();
         if tokio::time::timeout(Duration::from_secs(10), self.background_tasks.wait())
             .await
             .is_err()
@@ -1293,8 +1316,15 @@ impl ThreadRequestProcessor {
     }
 
     pub(crate) async fn wait_for_background_tasks(&self) {
-        self.background_tasks.close();
+        self.close_background_tasks();
         self.background_tasks.wait().await;
+    }
+
+    fn close_background_tasks(&self) {
+        if let Some(queue) = &self.thread_queue_processor {
+            queue.shutdown_automatic_starts();
+        }
+        self.background_tasks.close();
     }
 
     pub(crate) async fn shutdown_threads(&self) {
@@ -2087,13 +2117,14 @@ impl ThreadRequestProcessor {
         } else {
             None
         };
+        let delivery = self.thread_list_state_permit.acquire_mutation_delivery().await;
         let permit = self.acquire_owned_thread_list_state_permit().await;
         let processor = self.clone();
         let updated_thread = self
             .background_tasks
             .spawn(
                 async move {
-                    let _thread_list_state_permit = permit;
+                    let _delivery = delivery;
                     let previous_project_id = if project_update.is_some() {
                         Some(
                             processor
@@ -2127,6 +2158,7 @@ impl ThreadRequestProcessor {
                         .thread_manager
                         .update_thread_metadata(thread_uuid, patch, /*include_archived*/ true)
                         .await;
+                    drop(permit);
                     let committed_project_id = match &update_result {
                         Ok(updated_thread) => {
                             project_update.as_ref().map(|_| &updated_thread.project_id)
@@ -2524,7 +2556,9 @@ impl ThreadRequestProcessor {
         let mut next_cursor = None;
         let mut store_search_calls = 0_u64;
 
-        while remaining > 0 {
+        // A selective post-filter can discard every row in a storage page.
+        // Return its exact continuation instead of walking the entire catalog.
+        for _ in 0..MAX_STORAGE_PAGES_PER_LIST_RPC {
             store_search_calls += 1;
             let page = self
                 .thread_store
@@ -2653,9 +2687,15 @@ impl ThreadRequestProcessor {
             None => 0,
         };
 
-        let effective_limit = limit.unwrap_or(total as u32).max(1) as usize;
+        let effective_limit = limit.map_or(total, |limit| limit.max(1) as usize);
         let end = start.saturating_add(effective_limit).min(total);
-        let page = data[start..end].to_vec();
+        let page = if start == 0 && end == total {
+            data
+        } else {
+            let mut page = Vec::with_capacity(end - start);
+            page.extend(data.into_iter().skip(start).take(end - start));
+            page
+        };
         let next_cursor = page.last().filter(|_| end < total).cloned();
 
         Ok(ThreadLoadedListResponse {
@@ -2786,9 +2826,7 @@ impl ThreadRequestProcessor {
                 let (mut thread, history) =
                     thread_from_stored_thread(stored_thread, fallback_provider, &self.config.cwd);
                 if include_turns && let Some(history) = history {
-                    codex_rollout::ensure_rollout_source_integrity(&history.items)
-                        .map_err(|error| ThreadReadViewError::Internal(error.to_string()))?;
-                    thread.turns = build_legacy_api_turns_from_rollout_items(&history.items);
+                    thread.turns = project_thread_read_turns(history.items).await?;
                 }
                 Ok(Some(thread))
             }
@@ -2862,9 +2900,7 @@ impl ThreadRequestProcessor {
                 .load_history(/*include_archived*/ true)
                 .await
                 .map_err(|err| thread_read_history_load_error(thread_id, err))?;
-            codex_rollout::ensure_rollout_source_integrity(&history.items)
-                .map_err(|error| ThreadReadViewError::Internal(error.to_string()))?;
-            thread.turns = build_legacy_api_turns_from_rollout_items(&history.items);
+            thread.turns = project_thread_read_turns(history.items).await?;
         }
 
         Ok(())
@@ -3026,9 +3062,14 @@ impl ThreadRequestProcessor {
                     .load_thread_list_history(thread_uuid, "thread/turns/list")
                     .await
                     .map_err(thread_read_view_error)?;
+                let prepared = tokio::task::spawn_blocking(move || {
+                    crate::thread_state::ThreadState::prepare_turn_index(&items)
+                })
+                .await
+                .map_err(|error| internal_error(format!("thread history projection failed: {error}")))?;
                 let mut state = thread_state.lock().await;
                 state
-                    .try_seed_turn_index_from_history(&items, history_generation)
+                    .try_seed_prepared_turn_index(prepared, history_generation)
                     .map_err(|()| {
                         invalid_request(
                             "thread history changed during pagination; retry the request",
@@ -3182,9 +3223,14 @@ impl ThreadRequestProcessor {
                             .load_thread_list_history(thread_id, "thread/items/list")
                             .await
                             .map_err(thread_read_view_error)?;
+                        let prepared = tokio::task::spawn_blocking(move || {
+                            crate::thread_state::ThreadState::prepare_turn_index(&history)
+                        })
+                        .await
+                        .map_err(|error| internal_error(format!("thread history projection failed: {error}")))?;
                         let mut state = thread_state.lock().await;
                         state
-                            .try_seed_turn_index_from_history(&history, history_generation)
+                            .try_seed_prepared_turn_index(prepared, history_generation)
                             .map_err(|()| {
                                 invalid_request(
                                     "thread history changed during pagination; retry the request",
@@ -3514,6 +3560,47 @@ impl ThreadRequestProcessor {
         }
     }
 
+    /// Resolve the selected rollout through the store, not the server process's
+    /// current directory or physical file spelling. This is only a queue key:
+    /// the handler still performs its normal authoritative reads and checks.
+    pub(crate) async fn prepare_thread_path_identity(
+        &self,
+        path: PathBuf,
+        explicit_resume_id: Option<ThreadId>,
+    ) -> Result<ThreadId, JSONRPCErrorError> {
+        static RESOLVERS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+            std::sync::OnceLock::new();
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+        let permit = tokio::time::timeout(
+            TIMEOUT,
+            Arc::clone(RESOLVERS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(4))))
+                .acquire_owned(),
+        )
+        .await
+        .map_err(|_| invalid_request("thread path preparation admission timed out"))?
+        .map_err(|_| internal_error("thread path preparation capacity closed"))?;
+        let thread_manager = Arc::clone(&self.thread_manager);
+        let thread_store = Arc::clone(&self.thread_store);
+        let resolution = tokio::spawn(async move {
+            // Keep the bound with the resolver even if the caller times out or
+            // disconnects while a thread-store operation is still in progress.
+            let _permit = permit;
+            if let Some(thread_id) = explicit_resume_id
+                && thread_manager.get_thread(thread_id).await.is_ok()
+            {
+                return Ok(thread_id);
+            }
+            thread_store
+                .thread_id_at_rollout_path(path)
+                .await
+                .map_err(thread_store_resume_read_error)
+        });
+        tokio::time::timeout(TIMEOUT, resolution)
+            .await
+            .map_err(|_| invalid_request("thread path preparation timed out; request not dispatched"))?
+            .map_err(|error| internal_error(format!("thread path preparation failed: {error}")))?
+    }
+
     pub(crate) async fn thread_resume(
         &self,
         request_id: ConnectionRequestId,
@@ -3522,6 +3609,7 @@ impl ThreadRequestProcessor {
         app_server_client_version: Option<String>,
         supports_openai_form_elicitation: bool,
         diagnostic_operation: Option<&str>,
+        prepared_thread_id: Option<ThreadId>,
     ) -> Result<(), JSONRPCErrorError> {
         let mut config_attempt = 1;
         let mut retried_after_parent = false;
@@ -3534,6 +3622,7 @@ impl ThreadRequestProcessor {
                     app_server_client_version.clone(),
                     supports_openai_form_elicitation,
                     diagnostic_operation,
+                    prepared_thread_id,
                 )
                 .await;
             match result {
@@ -3579,6 +3668,7 @@ impl ThreadRequestProcessor {
         app_server_client_version: Option<String>,
         supports_openai_form_elicitation: bool,
         diagnostic_operation: Option<&str>,
+        prepared_thread_id: Option<ThreadId>,
     ) -> Result<(), JSONRPCErrorError> {
         let mut revalidation_restarts = 0;
         'resume: loop {
@@ -3607,18 +3697,17 @@ impl ThreadRequestProcessor {
                 .await;
             return Ok(());
         }
-        // Path-addressed and ID-addressed requests must share one admission
-        // identity. This read is only a hint; the probe below reloads it after
-        // admission, so an intervening delete or metadata edit is not revived.
-        let resume_identity = if params.history.is_none() && params.path.is_some() {
+        // Use the outer queue's identity for the inner resume admission.
+        // Preserve the existing path validation even if a loaded explicit ID
+        // takes precedence; each subsequent read still verifies its own source.
+        if params.history.is_none() && params.path.is_some() {
             self.read_stored_thread_for_resume(&parsed_thread_id, params.path.as_ref(), false)
-                .await?
-                .thread_id
-                .to_string()
-        } else {
-            parsed_thread_id.valid().map(|id| id.to_string())
-                .unwrap_or_else(|| params.thread_id.clone())
-        };
+                .await?;
+        }
+        let resume_identity = prepared_thread_id
+            .or_else(|| parsed_thread_id.valid())
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| params.thread_id.clone());
         let admission = request_phase_observation(diagnostic_operation, "thread_resume_state_admission");
         let mut _thread_list_state_permit = self
             .thread_list_state_permit
@@ -3633,6 +3722,7 @@ impl ThreadRequestProcessor {
                 &parsed_thread_id,
                 app_server_client_name.clone(),
                 app_server_client_version.clone(),
+                prepared_thread_id,
             )
             .await;
         finish_resume_phase(live_probe, if live_result.is_ok() { "returned" } else { "error" });
@@ -3681,7 +3771,10 @@ impl ThreadRequestProcessor {
         } else {
             self.resume_thread_from_rollout(&parsed_thread_id, path.as_ref())
                 .await
-                .map(|(thread_history, stored_thread)| (thread_history, Some(stored_thread)))
+                .and_then(|(thread_history, stored_thread)| {
+                    verify_prepared_thread_identity(prepared_thread_id, stored_thread.thread_id)?;
+                    Ok((thread_history, Some(stored_thread)))
+                })
         };
         finish_resume_phase(history_load, if resume_result.is_ok() { "loaded" } else { "error" });
         let (thread_history, mut resume_source_thread) = match resume_result {
@@ -3747,12 +3840,22 @@ impl ThreadRequestProcessor {
             InitialHistory::Resumed(resumed) => Some(resumed.conversation_id),
             _ => None,
         };
+        let prepared = if include_turns
+            || initial_turns_page.is_some()
+            || matches!(&thread_history, InitialHistory::Forked(_))
+        {
+            let page = initial_turns_page.clone();
+            tokio::task::spawn_blocking(move || {
+                prepare_resume_response_history(thread_history, include_turns, page.as_ref())
+            })
+            .await
+            .map_err(|error| internal_error(format!("thread resume history projection failed: {error}")))
+            .and_then(std::convert::identity)
+        } else {
+            prepare_resume_response_history(thread_history, include_turns, None)
+        };
         let (thread_history, mut response_history, mut prepared_initial_turns_page) =
-            match prepare_resume_response_history(
-                thread_history,
-                include_turns,
-                initial_turns_page.as_ref(),
-            ) {
+            match prepared {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     self.outgoing.send_error(request_id, error).await;
@@ -3782,6 +3885,7 @@ impl ThreadRequestProcessor {
             let current = self
                 .read_stored_thread_for_resume(&parsed_thread_id, path.as_ref(), false)
                 .await?;
+            verify_prepared_thread_identity(prepared_thread_id, current.thread_id)?;
             if source.thread_id != current.thread_id
                 || source.rollout_path != current.rollout_path
                 || source.updated_at != current.updated_at
@@ -3871,6 +3975,7 @@ impl ThreadRequestProcessor {
                         &parsed_thread_id,
                         app_server_client_name.clone(),
                         app_server_client_version.clone(),
+                        prepared_thread_id,
                     ).await {
                         Ok(RunningThreadResumeResult::Handled) => {}
                         Ok(RunningThreadResumeResult::NotRunning) => {
@@ -4098,6 +4203,7 @@ impl ThreadRequestProcessor {
         parsed_thread_id: &ParsedThreadId,
         app_server_client_name: Option<String>,
         app_server_client_version: Option<String>,
+        prepared_thread_id: Option<ThreadId>,
     ) -> Result<RunningThreadResumeResult, JSONRPCErrorError> {
         let running_thread = if params.history.is_some() {
             if let Some(existing_thread_id) = parsed_thread_id.valid()
@@ -4122,7 +4228,7 @@ impl ThreadRequestProcessor {
                     /*include_history*/ false,
                 )
                 .await?;
-            Some((existing_thread_id, existing_thread, source_thread))
+            Some((existing_thread_id, existing_thread, source_thread, None))
         } else {
             let source_thread = self
                 .read_stored_thread_for_resume(
@@ -4133,7 +4239,9 @@ impl ThreadRequestProcessor {
                 .await?;
             let existing_thread_id = source_thread.thread_id;
             match self.thread_manager.get_thread(existing_thread_id).await {
-                Ok(existing_thread) => Some((existing_thread_id, existing_thread, source_thread)),
+                Ok(existing_thread) => {
+                    Some((existing_thread_id, existing_thread, source_thread, params.path.as_ref()))
+                }
                 Err(_) => {
                     // The running-thread probe deliberately avoids loading persisted history.
                     // A cold resume must go through the normal rollout read below, which reloads
@@ -4144,7 +4252,8 @@ impl ThreadRequestProcessor {
             }
         };
 
-        if let Some((existing_thread_id, existing_thread, source_thread)) = running_thread {
+        if let Some((existing_thread_id, existing_thread, source_thread, history_path)) = running_thread {
+            verify_prepared_thread_identity(prepared_thread_id, existing_thread_id)?;
             if !existing_thread.is_running() {
                 // A stream may have failed while no listener was attached.
                 // Reuse the listener's exact-instance retirement owner rather
@@ -4182,7 +4291,12 @@ impl ThreadRequestProcessor {
             }
             let config_snapshot = existing_thread.config_snapshot().await;
             let mismatch_details = collect_resume_override_mismatches(params, &config_snapshot);
-            let ignored_overrides = collect_resume_ignored_overrides(params, &config_snapshot);
+            let base_instructions_match = match params.base_instructions.as_deref() {
+                Some(requested) => existing_thread.base_instructions_match(requested).await,
+                None => false,
+            };
+            let ignored_overrides =
+                collect_resume_ignored_overrides(params, &config_snapshot, base_instructions_match);
             if !mismatch_details.is_empty() || !ignored_overrides.is_empty() {
                 let has_subscribers = !self
                     .thread_state_manager
@@ -4297,14 +4411,11 @@ impl ThreadRequestProcessor {
                 let history_source = self
                     .read_stored_thread_for_resume(
                         parsed_thread_id,
-                        if parsed_thread_id.valid().is_some() {
-                            None
-                        } else {
-                            params.path.as_ref()
-                        },
+                        history_path,
                         /*include_history*/ true,
                     )
                     .await?;
+                verify_prepared_thread_identity(Some(existing_thread_id), history_source.thread_id)?;
                 Some(
                     history_source
                         .history
@@ -4675,6 +4786,7 @@ impl ThreadRequestProcessor {
         app_server_client_name: Option<String>,
         app_server_client_version: Option<String>,
         supports_openai_form_elicitation: bool,
+        prepared_thread_id: Option<ThreadId>,
     ) -> Result<(), JSONRPCErrorError> {
         let ThreadForkParams {
             thread_id,
@@ -4711,6 +4823,7 @@ impl ThreadRequestProcessor {
             )
             .await?;
         let source_thread_id = source_thread.thread_id;
+        verify_prepared_thread_identity(prepared_thread_id, source_thread_id)?;
         let _project_permit = if let Some(id) = source_thread.project_id.as_ref() {
             let permit = self.thread_list_state_permit.acquire_publication().await;
             if self
@@ -4891,12 +5004,25 @@ impl ThreadRequestProcessor {
                 let stored_thread = self
                     .read_stored_thread_for_new_fork(thread_id, include_turns)
                     .await?;
-                let (thread, token_usage_snapshot) = self
-                    .stored_thread_to_api_thread_with_token_usage(
+                let (thread, token_usage_snapshot) = if include_turns {
+                    let processor = self.clone();
+                    let provider = fallback_model_provider.clone();
+                    tokio::task::spawn_blocking(move || {
+                        processor.stored_thread_to_api_thread_with_token_usage(
+                            stored_thread,
+                            &provider,
+                            true,
+                        )
+                    })
+                    .await
+                    .map_err(|error| internal_error(format!("fork history projection failed: {error}")))?
+                } else {
+                    self.stored_thread_to_api_thread_with_token_usage(
                         stored_thread,
-                        fallback_model_provider.as_str(),
-                        include_turns,
-                    );
+                        &fallback_model_provider,
+                        false,
+                    )
+                };
                 (thread, token_usage_snapshot, None)
             } else {
                 let config_snapshot = forked_thread.config_snapshot().await;
@@ -4907,26 +5033,33 @@ impl ThreadRequestProcessor {
                     /*path*/ None,
                     forked_thread.fallback_metadata_timestamps(),
                 );
-                thread.preview = preview_from_rollout_items(&history_items);
                 thread.forked_from_id = Some(source_thread_id.to_string());
                 thread.project_id = source_thread.project_id.clone();
-                let token_usage_snapshot = if include_turns {
-                    let display_history = codex_core::interrupted_fork_history_for_display(
-                        InitialHistory::Resumed(ResumedHistory {
-                            conversation_id: source_thread_id,
-                            history: Arc::clone(&history_items),
-                            rollout_path: source_thread.rollout_path.clone(),
-                            diagnostic_origins: Default::default(),
-                        }),
-                    );
-                    super::thread_lifecycle::populate_thread_turns_from_history_with_token_usage(
-                        &mut thread,
-                        display_history.get_rollout_items(),
-                        /*active_turn*/ None,
-                    )
-                } else {
-                    None
-                };
+                let display_source = Arc::clone(&history_items);
+                let source_path = source_thread.rollout_path.clone();
+                let (thread, token_usage_snapshot) = tokio::task::spawn_blocking(move || {
+                    thread.preview = preview_from_rollout_items(&display_source);
+                    let usage = if include_turns {
+                        let display_history = codex_core::interrupted_fork_history_for_display(
+                            InitialHistory::Resumed(ResumedHistory {
+                                conversation_id: source_thread_id,
+                                history: display_source,
+                                rollout_path: source_path,
+                                diagnostic_origins: Default::default(),
+                            }),
+                        );
+                        super::thread_lifecycle::populate_thread_turns_from_history_with_token_usage(
+                            &mut thread,
+                            display_history.get_rollout_items(),
+                            /*active_turn*/ None,
+                        )
+                    } else {
+                        None
+                    };
+                    (thread, usage)
+                })
+                .await
+                .map_err(|error| internal_error(format!("fork history projection failed: {error}")))?;
                 (thread, token_usage_snapshot, Some(config_snapshot))
             };
             Ok::<_, JSONRPCErrorError>((
@@ -5478,6 +5611,13 @@ pub(super) fn build_thread_resume_initial_turns_page(
             .map(|turn| clone_turn_with_items_view(turn, items_view))
             .collect::<Vec<_>>(),
     };
+    finish_initial_turns_page(page_turns, more_turns_available)
+}
+
+fn finish_initial_turns_page(
+    page_turns: Vec<Turn>,
+    more_turns_available: bool,
+) -> Result<codex_app_server_protocol_types::TurnsPage, JSONRPCErrorError> {
     let backwards_cursor = page_turns
         .first()
         .map(|turn| serialize_thread_turns_cursor(&turn.id, /*include_anchor*/ true))
@@ -5503,6 +5643,19 @@ pub(super) fn build_thread_resume_initial_turns_page_from_history(
     active_turn: Option<Turn>,
     params: &ThreadResumeInitialTurnsPageParams,
 ) -> Result<codex_app_server_protocol_types::TurnsPage, JSONRPCErrorError> {
+    if active_turn.is_none() {
+        let (mut turns, has_more) =
+            codex_app_server_protocol_projection::build_first_turns_page_from_rollout_items(
+                items.iter().filter(|item| codex_rollout::is_persisted_rollout_item(
+                    item, codex_protocol::protocol::ThreadHistoryMode::Legacy,
+                )),
+                params.items_view.unwrap_or(TurnItemsView::Summary),
+                thread_page_size(params.limit),
+                params.sort_direction.unwrap_or(SortDirection::Desc) == SortDirection::Desc,
+            );
+        normalize_thread_turns_status(&mut turns, live_turn_id);
+        return finish_initial_turns_page(turns, has_more);
+    }
     build_thread_turns_page_response(
         items,
         live_turn_id,
@@ -5567,6 +5720,16 @@ enum ThreadReadViewError {
     },
     Unsupported(&'static str),
     Internal(String),
+}
+
+async fn project_thread_read_turns(items: Vec<RolloutItem>) -> Result<Vec<Turn>, ThreadReadViewError> {
+    tokio::task::spawn_blocking(move || {
+        codex_rollout::ensure_rollout_source_integrity(&items)
+            .map_err(|error| ThreadReadViewError::Internal(error.to_string()))?;
+        Ok(build_legacy_api_turns_from_rollout_items(&items))
+    })
+    .await
+    .map_err(|error| ThreadReadViewError::Internal(format!("thread history projection failed: {error}")))?
 }
 
 fn thread_read_view_error(err: ThreadReadViewError) -> JSONRPCErrorError {

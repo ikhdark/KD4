@@ -39,16 +39,37 @@ fn effective(spec: &ToolSpec, schema: &Value) -> String {
         .to_string()
 }
 
+// Value equality can ignore object-key order; the provider's serialized tool
+// surface cannot. Compare the Responses consumer's tree without re-encoding it.
+fn same_wire(left: &[Value], right: &[Value]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(a, b)| same_wire_value(a, b))
+}
+
+fn same_wire_value(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Array(left), Value::Array(right)) => same_wire(left, right),
+        (Value::Object(left), Value::Object(right)) => {
+            left.len() == right.len()
+                && left.iter().zip(right).all(|((a_key, a), (b_key, b))| {
+                    a_key == b_key && same_wire_value(a, b)
+                })
+        }
+        _ => left == right,
+    }
+}
+
 // Observe wire and revision behavior independently of the original timed arms.
 fn observe_dependency_order(schema: &Value) -> Value {
     let tool_representation = |schema: &Value| {
         let spec = tool(schema);
         let revision = effective(&spec, schema);
         let artifact = codex_tools::ToolSchemaArtifact::new(vec![spec]);
-        let wire = codex_tools::create_tools_json_for_responses_api(artifact.specs())
-            .expect("Responses tool schema");
         (
-            serde_json::to_string(&wire).expect("Responses tool JSON"),
+            artifact.responses_api_tools().expect("Responses tool JSON"),
             revision,
             artifact.digest(),
         )
@@ -73,23 +94,33 @@ fn observe_dependency_order(schema: &Value) -> Value {
         let (first_wire, first_revision, first_digest) = representation(&["tag", "other"]);
         let (second_wire, second_revision, second_digest) = representation(&["other", "tag"]);
         let (changed_wire, changed_revision, changed_digest) = representation(&["other"]);
+        let (first_duplicate_wire, first_duplicate_revision, first_duplicate_digest) =
+            representation(&["tag", "other", "tag"]);
+        let (second_duplicate_wire, second_duplicate_revision, second_duplicate_digest) =
+            representation(&["other", "tag", "tag"]);
         json!({
             "keyword": keyword,
-            "wire_stable_under_permutation": first_wire == second_wire,
+            "wire_stable_under_permutation": same_wire(&first_wire, &second_wire),
             "revision_stable_under_permutation": first_revision == second_revision,
             "artifact_stable_under_permutation": first_digest == second_digest,
-            "wire_changes_for_removed_requirement": first_wire != changed_wire,
+            "wire_changes_for_removed_requirement": !same_wire(&first_wire, &changed_wire),
             "revision_changes_for_removed_requirement": first_revision != changed_revision,
             "artifact_changes_for_removed_requirement": first_digest != changed_digest,
-            "duplicate_lists_left_as_authored": representation(&["tag", "other", "tag"])
-                != representation(&["other", "tag", "tag"]),
+            "duplicate_lists_left_as_authored": !same_wire(&first_duplicate_wire, &second_duplicate_wire)
+                || first_duplicate_revision != second_duplicate_revision
+                || first_duplicate_digest != second_duplicate_digest,
         })
     };
     json!([observe("dependentRequired"), observe("dependencies")])
 }
 
-// Compare the actual wire and lazy Code Mode outputs, not just the revision hash.
-fn observe_schema_presentation(schema: &Value, reordered: &Value) -> Value {
+// Compare the Responses wire surface and lazy Code Mode outputs, not just the revision hash.
+fn observe_schema_presentation(schema: &Value, object_reordered: &Value, reordered: &Value) -> Value {
+    let raw_source_distinct = schema.to_string() != object_reordered.to_string();
+    assert!(
+        raw_source_distinct,
+        "object-order fixture must differ before normalization",
+    );
     let representation = |input: &Value| {
         let spec = tool(input);
         let definitions = codex_tools::collect_code_mode_tool_definitions_with_input_schemas(
@@ -98,16 +129,16 @@ fn observe_schema_presentation(schema: &Value, reordered: &Value) -> Value {
         );
         let revision = effective(&spec, input);
         let artifact = codex_tools::ToolSchemaArtifact::new(vec![spec]);
-        let wire = codex_tools::create_tools_json_for_responses_api(artifact.specs())
-            .expect("Responses tool schema");
         (
-            serde_json::to_string(&wire).expect("Responses tool JSON"),
+            artifact.responses_api_tools().expect("Responses tool JSON"),
             artifact.digest(),
             revision,
             definitions[0].description.clone(),
         )
     };
     let (wire, digest, revision, description) = representation(schema);
+    let (object_wire, object_digest, object_revision, object_description) =
+        representation(object_reordered);
     let (reordered_wire, reordered_digest, reordered_revision, reordered_description) =
         representation(reordered);
 
@@ -133,20 +164,27 @@ fn observe_schema_presentation(schema: &Value, reordered: &Value) -> Value {
     reversed["properties"]["value"]["default"]["required"] = json!(["a", "b"]);
 
     json!({
+        "object_permutation": {
+            "raw_source_distinct": raw_source_distinct,
+            "wire_equal": same_wire(&wire, &object_wire),
+            "digest_equal": digest == object_digest,
+            "revision_equal": revision == object_revision,
+            "declaration_equal": description == object_description,
+        },
         "object_and_set_permutation": {
-            "wire_equal": wire == reordered_wire,
+            "wire_equal": same_wire(&wire, &reordered_wire),
             "digest_equal": digest == reordered_digest,
             "revision_equal": revision == reordered_revision,
             "declaration_equal": description == reordered_description,
         },
         "singleton_type_spelling": {
-            "wire_equal": wire == singleton_wire,
+            "wire_equal": same_wire(&wire, &singleton_wire),
             "digest_equal": digest == singleton_digest,
             "revision_equal": revision == singleton_revision,
             "declaration_equal": description == singleton_description,
         },
         "real_type_change": {
-            "wire_distinct": wire != changed_wire,
+            "wire_distinct": !same_wire(&wire, &changed_wire),
             "digest_distinct": digest != changed_digest,
             "revision_distinct": revision != changed_revision,
             "declaration_distinct": description != changed_description,
@@ -168,6 +206,15 @@ fn observe_schema_presentation(schema: &Value, reordered: &Value) -> Value {
     })
 }
 
+fn measure(iterations: usize, probe: impl Fn() -> usize) -> (usize, u128) {
+    let mut invalidations = 0;
+    let started = Instant::now();
+    for _ in 0..iterations {
+        invalidations += probe();
+    }
+    (invalidations, started.elapsed().as_nanos())
+}
+
 fn main() {
     let schema = json!({
         "type": "object",
@@ -179,18 +226,19 @@ fn main() {
         "required": ["value", "tag"],
         "dependentRequired": {"value": ["other"]},
     });
-    // Reorder object serialization and known set-valued keywords only.
-    let mut noise = schema.clone();
+    // Isolate object ordering before introducing set-valued array noise.
+    let object_noise = Value::Object(
+        schema
+            .as_object()
+            .expect("object")
+            .iter()
+            .rev()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    );
+    let mut noise = object_noise.clone();
     noise["required"] = json!(["tag", "value"]);
     noise["properties"]["value"]["type"] = json!(["null", "string"]);
-    let object = noise
-        .as_object()
-        .expect("object")
-        .iter()
-        .rev()
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
-    let noise = Value::Object(object);
     let before = baseline(&schema);
     let before_noise = baseline(&noise);
     let after = tool(&schema);
@@ -201,7 +249,9 @@ fn main() {
     }
 
     let mut constraints = schema.clone();
-    constraints["dependentRequired"] = json!({"tag": ["other"]});
+    // {"value": null, "tag": "record"} fails the baseline dependency on
+    // other but passes the changed schema; tag is already globally required.
+    constraints["dependentRequired"] = json!({"value": ["tag"]});
     let mut literal = schema.clone();
     literal["properties"]["value"]["default"] = json!(["a", "b"]);
     let mut literal_reordered = literal.clone();
@@ -275,37 +325,55 @@ fn main() {
     .filter(|changed| *changed)
     .count();
 
+    let baseline_probe = || {
+        usize::from(
+            black_box(before.callable_contract().to_string())
+                != black_box(before_noise.callable_contract().to_string()),
+        ) + usize::from(
+            black_box(after.callable_contract().to_string())
+                != black_box(visibility.callable_contract().to_string()),
+        )
+    };
+    let candidate_probe = || {
+        usize::from(
+            black_box(effective(&after, &schema)) != black_box(effective(&after_noise, &noise)),
+        ) + usize::from(
+            black_box(effective(&after, &schema)) != black_box(effective(&visibility, &schema)),
+        )
+    };
+    for _ in 0..20 {
+        black_box(baseline_probe());
+        black_box(candidate_probe());
+    }
+
+    const ITERATIONS: usize = 200;
     let rows = (0..3)
         .map(|repetition| {
-            let mut baseline_false_invalidations = 0;
-            let started = Instant::now();
-            for _ in 0..200 {
-                baseline_false_invalidations += usize::from(
-                    black_box(before.callable_contract().to_string())
-                        != black_box(before_noise.callable_contract().to_string()),
-                );
-                baseline_false_invalidations += usize::from(
-                    black_box(after.callable_contract().to_string())
-                        != black_box(visibility.callable_contract().to_string()),
-                );
+            let (mut baseline_false_invalidations, mut baseline_ns) = (0, 0);
+            let (mut candidate_false_invalidations, mut candidate_ns) = (0, 0);
+            let baseline = || measure(ITERATIONS / 2, baseline_probe);
+            let candidate = || measure(ITERATIONS / 2, candidate_probe);
+            // Retain three 200-iteration rows while giving each arm both
+            // positions within every row (ABBA or BAAB).
+            let baseline_first = repetition % 2 == 0;
+            for first in [baseline_first, !baseline_first] {
+                let ((baseline_count, baseline_elapsed), (candidate_count, candidate_elapsed)) =
+                    if first {
+                        let baseline = baseline();
+                        (baseline, candidate())
+                    } else {
+                        let candidate = candidate();
+                        (baseline(), candidate)
+                    };
+                baseline_false_invalidations += baseline_count;
+                baseline_ns += baseline_elapsed;
+                candidate_false_invalidations += candidate_count;
+                candidate_ns += candidate_elapsed;
             }
-            let baseline_ns = started.elapsed().as_nanos();
-            let mut candidate_false_invalidations = 0;
-            let started = Instant::now();
-            for _ in 0..200 {
-                candidate_false_invalidations += usize::from(
-                    black_box(effective(&after, &schema))
-                        != black_box(effective(&after_noise, &noise)),
-                );
-                candidate_false_invalidations += usize::from(
-                    black_box(effective(&after, &schema))
-                        != black_box(effective(&visibility, &schema)),
-                );
-            }
-            json!({"repetition": repetition, "iterations": 200,
+            json!({"repetition": repetition, "iterations": ITERATIONS,
             "baseline_false_invalidations": baseline_false_invalidations,
             "candidate_false_invalidations": candidate_false_invalidations,
-            "baseline_ns": baseline_ns, "candidate_ns": started.elapsed().as_nanos(),
+            "baseline_ns": baseline_ns, "candidate_ns": candidate_ns,
             "meaningful_changes_detected": meaningful_changes_detected,
             "sibling_isolated": sibling_isolated, "identity_isolated": identity_isolated,
             "declaration_refreshed": declaration_refreshed})
@@ -317,7 +385,7 @@ fn main() {
             "workload": "effective-tool-contracts-v1",
             "rows": rows,
             "dependency_order": observe_dependency_order(&schema),
-            "schema_presentation": observe_schema_presentation(&schema, &noise),
+            "schema_presentation": observe_schema_presentation(&schema, &object_noise, &noise),
         })
     );
 }

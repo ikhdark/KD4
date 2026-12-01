@@ -22,8 +22,12 @@ pub(super) fn detect(
     if params.include_home {
         scopes.push(None);
     }
+    let mut requested = HashSet::new();
     let mut roots = HashSet::new();
     for cwd in params.cwds.unwrap_or_default() {
+        if !requested.insert(cwd.clone()) {
+            continue;
+        }
         if let Some(root) = repo_root(&cwd)?
             && roots.insert(root.clone())
         {
@@ -128,9 +132,34 @@ pub(super) fn detect(
 
 pub(super) fn import(home: &Path, items: Vec<ExternalAgentConfigMigrationItem>, cancellation: &CancellationToken) -> Vec<ExternalAgentConfigImportTypeResult> {
     let mut results: Vec<ExternalAgentConfigImportTypeResult> = Vec::new();
+    let mut requested = HashSet::new();
+    let mut scopes = HashSet::new();
     for item in items {
+        // These categories are imported wholesale; discovery metadata and
+        // presentation text do not distinguish two selections for a scope.
+        let cwd = item.cwd.as_deref().filter(|cwd| !cwd.as_os_str().is_empty());
+        if !requested.insert((item.item_type, cwd.map(Path::to_path_buf))) {
+            continue;
+        }
         let mut result = ExternalAgentConfigImportTypeResult { item_type: item.item_type, successes: Vec::new(), failures: Vec::new() };
-        if let Err(err) = import_item(home, &item, cancellation, &mut result) {
+        let imported = (|| {
+            check_cancel(cancellation)?;
+            if matches!(item.item_type, ExternalAgentConfigMigrationItemType::Plugins | ExternalAgentConfigMigrationItemType::Sessions) {
+                return Err(invalid_data_error("plugin and session imports require the asynchronous adapter"));
+            }
+            let root = match cwd {
+                Some(cwd) => match repo_root(cwd)? {
+                    Some(root) => Some(root),
+                    None => return Ok(()),
+                },
+                None => None,
+            };
+            if scopes.insert((item.item_type, root.clone())) {
+                import_item(home, root.as_deref(), &item, cancellation, &mut result)?;
+            }
+            Ok::<_, io::Error>(())
+        })();
+        if let Err(err) = imported {
             let unsupported = err.kind() == io::ErrorKind::Unsupported;
             let message = err.to_string();
             let error_type = if unsupported { "unsupported_migration" }
@@ -164,17 +193,10 @@ pub(super) fn import(home: &Path, items: Vec<ExternalAgentConfigMigrationItem>, 
     results
 }
 
-fn import_item(home: &Path, item: &ExternalAgentConfigMigrationItem, cancellation: &CancellationToken, result: &mut ExternalAgentConfigImportTypeResult) -> io::Result<()> {
+fn import_item(home: &Path, cwd: Option<&Path>, item: &ExternalAgentConfigMigrationItem, cancellation: &CancellationToken, result: &mut ExternalAgentConfigImportTypeResult) -> io::Result<()> {
     use ExternalAgentConfigMigrationItemType::*;
     check_cancel(cancellation)?;
-    if matches!(item.item_type, Plugins | Sessions) {
-        return Err(invalid_data_error("plugin and session imports require the asynchronous adapter"));
-    }
-    let cwd = match item.cwd.as_deref().filter(|cwd| !cwd.as_os_str().is_empty()) {
-        Some(cwd) => match repo_root(cwd)? { Some(root) => Some(root), None => return Ok(()) },
-        None => None,
-    };
-    let paths = Paths::new(home, cwd.as_deref());
+    let paths = Paths::new(home, cwd);
     match item.item_type {
         Config | McpServerConfig => {
             let settings = settings(&paths.source)?;
@@ -248,19 +270,15 @@ fn import_item(home: &Path, item: &ExternalAgentConfigMigrationItem, cancellatio
             // The historical API selected the category, not individual entries:
             // details.skills is discovery metadata; import all missing folders.
             for name in missing_skills(&paths)? {
-                check_cancel(cancellation)?;
-                fs::create_dir_all(&paths.skills)?;
-                let staging = tempfile::Builder::new().prefix(".skill-import-").tempdir_in(&paths.skills)?;
-                let staged = staging.path().join(&name);
-                copy_skill(&paths.source.join("skills").join(&name), &staged, cancellation)?;
-                if !staged.join("SKILL.md").is_file() || empty_text(&staged.join("SKILL.md"))? {
-                    return Err(invalid_data_error("skill entrypoint disappeared or became empty during import"));
-                }
-                let (target, _lock) = lock_target(&paths.skills.join(&name), cancellation)?;
-                if !target.try_exists()? {
-                    check_cancel(cancellation)?;
-                    fs::rename(&staged, &target)?;
-                    success(result, item, name.clone(), name);
+                match import_skill(&paths, &name, cancellation) {
+                    Ok(true) => success(result, item, name.clone(), name),
+                    Ok(false) => {}
+                    Err(err) => {
+                        target_failure(result, item, "skill_import", name, err);
+                        if cancellation.is_cancelled() {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -277,11 +295,24 @@ fn import_item(home: &Path, item: &ExternalAgentConfigMigrationItem, cancellatio
                 });
             }
             for plan in conversions.plans {
-                let (destination, _lock) = lock_target(&plan.target, cancellation)?;
-                if !destination.try_exists()? {
+                let published = (|| {
+                    let (destination, _lock) = lock_target(&plan.target, cancellation)?;
+                    if destination.try_exists()? {
+                        return Ok(false);
+                    }
                     check_cancel(cancellation)?;
-                    if formats::publish_new_file(&destination, plan.contents.as_bytes(), None)? {
-                        success(result, item, plan.name.clone(), plan.name);
+                    formats::publish_new_file(&destination, plan.contents.as_bytes(), None)
+                })();
+                match published {
+                    Ok(true) => success(result, item, plan.name.clone(), plan.name),
+                    Ok(false) => {}
+                    Err(err) => {
+                        target_failure(
+                            result, item, "document_import", plan.source.display().to_string(), err,
+                        );
+                        if cancellation.is_cancelled() {
+                            break;
+                        }
                     }
                 }
             }
@@ -317,6 +348,46 @@ fn import_item(home: &Path, item: &ExternalAgentConfigMigrationItem, cancellatio
         _ => unreachable!("asynchronous categories handled by the processor"),
     }
     Ok(())
+}
+
+fn import_skill(paths: &Paths, name: &str, cancellation: &CancellationToken) -> io::Result<bool> {
+    check_cancel(cancellation)?;
+    fs::create_dir_all(&paths.skills)?;
+    let staging = tempfile::Builder::new().prefix(".skill-import-").tempdir_in(&paths.skills)?;
+    let staged = staging.path().join(name);
+    copy_skill(&paths.source.join("skills").join(name), &staged, cancellation)?;
+    if !staged.join("SKILL.md").is_file() || empty_text(&staged.join("SKILL.md"))? {
+        return Err(invalid_data_error("skill entrypoint disappeared or became empty during import"));
+    }
+    let (target, _lock) = lock_target(&paths.skills.join(name), cancellation)?;
+    if target.try_exists()? {
+        return Ok(false);
+    }
+    check_cancel(cancellation)?;
+    fs::rename(&staged, &target)?;
+    Ok(true)
+}
+
+fn target_failure(
+    result: &mut ExternalAgentConfigImportTypeResult,
+    item: &ExternalAgentConfigMigrationItem,
+    stage: &str,
+    source: String,
+    err: io::Error,
+) {
+    let error_type = match err.kind() {
+        io::ErrorKind::Unsupported => "unsupported_migration",
+        io::ErrorKind::Interrupted => "import_interrupted",
+        _ => "external_agent_config_import_error",
+    };
+    result.failures.push(ExternalAgentConfigImportItemTypeFailure {
+        item_type: item.item_type,
+        error_type: Some(error_type.to_string()),
+        failure_stage: stage.to_string(),
+        message: err.to_string(),
+        cwd: item.cwd.clone(),
+        source: Some(source),
+    });
 }
 
 fn success(result: &mut ExternalAgentConfigImportTypeResult, item: &ExternalAgentConfigMigrationItem, source: String, target: String) {

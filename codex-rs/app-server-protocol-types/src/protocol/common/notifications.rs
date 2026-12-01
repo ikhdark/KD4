@@ -144,10 +144,16 @@ macro_rules! server_notification_definitions {
 
 /// Notifications sent from the client to the server.
 macro_rules! client_notification_definitions {
+    (@params) => {
+        None
+    };
+    (@params $value:ident) => {
+        Some(serde_json::to_value($value)?)
+    };
     (
         $(
             $(#[$variant_meta:meta])*
-            $variant:ident $( ( $payload:ty ) )?
+            $variant:ident => $wire:literal $( ( $value:ident : $payload:ty ) )?
         ),* $(,)?
     ) => {
         #[derive(Serialize, Deserialize, Debug, Clone, JsonSchema, TS, Display)]
@@ -156,6 +162,9 @@ macro_rules! client_notification_definitions {
         pub enum ClientNotification {
             $(
                 $(#[$variant_meta])*
+                #[serde(rename = $wire)]
+                #[ts(rename = $wire)]
+                #[strum(serialize = $wire)]
                 $variant $( ( $payload ) )?,
             )*
         }
@@ -164,16 +173,14 @@ macro_rules! client_notification_definitions {
             type Error = serde_json::Error;
 
             fn try_from(value: ClientNotification) -> Result<Self, Self::Error> {
-                let method = value.to_string();
-                let params = match serde_json::to_value(value)? {
-                    serde_json::Value::Object(mut value) => value.remove("params"),
-                    _ => {
-                        return Err(<serde_json::Error as serde::ser::Error>::custom(
-                            "client notification must serialize as an object",
-                        ));
-                    }
-                };
-                Ok(Self { method, params })
+                match value {
+                    $(
+                        ClientNotification::$variant $( ( $value ) )? => Ok(Self {
+                            method: $wire.to_string(),
+                            params: client_notification_definitions!(@params $($value)?),
+                        }),
+                    )*
+                }
             }
         }
 
@@ -293,11 +300,8 @@ server_notification_definitions! {
 }
 
 client_notification_definitions! {
-    Initialized,
+    Initialized => "initialized",
     /// Optional content-free frontend measurements. Not a server clock or a
     /// claim that the server independently verified the painted revision.
-    #[serde(rename = "diagnostics/clientOutput")]
-    #[ts(rename = "diagnostics/clientOutput")]
-    #[strum(serialize = "diagnostics/clientOutput")]
-    ClientOutputObserved(v2::ClientOutputObservation),
+    ClientOutputObserved => "diagnostics/clientOutput" (observation: v2::ClientOutputObservation),
 }

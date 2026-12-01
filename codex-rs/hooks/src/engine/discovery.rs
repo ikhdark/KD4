@@ -1,7 +1,9 @@
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use codex_config::CONFIG_TOML_FILE;
 use codex_config::ConfigLayerEntry;
@@ -25,6 +27,8 @@ use serde::Serialize;
 
 use super::ConfiguredHandler;
 use super::HookListEntry;
+use super::plugin_trust::LegacyTrustBaseline;
+use super::plugin_trust::PluginHookTrust;
 use crate::config_rules::hook_states_from_stack;
 use crate::events::common::HookMatcher;
 use crate::events::common::matcher_pattern_for_event;
@@ -46,7 +50,6 @@ struct HookHandlerSource<'a> {
     source: HookSource,
     is_managed: bool,
     bypass_hook_trust: bool,
-    hook_states: &'a HashMap<String, HookStateToml>,
     env: HashMap<String, String>,
     plugin_id: Option<String>,
     /// Installed plugin bundle whose contents bind this source's hook approvals.
@@ -55,10 +58,7 @@ struct HookHandlerSource<'a> {
 
 struct PluginTrustSource {
     root: AbsolutePathBuf,
-    /// Current bundle fingerprint; computed only for listing. Runtime discovery
-    /// defers it to each execution.
-    content_hash: Option<Result<String, String>>,
-    legacy_path: Option<AbsolutePathBuf>,
+    legacy_baseline: Option<Arc<LegacyTrustBaseline>>,
 }
 
 /// Listing reports current plugin contents; runtime discovery verifies them per execution.
@@ -74,12 +74,6 @@ struct HookDiscoveryPolicy {
     bypass_hook_trust: bool,
 }
 
-impl HookDiscoveryPolicy {
-    fn allows(self, source: &HookHandlerSource<'_>) -> bool {
-        !self.allow_managed_hooks_only || source.is_managed
-    }
-}
-
 pub(crate) fn discover_handlers(
     config_layer_stack: Option<&ConfigLayerStack>,
     plugin_hook_sources: Vec<PluginHookSource>,
@@ -87,12 +81,45 @@ pub(crate) fn discover_handlers(
     bypass_hook_trust: bool,
     mode: DiscoveryMode,
 ) -> DiscoveryResult {
-    let mut handlers = Vec::new();
-    let mut hook_entries = Vec::new();
-    let mut warnings = plugin_hook_load_warnings;
-    let mut display_order = 0_i64;
-    let mut visited_json_hook_folders = HashSet::new();
+    discover_handlers_with_cancel(
+        config_layer_stack,
+        plugin_hook_sources,
+        plugin_hook_load_warnings,
+        bypass_hook_trust,
+        mode,
+        &|| false,
+    )
+}
+
+/// When cancellation is requested, the caller must discard the incomplete result.
+pub(crate) fn discover_handlers_with_cancel(
+    config_layer_stack: Option<&ConfigLayerStack>,
+    plugin_hook_sources: Vec<PluginHookSource>,
+    plugin_hook_load_warnings: Vec<String>,
+    bypass_hook_trust: bool,
+    mode: DiscoveryMode,
+    cancelled: &dyn Fn() -> bool,
+) -> DiscoveryResult {
+    let result = DiscoveryResult {
+        handlers: Vec::new(),
+        hook_entries: Vec::new(),
+        warnings: plugin_hook_load_warnings,
+        once_per: HashMap::new(),
+    };
+    if cancelled() {
+        return result;
+    }
     let hook_states = hook_states_from_stack(config_layer_stack);
+    let mut discovery = Discovery {
+        result,
+        hook_states: &hook_states,
+        legacy_states: OnceCell::new(),
+        display_order: 0,
+        mode,
+        cancelled,
+        listing_hashes: HashMap::new(),
+    };
+    let mut visited_json_hook_folders = HashSet::new();
     let policy = HookDiscoveryPolicy {
         allow_managed_hooks_only: config_layer_stack.is_some_and(|config_layer_stack| {
             config_layer_stack
@@ -105,165 +132,180 @@ pub(crate) fn discover_handlers(
     };
 
     if let Some(config_layer_stack) = config_layer_stack {
-        append_managed_requirement_handlers(
-            &mut handlers,
-            &mut hook_entries,
-            &mut warnings,
-            &mut display_order,
-            config_layer_stack,
-            &hook_states,
-            policy,
-        );
+        append_managed_requirement_handlers(&mut discovery, config_layer_stack);
 
         for layer in config_layer_stack.get_layers(
             ConfigLayerStackOrdering::LowestPrecedenceFirst,
             /*include_disabled*/ false,
         ) {
+            if cancelled() {
+                break;
+            }
             let (hook_source, is_managed) = hook_metadata_for_config_layer_source(&layer.name);
-            let policy_path = config_toml_source_path(layer);
-            let policy_source = HookHandlerSource {
-                path: &policy_path,
-                key_source: policy_path.display().to_string(),
-                source: hook_source,
-                is_managed,
-                bypass_hook_trust: false,
-                hook_states: &hook_states,
-                env: HashMap::new(),
-                plugin_id: None,
-                plugin: None,
-            };
-            if !policy.allows(&policy_source) {
+            if policy.allow_managed_hooks_only && !is_managed {
                 continue;
             }
             let json_hooks = match layer.hooks_config_folder() {
                 Some(config_folder) if visited_json_hook_folders.insert(config_folder.clone()) => {
-                    load_hooks_json(Some(config_folder.as_path()), &mut warnings)
+                    load_hooks_json(Some(config_folder.as_path()), &mut discovery.result.warnings)
                 }
                 _ => None,
             };
-            let toml_hooks = load_toml_hooks_from_layer(layer, &mut warnings);
-
-            if let (Some((json_source_path, json_events)), Some((toml_source_path, toml_events))) =
-                (&json_hooks, &toml_hooks)
-                && !json_events.is_empty()
-                && !toml_events.is_empty()
-            {
-                warnings.push(format!(
+            let toml_hooks = load_toml_hooks_from_layer(layer, &mut discovery.result.warnings);
+            let both = json_hooks.as_ref().zip(toml_hooks.as_ref());
+            if let Some(((json_path, _), (toml_path, _))) = both {
+                discovery.result.warnings.push(format!(
                     "loading hooks from both {} and {}; prefer a single representation for this layer",
-                    json_source_path.display(),
-                    toml_source_path.display()
+                    json_path.display(),
+                    toml_path.display()
                 ));
             }
 
-            for (source_path, hook_events) in [json_hooks, toml_hooks].into_iter().flatten() {
-                append_hook_events(
-                    &mut handlers,
-                    &mut hook_entries,
-                    &mut warnings,
-                    &mut display_order,
-                    HookHandlerSource {
-                        path: &source_path,
-                        key_source: source_path.display().to_string(),
-                        source: hook_source,
-                        is_managed,
-                        bypass_hook_trust: policy.bypass_hook_trust,
-                        hook_states: &hook_states,
-                        env: HashMap::new(),
-                        plugin_id: None,
-                        plugin: None,
-                    },
-                    hook_events,
-                    policy,
-                );
+            let mut json_declarations = HashSet::new();
+            let mut toml_declarations = HashSet::new();
+            let json_path = both.map(|((path, _), _)| AbsolutePathBuf::clone(path));
+            let toml_path = both.map(|(_, (path, _))| AbsolutePathBuf::clone(path));
+            for (hooks, declarations) in [
+                (json_hooks, &mut json_declarations),
+                (toml_hooks, &mut toml_declarations),
+            ] {
+                if let Some((source_path, hook_events)) = hooks {
+                    discovery.append_hook_events(
+                        HookHandlerSource {
+                            path: &source_path,
+                            key_source: source_path.display().to_string(),
+                            source: hook_source,
+                            is_managed,
+                            bypass_hook_trust: policy.bypass_hook_trust,
+                            env: HashMap::new(),
+                            plugin_id: None,
+                            plugin: None,
+                        },
+                        hook_events,
+                        json_path.is_some().then_some(declarations),
+                    );
+                }
+            }
+            if let (Some(json_path), Some(toml_path)) = (json_path, toml_path) {
+                let mut duplicate_events: Vec<_> = json_declarations
+                    .intersection(&toml_declarations)
+                    .map(|(event, _)| *event)
+                    .collect();
+                let duplicate_count = duplicate_events.len();
+                if duplicate_count > 0 {
+                    duplicate_events.sort_unstable();
+                    duplicate_events.dedup();
+                    discovery.result.warnings.push(format!(
+                        "found {duplicate_count} equivalent hook declaration(s) for {} in both {} and {}; both sources are retained and can run, so remove the duplicate from one file if unintentional",
+                        duplicate_events.join(", "),
+                        json_path.display(),
+                        toml_path.display()
+                    ));
+                }
             }
         }
     }
 
     append_plugin_hook_sources(
-        &mut handlers,
-        &mut hook_entries,
-        &mut warnings,
-        &mut display_order,
+        &mut discovery,
         plugin_hook_sources,
-        &hook_states,
         policy,
         config_layer_stack,
-        mode,
     );
 
-    let once_per = hook_entries
-        .iter()
-        .filter(|entry| !entry.is_managed)
-        .filter_map(|entry| {
-            let scope = hook_states.get(&entry.key)?.once_per?;
-            Some((
-                super::hook_run_id(entry.event_name, entry.display_order, &entry.source_path),
-                super::OncePerLimit {
-                    scope,
-                    key: entry.key.clone(),
-                },
-            ))
-        })
-        .collect();
-    DiscoveryResult {
-        handlers,
-        hook_entries,
-        warnings,
-        once_per,
+    discovery.result
+}
+
+struct Discovery<'a> {
+    result: DiscoveryResult,
+    hook_states: &'a HashMap<String, HookStateToml>,
+    /// Avoid building even a transient index unless a lookup needs legacy state.
+    legacy_states: OnceCell<HashMap<&'a str, LegacyHookStates<'a>>>,
+    display_order: i64,
+    mode: DiscoveryMode,
+    cancelled: &'a dyn Fn() -> bool,
+    listing_hashes: HashMap<AbsolutePathBuf, Result<String, String>>,
+}
+
+#[derive(Default)]
+struct LegacyHookStates<'a> {
+    by_hash: HashMap<&'a str, &'a HookStateToml>,
+    ambiguous_disablement: bool,
+}
+
+fn index_legacy_states<'a>(
+    states: &'a HashMap<String, HookStateToml>,
+    cancelled: &dyn Fn() -> bool,
+) -> HashMap<&'a str, LegacyHookStates<'a>> {
+    let mut index: HashMap<&str, LegacyHookStates<'_>> = HashMap::new();
+    for (key, state) in states {
+        if cancelled() {
+            break;
+        }
+        // Parse from the end because sources (e.g. Windows paths) can contain colons.
+        let mut parts = key.rsplitn(3, ':');
+        let (Some(handler), Some(group), Some(source_event)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if handler.parse::<usize>().is_err() || group.parse::<usize>().is_err() {
+            continue;
+        }
+        let legacy = index.entry(source_event).or_default();
+        if let Some(hash) = state.trusted_hash.as_deref() {
+            let preferred = legacy.by_hash.entry(hash).or_insert(state);
+            if preferred.enabled != Some(false) && state.enabled == Some(false) {
+                *preferred = state;
+            }
+        } else if state.enabled == Some(false) {
+            legacy.ambiguous_disablement = true;
+        }
     }
+    index
 }
 
 fn append_managed_requirement_handlers(
-    handlers: &mut Vec<ConfiguredHandler>,
-    hook_entries: &mut Vec<HookListEntry>,
-    warnings: &mut Vec<String>,
-    display_order: &mut i64,
+    discovery: &mut Discovery<'_>,
     config_layer_stack: &ConfigLayerStack,
-    hook_states: &HashMap<String, HookStateToml>,
-    policy: HookDiscoveryPolicy,
 ) {
     let Some(managed_hooks) = config_layer_stack.requirements().managed_hooks.as_ref() else {
         return;
     };
+    if (discovery.cancelled)() {
+        return;
+    }
     let source_path = managed_hooks_source_path(managed_hooks.get(), managed_hooks.source.as_ref());
-    append_hook_events(
-        handlers,
-        hook_entries,
-        warnings,
-        display_order,
+    discovery.append_hook_events(
         HookHandlerSource {
             path: &source_path,
             key_source: source_path.display().to_string(),
             source: hook_source_for_requirement_source(managed_hooks.source.as_ref()),
             is_managed: true,
             bypass_hook_trust: false,
-            hook_states,
             env: HashMap::new(),
             plugin_id: None,
             plugin: None,
         },
         managed_hooks.get().hooks.clone(),
-        policy,
+        None,
     );
 }
 
 fn append_plugin_hook_sources(
-    handlers: &mut Vec<ConfiguredHandler>,
-    hook_entries: &mut Vec<HookListEntry>,
-    warnings: &mut Vec<String>,
-    display_order: &mut i64,
+    discovery: &mut Discovery<'_>,
     plugin_hook_sources: Vec<PluginHookSource>,
-    hook_states: &HashMap<String, HookStateToml>,
     policy: HookDiscoveryPolicy,
     config_layer_stack: Option<&ConfigLayerStack>,
-    mode: DiscoveryMode,
 ) {
     if policy.allow_managed_hooks_only {
         return;
     }
-    // Listing inspects current contents; runtime discovery defers hashing until execution.
-    let mut content_hashes: HashMap<AbsolutePathBuf, Result<String, String>> = HashMap::new();
+    let mut baselines = HashMap::new();
     for source in plugin_hook_sources {
+        if (discovery.cancelled)() {
+            break;
+        }
         let PluginHookSource {
             plugin_root,
             plugin_id,
@@ -282,27 +324,16 @@ fn append_plugin_hook_sources(
         // For OOTB compat with existing plugins that use this env var.
         env.insert("CLAUDE_PLUGIN_DATA".to_string(), plugin_data_root_value);
         let plugin_id = plugin_id.as_key();
-        let content_hash = (mode == DiscoveryMode::Listing).then(|| {
-            content_hashes
-                .entry(plugin_root.clone())
-                .or_insert_with(|| {
-                    super::plugin_fingerprint::plugin_content_hash(&plugin_root, &|| false)
-                        .map_err(|err| err.to_string())
-                })
-                .clone()
-        });
-        let plugin = PluginTrustSource {
-            legacy_path: config_layer_stack.and_then(|stack| {
-                super::plugin_trust::legacy_trust_path(stack, plugin_id.as_str())
-            }),
-            root: plugin_root,
-            content_hash,
-        };
-        append_hook_events(
-            handlers,
-            hook_entries,
-            warnings,
-            display_order,
+        let legacy_baseline = baselines
+            .entry(plugin_id.clone())
+            .or_insert_with(|| {
+                config_layer_stack
+                    .and_then(|stack| super::plugin_trust::legacy_trust_path(stack, &plugin_id))
+                    .map(LegacyTrustBaseline::new)
+                    .map(Arc::new)
+            })
+            .clone();
+        discovery.append_hook_events(
             HookHandlerSource {
                 path: &source_path,
                 key_source: crate::declarations::plugin_hook_key_source(
@@ -312,13 +343,15 @@ fn append_plugin_hook_sources(
                 source: HookSource::Plugin,
                 is_managed: false,
                 bypass_hook_trust: policy.bypass_hook_trust,
-                hook_states,
                 env,
                 plugin_id: Some(plugin_id),
-                plugin: Some(plugin),
+                plugin: Some(PluginTrustSource {
+                    root: plugin_root,
+                    legacy_baseline,
+                }),
             },
             hooks,
-            policy,
+            None,
         );
     }
 }
@@ -421,7 +454,11 @@ fn load_toml_hooks_from_layer(
     warnings: &mut Vec<String>,
 ) -> Option<(AbsolutePathBuf, HookEventsToml)> {
     let source_path = config_toml_source_path(layer);
-    let hook_value = layer.config.get("hooks")?.clone();
+    let mut hook_value = layer.config.get("hooks")?.clone();
+    if let Some(table) = hook_value.as_table_mut() {
+        // State is merged separately and must not be parsed as an event name.
+        table.remove("state");
+    }
     let parsed = match HookEventsToml::deserialize(hook_value) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -502,265 +539,360 @@ fn escape_xml_text(value: &str) -> String {
     escaped
 }
 
-fn append_hook_events(
-    handlers: &mut Vec<ConfiguredHandler>,
-    hook_entries: &mut Vec<HookListEntry>,
-    warnings: &mut Vec<String>,
-    display_order: &mut i64,
-    source: HookHandlerSource<'_>,
-    hook_events: HookEventsToml,
-    policy: HookDiscoveryPolicy,
-) {
-    if !policy.allows(&source) {
-        return;
-    }
-
-    for (event_name, groups) in hook_events.into_matcher_groups() {
-        append_matcher_groups(
-            handlers,
-            hook_entries,
-            warnings,
-            display_order,
-            &source,
-            event_name,
-            groups,
-        );
-    }
-}
-
-fn append_matcher_groups(
-    handlers: &mut Vec<ConfiguredHandler>,
-    hook_entries: &mut Vec<HookListEntry>,
-    warnings: &mut Vec<String>,
-    display_order: &mut i64,
-    source: &HookHandlerSource<'_>,
-    event_name: codex_protocol::protocol::HookEventName,
-    groups: Vec<MatcherGroup>,
-) {
-    let mut keys = crate::declarations::HookKeyBuilder::default();
-    let legacy_prefix = format!(
-        "{}:{}:",
-        source.key_source,
-        crate::hook_event_key_label(event_name),
-    );
-    let legacy_states = source
-        .hook_states
-        .iter()
-        .filter(|(key, _)| {
-            key.strip_prefix(&legacy_prefix)
-                .and_then(|suffix| suffix.split_once(':'))
-                .is_some_and(|(group, handler)| {
-                    group.parse::<usize>().is_ok() && handler.parse::<usize>().is_ok()
-                })
-        })
-        .map(|(_, state)| state)
-        .collect::<Vec<_>>();
-    let ambiguous_legacy_disablement = legacy_states
-        .iter()
-        .any(|state| state.enabled == Some(false) && state.trusted_hash.is_none());
-    let mut warned_about_legacy_disablement = false;
-    for group in groups {
-        let matcher = matcher_pattern_for_event(event_name, group.matcher.as_deref());
-        let compiled_matcher = match matcher.map(HookMatcher::new).transpose() {
-            Ok(matcher) => matcher,
-            Err(err) => {
-                warnings.push(format!(
-                    "invalid matcher {:?} in {}: {err}",
-                    matcher.unwrap_or_default(),
-                    source.path.display()
-                ));
-                continue;
+impl<'a> Discovery<'a> {
+    fn append_hook_events(
+        &mut self,
+        source: HookHandlerSource<'_>,
+        hook_events: HookEventsToml,
+        mut declarations: Option<&mut HashSet<(&'static str, String)>>,
+    ) {
+        for (event_name, groups) in hook_events.into_matcher_groups() {
+            if (self.cancelled)() {
+                break;
             }
+            self.append_matcher_groups(&source, event_name, groups, declarations.as_deref_mut());
+        }
+    }
+
+    fn legacy_state(
+        &self,
+        source_event: &str,
+        declaration_hash: &str,
+    ) -> (Option<&'a HookStateToml>, bool) {
+        let states = self
+            .legacy_states
+            .get_or_init(|| index_legacy_states(self.hook_states, self.cancelled));
+        let Some(states) = states.get(source_event) else {
+            return (None, false);
         };
-        for handler in group.hooks.iter().cloned() {
-            let key = match keys.next(&source.key_source, event_name, matcher, &handler) {
-                Ok(key) => key,
+        (
+            states.by_hash.get(declaration_hash).copied(),
+            states.ambiguous_disablement,
+        )
+    }
+
+    fn append_matcher_groups(
+        &mut self,
+        source: &HookHandlerSource<'_>,
+        event_name: HookEventName,
+        groups: Vec<MatcherGroup>,
+        mut declarations: Option<&mut HashSet<(&'static str, String)>>,
+    ) {
+        if groups.is_empty() {
+            return;
+        }
+        let cancelled = self.cancelled;
+        let mut keys = crate::declarations::HookKeyBuilder::default();
+        let event_label = crate::hook_event_key_label(event_name);
+        let mut source_event = None;
+        let mut warned_about_legacy_disablement = false;
+        for group in groups {
+            if (self.cancelled)() {
+                return;
+            }
+            let matcher = matcher_pattern_for_event(event_name, group.matcher.as_deref());
+            let compiled_matcher = match matcher.map(HookMatcher::new).transpose() {
+                Ok(matcher) => matcher,
                 Err(err) => {
-                    warnings.push(format!(
-                        "skipping unsupported hook in {}: {err}",
+                    self.result.warnings.push(format!(
+                        "invalid matcher {:?} in {}: {err}",
+                        matcher.unwrap_or_default(),
                         source.path.display()
                     ));
                     continue;
                 }
             };
-            let (command, mcp_tool, timeout_sec, status_message, normalized_handler, handler_type) = match handler {
-                HookHandlerConfig::Command { command, command_windows, timeout_sec, r#async, status_message } => {
-                    let command = command_for_platform(command, command_windows, cfg!(windows));
-                    if r#async {
-                        warnings.push(format!("skipping async hook in {}: async hooks are not supported yet", source.path.display()));
+            for handler in group.hooks {
+                if (self.cancelled)() {
+                    return;
+                }
+                let key = match keys.next(&source.key_source, event_name, matcher, &handler) {
+                    Ok(key) => key,
+                    Err(err) => {
+                        self.result.warnings.push(format!(
+                            "skipping unsupported hook in {}: {err}",
+                            source.path.display()
+                        ));
                         continue;
                     }
-                    if command.trim().is_empty() {
-                        warnings.push(format!("skipping empty hook command in {}", source.path.display()));
-                        continue;
-                    }
-                    let timeout_sec = normalized_timeout(event_name, timeout_sec, &source.path, warnings);
-                    let normalized = HookHandlerConfig::Command {
-                        command: command.clone(), command_windows: None, timeout_sec: Some(timeout_sec),
-                        r#async, status_message: status_message.clone(),
+                };
+                let (command, mcp_tool, timeout_sec, status_message, normalized_handler, handler_type) =
+                    match handler {
+                        HookHandlerConfig::Command {
+                            command,
+                            command_windows,
+                            timeout_sec,
+                            r#async,
+                            status_message,
+                        } => {
+                            let command = command_for_platform(command, command_windows, cfg!(windows));
+                            if r#async {
+                                self.result.warnings.push(format!(
+                                    "skipping async hook in {}: async hooks are not supported yet",
+                                    source.path.display()
+                                ));
+                                continue;
+                            }
+                            if command.trim().is_empty() {
+                                self.result.warnings.push(format!(
+                                    "skipping empty hook command in {}",
+                                    source.path.display()
+                                ));
+                                continue;
+                            }
+                            let (timeout_sec, approval_timeout_sec) = normalized_timeouts(
+                                event_name, timeout_sec, source.path, &mut self.result.warnings,
+                            );
+                            let normalized = HookHandlerConfig::Command {
+                                command: command.clone(),
+                                command_windows: None,
+                                timeout_sec: Some(approval_timeout_sec),
+                                r#async,
+                                status_message: status_message.clone(),
+                            };
+                            (command, None, timeout_sec, status_message, normalized, HookHandlerType::Command)
+                        }
+                        HookHandlerConfig::McpTool {
+                            server,
+                            tool,
+                            input,
+                            timeout_sec,
+                            status_message,
+                        } => {
+                            if server.trim().is_empty() || tool.trim().is_empty() {
+                                self.result.warnings.push(format!(
+                                    "skipping MCP hook with an empty server/tool in {}",
+                                    source.path.display()
+                                ));
+                                continue;
+                            }
+                            let (timeout_sec, approval_timeout_sec) = normalized_timeouts(
+                                event_name, timeout_sec, source.path, &mut self.result.warnings,
+                            );
+                            let normalized = HookHandlerConfig::McpTool {
+                                server: server.clone(),
+                                tool: tool.clone(),
+                                input: input.clone(),
+                                timeout_sec: Some(approval_timeout_sec),
+                                status_message: status_message.clone(),
+                            };
+                            let display = format!("{server}/{tool}");
+                            let target = crate::mcp::McpHookTarget { server, tool, input };
+                            (display, Some(target), timeout_sec, status_message, normalized, HookHandlerType::McpTool)
+                        }
+                        HookHandlerConfig::Prompt {} => {
+                            self.result.warnings.push(format!(
+                                "skipping prompt hook in {}: prompt hooks are not supported yet",
+                                source.path.display()
+                            ));
+                            continue;
+                        }
+                        HookHandlerConfig::Agent {} => {
+                            self.result.warnings.push(format!(
+                                "skipping agent hook in {}: agent hooks are not supported yet",
+                                source.path.display()
+                            ));
+                            continue;
+                        }
                     };
-                    (command, None, timeout_sec, status_message, normalized, HookHandlerType::Command)
-                }
-                HookHandlerConfig::McpTool { server, tool, input, timeout_sec, status_message } => {
-                    if server.trim().is_empty() || tool.trim().is_empty() {
-                        warnings.push(format!("skipping MCP hook with an empty server/tool in {}", source.path.display()));
-                        continue;
+                // Compute an effective runtime identity for cross-representation
+                // diagnostics without changing persisted declaration approvals.
+                if let Some(declarations) = declarations.as_deref_mut() {
+                    let mut effective = normalized_handler.clone();
+                    match &mut effective {
+                        HookHandlerConfig::Command { timeout_sec: timeout, .. }
+                        | HookHandlerConfig::McpTool { timeout_sec: timeout, .. } => {
+                            *timeout = Some(timeout_sec);
+                        }
+                        _ => unreachable!("only executable handlers are normalized"),
                     }
-                    let timeout_sec = normalized_timeout(event_name, timeout_sec, &source.path, warnings);
-                    let normalized = HookHandlerConfig::McpTool {
-                        server: server.clone(), tool: tool.clone(), input: input.clone(),
-                        timeout_sec: Some(timeout_sec), status_message: status_message.clone(),
-                    };
-                    let display = format!("{server}/{tool}");
-                    let target = crate::mcp::McpHookTarget { server, tool, input };
-                    (display, Some(target), timeout_sec, status_message, normalized, HookHandlerType::McpTool)
+                    declarations.insert((event_label, command_hook_hash(event_name, matcher, effective)));
                 }
-                HookHandlerConfig::Prompt {} => {
-                    warnings.push(format!("skipping prompt hook in {}: prompt hooks are not supported yet", source.path.display()));
-                    continue;
+                let declaration_hash = command_hook_hash(event_name, matcher, normalized_handler);
+                // Modern state wins outright. A legacy hash locates a moved
+                // handler, but a bare positional disablement cannot identify one.
+                let (state, unresolved_legacy_disablement) = if source.is_managed {
+                    (None, false)
+                } else if let Some(state) = self.hook_states.get(&key) {
+                    (Some(state), false)
+                } else {
+                    let source_event =
+                        source_event.get_or_insert_with(|| format!("{}:{event_label}", source.key_source));
+                    let (state, ambiguous) = self.legacy_state(source_event, &declaration_hash);
+                    (state, state.is_none() && ambiguous)
+                };
+                if cancelled() {
+                    return;
                 }
-                HookHandlerConfig::Agent {} => {
-                    warnings.push(format!("skipping agent hook in {}: agent hooks are not supported yet", source.path.display()));
-                    continue;
-                }
-            };
-            let plugin_content_hash = match source
-                .plugin
-                .as_ref()
-                .and_then(|plugin| plugin.content_hash.as_ref())
-            {
-                Some(Ok(hash)) => Some(hash.as_str()),
-                Some(Err(err)) if !source.bypass_hook_trust => {
-                    warnings.push(format!(
-                        "skipping plugin hook in {}: failed to fingerprint plugin contents: {err}",
-                        source.path.display()
-                    ));
-                    continue;
-                }
-                Some(Err(_)) | None => None,
-            };
-            let declaration_hash = command_hook_hash(event_name, matcher, normalized_handler);
-            // Listing binds a plugin hook's approval value to its bundle contents. The
-            // config writer persists the declaration and content hashes separately.
-            let current_hash = plugin_content_hash.map_or_else(
-                || declaration_hash.clone(),
-                |hash| format!("{declaration_hash}/{hash}"),
-            );
-            // A legacy trusted hash identifies the original handler even
-            // after it moves. A bare positional disablement cannot do so;
-            // keep unresolved hooks paused until the user saves v2 state.
-            let legacy_state = legacy_states
-                .iter()
-                .copied()
-                .filter(|state| state.trusted_hash.as_deref() == Some(&declaration_hash))
-                .min_by_key(|state| state.enabled != Some(false));
-            let unresolved_legacy_state = HookStateToml {
-                enabled: Some(false),
-                trusted_hash: None,
-                trusted_content_hash: None,
-                once_per: None,
-            };
-            let mut state = source.hook_states.get(&key).or(legacy_state);
-            if state.is_none() && ambiguous_legacy_disablement && !source.is_managed {
-                state = Some(&unresolved_legacy_state);
-                if !warned_about_legacy_disablement {
-                    warnings.push(format!(
+                if unresolved_legacy_disablement && !warned_about_legacy_disablement {
+                    self.result.warnings.push(format!(
                         "legacy disabled {} hook state in {} has no identity hash; unresolved hooks are paused until their enabled state is saved again",
                         crate::hook_event_key_label(event_name),
                         source.path.display(),
                     ));
                     warned_about_legacy_disablement = true;
                 }
-            }
-            let enabled = hook_enabled(source.is_managed, state);
-            let trusted_hash = hook_trusted_hash(source.is_managed, state);
-            let plugin_trust = if (!source.bypass_hook_trust || plugin_content_hash.is_some())
-                && let Some(plugin) = source.plugin.as_ref()
-                && let Some(trusted_hash) = trusted_hash
-            {
-                Some(super::plugin_trust::PluginHookTrust {
-                    root: plugin.root.clone(),
-                    declaration_hash: declaration_hash.clone(),
-                    trusted_hash: trusted_hash.to_owned(),
-                    trusted_content_hash: state
-                        .and_then(|state| state.trusted_content_hash.clone()),
-                    legacy_path: plugin.legacy_path.clone(),
-                })
-            } else {
-                None
-            };
-            let trust_status = if let Some(content_hash) = plugin_content_hash
-                && let Some(trust) = plugin_trust.as_ref()
-            {
-                match trust.matches_hash(content_hash) {
-                    Ok(true) => HookTrustStatus::Trusted,
-                    Ok(false) => HookTrustStatus::Modified,
-                    Err(err) => {
-                        warnings.push(format!(
-                            "skipping plugin hook in {}: failed to migrate hook trust: {err}",
-                            source.path.display()
-                        ));
-                        continue;
+
+                let enabled = !unresolved_legacy_disablement && hook_enabled(source.is_managed, state);
+                let trusted_hash = hook_trusted_hash(source.is_managed, state);
+                let trust_status = hook_trust_status(source.is_managed, &declaration_hash, trusted_hash);
+                if self.mode == DiscoveryMode::Listing {
+                    // A bundle with no supported, valid declarations never
+                    // reaches the fingerprint walk. Each root is scanned once.
+                    let content_hash = match &source.plugin {
+                        Some(plugin) => match self
+                            .listing_hashes
+                            .entry(plugin.root.clone())
+                            .or_insert_with(|| {
+                                super::plugin_fingerprint::plugin_content_hash(
+                                    &plugin.root,
+                                    cancelled,
+                                )
+                                .map_err(|err| err.to_string())
+                            }) {
+                            Ok(hash) => Some(hash.as_str()),
+                            Err(err) if !source.bypass_hook_trust => {
+                                if (self.cancelled)() {
+                                    return;
+                                }
+                                self.result.warnings.push(format!(
+                                    "skipping plugin hook in {}: failed to fingerprint plugin contents: {err}",
+                                    source.path.display()
+                                ));
+                                continue;
+                            }
+                            Err(_) => None,
+                        },
+                        None => None,
+                    };
+                    if (self.cancelled)() {
+                        return;
                     }
-                }
-            } else {
-                // Runtime plugin hooks still require a matching declaration here;
-                // their contents are verified before each execution.
-                hook_trust_status(source.is_managed, &declaration_hash, trusted_hash)
-            };
-            hook_entries.push(HookListEntry {
-                key,
-                event_name,
-                handler_type,
-                matcher: matcher.map(ToOwned::to_owned),
-                command: Some(command.clone()),
-                timeout_sec,
-                status_message: status_message.clone(),
-                source_path: source.path.clone(),
-                source: source.source,
-                plugin_id: source.plugin_id.clone(),
-                display_order: *display_order,
-                enabled,
-                is_managed: source.is_managed,
-                current_hash,
-                trust_status,
-            });
-            if enabled
-                && (source.bypass_hook_trust
-                    || matches!(
+                    let trust_status = if let Some(content_hash) = content_hash
+                        && let Some(trust) = plugin_trust_for(source, state, &declaration_hash)
+                    {
+                        match trust.matches_for_listing(content_hash) {
+                            Ok(true) => HookTrustStatus::Trusted,
+                            Ok(false) => HookTrustStatus::Modified,
+                            Err(err) => {
+                                self.result.warnings.push(format!(
+                                    "skipping plugin hook in {}: failed to read legacy hook trust: {err}",
+                                    source.path.display()
+                                ));
+                                continue;
+                            }
+                        }
+                    } else {
+                        trust_status
+                    };
+                    // The config writer persists declaration and content hashes
+                    // separately; the listing carries their opaque approval value.
+                    let current_hash = match content_hash {
+                        Some(hash) => format!("{declaration_hash}/{hash}"),
+                        None => declaration_hash,
+                    };
+                    self.result.hook_entries.push(HookListEntry {
+                        key,
+                        event_name,
+                        handler_type,
+                        matcher: matcher.map(ToOwned::to_owned),
+                        command: Some(command),
+                        timeout_sec,
+                        status_message,
+                        source_path: source.path.clone(),
+                        source: source.source,
+                        plugin_id: source.plugin_id.clone(),
+                        display_order: self.display_order,
+                        enabled,
+                        is_managed: source.is_managed,
+                        current_hash,
                         trust_status,
-                        HookTrustStatus::Managed | HookTrustStatus::Trusted
-                    ))
-            {
-                handlers.push(ConfiguredHandler {
-                    event_name,
-                    matcher: compiled_matcher.clone(),
-                    command,
-                    mcp_tool,
-                    timeout_sec,
-                    status_message,
-                    source_path: source.path.clone(),
-                    source: source.source,
-                    display_order: *display_order,
-                    env: source.env.clone(),
-                    plugin_trust,
-                });
+                    });
+                } else if enabled
+                    && (source.bypass_hook_trust
+                        || matches!(trust_status, HookTrustStatus::Managed | HookTrustStatus::Trusted))
+                {
+                    if let Some(scope) = state.and_then(|state| state.once_per) {
+                        self.result.once_per.insert(
+                            super::hook_run_id(event_name, self.display_order, source.path),
+                            super::OncePerLimit { scope, key },
+                        );
+                    }
+                    // Listing fingerprints never authorize runtime execution.
+                    // A matching declaration still requires per-execution verification.
+                    let plugin_trust = if source.bypass_hook_trust {
+                        None
+                    } else {
+                        plugin_trust_for(source, state, &declaration_hash)
+                    };
+                    self.result.handlers.push(ConfiguredHandler {
+                        event_name,
+                        matcher: compiled_matcher.clone(),
+                        command,
+                        mcp_tool,
+                        timeout_sec,
+                        status_message,
+                        source_path: source.path.clone(),
+                        source: source.source,
+                        display_order: self.display_order,
+                        env: source.env.clone(),
+                        plugin_trust,
+                    });
+                }
+                self.display_order += 1;
             }
-            *display_order += 1;
         }
     }
 }
 
-fn normalized_timeout(event: HookEventName, requested: Option<u64>, source: &AbsolutePathBuf, warnings: &mut Vec<String>) -> u64 {
+fn plugin_trust_for(
+    source: &HookHandlerSource<'_>,
+    state: Option<&HookStateToml>,
+    declaration_hash: &str,
+) -> Option<PluginHookTrust> {
+    let plugin = source.plugin.as_ref()?;
+    let state = state?;
+    Some(PluginHookTrust {
+        root: plugin.root.clone(),
+        declaration_hash: declaration_hash.to_owned(),
+        trusted_hash: state.trusted_hash.clone()?,
+        trusted_content_hash: state.trusted_content_hash.clone(),
+        legacy_baseline: plugin.legacy_baseline.clone(),
+    })
+}
+
+fn normalized_timeouts(
+    event: HookEventName,
+    requested: Option<u64>,
+    source: &AbsolutePathBuf,
+    warnings: &mut Vec<String>,
+) -> (u64, u64) {
     if event == HookEventName::Interrupt {
         let timeout = requested.unwrap_or(1).max(1);
         if timeout > 3 {
             warnings.push(format!("clamping Interrupt hook timeout to 3s in {}", source.display()));
         }
-        timeout.min(3)
-    } else {
-        requested.unwrap_or(600).max(1)
+        let timeout = timeout.min(3);
+        return (timeout, timeout);
     }
+    if let Some(timeout) = requested {
+        let timeout = timeout.max(1);
+        return (timeout, timeout);
+    }
+    let execution_timeout = match event {
+        HookEventName::PreToolUse
+        | HookEventName::PermissionRequest
+        | HookEventName::PostToolUse
+        | HookEventName::UserPromptSubmit
+        | HookEventName::SubagentStart
+        | HookEventName::SubagentStop
+        | HookEventName::Stop => 30,
+        HookEventName::PreCompact | HookEventName::PostCompact | HookEventName::SessionStart => 60,
+        HookEventName::Interrupt => unreachable!("Interrupt timeout is normalized separately"),
+    };
+    // The original normalized default is part of persisted trust identities.
+    // Keep old approvals valid while shortening only implicit execution budgets.
+    (execution_timeout, 600)
 }
 
 /// Hash a normalized, config-derived identity instead of source text so equivalent

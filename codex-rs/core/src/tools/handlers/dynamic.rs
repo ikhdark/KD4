@@ -1,7 +1,10 @@
 use crate::FunctionCallError;
+use crate::context_manager::estimate_image_bytes;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::tools::context::FunctionToolOutput;
+use crate::tools::code_mode::VISIBLE_OUTPUT_TRUNCATED_KEY;
+use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
@@ -9,6 +12,9 @@ use crate::tools::handlers::parse_arguments;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 use crate::tools::registry::ToolExposure;
+use base64::engine::general_purpose::STANDARD;
+use base64::read::DecoderReader;
+use codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem;
 use codex_protocol::dynamic_tools::DynamicToolFunctionSpec;
 use codex_protocol::dynamic_tools::DynamicToolNamespaceSpec;
 use codex_protocol::dynamic_tools::DynamicToolResponse;
@@ -16,6 +22,8 @@ use codex_protocol::items::DynamicToolCallItem;
 use codex_protocol::items::DynamicToolCallStatus;
 use codex_protocol::items::TurnItem;
 use codex_protocol::models::FunctionCallOutputContentItem;
+use codex_protocol::models::ImageUrlKind;
+use codex_protocol::models::classify_image_url;
 use codex_tools::ResponsesApiNamespace;
 use codex_tools::ResponsesApiNamespaceTool;
 use codex_tools::ToolName;
@@ -24,10 +32,14 @@ use codex_tools::ToolSearchSourceInfo;
 use codex_tools::ToolSpec;
 use codex_tools::default_namespace_description;
 use codex_tools::dynamic_tool_to_responses_api_tool;
+use codex_utils_image::MAX_PROMPT_IMAGE_SOURCE_BYTES;
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::oneshot;
+
+const MISSING_FAILURE_DETAIL: &str =
+    "Dynamic tool reported failure without a textual explanation. Check the operation's state before retrying.";
 
 pub struct DynamicToolHandler {
     tool_name: ToolName,
@@ -128,6 +140,7 @@ impl DynamicToolHandler {
             call_id,
             payload,
             cancellation_token,
+            source,
             ..
         } = invocation;
         let turn = Arc::clone(&step_context.turn);
@@ -142,7 +155,7 @@ impl DynamicToolHandler {
         };
 
         let args: Value = parse_arguments(&arguments)?;
-        let response = request_dynamic_tool(
+        let (response, missing_failure_detail) = request_dynamic_tool(
             &session,
             &turn,
             call_id,
@@ -168,20 +181,131 @@ impl DynamicToolHandler {
             body.insert(
                 0,
                 FunctionCallOutputContentItem::InputText {
-                    text: "Dynamic tool response has success=false.".to_string(),
+                    text: missing_failure_detail
+                        .unwrap_or("Dynamic tool response has success=false.")
+                        .to_string(),
                 },
             );
         }
-        Ok(boxed_tool_output(FunctionToolOutput::from_content(
-            body,
-            Some(success),
-        )))
+        let output = if matches!(source, ToolCallSource::Direct)
+            && body.iter().any(|item| matches!(item, FunctionCallOutputContentItem::InputImage { .. }))
+        {
+            let image_tokens = step_context.model_output_token_limit(&session, 8_000).await;
+            project_dynamic_images(body, success, image_tokens)
+        } else {
+            FunctionToolOutput::from_content(body, Some(success))
+        };
+        Ok(boxed_tool_output(output))
     }
 }
 
 impl CoreToolRuntime for DynamicToolHandler {
     fn waits_for_runtime_cancellation(&self) -> bool {
         true
+    }
+}
+
+fn project_dynamic_images(
+    body: Vec<FunctionCallOutputContentItem>,
+    success: bool,
+    image_tokens: usize,
+) -> FunctionToolOutput {
+    // Typed images bypass the shared text limit. Charge the same resized-image
+    // estimate as prompt admission, and bound aggregate source bytes separately.
+    // Keep room for one supported image even when the text allowance is tighter.
+    let per_image_tokens =
+        (estimate_image_bytes("", None).max(1) as usize).div_ceil(4);
+    let max_images = (image_tokens / per_image_tokens).max(1);
+    let max_image_bytes = base64::encoded_len(MAX_PROMPT_IMAGE_SOURCE_BYTES, true)
+        .unwrap_or(usize::MAX)
+        .saturating_add(4096);
+    let mut remaining_images = max_images;
+    let mut remaining_bytes = max_image_bytes;
+    let mut keep = |item: &FunctionCallOutputContentItem| {
+        if let FunctionCallOutputContentItem::InputImage { image_url, .. } = item {
+            if remaining_images == 0 || image_url.len() > remaining_bytes {
+                return false;
+            }
+            remaining_images -= 1;
+            remaining_bytes -= image_url.len();
+        }
+        true
+    };
+    let Some(first_omitted) = body.iter().position(|item| !keep(item)) else {
+        return FunctionToolOutput::from_content(body, Some(success));
+    };
+    let mut visible = body[..first_omitted].to_vec();
+    visible.extend(body[first_omitted + 1..].iter().filter(|item| keep(item)).cloned());
+    let omitted = body.len() - visible.len();
+    visible.insert(0, FunctionCallOutputContentItem::InputText {
+        text: format!("Omitted {omitted} dynamic image item(s) from model delivery due to the output budget; do not rerun the operation just to recover its output."),
+    });
+
+    let mut output = FunctionToolOutput::from_content(visible, Some(success)).with_canonical_body(body);
+    // Request the existing canonical artifact path even when the reduced result
+    // now fits. A locator is published only by the shared retention owner.
+    output.essential_inline.insert(VISIBLE_OUTPUT_TRUNCATED_KEY.to_string(), Value::Bool(true));
+    output.essential_inline.insert("dynamic_images_omitted".to_string(), Value::from(omitted));
+    output
+}
+
+fn dynamic_image_reference_error(image_url: &str) -> Option<&'static str> {
+    match classify_image_url(image_url) {
+        ImageUrlKind::Remote => {
+            return Some("remote image URLs are not supported; use an inline data URL instead");
+        }
+        ImageUrlKind::Unsupported => {
+            return Some("unsupported image representation; use an inline base64 data URL instead");
+        }
+        ImageUrlKind::InlineData => {}
+    }
+
+    // Match the model image loader's supported data URL forms without
+    // allocating a second copy of the payload or decoding its image pixels.
+    let Some((metadata, encoded)) = image_url["data:".len()..].split_once(',') else {
+        return Some("inline image data URL is missing its comma separator");
+    };
+    if !metadata
+        .split(';')
+        .any(|part| part.eq_ignore_ascii_case("base64"))
+    {
+        return Some("only inline base64 image data URLs are supported");
+    }
+    if encoded.is_empty() {
+        return Some("inline image data URL has an empty payload");
+    }
+    let encoded_limit =
+        base64::encoded_len(MAX_PROMPT_IMAGE_SOURCE_BYTES, true).unwrap_or(usize::MAX);
+    if encoded.len() > encoded_limit {
+        return Some("inline image data URL exceeds the supported size limit");
+    }
+    let mut decoder = DecoderReader::new(encoded.as_bytes(), &STANDARD);
+    match std::io::copy(&mut decoder, &mut std::io::sink()) {
+        Ok(bytes) if bytes <= MAX_PROMPT_IMAGE_SOURCE_BYTES as u64 => None,
+        Ok(_) => Some("inline image data URL exceeds the supported size limit"),
+        Err(_) => Some("inline image data URL contains invalid base64"),
+    }
+}
+
+fn omit_invalid_dynamic_images(content_items: &mut Vec<DynamicToolCallOutputContentItem>) {
+    let mut omitted = 0;
+    let mut last_reason = None;
+    content_items.retain(|item| {
+        if let DynamicToolCallOutputContentItem::InputImage { image_url } = item
+            && let Some(reason) = dynamic_image_reference_error(image_url)
+        {
+            omitted += 1;
+            last_reason = Some(reason);
+            return false;
+        }
+        true
+    });
+    if let Some(reason) = last_reason {
+        content_items.push(DynamicToolCallOutputContentItem::InputText {
+            text: format!(
+                "Partial dynamic tool output: omitted {omitted} unsupported image item(s). {reason}. The success flag describes the client's reported execution outcome; output delivery is incomplete."
+            ),
+        });
     }
 }
 
@@ -196,7 +320,7 @@ async fn request_dynamic_tool(
     tool_name: ToolName,
     arguments: Value,
     cancellation_token: tokio_util::sync::CancellationToken,
-) -> Result<DynamicToolResponse, String> {
+) -> Result<(DynamicToolResponse, Option<&'static str>), String> {
     let namespace = tool_name.namespace;
     let tool = tool_name.name;
     let cleanup = tokio_util::sync::CancellationToken::new();
@@ -307,8 +431,19 @@ async fn request_dynamic_tool(
         (false, false, true) => "dynamic tool start was rejected by the event channel; not dispatched",
         (false, false, false) => "dynamic tool call was cancelled before dispatch; not dispatched",
     };
+    let response = response.map(|mut response| {
+        // Check client text before adding any host-generated delivery notice;
+        // an omitted image explains delivery loss, not the tool's failure.
+        let missing_failure_detail = (!response.success
+            && !response.content_items.iter().any(|item| {
+                matches!(item, DynamicToolCallOutputContentItem::InputText { text } if !text.trim().is_empty())
+            }))
+        .then_some(MISSING_FAILURE_DETAIL);
+        omit_invalid_dynamic_images(&mut response.content_items);
+        (response, missing_failure_detail)
+    });
     let item = match &response {
-        Some(response) => DynamicToolCallItem {
+        Some((response, missing_failure_detail)) => DynamicToolCallItem {
             id: call_id,
             namespace,
             tool,
@@ -320,7 +455,7 @@ async fn request_dynamic_tool(
             },
             content_items: Some(response.content_items.clone()),
             success: Some(response.success),
-            error: None,
+            error: missing_failure_detail.map(str::to_owned),
             duration: Some(started_at.elapsed()),
         },
         None => DynamicToolCallItem {

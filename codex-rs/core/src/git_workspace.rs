@@ -7,7 +7,7 @@ use std::future::Future;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 use codex_config::ProjectDiscoveryContext;
 use codex_file_system::ExecutorFileSystem;
 use codex_git_utils::{get_git_remote_urls_result, get_git_repo_root_with_fs, get_has_changes, get_head_commit_hash_result};
@@ -646,6 +646,8 @@ pub(crate) fn compilation_rust_inputs(
     const MAX_INPUTS: usize = 16_384;
     const MAX_PATH_BYTES: usize = 16 * 1024 * 1024;
     const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+    const MAX_DISCOVERY_TIME: Duration = Duration::from_secs(10);
+    let deadline = Instant::now() + MAX_DISCOVERY_TIME;
     let mut paths_left = MAX_INPUTS;
     let mut path_bytes_left = MAX_PATH_BYTES;
     let mut read_bytes_left = 128 * 1024 * 1024u64;
@@ -666,6 +668,9 @@ pub(crate) fn compilation_rust_inputs(
     let mut expanded = BTreeSet::new();
     let mut fingerprints = BTreeMap::new();
     while let Some((path, crate_root)) = pending.pop_front() {
+        if Instant::now() >= deadline {
+            return None;
+        }
         let Ok(path) = codex_utils_absolute_path::AbsolutePathBuf::from_absolute_path_checked(path) else { continue; };
         let path = path.to_path_buf();
         if !named.insert(path.clone()) { continue; }
@@ -700,14 +705,14 @@ pub(crate) fn compilation_rust_inputs(
         if path.extension().is_some_and(|extension| extension == "rs")
             && expanded.insert(dunce::canonicalize(&path).unwrap_or_else(|_| path.clone()))
             && let Ok(source) = std::str::from_utf8(&bytes) {
-            for dependency in cached_compilation_module_paths(&path, source, digest, crate_root) {
+            for dependency in cached_compilation_module_paths(&path, source, digest, crate_root, deadline)? {
                 enqueue(&mut pending, dependency, false)?;
             }
         }
     }
     // An expired traversal cannot publish partial fingerprints as repair or
     // reuse proof; only a returned observation reaches the validation owner.
-    Some((named.into_iter().collect(), fingerprints))
+    (Instant::now() < deadline).then(|| (named.into_iter().collect(), fingerprints))
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -737,17 +742,21 @@ static COMPILATION_MODULES: std::sync::LazyLock<StdMutex<CompilationModuleCache>
     }));
 
 fn cached_compilation_module_paths(
-    path: &Path, source: &str, digest: [u8; 32], crate_root: bool,
-) -> Vec<PathBuf> {
+    path: &Path, source: &str, digest: [u8; 32], crate_root: bool, deadline: Instant,
+) -> Option<Vec<PathBuf>> {
     let key = CompilationModuleKey { path: path.to_owned(), digest, crate_root };
     if let Some(paths) = COMPILATION_MODULES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
         .entries.get(&key).map(|entry| entry.paths.clone())
     {
-        return paths;
+        return Some(paths);
     }
     // Fresh reads/hashes remain with the graph owner. Neither parsing nor graph
     // traversal holds the cache lock; concurrent cold misses may parse twice.
-    let (paths, complete) = crate::tools::handlers::compilation_module_paths(path, source, crate_root);
+    let parsed = crate::tools::handlers::compilation_module_paths(
+        path, source, crate_root, deadline.min(Instant::now() + Duration::from_secs(2)),
+    )?;
+    let complete = parsed.syntax_complete && parsed.discovery_complete;
+    let paths = parsed.paths;
     let bytes = std::mem::size_of::<CompilationModuleKey>()
         .saturating_add(std::mem::size_of::<CompilationModuleEntry>())
         .saturating_add(key.path.capacity().saturating_mul(2))
@@ -767,7 +776,7 @@ fn cached_compilation_module_paths(
             cache.entries.put(key, CompilationModuleEntry { paths: paths.clone(), bytes });
         }
     }
-    paths
+    Some(paths)
 }
 
 fn stable_file_identity(file: &File) -> Option<StableFileIdentity> {

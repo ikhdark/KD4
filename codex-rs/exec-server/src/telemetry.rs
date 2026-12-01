@@ -10,22 +10,24 @@ const CONNECTIONS_ACTIVE_METRIC: &str = "exec_server_connections_active";
 const CONNECTIONS_ACTIVE_DESCRIPTION: &str = "Number of active exec-server connections.";
 const CONNECTIONS_TOTAL_METRIC: &str = "exec_server_connections_total";
 const CONNECTIONS_TOTAL_DESCRIPTION: &str = "Total number of accepted exec-server connections.";
-const REQUESTS_TOTAL_METRIC: &str = "exec_server_requests_total";
-const REQUESTS_TOTAL_DESCRIPTION: &str = "Total number of exec-server requests.";
-const REQUEST_DURATION_METRIC: &str = "exec_server_request_duration_seconds";
-const REQUEST_DURATION_DESCRIPTION: &str = "Duration of exec-server requests in seconds.";
+const REQUEST_METRICS: OperationMetrics = OperationMetrics {
+    total_name: "exec_server_requests_total",
+    total_description: "Total number of exec-server requests.",
+    duration_name: "exec_server_request_duration_seconds",
+    duration_description: "Duration of exec-server requests in seconds.",
+};
 const PROCESSES_ACTIVE_METRIC: &str = "exec_server_processes_active";
 const PROCESSES_ACTIVE_DESCRIPTION: &str =
     "Number of exec-server processes with live exit observation.";
 const PROCESS_OBSERVATION_LOST_METRIC: &str = "exec_server_process_observation_lost_total";
 const PROCESS_OBSERVATION_LOST_DESCRIPTION: &str =
     "Process observations lost without a confirmed exit.";
-const PROCESSES_FINISHED_TOTAL_METRIC: &str = "exec_server_processes_finished_total";
-const PROCESSES_FINISHED_TOTAL_DESCRIPTION: &str =
-    "Total number of confirmed process exits observed by exec-server.";
-const PROCESS_DURATION_METRIC: &str = "exec_server_process_duration_seconds";
-const PROCESS_DURATION_DESCRIPTION: &str =
-    "Duration from executor registration to observed process exit, in seconds.";
+const PROCESS_EXIT_METRICS: OperationMetrics = OperationMetrics {
+    total_name: "exec_server_processes_finished_total",
+    total_description: "Total number of confirmed process exits observed by exec-server.",
+    duration_name: "exec_server_process_duration_seconds",
+    duration_description: "Duration from executor registration to observed process exit, in seconds.",
+};
 const REMOTE_REGISTRATION_METRICS: OperationMetrics = OperationMetrics {
     total_name: "exec_server_remote_registration_total",
     total_description: "Total number of remote exec-server registration attempts.",
@@ -173,13 +175,7 @@ impl ExecServerTelemetry {
     ) {
         self.with_inner(|inner| {
             let tags = [("method", method), ("result", result)];
-            inner.counter(REQUESTS_TOTAL_METRIC, REQUESTS_TOTAL_DESCRIPTION, &tags);
-            inner.duration(
-                REQUEST_DURATION_METRIC,
-                REQUEST_DURATION_DESCRIPTION,
-                duration,
-                &tags,
-            );
+            inner.record_completion(REQUEST_METRICS, duration, &tags);
         });
     }
 
@@ -215,17 +211,7 @@ impl ExecServerTelemetry {
     fn process_finished(&self, result: &'static str, duration: Duration) {
         self.with_inner(|inner| {
             inner.adjust_process_count(/*delta*/ -1);
-            inner.counter(
-                PROCESSES_FINISHED_TOTAL_METRIC,
-                PROCESSES_FINISHED_TOTAL_DESCRIPTION,
-                &[("result", result)],
-            );
-            inner.duration(
-                PROCESS_DURATION_METRIC,
-                PROCESS_DURATION_DESCRIPTION,
-                duration,
-                &[("result", result)],
-            );
+            inner.record_completion(PROCESS_EXIT_METRICS, duration, &[("result", result)]);
         });
     }
 
@@ -260,13 +246,7 @@ impl ExecServerTelemetry {
     ) {
         self.with_inner(|inner| {
             let tags = [("result", result)];
-            inner.counter(metrics.total_name, metrics.total_description, &tags);
-            inner.duration(
-                metrics.duration_name,
-                metrics.duration_description,
-                duration,
-                &tags,
-            );
+            inner.record_completion(metrics, duration, &tags);
         });
     }
 }
@@ -317,6 +297,34 @@ impl ExecServerTelemetryInner {
     fn adjust_process_count(&self, delta: i64) {
         let mut active = self.active_counts();
         active.processes += delta;
+    }
+
+    fn record_completion(
+        &self,
+        metrics: OperationMetrics,
+        duration: Duration,
+        tags: &[(&str, &str)],
+    ) {
+        if self
+            .metrics
+            .record_count_and_duration_seconds_with_descriptions(
+                (metrics.total_name, metrics.total_description),
+                (metrics.duration_name, metrics.duration_description),
+                duration,
+                tags,
+            )
+            .is_err()
+        {
+            // Pair validation records neither sample on error. Retain each
+            // instrument's independent recording and warnings.
+            self.counter(metrics.total_name, metrics.total_description, tags);
+            self.duration(
+                metrics.duration_name,
+                metrics.duration_description,
+                duration,
+                tags,
+            );
+        }
     }
 
     fn counter(&self, name: &str, description: &str, tags: &[(&str, &str)]) {

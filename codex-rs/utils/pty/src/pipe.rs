@@ -31,9 +31,11 @@ use crate::process::SpawnedProcess;
 use crate::process::exit_code_from_status;
 use crate::process::publish_exit_status;
 #[cfg(windows)]
-use crate::run_windows_process_operation;
+use crate::managed_process::WindowsOperation;
+#[cfg(windows)]
+use crate::managed_process::run_windows_process_operation_before;
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use libc;
 
 #[cfg(windows)]
@@ -46,8 +48,8 @@ use std::os::windows::io::OwnedHandle;
 use std::os::windows::io::RawHandle;
 
 struct PipeChildTerminator {
-    // Also retains admission while the control handle remains owned.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    // Retains the Windows Job with cancellation control until replay release.
+    #[cfg(windows)]
     managed: Arc<ManagedRootProcess>,
     #[cfg(windows)]
     process: OwnedHandle,
@@ -176,12 +178,22 @@ enum SpawnPriority {
 fn lower_until_handoff(child: &tokio::process::Child) -> Option<u32> {
     use winapi::um::processthreadsapi::GetPriorityClass;
     use winapi::um::processthreadsapi::SetPriorityClass;
+    use winapi::um::winbase::ABOVE_NORMAL_PRIORITY_CLASS;
     use winapi::um::winbase::BELOW_NORMAL_PRIORITY_CLASS;
+    use winapi::um::winbase::HIGH_PRIORITY_CLASS;
+    use winapi::um::winbase::NORMAL_PRIORITY_CLASS;
+    use winapi::um::winbase::REALTIME_PRIORITY_CLASS;
     let handle = child.raw_handle()?;
     // SAFETY: the child's process handle stays open for both calls, which only
     // read or set its priority class and report failure through their results.
     let assigned = unsafe { GetPriorityClass(handle as _) };
-    if assigned == 0 {
+    if !matches!(
+        assigned,
+        NORMAL_PRIORITY_CLASS
+            | ABOVE_NORMAL_PRIORITY_CLASS
+            | HIGH_PRIORITY_CLASS
+            | REALTIME_PRIORITY_CLASS
+    ) {
         return None;
     }
     // SAFETY: as above.
@@ -189,6 +201,74 @@ fn lower_until_handoff(child: &tokio::process::Child) -> Option<u32> {
         return None;
     }
     Some(assigned)
+}
+
+#[cfg(windows)]
+fn compare_windows_environment_keys(left: &[u16], right: &[u16]) -> std::cmp::Ordering {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CompareStringOrdinal(
+            left: *const u16,
+            left_len: i32,
+            right: *const u16,
+            right_len: i32,
+            ignore_case: i32,
+        ) -> i32;
+    }
+
+    if left.is_empty() || right.is_empty() {
+        return left.cmp(right);
+    }
+    let (Ok(left_len), Ok(right_len)) = (i32::try_from(left.len()), i32::try_from(right.len())) else {
+        // Keys this long cannot enter a Windows environment block.
+        return left.cmp(right);
+    };
+    // SAFETY: Both UTF-16 slices are live and passed with their exact lengths.
+    match unsafe { CompareStringOrdinal(left.as_ptr(), left_len, right.as_ptr(), right_len, 1) } {
+        1 => std::cmp::Ordering::Less,
+        2 => std::cmp::Ordering::Equal,
+        3 => std::cmp::Ordering::Greater,
+        _ => left.cmp(right),
+    }
+}
+
+/// Windows folds environment names. For ambiguous input, choose the
+/// lexicographically first spelling independent of HashMap iteration order.
+#[cfg(windows)]
+pub fn normalized_windows_environment(env: &HashMap<String, String>) -> Vec<(&str, &str)> {
+    let mut entries = env
+        .iter()
+        .map(|(key, value)| (key.encode_utf16().collect::<Vec<_>>(), key, value))
+        .collect::<Vec<_>>();
+    entries.sort_unstable_by(|(left, a, _), (right, b, _)| {
+        compare_windows_environment_keys(left, right).then_with(|| a.cmp(b))
+    });
+    entries.dedup_by(|(left, _, _), (right, _, _)| {
+        compare_windows_environment_keys(left, right).is_eq()
+    });
+    entries.into_iter().map(|(_, key, value)| (key.as_str(), value.as_str())).collect()
+}
+
+/// Read a launch value using the same Windows collision policy as both native
+/// backends, so requested-name receipts describe the value actually passed.
+#[cfg(windows)]
+pub fn windows_environment_value<'a>(
+    env: &'a HashMap<String, String>,
+    requested: &str,
+) -> Option<&'a str> {
+    let requested_wide = requested.encode_utf16().collect::<Vec<_>>();
+    env.iter()
+        .filter(|(key, _)| {
+            if key.is_ascii() && requested.is_ascii() {
+                key.eq_ignore_ascii_case(requested)
+            } else {
+                compare_windows_environment_keys(
+                    &key.encode_utf16().collect::<Vec<_>>(), &requested_wide,
+                ).is_eq()
+            }
+        })
+        .min_by(|(a, _), (b, _)| a.cmp(b))
+        .map(|(_, value)| value.as_str())
 }
 
 /// The Windows pipe owner's actual OS process-creation call failed.
@@ -297,6 +377,8 @@ async fn spawn_process_with_stdin_mode_reporting_pid(
     #[cfg(target_os = "linux")]
     // SAFETY: getpid takes no pointers and has no memory or lifetime preconditions.
     let parent_pid = unsafe { libc::getpid() };
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let borrows_inherited_fds = !inherited_fds.is_empty();
     #[cfg(unix)]
     let mut inherited_fds = inherited_fds.to_vec();
     #[cfg(unix)]
@@ -317,9 +399,10 @@ async fn spawn_process_with_stdin_mode_reporting_pid(
     let _ = arg0;
     command.current_dir(cwd);
     command.env_clear();
-    for (key, value) in env {
-        command.env(key, value);
-    }
+    #[cfg(windows)]
+    command.envs(normalized_windows_environment(env));
+    #[cfg(not(windows))]
+    command.envs(env);
     #[cfg(windows)]
     configure_windows_command_args(command.as_std_mut(), std::ffi::OsStr::new(program), args);
     #[cfg(not(windows))]
@@ -337,20 +420,20 @@ async fn spawn_process_with_stdin_mode_reporting_pid(
     #[cfg(windows)]
     command.creation_flags(WINDOWS_CREATE_SUSPENDED | 0x0800_0000); // CREATE_NO_WINDOW
 
-    let managed = ManagedRootProcess::reserve_with_reclaim().await?;
-
     #[cfg(windows)]
     {
+        let deadline = tokio::time::Instant::now() + WINDOWS_PROCESS_OPERATION_TIMEOUT;
+        let managed = ManagedRootProcess::reserve_with_reclaim_before(deadline).await?;
         command.kill_on_drop(true);
-        let runtime = tokio::runtime::Handle::current();
-        // The non-cancellable native owner retains admission through creation, containment,
+        // The native owner retains admission through creation, containment,
         // handle setup, and waiter installation. An undeliverable session terminates on drop,
         // while its detached waiter retains admission until the child has been reaped.
-        run_windows_process_operation(WINDOWS_PROCESS_OPERATION_TIMEOUT, move || {
-            // Keep OS spawn refusal separate from waiter timeout and from
-            // failures attaching or configuring a process that did spawn.
-            Ok(command.spawn().map(|child| {
-                runtime.block_on(finish_pipe_process_setup(child, managed, launch_slot, priority))
+        run_windows_process_operation_before(deadline, move |launch| {
+            // Keep an OS spawn refusal separate from timeout and from failures
+            // attaching or configuring a process that did spawn.
+            launch.check()?;
+            Ok::<_, io::Error>(command.spawn().map(|child| {
+                finish_pipe_process_setup(child, managed, launch_slot, priority, launch)
             }))
         })
         .await?
@@ -358,16 +441,50 @@ async fn spawn_process_with_stdin_mode_reporting_pid(
     }
     #[cfg(not(windows))]
     {
-        let child = command.spawn()?;
-        finish_pipe_process_setup(child, managed, launch_slot, priority).await
+        let managed = ManagedRootProcess::reserve_with_reclaim().await?;
+        let spawn = move || {
+            let child = command.spawn()?;
+            finish_pipe_process_setup(child, managed, launch_slot, priority)
+        };
+        #[cfg(all(unix, not(target_os = "linux")))]
+        if !borrows_inherited_fds {
+            return run_unix_spawn(spawn).await;
+        }
+        // A Linux pipe's PR_SET_PDEATHSIG follows the OS thread that forks.
+        // Do not fork on a transient worker or serialize every pipe globally.
+        // Borrowed descriptors on all Unix callers also stay live until fork.
+        spawn()
     }
 }
 
-async fn finish_pipe_process_setup(
+#[cfg(unix)]
+pub(crate) async fn run_unix_spawn<T: Send + 'static>(
+    operation: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let (send, receive) = oneshot::channel();
+    let runtime = tokio::runtime::Handle::current();
+    let observation = crate::process_observation::ProcessObservationContext::current();
+    let launch = move || {
+        let _runtime = runtime.enter();
+        crate::process_observation::ProcessObservationContext::scope_sync(observation, || {
+            // Dropping a queued launch waiter must not start a new child.
+            // After fork starts, the closure owns the live setup/session and
+            // an undeliverable result drops its ordinary cancellation owner.
+            if !send.is_closed() {
+                let _ = send.send(operation());
+            }
+        });
+    };
+    tokio::task::spawn_blocking(launch);
+    receive.await?
+}
+
+fn finish_pipe_process_setup(
     mut child: tokio::process::Child,
     managed: ManagedRootProcess,
     launch_slot: Option<LaunchObservationSlot>,
     priority: SpawnPriority,
+    #[cfg(windows)] launch: &WindowsOperation,
 ) -> Result<SpawnedProcess> {
     let observation = crate::process_observation::observe_process_start(
         "unified_pipe",
@@ -394,35 +511,29 @@ async fn finish_pipe_process_setup(
     };
     #[cfg(windows)]
     let windows_terminator = {
-        let attached = child
-            .id()
-            .ok_or_else(|| io::Error::other("missing child pid"))
-            .and_then(|pid| managed.attach_and_resume(pid));
-        if let Err(error) = attached {
-            if let Err(cleanup_error) = managed.cleanup_after_failed_attach(child).await {
-                observation.cleanup_observed("attach_failed_cleanup_failed");
-                log::warn!("failed to finish pipe attachment cleanup: {cleanup_error}");
-            } else {
-                observation.cleanup_observed("attach_failed_cleanup_completed");
+        // Complete fallible handle setup while the child is still suspended.
+        // If cancellation won, transfer the suspended child before returning.
+        let setup = launch
+            .check()
+            .and_then(|()| {
+                child.raw_handle()
+                    .ok_or_else(|| io::Error::other("missing child process handle"))
+                    .and_then(duplicate_process_handle)
+            })
+            .and_then(|process| {
+                let pid = child.id().ok_or_else(|| io::Error::other("missing child pid"))?;
+                managed.attach_and_resume_checked(pid, || launch.check())?;
+                Ok(process)
+            });
+        match setup {
+            Ok(process) => {
+                managed.bind_contained_root(&observation);
+                process
             }
-            return Err(error.into());
-        }
-        managed.bind_contained_root(&observation);
-        let process = child
-            .raw_handle()
-            .ok_or_else(|| io::Error::other("missing child process handle"))
-            .and_then(duplicate_process_handle);
-        match process {
-            Ok(process) => process,
             Err(error) => {
-                // The retained cleanup owner records actual root reaping, even if
-                // the launch observer times out before cleanup has completed.
-                if let Err(cleanup_error) = managed
-                    .cleanup_observed_child(child, observation, /*attached*/ true)
-                    .await
-                {
-                    log::warn!("failed to finish pipe handle setup cleanup: {cleanup_error}");
-                }
+                // Registration transfers native custody immediately. Do not
+                // keep this blocking worker while cleanup makes progress.
+                drop(managed.cleanup_observed_child(child, observation, /*attached*/ false));
                 return Err(error.into());
             }
         }
@@ -434,6 +545,7 @@ async fn finish_pipe_process_setup(
             .ok_or_else(|| io::Error::other("missing child pid"))?,
     ));
 
+    #[cfg(windows)]
     let managed = Arc::new(managed);
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
@@ -523,39 +635,80 @@ async fn finish_pipe_process_setup(
     let wait_exit_status = Arc::clone(&exit_status);
     let exit_code = Arc::new(StdMutex::new(None));
     let wait_exit_code = Arc::clone(&exit_code);
+    #[cfg(windows)]
     let wait_managed = Arc::clone(&managed);
+    #[cfg(not(windows))]
+    let wait_managed = managed;
     #[cfg(unix)]
     let wait_group = Arc::clone(&process_group);
+    #[cfg(unix)]
+    let exit_observation_lost = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    let wait_observation_lost = Arc::clone(&exit_observation_lost);
     let wait_handle: JoinHandle<()> = tokio::spawn(async move {
         #[cfg(unix)]
-        wait_group.disarm_after_exit().await;
-        let status = match child.wait().await {
-            Ok(status) => status,
-            Err(error) => {
-                log::warn!("failed to observe pipe exit; retaining child and admission: {error}");
-                loop {
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    if let Ok(Some(status)) = child.try_wait() {
-                        break status;
+        let wait = async {
+            match wait_group.disarm_after_exit().await {
+                Ok(()) => child.wait().await,
+                Err(error) if error.raw_os_error() == Some(libc::ECHILD) => Err(error),
+                Err(error) => {
+                    log::warn!("failed to observe pipe exit before reaping: {error}");
+                    loop {
+                        match wait_group.try_reap(|| child.try_wait()) {
+                            Ok(Some(status)) => break Ok(status),
+                            Err(error) => break Err(error),
+                            Ok(None) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+                        }
                     }
                 }
             }
         };
-        let finish_exit = move || {
-            // Keep admission through exit publication even if the control handle was removed.
-            let _managed = wait_managed;
-            #[cfg(windows)]
-            if let Err(err) = _managed.preserve_descendants() {
-                log::warn!("Windows pipe failed to preserve descendants after root exit: {err}");
+        #[cfg(not(unix))]
+        let wait = child.wait();
+        let status = match wait.await {
+            Ok(status) => status,
+            Err(error) => {
+                #[cfg(unix)]
+                if error.raw_os_error() == Some(libc::ECHILD) {
+                    log::warn!("pipe exit status unavailable: {error}");
+                    wait_observation_lost.store(true, std::sync::atomic::Ordering::Release);
+                    return;
+                }
+                log::warn!("failed to observe pipe exit; retaining child and admission: {error}");
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    #[cfg(unix)]
+                    let status = wait_group.try_reap(|| child.try_wait());
+                    #[cfg(not(unix))]
+                    let status = child.try_wait();
+                    match status {
+                        Ok(Some(status)) => break status,
+                        #[cfg(unix)]
+                        Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {
+                            log::warn!("pipe exit status unavailable: {error}");
+                            wait_observation_lost.store(true, std::sync::atomic::Ordering::Release);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
             }
-            let code = exit_code_from_status(status);
+        };
+        let code = exit_code_from_status(status);
+        publish_exit_status(&wait_exit_status, &wait_exit_code, code);
+        let _ = exit_tx.send(code);
+
+        let finish_exit = move || {
+            // Admission and the original Job stay owned through preservation.
+            let _managed = wait_managed;
             observation.cleanup_observed("root_reaped; descendants_unknown");
-            publish_exit_status(&wait_exit_status, &wait_exit_code, code);
-            let _ = exit_tx.send(code);
+            #[cfg(windows)]
+            if let Err(error) = _managed.preserve_descendants() {
+                log::warn!("Windows pipe descendant preservation uncertain after root exit: {error}");
+            }
         };
         #[cfg(windows)]
         {
-            // Job mutation, diagnostics, and the waiter's admission release can block.
             let _ = tokio::task::spawn_blocking(finish_exit).await;
         }
         #[cfg(not(windows))]
@@ -565,6 +718,7 @@ async fn finish_pipe_process_setup(
     let handle = ProcessHandle::new(
         writer_tx,
         Box::new(PipeChildTerminator {
+            #[cfg(windows)]
             managed,
             #[cfg(windows)]
             process: windows_terminator,
@@ -584,6 +738,8 @@ async fn finish_pipe_process_setup(
     .with_stdin_close_request(stdin_close_tx)
     .with_stdin_close_receipt(stdin_receipt_rx)
     .with_deferred_priority_class(deferred_priority_class);
+    #[cfg(unix)]
+    let handle = handle.with_exit_observation_lost(exit_observation_lost);
 
     Ok(SpawnedProcess {
         session: handle,

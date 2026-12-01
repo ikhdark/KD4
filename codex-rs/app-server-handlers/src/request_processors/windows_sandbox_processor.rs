@@ -1,3 +1,8 @@
+use codex_protocol::models::ManagedFileSystemPermissions;
+use codex_protocol::models::PermissionProfile;
+use codex_protocol::permissions::FileSystemAccessMode;
+use codex_protocol::permissions::FileSystemPath;
+
 use super::AbsolutePathBuf;
 use super::Arc;
 use super::ClientResponsePayload;
@@ -71,6 +76,19 @@ impl WindowsSandboxRequestProcessor {
         if params.permission_profile_id.is_some() && params.permission_profile.is_some() {
             return Err(invalid_request(
                 "permissionProfileId and permissionProfile are mutually exclusive",
+            ));
+        }
+        if let Some(PermissionProfile::Managed {
+            file_system: ManagedFileSystemPermissions::Restricted { entries, .. },
+            ..
+        }) = &params.permission_profile
+            && entries.iter().any(|entry| {
+                matches!(&entry.path, FileSystemPath::GlobPattern { .. })
+                    && entry.access != FileSystemAccessMode::Deny
+            })
+        {
+            return Err(invalid_request(
+                "glob_pattern permission entries only support deny access",
             ));
         }
         // The request remains understood, but setup is no longer supported.

@@ -30,6 +30,10 @@ pub enum OverloadReason {
 #[ts(rename_all = "camelCase")]
 pub struct OverloadErrorData {
     pub reason: OverloadReason,
+    /// Whether the rejected operation may be attempted again after backoff.
+    /// For `transportEgress`, the current server only emits a retryable error
+    /// for a read-only history page whose response could not be queued. A lost
+    /// reply or event is not by itself permission to replay a mutating request.
     pub retryable: bool,
 }
 
@@ -195,6 +199,22 @@ pub struct RpcErrorShape {
 }
 
 
+/// The same reserved-field rule is used by the union and standalone exports.
+pub fn rpc_envelope_exclusion(name: &str) -> Option<serde_json::Value> {
+    let forbidden: &[&str] = match name {
+        "JSONRPCRequest" => &["result", "error"],
+        "JSONRPCNotification" => &["id", "result", "error"],
+        "JSONRPCResponse" => &["method", "error"],
+        "JSONRPCError" => &["method", "result"],
+        _ => return None,
+    };
+    let conflicting_fields = forbidden
+        .iter()
+        .map(|field| serde_json::json!({"required": [field]}))
+        .collect::<Vec<_>>();
+    Some(serde_json::json!({"anyOf": conflicting_fields}))
+}
+
 impl JsonSchema for JSONRPCMessage {
     fn schema_name() -> String {
         "JSONRPCMessage".into()
@@ -203,33 +223,22 @@ impl JsonSchema for JSONRPCMessage {
     fn json_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
         // Presence, not the decoded value, selects the runtime envelope. Only
         // reserved fields are exclusive; unrelated extension fields stay legal.
+        fn branch<T: JsonSchema>(
+            generator: &mut schemars::r#gen::SchemaGenerator,
+        ) -> serde_json::Value {
+            let shape = generator.subschema_for::<T>();
+            match rpc_envelope_exclusion(&T::schema_name()) {
+                Some(exclusion) => serde_json::json!({"allOf": [shape, {"not": exclusion}]}),
+                None => serde_json::json!(shape),
+            }
+        }
+
         let branches = [
-            (
-                generator.subschema_for::<JSONRPCRequest>(),
-                &["result", "error"][..],
-            ),
-            (
-                generator.subschema_for::<JSONRPCNotification>(),
-                &["id", "result", "error"][..],
-            ),
-            (
-                generator.subschema_for::<JSONRPCResponse>(),
-                &["method", "error"][..],
-            ),
-            (
-                generator.subschema_for::<JSONRPCError>(),
-                &["method", "result"][..],
-            ),
-        ]
-        .into_iter()
-        .map(|(shape, forbidden)| {
-            serde_json::json!({
-                "allOf": [shape, {"not": {"anyOf": forbidden.iter().map(|field| {
-                    serde_json::json!({"required": [field]})
-                }).collect::<Vec<_>>()}}]
-            })
-        })
-        .collect::<Vec<_>>();
+            branch::<JSONRPCRequest>(generator),
+            branch::<JSONRPCNotification>(generator),
+            branch::<JSONRPCResponse>(generator),
+            branch::<JSONRPCError>(generator),
+        ];
         // Statically valid; `expect_used` is denied in library code.
         serde_json::from_value(serde_json::json!({
             "description": "Refers to any valid JSON-RPC object that can be decoded off the wire, or encoded to be sent.",
@@ -299,7 +308,8 @@ pub struct JSONRPCRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub params: Option<serde_json::Value>,
-    /// Optional W3C Trace Context for distributed tracing.
+    /// Optional W3C Trace Context for distributed tracing. The tracing adapter
+    /// ignores invalid parent context without rejecting the RPC request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub trace: Option<W3cTraceContext>,

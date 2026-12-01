@@ -1,7 +1,11 @@
 pub use connection_manager::McpConnectionManager;
+pub use connection_manager::McpInputContractError;
+pub use connection_manager::McpOutputContractError;
 pub mod event_queue;
 pub use connection_manager::McpServerCollection;
 pub use connection_manager::McpServerCollectionError;
+pub use connection_manager::McpStartupOrigin;
+pub use connection_manager::mcp_tool_contract_matches;
 pub use connection_manager::tool_is_model_visible;
 pub use elicitation::ElicitationLifecycle;
 pub use elicitation::ElicitationRequestRouter;

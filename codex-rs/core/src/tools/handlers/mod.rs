@@ -219,6 +219,14 @@ pub(crate) fn parsed_function_argument_value(arguments: &str) -> Option<Result<V
         .flatten()
 }
 
+/// Get the exact dispatch JSON, decoding again only if no matching parse is in scope.
+pub(crate) fn parse_function_argument_value(arguments: &str) -> Result<Value, FunctionCallError> {
+    ParsedFunctionArguments::from_raw(arguments)
+        .value
+        .map(Arc::unwrap_or_clone)
+        .map_err(|failure| FunctionCallError::structured(Arc::unwrap_or_clone(failure)))
+}
+
 pub(crate) fn parse_arguments<T>(arguments: &str) -> Result<T, FunctionCallError>
 where
     T: for<'de> Deserialize<'de>,

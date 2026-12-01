@@ -140,9 +140,7 @@ impl<T: HttpTransport> ModelsClient<T> {
                         "models response contains an empty model id".into(),
                     ));
                 }
-                data.into_iter()
-                    .map(|model| ModelInfo::from_public_model_id(model.id))
-                    .collect()
+                ModelInfo::from_public_model_ids(data.into_iter().map(|model| model.id))
             }
         };
 

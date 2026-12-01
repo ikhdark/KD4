@@ -17,6 +17,7 @@ from pathlib import Path
 from pathlib import PurePosixPath
 from urllib.parse import urlparse
 from scripts.common.atomic_json import write_json_atomic
+from scripts.common.generated_output_lock import exclusive_file_lock
 from scripts.common.process_owner import check_operation
 from scripts.common.process_owner import run_owned
 
@@ -26,6 +27,7 @@ from .layout import sha256_file
 
 DOWNLOAD_TIMEOUT_SECS = 60
 HASH_CHUNK_BYTES = 8 * 1024 * 1024
+EXTRACTED_MEMBER_STAMP_KIND = "dotslash-extracted-member-v2"
 
 _DOWNLOAD_SCRIPT = """
 import shutil
@@ -41,9 +43,6 @@ except OSError as error:
 """
 
 
-_FETCHED_EXECUTABLES: dict[
-    tuple[str, Path, str, str], tuple[Path, DotSlashArtifact]
-] = {}
 _JSON_STAMP_CACHE: dict[Path, tuple[tuple[int, int] | None, dict | None]] = {}
 
 
@@ -64,19 +63,6 @@ def fetch_dotslash_executable(
     cache_key: str,
     dest_name: str,
 ) -> Path:
-    cache_key_tuple = (
-        spec.target,
-        manifest_path,
-        cache_key,
-        dest_name,
-    )
-    if cache_key_tuple in _FETCHED_EXECUTABLES:
-        cached = _FETCHED_EXECUTABLES[cache_key_tuple]
-        cached_dest, cached_artifact = cached
-        if extracted_member_is_valid(cached_dest, cached_artifact):
-            return cached_dest
-        _FETCHED_EXECUTABLES.pop(cache_key_tuple, None)
-
     artifact = artifact_for_target(
         spec,
         manifest_path,
@@ -88,24 +74,38 @@ def fetch_dotslash_executable(
             separators=(",", ":"),
         ).encode("utf-8")
     ).hexdigest()
-    cache_dir = default_cache_root() / cache_key / identity
+    cache_root = default_cache_root() / cache_key
+    # A matching member stamp from the old cache does not prove archive custody.
+    cache_dir = cache_root / f"verified-v2-{identity}"
     archive_path = cache_dir / archive_filename(artifact.url)
+    legacy_archive_path = cache_root / identity / archive_path.name
     dest = cache_dir / dest_name
 
-    if extracted_member_is_valid(dest, artifact):
-        _FETCHED_EXECUTABLES[cache_key_tuple] = (dest, artifact)
-        return dest
+    with exclusive_file_lock(cache_dir / ".artifact.lock"):
+        if extracted_member_is_valid(dest, artifact):
+            return dest
 
-    if not archive_is_valid(archive_path, artifact, artifact_label):
-        download_archive(artifact.url, archive_path)
-        try:
-            verify_archive(archive_path, artifact, artifact_label)
-        except RuntimeError:
-            archive_path.unlink(missing_ok=True)
-            raise
+        with tempfile.TemporaryDirectory(prefix=".archive-", dir=cache_dir) as private_dir:
+            snapshot = Path(private_dir) / archive_path.name
+            cached_source = None
+            for candidate in (archive_path, legacy_archive_path):
+                try:
+                    shutil.copyfile(candidate, snapshot)
+                except FileNotFoundError:
+                    continue
+                if archive_is_valid(snapshot, artifact, artifact_label):
+                    cached_source = candidate
+                    break
 
-    extract_archive_member(archive_path, artifact, dest, artifact_label)
-    _FETCHED_EXECUTABLES[cache_key_tuple] = (dest, artifact)
+            if cached_source is None:
+                download_archive(artifact.url, snapshot)
+                verify_archive(snapshot, artifact, artifact_label)
+
+            # Extraction never reopens the shared pathname after verification.
+            extract_archive_member(snapshot, artifact, dest, artifact_label)
+            if cached_source != archive_path:
+                snapshot.replace(archive_path)
+
     return dest
 
 
@@ -243,7 +243,6 @@ def archive_is_valid(
     try:
         verify_archive(archive_path, artifact, artifact_label)
     except RuntimeError:
-        archive_path.unlink(missing_ok=True)
         return False
     return True
 
@@ -273,45 +272,33 @@ def verify_archive(
         )
 
 
-def download_archive(url: str, archive_path: Path) -> None:
+def download_archive(url: str, snapshot: Path) -> None:
+    """Write to the caller's private snapshot, never a shared cache path."""
     check_operation()
-    archive_path.parent.mkdir(parents=True, exist_ok=True)
-    temp_file = tempfile.NamedTemporaryFile(
-        prefix=f"{archive_path.name}.",
-        suffix=".tmp",
-        dir=archive_path.parent,
-        delete=False,
-    )
-    temp_path = Path(temp_file.name)
-    temp_file.close()
+    # Own the blocking DNS/connect/header/body work, not just the read loop.
+    # run_owned stops and joins the worker before the caller removes its snapshot.
     try:
-        # Own the blocking DNS/connect/header/body work, not just the read loop.
-        # run_owned stops and joins the worker before we remove its partial file.
-        try:
-            completed = run_owned(
-                [
-                    sys.executable,
-                    "-B",
-                    "-c",
-                    _DOWNLOAD_SCRIPT,
-                    url,
-                    str(temp_path),
-                    str(DOWNLOAD_TIMEOUT_SECS),
-                ],
-                timeout=DOWNLOAD_TIMEOUT_SECS,
-                capture_output=True,
-                text=True,
-            )
-        except subprocess.TimeoutExpired as error:
-            raise TimeoutError("dependency transfer deadline expired") from error
-        if completed.returncode:
-            raise RuntimeError(
-                f"Dependency download failed for {url}: {completed.stderr.strip()}"
-            )
-        check_operation()
-        temp_path.replace(archive_path)
-    finally:
-        temp_path.unlink(missing_ok=True)
+        completed = run_owned(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                _DOWNLOAD_SCRIPT,
+                url,
+                str(snapshot),
+                str(DOWNLOAD_TIMEOUT_SECS),
+            ],
+            timeout=DOWNLOAD_TIMEOUT_SECS,
+            capture_output=True,
+            text=True,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise TimeoutError("dependency transfer deadline expired") from error
+    if completed.returncode:
+        raise RuntimeError(
+            f"Dependency download failed for {url}: {completed.stderr.strip()}"
+        )
+    check_operation()
 
 
 def extracted_member_is_valid(dest: Path, artifact: DotSlashArtifact) -> bool:
@@ -321,11 +308,11 @@ def extracted_member_is_valid(dest: Path, artifact: DotSlashArtifact) -> bool:
     if not isinstance(stamp, dict):
         return False
     expected = {
-        "kind": "dotslash-extracted-member",
+        "kind": EXTRACTED_MEMBER_STAMP_KIND,
         "archive_digest": artifact.digest,
+        "archive_size": artifact.size,
         "archive_format": artifact.archive_format,
         "archive_member": artifact.archive_member,
-        "url": artifact.url,
     }
     return all(
         stamp.get(key) == value for key, value in expected.items()
@@ -338,8 +325,9 @@ def write_extracted_member_stamp(
     write_json_stamp(
         extracted_member_stamp_path(dest),
         {
-            "kind": "dotslash-extracted-member",
+            "kind": EXTRACTED_MEMBER_STAMP_KIND,
             "archive_digest": artifact.digest,
+            "archive_size": artifact.size,
             "archive_format": artifact.archive_format,
             "archive_member": artifact.archive_member,
             "url": artifact.url,

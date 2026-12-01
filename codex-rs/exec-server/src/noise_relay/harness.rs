@@ -28,6 +28,7 @@ use crate::noise_channel::InitiatorHandshake;
 use crate::noise_channel::NoiseChannelIdentity;
 use crate::noise_channel::NoiseChannelPublicKey;
 use crate::noise_channel::noise_channel_prologue;
+use crate::noise_relay::message_framing::JSONRPC_PROGRESS_TIMEOUT_REASON;
 use crate::noise_relay::message_framing::JsonRpcMessageDecoder;
 use crate::noise_relay::message_framing::NOISE_RECORD_PLAINTEXT_LEN;
 use crate::noise_relay::message_framing::frame_jsonrpc_message;
@@ -314,6 +315,7 @@ where
         let mut delivery = std::collections::VecDeque::new();
         let mut delivery_deadline = None;
         let mut frames_drained_after_pong_deadline = 0usize;
+        let mut reads_paused_at = None;
         let terminal_event = 'relay: loop {
             if delivery.len() < CHANNEL_CAPACITY {
                 match inbound_decoder.push_with_limit(&[], CHANNEL_CAPACITY - delivery.len()) {
@@ -341,9 +343,22 @@ where
                     reason: Some("application_backpressure".into()),
                 });
             }
-            // A Pong cannot be observed while we deliberately pause socket reads.
-            // Keep the existing application-stall deadline instead of declaring
-            // a healthy peer dead merely because its consumer is backpressured.
+            // The application-stall clock still runs. The Pong and partial
+            // message clocks count only time when we can observe peer progress.
+            if can_read {
+                if let Some(paused_at) = reads_paused_at.take() {
+                    pong_watchdog.exclude_read_pause(paused_at, now);
+                    inbound_decoder.exclude_read_pause(paused_at, now);
+                }
+            } else {
+                reads_paused_at.get_or_insert(now);
+            }
+            let progress_deadline = can_read.then(|| inbound_decoder.progress_deadline()).flatten();
+            if progress_deadline.is_some_and(|deadline| deadline <= now) {
+                break 'relay Some(JsonRpcConnectionEvent::Disconnected {
+                    reason: Some(JSONRPC_PROGRESS_TIMEOUT_REASON.into()),
+                });
+            }
             let pong_deadline = can_read.then(|| pong_watchdog.deadline()).flatten();
             let pong_expired = pong_deadline.is_some_and(|deadline| deadline <= now);
             if pong_expired && (frames_drained_after_pong_deadline >= MAX_FRAMES_DRAINED_AFTER_PONG_DEADLINE
@@ -358,15 +373,22 @@ where
                 ping_in_flight = true;
                 pong_during_ping = false;
             }
-            let next_deadline = [gap_deadline, delivery_deadline, pong_deadline]
-                .into_iter().flatten().min();
+            let next_deadline = [
+                gap_deadline,
+                delivery_deadline,
+                progress_deadline,
+                pong_deadline.filter(|_| !pong_expired),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             tokio::select! {
                 _ = async {
                     match next_deadline {
                         Some(deadline) => tokio::time::sleep_until(deadline).await,
                         None => std::future::pending().await,
                     }
-                }, if !pong_expired => {}
+                } => {}
                 result = async {
                     match writing.as_mut() {
                         Some(write) => write.await,

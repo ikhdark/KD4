@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use codex_exec_server::WalkFilters;
 use codex_exec_server::WalkOptions;
@@ -9,6 +10,7 @@ use codex_tools::ToolName;
 use codex_tools::ToolSpec;
 use codex_utils_path_uri::LegacyAppPathString;
 use codex_utils_path_uri::PathConvention;
+use codex_utils_path_uri::PathUri;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -25,6 +27,9 @@ pub(crate) struct ListFilesHandler;
 
 const MAX_DEPTH: usize = 64;
 const MAX_ENTRIES: usize = 50_000;
+const MISSING_PATH_SUGGESTION_TIMEOUT: Duration = Duration::from_millis(50);
+const MAX_UNREPRESENTABLE_EXAMPLES: usize = 3;
+const MAX_EXAMPLE_URI_BYTES: usize = 512;
 
 fn render_listing_path(cwd: &str, native: String, convention: Option<PathConvention>) -> String {
     let Some(convention) = convention else {
@@ -43,6 +48,78 @@ fn render_listing_path(cwd: &str, native: String, convention: Option<PathConvent
     }
 }
 
+/// Rendering URI paths into native names and adding tool guidance can change
+/// the size. Bound the actual canonical tool JSON, including legacy peers.
+fn bounded_listing_json(value: &mut serde_json::Value) -> Result<String, FunctionCallError> {
+    let limit = codex_exec_server::MAX_WALK_RESPONSE_BYTES;
+    let serialized = value.to_string();
+    if serialized.len() <= limit {
+        return Ok(serialized);
+    }
+    drop(serialized);
+
+    let entries = std::mem::take(&mut value["entries"]);
+    let errors = std::mem::take(&mut value["errors"]);
+    value["entries"] = json!([]);
+    value["errors"] = json!([]);
+    value["complete"] = json!(false);
+    value["truncated"] = json!(true);
+    if let Some(summary) = value.get_mut("summary") {
+        summary["totals_complete"] = json!(false);
+    }
+    let root = value["path"].clone();
+    value["unexplored"] = json!([{
+        "path": root,
+        "reason": "response_bytes",
+        "effectiveLimit": limit,
+        "partiallyExamined": true,
+        "recovery": walk_recovery("response_bytes", limit, true),
+    }]);
+    value["recovery_guidance"] = json!("The rendered listing reached its byte limit. Re-list smaller subtrees or narrow the output; cutoffs do not provide a stable cursor.");
+
+    let base_bytes = value.to_string().len();
+    let Some(mut remaining) = limit.checked_sub(base_bytes) else {
+        return Err(FunctionCallError::RespondToModel(
+            "list_files response envelope exceeds its byte limit".into(),
+        ));
+    };
+    // Keep diagnostics first, then as much of the original entry prefix as fits.
+    for (key, items) in [("errors", errors), ("entries", entries)] {
+        if let serde_json::Value::Array(items) = items {
+            let mut retained = Vec::new();
+            for item in items {
+                let bytes = item.to_string().len() + usize::from(!retained.is_empty());
+                let Some(after) = remaining.checked_sub(bytes) else {
+                    break;
+                };
+                remaining = after;
+                retained.push(item);
+            }
+            value[key] = serde_json::Value::Array(retained);
+        }
+    }
+    Ok(value.to_string())
+}
+
+fn walk_recovery(reason: &str, limit: usize, partially_examined: bool) -> &'static str {
+    match (reason, partially_examined) {
+        ("frontier_limit", _) => "partition_scope",
+        ("gitignore_unavailable", _) => "retry_after_resolving_gitignore_error",
+        (_, false) => "start_at_subtree",
+        ("entry_limit", true) if limit < MAX_ENTRIES => "retry_with_higher_max_entries",
+        ("response_bytes", true) => "reduce_output_or_use_alternate_enumerator",
+        _ => "use_alternate_enumerator",
+    }
+}
+
+#[derive(Default, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum PathStyle {
+    #[default]
+    CwdRelative,
+    RootRelative,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListFilesArgs {
@@ -51,6 +128,8 @@ struct ListFilesArgs {
     max_depth: Option<usize>,
     max_entries: Option<usize>,
     max_directories: Option<usize>,
+    #[serde(default)]
+    path_style: PathStyle,
     include_hidden: Option<bool>,
     include_ignored: Option<bool>,
     include_metadata: Option<bool>,
@@ -85,19 +164,23 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
         entries.minimum = Some(1.into());
         ToolSpec::Function(ResponsesApiTool {
             name: "list_files".into(),
-            description: "List files and directories through the selected environment's filesystem without shell quoting. Start at a narrow path. For the same root and walk options, combine independently known include patterns in one call instead of repeating the walk; limits apply to the combined results, so check completeness. File include/exclude filters do not prune directories; with include patterns, entries are only matching files and directories are traversed without being listed. include/exclude/exclude_directories retain case-sensitive basename matching at every depth: * matches zero or more Unicode characters, ? one; other characters are literal and separators are forbidden. Explicit include_paths/exclude_paths/exclude_directory_paths match case-sensitive paths relative to the selected root, not cwd. Both / and \\ are pattern separators; * and ? cannot cross them, and whole-segment ** matches zero or more segments. Other characters are literal; no escaping, braces or character classes. Inclusion groups are unioned; either exclusion group wins. Only exclude_directories and exclude_directory_paths omit and prune directories; the selected root is never excluded. At most 64 patterns across all six groups, each 1–256 UTF-8 bytes without NUL. Path patterns forbid absolute/drive paths, colon, empty/dot/parent segments and embedded **; trailing or repeated separators are invalid. Entry paths are relative to the environment cwd (absolute when outside it) and can be passed to read_file or list_files. Directory symlinks are omitted and never followed. File symlinks (including dangling ones) describe the link itself, not its target. Optional include_metadata adds cheap enumeration metadata only, without content/MIME detection or extra per-entry probes; hidden directories are listed (except with include patterns) but not traversed unless include_hidden is true. By default, as in Git and ripgrep, .gitignore files apply only inside Git repositories: each entry is matched against those from its nearest enclosing repository root (a directory containing .git) down, and entries outside any repository are never gitignored. Ignored files and directories are omitted and pruned (gitignored_omitted counts them; a pruned directory counts once). The selected path is listed even inside an ignored directory. Set include_ignored=true to bypass these rules, independently of include_hidden. Global Git excludes, .git/info/exclude, .ignore and .rgignore are not applied. For an unfiltered audit omit all filters and set include_hidden=true and include_ignored=true. Ignore-file read, size or parse failures are explicit errors, never silently complete listings. complete refers only to this requested scope. Check truncated, errors, unexplored cutoff reasons, and effective_walk_options before claiming coverage. Directories are mutable, not stable pages. Recover large output with read_tool_output; repeat list_files for current state.".into(),
+            description: "List files and directories through the selected environment's filesystem without shell quoting. Start at a narrow path. For the same root and walk options, combine independently known include patterns in one call instead of repeating the walk; limits apply to the combined results, so check completeness. File include/exclude filters do not prune directories; with include patterns, entries are only matching files and directories are traversed without being listed. include/exclude/exclude_directories retain case-sensitive basename matching at every depth: * matches zero or more Unicode characters, ? one; other characters are literal and separators are forbidden. Explicit include_paths/exclude_paths/exclude_directory_paths match case-sensitive paths relative to the selected root, not cwd. Both / and \\ are pattern separators; * and ? cannot cross them, and whole-segment ** matches zero or more segments. Other characters are literal; no escaping, braces or character classes. Inclusion groups are unioned; either exclusion group wins. Only exclude_directories and exclude_directory_paths omit and prune directories; the selected root is never excluded. At most 64 patterns across all six groups, each 1–256 UTF-8 bytes without NUL. Path patterns forbid absolute/drive paths, colon, empty/dot/parent segments and embedded **; trailing or repeated separators are invalid. By default paths are relative to environment cwd or absolute when outside it; use path_style=root_relative for a compact inventory based at the response path. Directory symlinks are omitted and never followed. File symlinks (including dangling ones) describe the link itself, not its target. Optional include_metadata adds cheap enumeration metadata only, without content/MIME detection or extra per-entry probes; hidden directories are listed (except with include patterns) but not traversed unless include_hidden is true. By default, as in Git and ripgrep, .gitignore files apply only inside Git repositories: each entry is matched against those from its nearest enclosing repository root (a directory containing .git) down, and entries outside any repository are never gitignored. Ignored files and directories are omitted and pruned (gitignored_omitted counts them; a pruned directory counts once). The selected path is listed even inside an ignored directory. Set include_ignored=true to bypass these rules, independently of include_hidden. Global Git excludes, .git/info/exclude, .ignore and .rgignore are not applied. For an unfiltered audit omit all filters and set include_hidden=true and include_ignored=true. Ignore-file read, size or parse failures are explicit errors, never silently complete listings. complete refers only to this requested scope. Check truncated, errors, unexplored cutoff reasons, and effective_walk_options before claiming coverage. Directories are mutable, not stable pages. A partially examined directory has no offset; another walk can repeat the same prefix, and file filters do not raise the hard raw examination cap. Check recovery on each cutoff. Recover already returned entries with read_tool_output; it cannot recover unexamined entries.".into(),
             strict: false,
             defer_loading: None,
             parameters: JsonSchema::object(BTreeMap::from([
                 ("path".into(), JsonSchema::string(Some("Directory path, relative to the environment cwd or absolute.".into()))),
                 ("environment_id".into(), JsonSchema::string(Some("Omit to use the primary environment.".into()))),
+                ("path_style".into(), JsonSchema::string_enum(
+                    vec![json!("cwd_relative"), json!("root_relative")],
+                    Some("With root_relative, nonabsolute entry, error and cutoff paths use the response's absolute path as their base, not cwd. Join them to that base in the selected environment before passing them to read_file or list_files; '.' denotes the root. Paths that cannot be shortened losslessly are left unchanged. Default cwd_relative.".into()),
+                )),
                 ("max_depth".into(), depth),
                 ("max_entries".into(), entries),
                 ("max_directories".into(), JsonSchema { minimum: Some(1.into()), ..JsonSchema::integer(Some("Maximum directories traversed, including the root. Default min(max_entries,10000), or 10000 with include patterns; clamped to 10000.".into())) }),
                 ("include_hidden".into(), JsonSchema::boolean(Some("Traverse hidden directories; default false.".into()))),
                 ("include_ignored".into(), JsonSchema::boolean(Some("Include and traverse gitignored files/directories; default false. Independent of include_hidden, which must be set separately for hidden-directory traversal.".into()))),
                 ("summary_only".into(), JsonSchema::boolean(Some("Aggregate during the existing scan instead of returning entries; default false. Returns summary with file/directory counts, logical file_bytes, scan counts, skipped counts by reason, and totals_complete. The selected root is excluded; directories count eligible discovered directories even with file includes. Bytes use enumeration metadata, counted per path (file links use link size; directory links are omitted and never followed). Filters, hidden/ignored policy and all scan limits still apply. Skipped counts cover observed entries/subtrees, not unknown descendants. Inaccessible entries have path errors; cutoffs and errors make totals partial. No content reads or second traversal; metadata can still require filesystem calls. Totals describe this requested scope at scan time, not a stable or whole-disk snapshot.".into()))),
-                ("include_metadata".into(), JsonSchema::boolean(Some("Include per-entry metadata; default false (omitted from entries). Fields: size in bytes, created_at_ms and modified_at_ms (Unix milliseconds, null if unavailable), readonly, is_symlink. Values describe the enumerated entry, never a file-link target; directory links are omitted. No content reads, MIME detection or additional per-entry metadata calls. Failures retain path/message in errors; addressable classified entries without details have metadata_error and complete=false. summary_only returns no entries even when this option is true.".into()))),
+                ("include_metadata".into(), JsonSchema::boolean(Some("Include per-entry metadata; default false (omitted from entries). Fields: size in bytes, created_at_ms and modified_at_ms (Unix milliseconds, null if unavailable), readonly (null if unavailable), is_symlink. Values describe the enumerated entry, never a file-link target; directory links are omitted. No content reads, MIME detection or additional per-entry metadata calls. An addressable classified entry without metadata has its own metadata_error (not repeated in errors) and complete=false. Other failures retain path/message in errors. summary_only returns no entries even when this option is true.".into()))),
                 ("include".into(), JsonSchema::array(JsonSchema::string(None), Some("File basename patterns, unioned with include_paths. If both are empty or omitted, includes all files; otherwise only matching files are listed. Directories are still traversed.".into()))),
                 ("exclude".into(), JsonSchema::array(JsonSchema::string(None), Some("File basename patterns omitted from results; exclusion wins over inclusion.".into()))),
                 ("exclude_directories".into(), JsonSchema::array(JsonSchema::string(None), Some("Directory basename patterns omitted and never traversed, e.g. [\"node_modules\",\"target\"]. The explicitly selected root is never excluded.".into()))),
@@ -197,9 +280,16 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                         && invocation.step_context.turn.file_system_sandbox_policy().has_full_disk_read_access()
                         && let (Ok(missing), Ok(cwd)) = (path.to_abs_path(), environment.cwd().to_abs_path())
                     {
-                        let suggestions = crate::tools::run_blocking_command_analysis(move || {
-                            super::command_search::nearest_existing_paths(missing.as_path(), cwd.as_path())
-                        }).await.unwrap_or_default();
+                        let suggestions = tokio::select! {
+                            biased;
+                            _ = invocation.cancellation_token.cancelled() => Vec::new(),
+                            result = tokio::time::timeout(
+                                MISSING_PATH_SUGGESTION_TIMEOUT,
+                                crate::tools::run_blocking_command_analysis(move || {
+                                    super::command_search::nearest_existing_paths(missing.as_path(), cwd.as_path())
+                                }),
+                            ) => result.ok().and_then(Result::ok).unwrap_or_default(),
+                        };
                         if !suggestions.is_empty() {
                             message.push_str("\nPossible existing paths (not verified replacements): ");
                             message.push_str(&suggestions.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(", "));
@@ -212,14 +302,31 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                     ));
                 }
             };
-            // read_file and list_files take native paths, not URIs. The
-            // cwd-relative spelling also keeps every entry from repeating the root.
+            // read_file and list_files take native paths, not URIs. Keep
+            // cwd-relative spelling by default; compact mode uses the listing root.
             let cwd = environment.cwd().inferred_native_path_string();
             let convention = environment.cwd().infer_path_convention();
-            let display_path = |native| render_listing_path(&cwd, native, convention);
+            let root_native = path.inferred_native_path_string();
+            let root_convention = path.infer_path_convention();
+            let display_path = |uri: &PathUri, native: String| {
+                if args.path_style == PathStyle::RootRelative {
+                    let relative = render_listing_path(&root_native, native.clone(), root_convention);
+                    // A stripped prefix must still name the original entry under
+                    // the listing root (e.g. a Windows drive or UNC share).
+                    if path.join(&relative).as_ref().is_ok_and(|joined| joined == uri) {
+                        relative
+                    } else {
+                        native
+                    }
+                } else {
+                    render_listing_path(&cwd, native, convention)
+                }
+            };
             let mut errors = outcome.errors.iter().map(|error| json!({
-                "path": display_path(error.path.inferred_native_path_string()), "message": error.message,
+                "path": display_path(&error.path, error.path.inferred_native_path_string()), "message": error.message,
             })).collect::<Vec<_>>();
+            let mut unrepresentable = 0;
+            let mut diagnostic_uri_examples = Vec::new();
             let entries = outcome
                 .entries
                 .iter()
@@ -237,13 +344,16 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                             })
                     });
                     let Some(native) = native else {
-                        errors.push(json!({
-                        "path": display_path(path.inferred_native_path_string()),
-                        "message": "unrepresentable native entry cannot be addressed losslessly",
-                    }));
+                        unrepresentable += 1;
+                        let uri = entry.path.as_str();
+                        if diagnostic_uri_examples.len() < MAX_UNREPRESENTABLE_EXAMPLES
+                            && uri.len() <= MAX_EXAMPLE_URI_BYTES
+                        {
+                            diagnostic_uri_examples.push(uri);
+                        }
                         return None;
                     };
-                    let mut value = json!({"path": display_path(native.into_string()), "kind": entry.kind});
+                    let mut value = json!({"path": display_path(&entry.path, native.into_string()), "kind": entry.kind});
                     if options.include_metadata {
                         if let Some(metadata) = &entry.metadata {
                             value["metadata"] = json!(metadata);
@@ -255,9 +365,19 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                     Some(value)
                 })
                 .collect::<Vec<_>>();
-            let complete = !outcome.truncated && errors.is_empty();
+            if unrepresentable > 0 {
+                errors.push(json!({
+                    "path": display_path(&path, root_native.clone()),
+                    "message": "unrepresentable native entry cannot be addressed losslessly",
+                    "count": unrepresentable,
+                    "diagnostic_uri_examples": diagnostic_uri_examples,
+                }));
+            }
+            let complete = !outcome.truncated
+                && errors.is_empty()
+                && outcome.entries.iter().all(|entry| entry.metadata_error.is_none());
             let mut value = json!({
-                "path": path.inferred_native_path_string(),
+                "path": root_native,
                 "environment_id": environment.environment_id,
                 "effective_walk_options": {
                     "max_depth": options.max_depth,
@@ -278,12 +398,19 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                 "errors": errors,
                 "truncated": outcome.truncated,
                 "unexplored": outcome.unexplored.iter().map(|stop| json!({
-                    "path": display_path(stop.path.inferred_native_path_string()), "reason": stop.reason,
+                    "path": display_path(&stop.path, stop.path.inferred_native_path_string()), "reason": stop.reason,
                     "effectiveLimit": stop.effective_limit, "partiallyExamined": stop.partially_examined,
+                    "recovery": walk_recovery(&stop.reason, stop.effective_limit, stop.partially_examined),
                 })).collect::<Vec<_>>(),
-                "continuation_policy": "Re-examine unexplored paths with adjusted limits; directories are mutable, not stable resumable pages.",
+                "continuation_policy": "Cutoffs are re-examination scopes, not stable pages. A partially examined directory has no offset.",
                 "complete": complete,
             });
+            if args.path_style == PathStyle::RootRelative {
+                value["path_style"] = json!("root_relative");
+            }
+            if outcome.truncated {
+                value["recovery_guidance"] = json!("Re-list unexamined subtrees separately; rebase root-relative filters. For a partially examined directory, raising a soft entry limit may help; retrying at a hard cap can repeat the same prefix. If bounds still prevent coverage, use an authorized streaming enumerator in the same environment (e.g. PowerShell Get-ChildItem -LiteralPath with -Force and no -Recurse, or find -maxdepth 1 -print0 where supported), then walk smaller subtrees. Preserve access rules and account for differences in hidden, ignore and symlink handling.");
+            }
             if let Some(summary) = &outcome.summary {
                 value["summary"] = json!({
                     "files": summary.files,
@@ -300,11 +427,12 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                 // Summaries already report this as summary.skipped.gitignored.
                 value["gitignored_omitted"] = json!(outcome.gitignored_entries);
             }
+            let serialized = bounded_listing_json(&mut value)?;
             let evidence = crate::tools::context::semantic_evidence_sampling_signal(json!({
                 "source": "list_files",
                 "scope": {"path": value["path"], "environment_id": value["environment_id"],
                     "walk_options": value["effective_walk_options"]},
-                "identity": crate::tool_history::sha256(value.to_string().as_bytes()),
+                "identity": crate::tool_history::sha256(serialized.as_bytes()),
             }));
             Ok(boxed_tool_output(
                 JsonToolOutput::new(value).with_sampling_request_signal(evidence),

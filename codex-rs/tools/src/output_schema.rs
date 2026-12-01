@@ -19,7 +19,11 @@ enum OutputSchemaStorage {
 impl ToolOutputSchema {
     /// Borrow a stable, bounded prefix of result field names without materializing
     /// an MCP envelope or cloning JSON. Output evidence never authorizes a call.
-    pub(crate) fn search_field_names(&self, limit: usize) -> impl Iterator<Item = &str> {
+    pub(crate) fn search_field_names(
+        &self,
+        limit: usize,
+        max_name_bytes: usize,
+    ) -> impl Iterator<Item = &str> {
         let properties = match &self.0 {
             OutputSchemaStorage::Json(schema) => {
                 if schema
@@ -42,7 +46,10 @@ impl ToolOutputSchema {
         let Some(properties) = properties.and_then(Value::as_object) else {
             return Vec::new().into_iter();
         };
-        let names = properties.keys().map(String::as_str);
+        let names = properties
+            .keys()
+            .map(String::as_str)
+            .filter(move |name| name.len() <= max_name_bytes && !name.trim().is_empty());
         if matches!(&self.0, OutputSchemaStorage::Json(_)) {
             // This storage already canonicalizes maps at construction.
             return names.take(limit).collect::<Vec<_>>().into_iter();
@@ -67,28 +74,26 @@ impl ToolOutputSchema {
 
     /// Materialize the schema for consumers that traverse JSON values.
     pub fn to_value(&self) -> Value {
-        crate::json_schema::canonical_schema(match &self.0 {
+        match &self.0 {
             OutputSchemaStorage::Json(schema) => schema.as_ref().clone(),
             OutputSchemaStorage::McpCallToolResult(structured_content) => {
-                mcp_call_tool_result_output_schema(Value::Object(
-                    structured_content.as_deref().cloned().unwrap_or_default(),
+                crate::json_schema::canonical_schema(mcp_call_tool_result_output_schema(
+                    Value::Object(structured_content.as_deref().cloned().unwrap_or_default()),
                 ))
             }
-        })
+        }
     }
 
     /// Consume the schema, reusing uniquely owned JSON and cloning shared storage.
     pub fn into_value(self) -> Value {
-        crate::json_schema::canonical_schema(match self.0 {
+        match self.0 {
             OutputSchemaStorage::Json(schema) => Arc::unwrap_or_clone(schema),
             OutputSchemaStorage::McpCallToolResult(structured_content) => {
-                mcp_call_tool_result_output_schema(Value::Object(
-                    structured_content
-                        .map(Arc::unwrap_or_clone)
-                        .unwrap_or_default(),
+                crate::json_schema::canonical_schema(mcp_call_tool_result_output_schema(
+                    Value::Object(structured_content.map(Arc::unwrap_or_clone).unwrap_or_default()),
                 ))
             }
-        })
+        }
     }
 }
 

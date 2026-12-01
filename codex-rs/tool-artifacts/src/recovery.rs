@@ -99,6 +99,7 @@ enum ContinuationStopReason {
     Cancelled,
     IdentityDrift,
     IncompleteOwnerResult,
+    EnrichmentUnavailable,
     InvalidSelector,
     SelectorNotFound,
     PageReadError,
@@ -206,6 +207,7 @@ impl RecoveryContinuationState {
                 ContinuationStopReason::PageLimit => "Recovery reached its automatic page limit. Continue with the unconsumed selector in a new call.",
                 ContinuationStopReason::Cancelled => "Recovery was cancelled. Already recovered pages are retained; the unconsumed selector can be retried.",
                 ContinuationStopReason::IdentityDrift => "The artifact identity or continuation changed. Re-identify the artifact and start a new recovery; do not combine pages from different identities.",
+                ContinuationStopReason::EnrichmentUnavailable => "This snapshot has no complete enclosing enrichment. Ordinary search evidence was retained; repeating this selector cannot add the missing enrichment.",
                 ContinuationStopReason::IncompleteOwnerResult => "The artifact has unavailable ranges or returned an incomplete continuation result. Inspect the retained evidence and obtain the missing source before claiming complete recovery.",
                 ContinuationStopReason::InvalidSelector => "The selector is invalid. Correct it using the selector result message and the read_tool_output schema.",
                 ContinuationStopReason::SelectorNotFound => "The selector did not find the requested content. Inspect the artifact structure or revise the selector.",
@@ -251,21 +253,12 @@ impl RecoveryContinuationState {
                 continue;
             }
             if let Some(range) = owner.canonical_range {
-                let mut cursor = range.start;
-                for &(start, end) in &delivered {
-                    if cursor < start.min(range.end) {
-                        remaining.push(ToolOutputSelector::Bytes { start: cursor, end: start.min(range.end) });
-                    }
-                    cursor = cursor.max(end.min(range.end));
-                    if cursor >= range.end { break; }
-                }
-                if cursor < range.end {
-                    remaining.push(ToolOutputSelector::Bytes { start: cursor, end: range.end });
-                }
+                push_uncovered_bytes(&mut remaining, &delivered, range.start, range.end);
             } else if owner.status == ToolOutputSelectorStatus::Ok && owner.selector.is_search() {
-                // A search cursor is a new requested page, not missing context
-                // from this one. Preserve its caller limits and exact children.
-                remaining.extend(owner.child_selectors.iter().cloned());
+                remaining.extend(pending_search_context(owner, &delivered));
+                if let Some(cursor) = shortened_search_cursor(owner) {
+                    remaining.push(cursor);
+                }
             } else {
                 remaining.push(owner.selector.clone());
             }
@@ -299,13 +292,17 @@ impl RecoveryContinuationState {
     }
 
     fn first_pending_selector(&self) -> Option<ToolOutputSelector> {
+        let delivered = self.output.delivered_ranges();
         (self.initial_result_count..self.output.results.len())
             .rev()
             .chain(0..self.initial_result_count)
             .find_map(|index| {
                 let result = &self.output.results[index];
-                if selector_stop_reason(result.status).is_some() {
+                if selector_stop_reason(result.status).is_some() || result.complete {
                     None
+                } else if result.status == ToolOutputSelectorStatus::Ok && result.selector.is_search() {
+                    shortened_search_cursor(result)
+                        .or_else(|| pending_search_context(result, &delivered).into_iter().next())
                 } else {
                     result.continuation.clone()
                 }
@@ -330,7 +327,10 @@ impl RecoveryContinuationState {
             };
             // Search/structured cursors request another page, not an unfinished
             // fragment. Preserve the caller's max_results/max_rows.
-            if result.status == ToolOutputSelectorStatus::Ok && selector.is_paged() {
+            if result.status == ToolOutputSelectorStatus::Ok
+                && selector.is_paged()
+                && (result.complete || result.selector.is_search())
+            {
                 continue;
             }
             if let ToolOutputSelector::Bytes { start, end } = selector
@@ -531,15 +531,40 @@ impl RecoveryContinuationState {
             // replacing a global identity/cancellation/budget stop.
             self.record_stop(reason, Some(selector));
         }
-        if self.continuation_stop.is_none()
-            && let Some(owner) = self.output.results[..self.initial_result_count].iter().enumerate()
-                .find_map(|(index, owner)| (!owner.complete && self.reconstructed[index].is_none()).then_some(owner))
-        {
-            let recoverable = owner.continuation.is_some() || !owner.child_selectors.is_empty();
-            self.record_stop(
-                if recoverable { ContinuationStopReason::Budget } else { ContinuationStopReason::IncompleteOwnerResult },
-                Some(owner.selector.clone()),
-            );
+        if self.continuation_stop.is_none() {
+            let mut terminal = None;
+            let delivered = self.output.delivered_ranges();
+            for (index, owner) in self.output.results[..self.initial_result_count].iter().enumerate() {
+                if owner.complete || self.reconstructed[index].is_some() {
+                    continue;
+                }
+                let search = owner.status == ToolOutputSelectorStatus::Ok && owner.selector.is_search();
+                let pending = if search {
+                    shortened_search_cursor(owner)
+                        .or_else(|| pending_search_context(owner, &delivered).into_iter().next())
+                } else {
+                    owner.continuation.clone().or_else(|| owner.child_selectors.first().cloned())
+                };
+                if let Some(selector) = pending {
+                    // A terminal enrichment miss cannot strand a different
+                    // selector's recoverable remainder.
+                    terminal = Some((ContinuationStopReason::Budget, selector));
+                    break;
+                }
+                terminal.get_or_insert_with(|| {
+                    let reason = if search && missing_search_context(owner).is_empty()
+                        && owner.value.as_ref().is_some_and(|value| value["enclosing_complete"] == false)
+                    {
+                        ContinuationStopReason::EnrichmentUnavailable
+                    } else {
+                        ContinuationStopReason::IncompleteOwnerResult
+                    };
+                    (reason, owner.selector.clone())
+                });
+            }
+            if let Some((reason, selector)) = terminal {
+                self.record_stop(reason, Some(selector));
+            }
         }
         loop {
             if self
@@ -907,6 +932,56 @@ fn reconstruct_selection(
     Some(result)
 }
 
+fn missing_search_context(owner: &ToolOutputSelectorResult) -> Vec<ToolOutputSelector> {
+    owner.value.as_ref()
+        .and_then(|value| value["missing_context"].as_array())
+        .into_iter().flatten()
+        .filter_map(|value| serde_json::from_value(value.clone()).ok())
+        .collect()
+}
+
+fn push_uncovered_bytes(
+    pending: &mut Vec<ToolOutputSelector>,
+    delivered: &[(u64, u64)],
+    mut cursor: u64,
+    limit: u64,
+) {
+    for &(left, right) in delivered {
+        let gap_end = left.min(limit);
+        if cursor < gap_end {
+            pending.push(ToolOutputSelector::Bytes { start: cursor, end: gap_end });
+        }
+        cursor = cursor.max(right.min(limit));
+        if cursor >= limit {
+            return;
+        }
+    }
+    if cursor < limit {
+        pending.push(ToolOutputSelector::Bytes { start: cursor, end: limit });
+    }
+}
+
+fn pending_search_context(
+    owner: &ToolOutputSelectorResult,
+    delivered: &[(u64, u64)],
+) -> Vec<ToolOutputSelector> {
+    let mut pending = Vec::new();
+    for selector in missing_search_context(owner) {
+        if let ToolOutputSelector::Bytes { start, end } = selector {
+            push_uncovered_bytes(&mut pending, delivered, start, end);
+        } else {
+            pending.push(selector);
+        }
+    }
+    pending
+}
+
+fn shortened_search_cursor(owner: &ToolOutputSelectorResult) -> Option<ToolOutputSelector> {
+    owner.value.as_ref().is_some_and(|value| value["page_shortened"] == true)
+        .then(|| owner.continuation.clone())
+        .flatten()
+}
+
 fn selector_stop_reason(status: ToolOutputSelectorStatus) -> Option<ContinuationStopReason> {
     match status {
         ToolOutputSelectorStatus::Invalid => Some(ContinuationStopReason::InvalidSelector),
@@ -1030,57 +1105,41 @@ fn bound_recovery_source_bytes(output: &mut ReadToolOutputResult, max_bytes: usi
         if result.selector.is_search()
             && let Some(value) = result.value.as_mut()
         {
-            // Match coordinates are metadata, not source bytes. Keep their exact
-            // context selectors when hydration cannot fit; retrying the same
-            // search at the same byte cap would otherwise never make progress.
-            let mut omitted = false;
+            // Recheck represented bytes in delivery order. In particular, an
+            // earlier exact result omitted here cannot back a later reference.
+            // Keep each independently affordable range instead of clearing all
+            // context when a single body does not fit.
+            let mut missing = Vec::new();
             if let Some(ranges) = value["hydrated_ranges"].as_array_mut() {
-                ranges.retain(|range| {
-                    let available = range["shared"] != true
-                        || range["canonical_range"]["start"]
-                            .as_u64()
-                            .zip(range["canonical_range"]["end"].as_u64())
-                            .is_some_and(|(start, end)| {
-                                delivered_hydration
-                                    .iter()
-                                    .any(|&(left, right)| left <= start && end <= right)
-                            });
-                    omitted |= !available;
+                ranges.retain(|entry| {
+                    let Some((start, end)) = entry["canonical_range"]["start"].as_u64()
+                        .zip(entry["canonical_range"]["end"].as_u64())
+                    else { return false; };
+                    let has_body = entry["text"].is_string() || entry["data_base64"].is_string();
+                    let available = if entry["shared"] == true {
+                        delivered_hydration.sort_unstable();
+                        let mut covered = start;
+                        for &(left, right) in &delivered_hydration {
+                            if left > covered { break; }
+                            covered = covered.max(right);
+                        }
+                        covered >= end
+                    } else if has_body && end.saturating_sub(start) <= remaining {
+                        remaining -= end.saturating_sub(start);
+                        delivered_hydration.push((start, end));
+                        true
+                    } else {
+                        false
+                    };
+                    if !available {
+                        missing.push(ToolOutputSelector::Bytes { start, end });
+                    }
                     available
                 });
-                let bytes = ranges
-                    .iter()
-                    .filter_map(|range| {
-                        if !range["text"].is_string() && !range["data_base64"].is_string() {
-                            return None;
-                        }
-                        range["canonical_range"]["end"]
-                            .as_u64()?
-                            .checked_sub(range["canonical_range"]["start"].as_u64()?)
-                    })
-                    .sum::<u64>();
-                if bytes > remaining {
-                    ranges.clear();
-                    omitted = true;
-                } else {
-                    remaining -= bytes;
-                    delivered_hydration.extend(ranges.iter().filter_map(|range| {
-                        if !range["text"].is_string() && !range["data_base64"].is_string() {
-                            return None;
-                        }
-                        Some((
-                            range["canonical_range"]["start"].as_u64()?,
-                            range["canonical_range"]["end"].as_u64()?,
-                        ))
-                    }));
-                }
             }
-            if omitted {
-                result.complete = false;
-                if value.get("enclosing_complete").is_some() {
-                    value["enclosing_complete"] = Value::Bool(false);
-                }
-                result.message = Some("Match coordinates delivered; context exceeds the remaining source-byte budget. Read child_selectors for exact context; the search continuation starts after the delivered matches.".into());
+            if !missing.is_empty() {
+                missing.extend(missing_search_context(result));
+                crate::mark_missing_search_context(result, &missing);
                 output.complete = false;
             }
             continue;
@@ -1127,11 +1186,14 @@ async fn drain_recovery_snapshot_with_source_budget(
     cancellation_token: &CancellationToken,
     max_pages: u32,
 ) -> Result<DrainedRecoveryTransaction, ReadToolOutputError> {
+    crate::check_selection_cancelled(Some(cancellation_token))?;
     let token_ceiling = token_ceiling.saturating_add(
         crate::RECOVERY_RETRY_AVOIDANCE_TOKEN_MARGIN,
     );
     let mut complete_output = snapshot
-        .select_within_source_bytes(selectors.clone(), token_ceiling, max_bytes)
+        .select_within_source_bytes_cancellable(
+            selectors.clone(), token_ceiling, max_bytes, Some(cancellation_token.clone()),
+        )
         .await?;
     bound_recovery_source_bytes(&mut complete_output, max_bytes);
     if complete_output.complete && !cancellation_token.is_cancelled()
@@ -1146,7 +1208,7 @@ async fn drain_recovery_snapshot_with_source_budget(
         .map(|text| codex_utils_string::approx_token_count(&text))
         .sum::<usize>()
         .saturating_add(256);
-    let output = if recovery_envelope_fits(
+    let output = if cancellation_token.is_cancelled() || recovery_envelope_fits(
         &complete_output, None, token_ceiling.saturating_sub(reserve),
     ) {
         // An incomplete source-byte-limited or failed selection can already
@@ -1154,12 +1216,16 @@ async fn drain_recovery_snapshot_with_source_budget(
         // instead of repeating search, hydration and payload construction.
         complete_output
     } else {
-        drop(complete_output);
-        let mut output = snapshot
-            .select_within_source_bytes(selectors, token_ceiling.saturating_sub(reserve), max_bytes)
-            .await?;
-        bound_recovery_source_bytes(&mut output, max_bytes);
-        output
+        match snapshot.select_within_source_bytes_cancellable(
+            selectors, token_ceiling.saturating_sub(reserve), max_bytes, Some(cancellation_token.clone()),
+        ).await {
+            Ok(mut output) => {
+                bound_recovery_source_bytes(&mut output, max_bytes);
+                output
+            }
+            Err(_) if cancellation_token.is_cancelled() => complete_output,
+            Err(error) => return Err(error),
+        }
     };
     // Loading this transaction did perform an artifact read. Following its
     // pages reuses that same identity-checked observation, without more I/O.
@@ -1227,10 +1293,11 @@ async fn drain_recovery_snapshot_with_source_budget(
                 break;
             }
             snapshot
-                .select_within_source_bytes(
+                .select_within_source_bytes_cancellable(
                     vec![selector.clone()],
                     ceiling,
                     usize::try_from(remaining).unwrap_or(usize::MAX),
+                    Some(cancellation_token.clone()),
                 )
                 .await
         };

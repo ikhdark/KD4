@@ -69,12 +69,22 @@ use super::post_unified_exec_tool_use_payload;
 
 async fn get_command_async(
     args: ExecCommandArgs,
-    shell: Arc<Shell>,
+    session: &crate::session::Session,
+    environment: &crate::session::turn_context::TurnEnvironment,
     allow_login_shell: bool,
     environment_is_remote: bool,
 ) -> Result<(ExecCommandArgs, super::ResolvedCommand), FunctionCallError> {
+    if args.command_invocation().is_argv() {
+        let resolved = get_command(&args, None, allow_login_shell, environment_is_remote)
+            .map_err(command_argument_refusal)?;
+        return Ok((args, resolved));
+    }
+    let shell = session
+        .shell_for_environment(environment)
+        .await
+        .map_err(|error| command_not_started(error.to_string()))?;
     crate::tools::run_blocking_command_analysis(move || {
-        get_command(&args, shell, allow_login_shell, environment_is_remote)
+        get_command(&args, Some(shell.as_ref()), allow_login_shell, environment_is_remote)
             .map(|resolved| (args, resolved))
     })
     .await
@@ -219,7 +229,7 @@ pub(super) fn validate_and_consume_remote_shell(
 
 pub(super) fn attach_powershell_failure_advisory(
     response: &mut ExecCommandToolOutput,
-    shell_type: ShellType,
+    shell_type: Option<ShellType>,
     is_powershell_script: bool,
 ) {
     if response.process_id.is_some() {
@@ -229,7 +239,7 @@ pub(super) fn attach_powershell_failure_advisory(
     let advisory = {
         let output = String::from_utf8_lossy(&response.raw_output);
         powershell_script_failure_advisory(
-            Some(shell_type),
+            shell_type,
             response.exit_code,
             is_powershell_script,
             output.as_ref(),
@@ -524,16 +534,11 @@ impl ExecCommandHandler {
             )
             .map_err(command_argument_refusal)?;
         }
-        // A remote shell is required above for every shell-wrapped command. The local session
-        // fallback can therefore only be reached by local commands or structured remote argv.
-        let shell = session
-            .shell_for_environment(turn_environment)
-            .await
-            .map_err(|error| command_not_started(error.to_string()))?;
         let allow_login_shell = turn.config.permissions.allow_login_shell;
         let (mut args, original_resolved_command) = get_command_async(
             args,
-            Arc::clone(&shell),
+            session.as_ref(),
+            turn_environment,
             allow_login_shell,
             environment_is_remote,
         )
@@ -603,7 +608,8 @@ impl ExecCommandHandler {
         let resolved_command = if invocation_changed {
             let (updated_args, resolved) = get_command_async(
                 args,
-                Arc::clone(&shell),
+                session.as_ref(),
+                turn_environment,
                 allow_login_shell,
                 environment_is_remote,
             )
@@ -876,6 +882,7 @@ impl ExecCommandHandler {
             &turn_environment.environment_id,
             &cwd,
             &command,
+            !tty && !pipe_stdin && !environment_is_remote,
             &effective_environment,
             fs.as_ref(),
         ).await {
@@ -1011,8 +1018,10 @@ impl ExecCommandHandler {
                 &crate::validation_task::reservation_owner(&session, &turn, &call_id),
             ).is_some()
         {
-            Some(crate::validation_task::native_validation_targets(&session).await)
+            Some(crate::validation_task::native_validation_targets(&session, &turn).await)
         } else { None };
+        let mut validation_owner =
+            crate::validation_task::ExecValidationOwner::Direct(validation_targets);
         let exec_result = manager
             .exec_command(
                 ExecCommandRequest {
@@ -1029,7 +1038,7 @@ impl ExecCommandHandler {
                     yield_time_ms,
                     stall_timeout_ms,
                     max_output_tokens,
-                    cwd,
+                    cwd: cwd.clone(),
 
                     normalization_cwd: if turn_environment.environment.is_remote() {
                         None
@@ -1051,6 +1060,7 @@ impl ExecCommandHandler {
                 process_id_reservation,
                 &context,
                 &cancellation_token,
+                &mut validation_owner,
             )
             .await;
         let exec_result = match (super::nested_failure_return_bound(context.source.nested_deadline()), exec_result) {
@@ -1179,10 +1189,11 @@ impl ExecCommandHandler {
                         &session.thread_id.to_string(),
                     )
                     .await;
-                crate::validation_task::retain_exec_compilation(
-                    &session, &turn, &call_id, &mut response, &turn_environment,
-                    validation_targets,
-                ).await;
+                if let crate::validation_task::ExecValidationOwner::Direct(targets) = validation_owner {
+                    crate::validation_task::retain_exec_compilation(
+                        &session, &turn, &call_id, &mut response, &turn_environment, &cwd, targets,
+                    ).await;
+                }
                 Ok(boxed_tool_output(response))
             }
             Err(UnifiedExecError::SandboxDenied {

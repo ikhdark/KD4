@@ -39,6 +39,7 @@ use codex_protocol::mcp::Tool;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::McpAuthStatus;
+use futures::FutureExt;
 use rmcp::model::ElicitationCapability;
 use rmcp::model::ReadResourceRequestParams;
 use rmcp::model::ReadResourceResult;
@@ -49,6 +50,7 @@ use crate::codex_apps_cache::CodexAppsToolsCache;
 use crate::codex_apps_cache::DEFAULT_CODEX_APPS_MCP_PRODUCT_SKU;
 use crate::codex_apps_cache::codex_apps_tools_cache_key;
 use crate::connection_manager::McpConnectionManager;
+use crate::connection_manager::McpServerCollectionError;
 use crate::runtime::McpRuntimeContext;
 use crate::server::EffectiveMcpServer;
 
@@ -158,15 +160,22 @@ impl McpConfig {
         &self,
         auth: Option<&CodexAuth>,
     ) -> crate::CodexAppsToolsCacheKey {
-        let key = codex_apps_tools_cache_key(
+        let mut key = codex_apps_tools_cache_key(
             auth,
             &self.chatgpt_base_url,
             self.apps_mcp_product_sku.as_deref(),
         );
-        match self.mcp_server_catalog.server(CODEX_APPS_MCP_SERVER_NAME) {
-            Some(server) => key.for_server(server.config()),
-            None => key,
+        if host_owned_codex_apps_enabled(self, auth)
+            && let Some(server) = self.mcp_server_catalog.server(CODEX_APPS_MCP_SERVER_NAME)
+            && server.is_host_owned_apps(CODEX_APPS_MCP_SERVER_NAME)
+            && codex_apps_transport_uses_account_cache(server.config())
+        {
+            return key.for_server(server.config());
         }
+        // A same-name custom registration is not this account's Apps cache,
+        // even if it points to the same URL.
+        key.cacheable = false;
+        key
     }
 }
 
@@ -280,9 +289,6 @@ pub fn effective_mcp_servers_from_configured(
     config: &McpConfig,
     auth: Option<&CodexAuth>,
 ) -> HashMap<String, EffectiveMcpServer> {
-    let chatgpt_origin = url::Url::parse(CHATGPT_CODEX_BASE_URL)
-        .ok()
-        .map(|url| url.origin());
     let mut servers = configured_servers
         .into_iter()
         .map(|(name, mut server)| {
@@ -292,22 +298,10 @@ pub fn effective_mcp_servers_from_configured(
                 .is_some_and(|registration| {
                     registration.is_host_owned_apps(&name) && registration.config() == &server
                 });
-            match server.auth.clone() {
-                McpServerAuth::ChatGpt => {
-                    let server_origin = match &server.transport {
-                        McpServerTransportConfig::StreamableHttp { url, .. } => {
-                            url::Url::parse(url)
-                                .ok()
-                                .filter(|url| matches!(url.scheme(), "http" | "https"))
-                                .map(|url| url.origin())
-                        }
-                        McpServerTransportConfig::Stdio { .. } => None,
-                    };
-                    if server_origin.as_ref() != chatgpt_origin.as_ref() {
-                        server.auth = McpServerAuth::OAuth;
-                    }
-                }
-                McpServerAuth::OAuth => {}
+            if matches!(server.auth, McpServerAuth::ChatGpt)
+                && !transport_uses_chatgpt_origin(&server)
+            {
+                server.auth = McpServerAuth::OAuth;
             }
             let server = if host_owned_apps {
                 EffectiveMcpServer::host_owned_apps(server)
@@ -321,6 +315,33 @@ pub fn effective_mcp_servers_from_configured(
         servers.retain(|_, server| !server.is_host_owned_apps());
     }
     servers
+}
+
+fn transport_uses_chatgpt_origin(config: &McpServerConfig) -> bool {
+    let McpServerTransportConfig::StreamableHttp { url, .. } = &config.transport else {
+        return false;
+    };
+    match (url::Url::parse(url), url::Url::parse(CHATGPT_CODEX_BASE_URL)) {
+        (Ok(server), Ok(host)) => {
+            matches!(server.scheme(), "http" | "https") && server.origin() == host.origin()
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn codex_apps_transport_uses_account_cache(config: &McpServerConfig) -> bool {
+    config.enabled
+        && matches!(config.auth, McpServerAuth::ChatGpt)
+        && config.environment_id == codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID
+        && transport_uses_chatgpt_origin(config)
+        && matches!(&config.transport,
+            McpServerTransportConfig::StreamableHttp {
+                bearer_token_env_var: None, env_http_headers, http_headers, ..
+            } if env_http_headers.as_ref().is_none_or(HashMap::is_empty)
+                && http_headers.as_ref().is_none_or(|headers| headers.keys().all(|name|
+                    name.eq_ignore_ascii_case("x-openai-product-sku")
+                        || name.eq_ignore_ascii_case("originator")))
+        )
 }
 
 pub fn tool_plugin_provenance(config: &McpConfig) -> ToolPluginProvenance {
@@ -379,6 +400,7 @@ pub async fn read_mcp_resource(
         crate::elicitation::ElicitationRequestRouter::default(),
         /*previous_manager*/ None,
         /*discover_tools*/ false,
+        /*status_auth_checks*/ None,
     )
     .await;
 
@@ -395,8 +417,11 @@ pub struct McpServerStatusSnapshot {
     pub tools_by_server: HashMap<String, HashMap<String, Tool>>,
     pub resources: HashMap<String, Vec<Resource>>,
     pub resource_templates: HashMap<String, Vec<ResourceTemplate>>,
-    pub resource_errors: Vec<crate::McpServerCollectionError>,
+    pub tool_errors: Vec<McpServerCollectionError>,
+    pub resource_errors: Vec<McpServerCollectionError>,
     pub auth_statuses: HashMap<String, McpAuthStatus>,
+    pub auth_errors: HashMap<String, &'static str>,
+    /// Selected servers in lexicographic order, including unavailable servers.
     pub server_names: Vec<String>,
 }
 
@@ -465,33 +490,44 @@ async fn collect_mcp_server_status_snapshot_impl(
             tools_by_server: HashMap::new(),
             resources: HashMap::new(),
             resource_templates: HashMap::new(),
+            tool_errors: Vec::new(),
             resource_errors: Vec::new(),
             auth_statuses: HashMap::new(),
+            auth_errors: HashMap::new(),
             server_names: Vec::new(),
         };
     }
 
-    let auth_status_entries = compute_auth_statuses(
-        mcp_servers.iter(),
-        &config.codex_home,
-        config.mcp_oauth_credentials_store_mode,
-        config.auth_keyring_backend_kind,
-        auth,
-        &runtime_context,
-    )
-    .await;
+    let auth_checks: HashMap<_, _> = mcp_servers
+        .iter()
+        .map(|(name, server)| {
+            let check = auth::auth_status_check(
+                name,
+                server,
+                &config.codex_home,
+                config.mcp_oauth_credentials_store_mode,
+                config.auth_keyring_backend_kind,
+                auth,
+                &runtime_context,
+                /*discover*/ true,
+            )
+            .shared();
+            (name.clone(), check)
+        })
+        .collect();
 
-    let server_names = mcp_servers.keys().cloned().collect();
+    let mut server_names: Vec<_> = mcp_servers.keys().cloned().collect();
+    server_names.sort_unstable();
 
     let (tx_event, rx_event) = unbounded();
     drop(rx_event);
 
     let cancel_token = CancellationToken::new();
-    let mcp_connection_manager = McpConnectionManager::new(
+    let mcp_connection_manager = McpConnectionManager::new_with_tool_discovery(
         &mcp_servers,
         config.mcp_oauth_credentials_store_mode,
         config.auth_keyring_backend_kind,
-        auth_status_entries.clone(),
+        HashMap::new(),
         &config.approval_policy,
         submit_id,
         tx_event,
@@ -514,19 +550,30 @@ async fn collect_mcp_server_status_snapshot_impl(
         /*elicitation_lifecycle*/ None,
         crate::elicitation::ElicitationRequestRouter::default(),
         /*previous_manager*/ None,
+        /*discover_tools*/ true,
+        Some(&auth_checks),
     )
     .await;
 
-    // A status request owns this short-lived manager. Unlike prompt discovery,
-    // it must wait for the selected servers before reading their ready catalog.
-    futures::future::join_all(mcp_servers.iter().map(|(name, server)| {
-        let timeout = server
-            .configured_config()
-            .and_then(|config| config.startup_timeout_sec)
-            .unwrap_or(crate::rmcp_client::DEFAULT_STARTUP_TIMEOUT);
-        mcp_connection_manager.wait_for_server_ready(name, timeout)
+    // Startup and its readiness wait follow the credential observation for
+    // this server only. The same observation supplies the published status.
+    let auth_status_entries = futures::future::join_all(mcp_servers.iter().map(|(name, server)| {
+        let check = auth_checks[name].clone();
+        let manager = &mcp_connection_manager;
+        async move {
+            let entry = check.await;
+            let timeout = server
+                .configured_config()
+                .and_then(|config| config.startup_timeout_sec)
+                .unwrap_or(crate::rmcp_client::DEFAULT_STARTUP_TIMEOUT);
+            manager.wait_for_server_ready(name, timeout).await;
+            entry.map(|entry| (name.clone(), entry))
+        }
     }))
-    .await;
+    .await
+    .into_iter()
+    .flatten()
+    .collect();
     let snapshot = collect_mcp_server_status_snapshot_from_manager(
         &mcp_connection_manager,
         auth_status_entries,
@@ -569,16 +616,31 @@ fn codex_apps_mcp_bearer_token_env_var() -> Option<String> {
     }
 }
 
-pub(crate) fn codex_apps_mcp_url_for_base_url(base_url: &str) -> String {
+/// Recognize backend route components in the path, not partial components
+/// or matches in the authority, query, or fragment.
+fn hosted_mcp_endpoint(base_url: &str, backend_path: &str, public_path: &str) -> String {
     let base_url = canonicalize_chatgpt_base_url(base_url);
-    let (base_url, default_path) = if base_url.contains("/backend-api") {
-        (base_url, "wham/apps")
-    } else if base_url.contains("/api/codex") {
-        (base_url, "apps")
+    let parsed = url::Url::parse(&base_url);
+    let path = parsed.as_ref().map_or("", url::Url::path);
+    let segments = path.split('/').collect::<Vec<_>>();
+    let suffix = if segments.contains(&"backend-api") {
+        backend_path.to_owned()
+    } else if segments.windows(2).any(|pair| pair == ["api", "codex"]) {
+        public_path.to_owned()
     } else {
-        (format!("{base_url}/api/codex"), "apps")
+        format!("api/codex/{public_path}")
     };
-    format!("{base_url}/{default_path}")
+    match parsed {
+        Ok(url) => {
+            let end = url::Position::AfterPath;
+            format!("{}/{suffix}{}", url[..end].trim_end_matches('/'), &url[end..])
+        }
+        Err(_) => format!("{base_url}/{suffix}"),
+    }
+}
+
+pub(crate) fn codex_apps_mcp_url_for_base_url(base_url: &str) -> String {
+    hosted_mcp_endpoint(base_url, "wham/apps", "apps")
 }
 
 pub fn codex_apps_mcp_server_config(
@@ -586,9 +648,8 @@ pub fn codex_apps_mcp_server_config(
     apps_mcp_product_sku: Option<&str>,
     originator: Option<&str>,
 ) -> McpServerConfig {
-    let chatgpt_base_url = canonicalize_chatgpt_base_url(chatgpt_base_url);
     mcp_server_config_for_url(
-        codex_apps_mcp_url_for_base_url(&chatgpt_base_url),
+        codex_apps_mcp_url_for_base_url(chatgpt_base_url),
         apps_mcp_product_sku,
         originator,
         McpServerAuth::ChatGpt,
@@ -601,15 +662,8 @@ pub fn hosted_plugin_runtime_mcp_server_config(
     apps_mcp_product_sku: Option<&str>,
     originator: Option<&str>,
 ) -> McpServerConfig {
-    let chatgpt_base_url = canonicalize_chatgpt_base_url(chatgpt_base_url);
-    let base_url =
-        if chatgpt_base_url.contains("/backend-api") || chatgpt_base_url.contains("/api/codex") {
-            chatgpt_base_url
-        } else {
-            format!("{chatgpt_base_url}/api/codex")
-        };
     mcp_server_config_for_url(
-        format!("{base_url}/ps/mcp"),
+        hosted_mcp_endpoint(chatgpt_base_url, "ps/mcp", "ps/mcp"),
         apps_mcp_product_sku,
         originator,
         McpServerAuth::ChatGpt,
@@ -654,20 +708,11 @@ fn mcp_server_config_for_url(
     }
 }
 
-fn protocol_tool_from_rmcp_tool(name: &str, tool: &rmcp::model::Tool) -> Option<Tool> {
-    match serde_json::to_value(tool) {
-        Ok(value) => match Tool::from_mcp_value(value) {
-            Ok(tool) => Some(tool),
-            Err(err) => {
-                tracing::warn!("Failed to convert MCP tool '{name}': {err}");
-                None
-            }
-        },
-        Err(err) => {
-            tracing::warn!("Failed to serialize MCP tool '{name}': {err}");
-            None
-        }
-    }
+fn protocol_tool_from_rmcp_tool(
+    tool: &rmcp::model::Tool,
+) -> Result<Tool, (&'static str, serde_json::Error)> {
+    let value = serde_json::to_value(tool).map_err(|err| ("serialize", err))?;
+    Tool::from_mcp_value(value).map_err(|err| ("convert", err))
 }
 
 fn auth_statuses_from_entries(
@@ -681,21 +726,27 @@ fn auth_statuses_from_entries(
 
 fn convert_mcp_resources(
     resources: HashMap<String, Vec<rmcp::model::Resource>>,
+    errors: &mut Vec<McpServerCollectionError>,
 ) -> HashMap<String, Vec<Resource>> {
     resources
         .into_iter()
         .map(|(name, resources)| {
             let resources = resources
                 .into_iter()
-                .filter_map(
-                    |resource| match crate::resource_client::resource_from_rmcp(resource) {
+                .filter_map(|resource| {
+                    let uri = resource.uri.clone();
+                    match crate::resource_client::resource_from_rmcp(resource) {
                         Ok(resource) => Some(resource),
                         Err(err) => {
-                            tracing::warn!("Failed to convert MCP resource: {err}");
+                            tracing::warn!(server = %name, uri = %uri, "Failed to convert MCP resource: {err}");
+                            errors.push(McpServerCollectionError::new(
+                                name.clone(),
+                                format!("Failed to convert MCP resource {uri:?}"),
+                            ));
                             None
                         }
-                    },
-                )
+                    }
+                })
                 .collect::<Vec<_>>();
             (name, resources)
         })
@@ -704,6 +755,7 @@ fn convert_mcp_resources(
 
 fn convert_mcp_resource_templates(
     resource_templates: HashMap<String, Vec<rmcp::model::ResourceTemplate>>,
+    errors: &mut Vec<McpServerCollectionError>,
 ) -> HashMap<String, Vec<ResourceTemplate>> {
     resource_templates
         .into_iter()
@@ -717,7 +769,11 @@ fn convert_mcp_resource_templates(
                     match converted {
                         Ok(template) => Some(template),
                         Err(err) => {
-                            tracing::warn!("Failed to convert MCP resource template (uri_template={uri_template:?}, name={template_name:?}): {err}");
+                            tracing::warn!(server = %name, "Failed to convert MCP resource template (uri_template={uri_template:?}, name={template_name:?}): {err}");
+                            errors.push(McpServerCollectionError::new(
+                                name.clone(),
+                                format!("Failed to convert MCP resource template {template_name:?} ({uri_template:?})"),
+                            ));
                             None
                         }
                     }
@@ -756,10 +812,19 @@ async fn collect_mcp_server_status_snapshot_from_manager(
     let server_infos = mcp_connection_manager.list_available_server_infos().await;
 
     let mut tools_by_server = HashMap::<String, HashMap<String, Tool>>::new();
+    let mut tool_errors = Vec::new();
     for tool_info in tools {
-        let raw_tool_name = tool_info.tool.name.to_string();
-        let Some(tool) = protocol_tool_from_rmcp_tool(&raw_tool_name, &tool_info.tool) else {
-            continue;
+        let tool = match protocol_tool_from_rmcp_tool(&tool_info.tool) {
+            Ok(tool) => tool,
+            Err((stage, err)) => {
+                let name = &tool_info.tool.name;
+                tracing::warn!(server = %tool_info.server_name, "Failed to {stage} MCP tool {name:?}: {err}");
+                tool_errors.push(McpServerCollectionError::new(
+                    tool_info.server_name,
+                    format!("Failed to {stage} MCP tool {name:?}"),
+                ));
+                continue;
+            }
         };
         let tool_name = tool.name.clone();
         tools_by_server
@@ -768,15 +833,18 @@ async fn collect_mcp_server_status_snapshot_from_manager(
             .insert(tool_name, tool);
     }
 
+    let mut resource_errors: Vec<_> = resources.errors.into_iter().chain(resource_templates.errors).collect();
     McpServerStatusSnapshot {
         server_infos,
         tools_by_server,
+        tool_errors,
         resources: convert_mcp_resources(
             resources
                 .results
                 .into_iter()
                 .map(|(server, page)| (server, page.resources))
                 .collect(),
+            &mut resource_errors,
         ),
         resource_templates: convert_mcp_resource_templates(
             resource_templates
@@ -784,13 +852,14 @@ async fn collect_mcp_server_status_snapshot_from_manager(
                 .into_iter()
                 .map(|(server, page)| (server, page.resource_templates))
                 .collect(),
+            &mut resource_errors,
         ),
-        resource_errors: resources
-            .errors
-            .into_iter()
-            .chain(resource_templates.errors)
-            .collect(),
+        resource_errors,
         auth_statuses: auth_statuses_from_entries(&auth_status_entries),
+        auth_errors: auth_status_entries
+            .into_iter()
+            .filter_map(|(name, entry)| entry.auth_error().map(|error| (name, error)))
+            .collect(),
         server_names,
     }
 }

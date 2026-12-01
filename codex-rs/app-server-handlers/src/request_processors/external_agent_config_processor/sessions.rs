@@ -18,6 +18,28 @@ use records::summarize_session;
 
 const SESSION_TITLE_MAX_LEN: usize = 120;
 
+#[derive(Default)]
+pub(super) struct SessionImportSelection {
+    requested: std::collections::HashSet<PathBuf>,
+    canonical: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
+}
+
+fn session_selection_failures(
+    result: &mut ExternalAgentConfigImportTypeResult,
+    item: &ExternalAgentConfigMigrationItem,
+    selected: &[&ExternalAgentSessionMigration],
+    stage: &str,
+    message: String,
+) {
+    if selected.is_empty() {
+        result.failures.push(failure(item, stage, message, None));
+    } else {
+        result.failures.extend(selected.iter().map(|session| {
+            failure(item, stage, message.clone(), Some(session.path.display().to_string()))
+        }));
+    }
+}
+
 type ExternalAgentSessionMigration = codex_app_server_protocol_types::SessionMigration;
 
 #[derive(Debug, Clone)]
@@ -139,29 +161,41 @@ impl ExternalAgentConfigRequestProcessor {
             .filter(|store| store.supports_durable_session_import())
     }
 
-    pub(super) async fn import_session_item(&self, item: ExternalAgentConfigMigrationItem) -> ExternalAgentConfigImportTypeResult {
+    pub(super) async fn import_session_item(
+        &self,
+        item: ExternalAgentConfigMigrationItem,
+        selection: &mut SessionImportSelection,
+    ) -> ExternalAgentConfigImportTypeResult {
         let mut result = ExternalAgentConfigImportTypeResult { item_type: item.item_type, successes: Vec::new(), failures: Vec::new() };
+        let selected: Vec<_> = item.details.iter().flat_map(|details| &details.sessions)
+            .filter(|session| selection.requested.insert(session.path.clone()))
+            .collect();
+        // Explicitly empty or entirely duplicate selections have no work.
+        // A missing details object retains its existing error path.
+        if item.details.is_some() && selected.is_empty() {
+            return result;
+        }
         let Some(thread_store) = self.durable_session_import_store() else {
-            result.failures.push(failure(
-                &item,
-                "session_prepare",
+            session_selection_failures(
+                &mut result, &item, &selected, "session_prepare",
                 "the selected thread store does not support durable external session imports".to_string(),
-                None,
-            ));
+            );
             return result;
         };
         let cancellation = self.shutdown.child_token();
         let _permit = tokio::select! {
             _ = cancellation.cancelled() => {
-                result.failures.push(failure(&item, "session_permit", "session import cancelled".to_string(), None));
+                session_selection_failures(
+                    &mut result, &item, &selected, "session_permit", "session import cancelled".to_string(),
+                );
                 return result;
             },
             permit = self.session_imports.lock() => permit,
         };
-        let Some(details) = item.details.as_ref() else {
+        if item.details.is_none() {
             result.failures.push(failure(&item, "session_prepare", "sessions migration item is missing details".to_string(), None));
             return result;
-        };
+        }
         let home = self.codex_home.clone();
         let token = cancellation.clone();
         // This task is already owned by complete_import's TaskTracker. Keep the OS
@@ -169,17 +203,18 @@ impl ExternalAgentConfigRequestProcessor {
         let mut ledger = match tokio::task::spawn_blocking(move || ledger::lock_import_ledger(&home, Some(&token))).await {
             Ok(Ok(ledger)) => ledger,
             Ok(Err(err)) => {
-                result.failures.push(failure(&item, "session_ledger", err.to_string(), None));
+                session_selection_failures(&mut result, &item, &selected, "session_ledger", err.to_string());
                 return result;
             },
             Err(err) => {
-                result.failures.push(failure(&item, "session_ledger", format!("session ledger task failed: {err}"), None));
+                session_selection_failures(
+                    &mut result, &item, &selected, "session_ledger", format!("session ledger task failed: {err}"),
+                );
                 return result;
             },
         };
         let external_home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")).join(".claude");
-        let mut selected = std::collections::HashSet::new();
-        for session in &details.sessions {
+        for session in selected {
             if cancellation.is_cancelled() {
                 result.failures.push(failure(&item, "session_prepare", "session import cancelled".to_string(), Some(session.path.display().to_string())));
                 continue;
@@ -188,6 +223,7 @@ impl ExternalAgentConfigRequestProcessor {
             let external_home = external_home.clone();
             let source = session.path.display().to_string();
             let token = cancellation.clone();
+            let canonical_selection = selection.canonical.clone();
             let prepared = tokio::task::spawn_blocking(move || {
                 let prepared = (|| {
                     let mut session = session;
@@ -197,18 +233,20 @@ impl ExternalAgentConfigRequestProcessor {
                         return Err(io::Error::new(io::ErrorKind::InvalidInput, "external agent session was not detected beneath .claude/projects"));
                     }
                     // Request aliases must be rejected before parsing/conversion.
-                    if !selected.insert(path.clone()) {
+                    if !canonical_selection.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(path.clone())
+                    {
                         return Ok(None);
                     }
                     session.path = path;
                     prepare_validated_session_import(&mut ledger, session, &token)
                 })();
-                (ledger, selected, prepared)
+                (ledger, prepared)
             }).await;
             let prepared = match prepared {
-                Ok((returned_ledger, returned_selected, prepared)) => {
+                Ok((returned_ledger, prepared)) => {
                     ledger = returned_ledger;
-                    selected = returned_selected;
                     prepared
                 },
                 Err(err) => {

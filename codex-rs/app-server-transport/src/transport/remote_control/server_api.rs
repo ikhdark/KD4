@@ -1,10 +1,12 @@
 use super::REMOTE_CONTROL_INSTALLATION_ID_HEADER;
 use super::RemoteControlServiceDeferred;
 use super::auth::RemoteControlConnectionAuth;
+use super::enroll::MissingRemoteAppServer;
 use super::enroll::RemoteControlEnrollment;
 use super::enroll::RemoteControlServerTokenRefreshRequirement;
 use super::enroll::format_headers;
 use super::enroll::preview_remote_control_response_body;
+use super::enroll::response_reports_missing_remote_app_server;
 use super::protocol::EnrollRemoteServerRequest;
 use super::protocol::EnrollRemoteServerResponse;
 use super::protocol::RefreshRemoteServerRequest;
@@ -63,9 +65,7 @@ impl RemoteControlServerRequestError {
     fn is_transient(&self, kind: ErrorKind) -> bool {
         kind == ErrorKind::TimedOut
             || self.status.is_none()
-            || self.status.is_some_and(|status| {
-                status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
-            })
+            || self.status.is_some_and(is_retryable_service_status)
     }
 }
 
@@ -143,7 +143,7 @@ pub(super) async fn refresh_remote_control_server_with_client(
     {
         return Err(io::Error::new(
             ErrorKind::WouldBlock,
-            RemoteControlServiceDeferred(Some(next_refresh_at)),
+            RemoteControlServiceDeferred::new(Some(next_refresh_at)),
         ));
     }
     let refresh_url = enrollment.remote_control_target.refresh_url.clone();
@@ -261,8 +261,7 @@ where
         })?;
     let headers = response.headers().clone();
     let status = response.status();
-    request_state.record_retry_after(status, &headers);
-    let retry_at = parse_retry_after(&headers, OffsetDateTime::now_utc());
+    let retry_at = request_state.record_retry_after(status, &headers);
     let body = super::enroll::read_remote_control_response_body_for_status(response)
         .await
         .map_err(|err| {
@@ -279,11 +278,15 @@ where
     let body_preview = || preview_remote_control_response_body(&body);
     if !status.is_success() {
         let headers_str = format_headers(&headers);
+        let diagnostic = format!(
+            "remote control {response_kind} failed at `{url}`: HTTP {status}, {headers_str}, body: {}",
+            body_preview()
+        );
+        if response_reports_missing_remote_app_server(status, &body) {
+            return Err(MissingRemoteAppServer::io_error(diagnostic));
+        }
         return Err(RemoteControlServerRequestError::io_error(
-            format!(
-                "remote control {response_kind} failed at `{url}`: HTTP {status}, {headers_str}, body: {}",
-                body_preview()
-            ),
+            diagnostic,
             Some(status),
             retry_at,
             /*timed_out*/ false,
@@ -311,6 +314,12 @@ fn update_remote_control_server_token(
             "failed to parse remote control server token expiry from `{url}`: {err}"
         ))
     })?;
+    if token.trim().is_empty() || expires_at <= OffsetDateTime::now_utc() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("remote control server returned an empty or expired token from `{url}`"),
+        ));
+    }
     enrollment.remote_control_token = Some(token);
     enrollment.expires_at = Some(expires_at);
     enrollment.next_refresh_at = None;
@@ -319,9 +328,14 @@ fn update_remote_control_server_token(
 
 pub(super) fn retryable_service_deadline(error: &io::Error) -> Option<Option<OffsetDateTime>> {
     let error = remote_control_server_request_error(error)?;
-    error.status
-        .is_some_and(|status| status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
+    error
+        .status
+        .is_some_and(is_retryable_service_status)
         .then_some(error.retry_at)
+}
+
+pub(super) fn is_retryable_service_status(status: StatusCode) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
 }
 
 fn remote_control_server_request_error(

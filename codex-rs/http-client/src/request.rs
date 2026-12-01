@@ -4,6 +4,8 @@ use http::HeaderValue;
 use http::Method;
 use serde::Serialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::io::{self, Write};
 use std::time::Duration;
 
 /// A JSON request body serialized once into reference-counted bytes.
@@ -25,6 +27,45 @@ impl EncodedJsonBody {
             prepared: false,
             generated_content_encoding: None,
         })
+    }
+
+    /// Optionally preserve an identity of the exact JSON bytes without a second
+    /// payload walk at the dispatch callback. Hash in blocks rather than for
+    /// every small fragment emitted by the serializer.
+    pub fn encode_with_sha256<T: Serialize + ?Sized>(
+        value: &T,
+    ) -> Result<(Self, String), serde_json::Error> {
+        #[derive(Default)]
+        struct DigestWriter {
+            bytes: Vec<u8>,
+            hasher: Sha256,
+            hashed: usize,
+        }
+
+        impl Write for DigestWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.bytes.extend_from_slice(bytes);
+                if self.bytes.len() - self.hashed >= 16 * 1024 {
+                    self.hasher.update(&self.bytes[self.hashed..]);
+                    self.hashed = self.bytes.len();
+                }
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut writer = DigestWriter::default();
+        serde_json::to_writer(&mut writer, value)?;
+        writer.hasher.update(&writer.bytes[writer.hashed..]);
+        let hash = format!("{:x}", writer.hasher.finalize());
+        Ok((Self {
+            bytes: Bytes::from(writer.bytes),
+            prepared: false,
+            generated_content_encoding: None,
+        }, hash))
     }
 
     /// Returns the encoded bytes currently stored by this body.
@@ -202,6 +243,55 @@ impl Request {
         };
         self.compression = RequestCompression::None;
         Ok(self)
+    }
+
+    /// Prepare once before async transport retries or request signing, moving
+    /// serialization and compression off the async worker when necessary.
+    pub async fn into_prepared_async(self) -> Result<Self, String> {
+        self.prepare_async(Self::into_prepared).await
+    }
+
+    pub(crate) async fn prepare_for_send_async(
+        self,
+    ) -> Result<(Method, String, PreparedRequestBody), String> {
+        self.prepare_async(|request| {
+            let prepared = request.prepare_body_for_send()?;
+            Ok((request.method, request.url, prepared))
+        })
+        .await
+    }
+
+    async fn prepare_async<T: Send + 'static>(
+        self,
+        prepare: impl FnOnce(Self) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        // A Value has no cheap serialized-size estimate: measuring it on the
+        // async worker would do much of the work this branch is avoiding.
+        let needs_blocking = match self.body.as_ref() {
+            Some(RequestBody::Json(_)) => true,
+            Some(RequestBody::EncodedJson(body)) => {
+                !body.prepared && self.compression != RequestCompression::None
+            }
+            _ => false,
+        };
+        if !needs_blocking {
+            return prepare(self);
+        }
+
+        struct AbortQueuedPreparation(tokio::task::AbortHandle);
+        impl Drop for AbortQueuedPreparation {
+            fn drop(&mut self) {
+                // Running blocking work cannot be preempted, but a cancelled
+                // request must not leave its queued preparation ready to start.
+                self.0.abort();
+            }
+        }
+
+        let worker = tokio::task::spawn_blocking(move || prepare(self));
+        let _abort_on_drop = AbortQueuedPreparation(worker.abort_handle());
+        worker
+            .await
+            .map_err(|error| format!("request preparation task failed: {error}"))?
     }
 
     /// Convert the request body into the exact bytes that will be sent.

@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use codex_code_mode_protocol::CancellationCause;
 use serde_json::Value as JsonValue;
@@ -970,6 +971,20 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
             .delegate
             .notify(call_id, self.cell_id.clone(), text, cancellation_token)
             .await
+    }
+
+    fn nested_parent_joined(
+        &self,
+        runtime_tool_call_id: &str,
+        suspended_at: Instant,
+        resumed_at: Instant,
+    ) {
+        self.inner.delegate.nested_parent_joined(
+            &self.cell_id,
+            runtime_tool_call_id,
+            suspended_at,
+            resumed_at,
+        );
     }
 
     #[expect(

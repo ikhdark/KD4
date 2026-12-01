@@ -479,7 +479,8 @@ const DEFAULT_PROVIDER_AUTH_REFRESH_INTERVAL_MS: u64 = 300_000;
 #[derive(Debug, Clone, Serialize, PartialEq, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ModelProviderAuthInfo {
-    /// Command to execute. Bare names are resolved via `PATH`; paths are resolved against `cwd`.
+    /// Non-blank command to execute. Bare names are resolved via `PATH`; paths are resolved against `cwd`.
+    #[schemars(length(min = 1))]
     pub command: String,
 
     /// Command arguments.

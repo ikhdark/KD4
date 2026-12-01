@@ -33,6 +33,7 @@ impl TopCli {
         let mut inner = top.inner;
         inner.config_overrides = CliConfigOverrides::from_command_levels(&matches);
         inner.shared.apply_sandbox_selection(&matches);
+        inner.apply_cli_image_order(&matches);
         inner
     }
 }

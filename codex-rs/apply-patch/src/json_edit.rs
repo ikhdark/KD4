@@ -4,8 +4,6 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use serde::Deserialize;
-use serde::Deserializer as _;
-use serde::de::Error as _;
 use serde_json::value::RawValue;
 use sha2::Digest;
 use sha2::Sha256;
@@ -18,6 +16,23 @@ use codex_utils_path_uri::PathUri;
 
 // Match the whole-source read_file snapshot limit and bound lexical-tree memory.
 const MAX_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_NODES: usize = 256 * 1024;
+const MAX_OPERATIONS: usize = 1024;
+// Each edit may scan or shift much more text than it replaces.
+const MAX_EDIT_WORK_BYTES: usize = 256 * 1024 * 1024;
+
+/// Retain the actionable location without echoing an unbounded type or field.
+pub(crate) fn bounded_json_error(error: &serde_json::Error) -> String {
+    let rendered = error.to_string();
+    let reason = rendered
+        .rsplit_once(" at line ")
+        .map_or(rendered.as_str(), |(reason, _)| reason);
+    let (reason, suffix) = match reason.char_indices().nth(200) {
+        Some((end, _)) => (&reason[..end], "…"),
+        None => (reason, ""),
+    };
+    format!("{reason}{suffix} at line {} column {}", error.line(), error.column())
+}
 
 pub(crate) fn is_json_chunk(chunk: &UpdateFileChunk) -> bool {
     chunk
@@ -70,21 +85,61 @@ fn apply_operations(source: &str, chunk: &UpdateFileChunk, newline: &str) -> Res
         );
     }
     let payload = chunk.new_lines.join(newline);
-    parse(&payload).map_err(|error| format!("invalid JSON operations: {error}"))?;
-    let operations: Vec<Operation> = serde_json::from_str(&payload)
-        .map_err(|error| format!("invalid JSON operations: {error}"))?;
+    let (_, operations_tree) =
+        parse(&payload, 0, MAX_NODES).map_err(|error| format!("invalid JSON operations: {error}"))?;
+    if operations_tree
+        .children
+        .as_ref()
+        .is_some_and(|entries| !operations_tree.object && entries.len() > MAX_OPERATIONS)
+    {
+        return Err(format!("codex-json supports at most {MAX_OPERATIONS} operations"));
+    }
+    drop(operations_tree);
+    let operations: Vec<Operation> =
+        serde_json::from_str(&payload).map_err(|error| format!("invalid JSON operations: {error}"))?;
     if operations.is_empty() {
         return Err("codex-json operation array must not be empty".into());
     }
+
+    let (root_start, mut root) =
+        parse(source, 0, MAX_NODES).map_err(|error| format!("invalid JSON document: {error}"))?;
     let mut result = source.to_owned();
+    let mut remaining_work = MAX_EDIT_WORK_BYTES;
     for (index, operation) in operations.iter().enumerate() {
-        let root = parse(&result).map_err(|error| format!("invalid JSON document: {error}"))?;
-        let (range, replacement) = edit(&result, &root, operation)
+        let edit = edit(&result, root_start, &root, operation)
             .map_err(|error| format!("JSON operation {}: {error}", index + 1))?;
-        result.replace_range(range, &replacement);
+        let new_len = result.len() - edit.range.len() + edit.replacement.len();
+        if new_len > MAX_DOCUMENT_BYTES {
+            return Err("invalid JSON candidate: JSON structured editing supports documents up to 8 MiB".into());
+        }
+        // Conservatively charge a document-sized unit for the string edit,
+        // pointer search, sibling offset updates, and parsing a dirty subtree.
+        remaining_work = remaining_work
+            .checked_sub(result.len().max(new_len))
+            .ok_or("codex-json edits exceed the 256 MiB aggregate document-work limit")?;
+        let new_end = edit.subtree.end - edit.range.len() + edit.replacement.len();
+        let previous = indexed_node(&root, &edit.path).ok_or("JSON edit index unavailable")?;
+        let unaffected_nodes = root.nodes - previous.nodes;
+        result.replace_range(edit.range, &edit.replacement);
+        let (_, replacement) = parse(
+            &result[edit.subtree.start..new_end],
+            edit.path.len(),
+            MAX_NODES - unaffected_nodes,
+        )
+        .map_err(|error| {
+            if index + 1 == operations.len() {
+                format!("invalid JSON candidate: {error}")
+            } else {
+                format!("invalid JSON document: {error}")
+            }
+        })?;
+        replace_indexed_node(&mut root, &edit.path, replacement)
+            .ok_or("JSON edit index unavailable")?;
     }
-    // Insertion can increase nesting or size beyond either input's own limits.
-    parse(&result).map_err(|error| format!("invalid JSON candidate: {error}"))?;
+    // The original tree and every re-indexed subtree were checked for decoded
+    // duplicate keys; verify the complete final document's JSON framing too.
+    serde_json::from_str::<&RawValue>(&result)
+        .map_err(|error| format!("invalid JSON candidate: {error}"))?;
     Ok(result)
 }
 
@@ -115,106 +170,176 @@ fn present_value<'de, D: serde::Deserializer<'de>>(
 }
 
 struct Node {
-    range: Range<usize>,
+    len: usize,
+    nodes: usize,
     children: Option<Vec<Entry>>,
     object: bool,
 }
 
 struct Entry {
     key: Option<String>,
+    // Offsets are relative to the parent container's opening delimiter.
     start: usize,
+    value_start: usize,
     value: Node,
 }
 
-fn parse(source: &str) -> Result<Node, String> {
+impl Entry {
+    fn value_end(&self, parent_start: usize) -> usize {
+        parent_start + self.value_start + self.value.len
+    }
+}
+
+fn parse(source: &str, depth: usize, node_limit: usize) -> Result<(usize, Node), String> {
     if source.len() > MAX_DOCUMENT_BYTES {
         return Err("JSON structured editing supports documents up to 8 MiB".into());
     }
+    // RawValue validates JSON syntax without normalizing numbers or strings.
+    // Walk its delimiters once to capture offsets; only object keys need
+    // decoding, to reject duplicate keys with different escape spellings.
     let raw: &RawValue = serde_json::from_str(source).map_err(|error| error.to_string())?;
-    node(raw, source, 0).map_err(|error| error.to_string())
-}
-
-// RawValue keeps number/string spelling and delegates JSON grammar to serde.
-// Unlike the bounded read-only pointer index in core, editing must inspect all
-// objects for decoded duplicate keys, including objects outside the target path.
-fn node(raw: &RawValue, source: &str, depth: usize) -> serde_json::Result<Node> {
-    if depth > 128 {
-        return Err(serde_json::Error::custom("JSON nesting exceeds 128 levels"));
-    }
     let text = raw.get();
     let start = text.as_ptr() as usize - source.as_ptr() as usize;
-    let object = text.starts_with('{');
-    let children = if object || text.starts_with('[') {
-        Some(
-            serde_json::Deserializer::from_str(text).deserialize_any(Children {
-                source,
-                depth,
-                start,
-            })?,
-        )
-    } else {
-        None
+    let mut parser = LexicalParser {
+        text,
+        cursor: 0,
+        remaining_nodes: node_limit,
     };
-    Ok(Node {
-        range: start..start + text.len(),
-        children,
-        object,
-    })
+    let root = parser.node(depth)?;
+    Ok((start, root))
 }
 
-struct Children<'a> {
-    source: &'a str,
-    depth: usize,
-    start: usize,
+struct LexicalParser<'a> {
+    text: &'a str,
+    cursor: usize,
+    remaining_nodes: usize,
 }
 
-impl<'de> serde::de::Visitor<'de> for Children<'_> {
-    type Value = Vec<Entry>;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("a JSON object or array")
+impl LexicalParser<'_> {
+    fn byte(&self) -> Option<u8> {
+        self.text.as_bytes().get(self.cursor).copied()
     }
 
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(
-        self,
-        mut sequence: A,
-    ) -> Result<Self::Value, A::Error> {
-        let mut entries = Vec::new();
-        while let Some(raw) = sequence.next_element::<&'de RawValue>()? {
-            let value = node(raw, self.source, self.depth + 1).map_err(A::Error::custom)?;
-            entries.push(Entry {
-                key: None,
-                start: value.range.start,
-                value,
-            });
+    fn whitespace(&mut self) {
+        while matches!(self.byte(), Some(b' ' | b'\n' | b'\r' | b'\t')) {
+            self.cursor += 1;
         }
-        Ok(entries)
     }
 
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut entries = Vec::new();
-        let mut keys = HashSet::new();
-        let mut previous_end = self.start + 1;
-        while let Some((key, raw)) = map.next_entry::<String, &'de RawValue>()? {
-            if !keys.insert(key.clone()) {
-                return Err(A::Error::custom(format!(
-                    "ambiguous duplicate JSON key {key:?}"
-                )));
+    // Called only on strings whose grammar was checked by RawValue. The
+    // skipped byte after a backslash cannot be a string delimiter.
+    fn string(&mut self) {
+        self.cursor += 1;
+        while let Some(byte) = self.byte() {
+            self.cursor += 1;
+            match byte {
+                b'"' => break,
+                b'\\' => self.cursor += 1,
+                _ => {}
             }
-            let value = node(raw, self.source, self.depth + 1).map_err(A::Error::custom)?;
-            let start = self.source[previous_end..value.range.start]
-                .find('"')
-                .map(|offset| previous_end + offset)
-                .ok_or_else(|| A::Error::custom("JSON member address unavailable"))?;
-            previous_end = value.range.end;
-            entries.push(Entry {
-                key: Some(key),
-                start,
-                value,
-            });
         }
-        Ok(entries)
     }
+
+    fn node(&mut self, depth: usize) -> Result<Node, String> {
+        if depth > 128 {
+            return Err("JSON nesting exceeds 128 levels".into());
+        }
+        let before = self.remaining_nodes;
+        self.remaining_nodes = before
+            .checked_sub(1)
+            .ok_or_else(|| format!("JSON structured editing supports at most {MAX_NODES} nodes"))?;
+        let start = self.cursor;
+        let object = self.byte() == Some(b'{');
+        let children = match self.byte() {
+            Some(b'{' | b'[') => {
+                self.cursor += 1;
+                let end = if object { b'}' } else { b']' };
+                let mut entries = Vec::new();
+                let mut keys = HashSet::new();
+                self.whitespace();
+                while self.byte() != Some(end) {
+                    let entry_start = self.cursor;
+                    let key = if object {
+                        self.string();
+                        let key: String = serde_json::from_str(&self.text[entry_start..self.cursor])
+                            .map_err(|error| error.to_string())?;
+                        if !keys.insert(key.clone()) {
+                            return Err(format!("ambiguous duplicate JSON key {key:?}"));
+                        }
+                        self.whitespace();
+                        self.cursor += 1; // Colon.
+                        self.whitespace();
+                        Some(key)
+                    } else {
+                        None
+                    };
+                    let value_start = self.cursor;
+                    let value = self.node(depth + 1)?;
+                    entries.push(Entry {
+                        key,
+                        start: entry_start - start,
+                        value_start: value_start - start,
+                        value,
+                    });
+                    self.whitespace();
+                    if self.byte() == Some(b',') {
+                        self.cursor += 1;
+                        self.whitespace();
+                    }
+                }
+                self.cursor += 1;
+                Some(entries)
+            }
+            Some(b'"') => {
+                self.string();
+                None
+            }
+            _ => {
+                while self.byte().is_some_and(|byte| {
+                    !matches!(byte, b' ' | b'\n' | b'\r' | b'\t' | b',' | b'}' | b']')
+                }) {
+                    self.cursor += 1;
+                }
+                None
+            }
+        };
+        Ok(Node {
+            len: self.cursor - start,
+            nodes: before - self.remaining_nodes,
+            children,
+            object,
+        })
+    }
+}
+
+fn indexed_node<'a>(mut node: &'a Node, path: &[usize]) -> Option<&'a Node> {
+    for &index in path {
+        node = &node.children.as_ref()?.get(index)?.value;
+    }
+    Some(node)
+}
+
+/// Re-index the subtree touched by this operation. Ancestors keep their
+/// existing children and just shift subsequent sibling offsets.
+fn replace_indexed_node(node: &mut Node, path: &[usize], replacement: Node) -> Option<()> {
+    let Some((&index, rest)) = path.split_first() else {
+        *node = replacement;
+        return Some(());
+    };
+    let children = node.children.as_mut()?;
+    let child = &mut children.get_mut(index)?.value;
+    let (old_len, old_nodes) = (child.len, child.nodes);
+    replace_indexed_node(child, rest, replacement)?;
+    let (new_len, new_nodes) = (child.len, child.nodes);
+    node.nodes = node.nodes - old_nodes + new_nodes;
+    if old_len != new_len {
+        node.len = node.len - old_len + new_len;
+        for entry in &mut children[index + 1..] {
+            entry.start = entry.start - old_len + new_len;
+            entry.value_start = entry.value_start - old_len + new_len;
+        }
+    }
+    Some(())
 }
 
 fn pointer(path: &str) -> Result<Vec<String>, String> {
@@ -261,12 +386,21 @@ fn array_index(token: &str, len: usize, add: bool) -> Result<usize, String> {
     Ok(index)
 }
 
+struct Edit {
+    range: Range<usize>,
+    replacement: String,
+    // Address of the node whose contents changed (not necessarily the
+    // pointer target, e.g. the surviving parent of a removal).
+    path: Vec<usize>,
+    subtree: Range<usize>,
+}
+
 fn edit(
     source: &str,
+    root_start: usize,
     root: &Node,
     operation: &Operation,
-) -> Result<(Range<usize>, String), String> {
-    let path = &operation.path;
+) -> Result<Edit, String> {
     let (replacement, add) = match (&operation.op, operation.value.as_deref()) {
         (OperationKind::Add, Some(value)) => (Some(value.get()), true),
         (OperationKind::Replace, Some(value)) => (Some(value.get()), false),
@@ -274,13 +408,23 @@ fn edit(
         (OperationKind::Remove, Some(_)) => return Err("remove must omit value".into()),
         _ => return Err("add and replace require value (which may be null)".into()),
     };
-    let tokens = pointer(path)?;
+    let tokens = pointer(&operation.path)?;
     let Some((last, parents)) = tokens.split_last() else {
         return replacement
-            .map(|value| (root.range.clone(), value.to_owned()))
+            .map(|value| {
+                let range = root_start..root_start + root.len;
+                Edit {
+                    subtree: range.clone(),
+                    range,
+                    replacement: value.to_owned(),
+                    path: Vec::new(),
+                }
+            })
             .ok_or_else(|| "removing the document root would not leave a JSON document".into());
     };
     let mut parent = root;
+    let mut parent_start = root_start;
+    let mut path = Vec::new();
     for token in parents {
         let children = parent
             .children
@@ -294,7 +438,10 @@ fn edit(
         } else {
             array_index(token, children.len(), false)?
         };
-        parent = &children[index].value;
+        let entry = &children[index];
+        path.push(index);
+        parent_start += entry.value_start;
+        parent = &entry.value;
     }
     let children = parent
         .children
@@ -307,30 +454,52 @@ fn edit(
     } else {
         Some(array_index(last, children.len(), add)?)
     };
+    let parent_end = parent_start + parent.len;
+    let in_parent = |range, replacement| Edit {
+        range,
+        replacement,
+        path,
+        subtree: parent_start..parent_end,
+    };
     if let Some(index) = index.filter(|index| *index < children.len()) {
         if !add || parent.object {
             let entry = &children[index];
-            return Ok(match replacement {
-                Some(value) => (entry.value.range.clone(), value.to_owned()),
+            return match replacement {
+                Some(value) => {
+                    let range = parent_start + entry.value_start..entry.value_end(parent_start);
+                    let mut edit = in_parent(range.clone(), value.to_owned());
+                    edit.path.push(index);
+                    edit.subtree = range;
+                    Ok(edit)
+                }
                 None => {
                     // Remove this member's leading trivia, not its successor's
                     // indentation. Last members consume the preceding comma.
+                    let entry_start = parent_start + entry.start;
+                    let entry_end = entry.value_end(parent_start);
                     let range = if let Some(next) = children.get(index + 1) {
                         let start = if index == 0 {
-                            parent.range.start + 1
+                            parent_start + 1
                         } else {
-                            separator_end(source, children[index - 1].value.range.end, entry.start)?
+                            separator_end(
+                                source,
+                                children[index - 1].value_end(parent_start),
+                                entry_start,
+                            )?
                         };
-                        start..separator_end(source, entry.value.range.end, next.start)?
+                        start..separator_end(source, entry_end, parent_start + next.start)?
                     } else if index > 0 {
-                        separator_end(source, children[index - 1].value.range.end, entry.start)? - 1
-                            ..entry.value.range.end
+                        separator_end(
+                            source,
+                            children[index - 1].value_end(parent_start),
+                            entry_start,
+                        )? - 1..entry_end
                     } else {
-                        entry.start..entry.value.range.end
+                        entry_start..entry_end
                     };
-                    (range, String::new())
+                    Ok(in_parent(range, String::new()))
                 }
-            });
+            };
         }
     } else if !add {
         return Err("JSON pointer target does not exist".into());
@@ -340,7 +509,7 @@ fn edit(
         let colon = children
             .first()
             .map(|entry| {
-                let prefix = &source[entry.start..entry.value.range.start];
+                let prefix = &source[parent_start + entry.start..parent_start + entry.value_start];
                 &prefix[prefix.rfind(':').unwrap_or(prefix.len())..]
             })
             .unwrap_or(": ");
@@ -353,35 +522,35 @@ fn edit(
     };
     let index = index.unwrap_or(children.len());
     if children.is_empty() {
-        let inner = &source[parent.range.start + 1..parent.range.end - 1];
+        let inner = &source[parent_start + 1..parent_end - 1];
         // Existing closing whitespace is untouched; use it to lay out the new
         // first member, adding one indent level only for multiline containers.
         if inner.contains('\n') {
-            return Ok((
-                parent.range.start + 1..parent.range.start + 1,
+            return Ok(in_parent(
+                parent_start + 1..parent_start + 1,
                 format!("{inner}{}{member}", indent_unit(source)),
             ));
         }
-        let end = parent.range.end - 1;
-        return Ok((end..end, format!("{member}{inner}")));
+        let end = parent_end - 1;
+        return Ok(in_parent(end..end, format!("{member}{inner}")));
     }
     let sibling = index.min(children.len() - 1);
     let separator_start = if sibling == 0 {
-        parent.range.start + 1
+        parent_start + 1
     } else {
         separator_end(
             source,
-            children[sibling - 1].value.range.end,
-            children[sibling].start,
+            children[sibling - 1].value_end(parent_start),
+            parent_start + children[sibling].start,
         )?
     };
-    let whitespace = &source[separator_start..children[sibling].start];
+    let whitespace = &source[separator_start..parent_start + children[sibling].start];
     if index < children.len() {
-        let start = children[index].start;
-        Ok((start..start, format!("{member},{whitespace}")))
+        let start = parent_start + children[index].start;
+        Ok(in_parent(start..start, format!("{member},{whitespace}")))
     } else {
-        let end = children[children.len() - 1].value.range.end;
-        Ok((end..end, format!(",{whitespace}{member}")))
+        let end = children[children.len() - 1].value_end(parent_start);
+        Ok(in_parent(end..end, format!(",{whitespace}{member}")))
     }
 }
 

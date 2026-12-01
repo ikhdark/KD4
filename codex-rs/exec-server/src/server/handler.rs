@@ -457,6 +457,14 @@ impl ExecServerHandler {
         self.file_system.read_file(params).await
     }
 
+    pub(crate) async fn fs_read_regular_file(
+        &self,
+        params: FsReadFileParams,
+    ) -> Result<Option<FsReadFileResponse>, JSONRPCErrorError> {
+        self.require_initialized_for("filesystem")?;
+        self.file_system.read_regular_file(params).await
+    }
+
     pub(crate) async fn fs_read_file_bounded(
         &self,
         params: FsReadFileBoundedParams,

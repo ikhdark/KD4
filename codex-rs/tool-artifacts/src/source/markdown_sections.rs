@@ -28,6 +28,7 @@ pub(super) fn sections(
     source: &str,
     sha256: &str,
     deadline: Instant,
+    include_outline: bool,
 ) -> Option<Vec<ToolProjectionSection>> {
     let extension = std::path::Path::new(path).extension()?.to_str()?;
     if !extension.eq_ignore_ascii_case("md") && !extension.eq_ignore_ascii_case("markdown") {
@@ -115,6 +116,8 @@ pub(super) fn sections(
             recovery_chunk_bytes: None,
         });
     }
-    sections.extend(super::code_sections::outline_sections(headings.iter()));
+    if include_outline {
+        sections.extend(super::code_sections::outline_sections(headings.iter(), deadline)?);
+    }
     (Instant::now() < deadline).then_some(sections)
 }

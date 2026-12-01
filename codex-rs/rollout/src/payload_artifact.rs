@@ -4,7 +4,6 @@ use codex_protocol::protocol::RolloutItem;
 use sha2::Digest;
 use sha2::Sha256;
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::io;
 use std::io::BufRead;
 use std::io::Read;
@@ -256,8 +255,11 @@ fn validate_oversized_dependency_line(
 pub async fn payload_dependency_versions(path: &Path) -> io::Result<Vec<PayloadDependencyVersion>> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let file = std::fs::File::open(&path)?;
-        let input: Box<dyn Read> = if path.extension().is_some_and(|extension| extension == "zst") {
+        let (physical, file) = crate::compression::open_rollout_file_with_retry(&path)?;
+        let input: Box<dyn Read> = if physical
+            .extension()
+            .is_some_and(|extension| extension == "zst")
+        {
             Box::new(zstd::stream::read::Decoder::new(file)?)
         } else {
             Box::new(file)
@@ -322,8 +324,12 @@ async fn scan_named_payload_versions(
         if let Some(stop) = stop {
             stop.check()?;
         }
-        let file = BackfillReader(std::fs::File::open(&path)?, stop);
-        let input: Box<dyn Read + '_> = if path.extension().is_some_and(|extension| extension == "zst") {
+        let (physical, file) = crate::compression::open_rollout_file_with_retry(&path)?;
+        let file = BackfillReader(file, stop);
+        let input: Box<dyn Read + '_> = if physical
+            .extension()
+            .is_some_and(|extension| extension == "zst")
+        {
             Box::new(zstd::stream::read::Decoder::new(file)?)
         } else {
             Box::new(file)
@@ -373,9 +379,134 @@ fn version_matches(version: &PayloadDependencyVersion) -> bool {
     dependency_stamp(&version.path) == version.stamp
 }
 
-// Path ordering deduplicates payloads within one rollout; each fresh Arc is
-// also the identity of one enrollment, independent of the file's content hash.
-type PendingPayloads = Mutex<BTreeSet<Arc<Path>>>;
+// Path ordering deduplicates payloads within one rollout. Each value Arc
+// identifies one enrollment, independently of both the path and the file version.
+type PendingPayloads = Mutex<BTreeMap<Arc<Path>, Arc<PayloadEnrollment>>>;
+
+struct PayloadEnrollment {
+    pre_synced: Option<PayloadBodyVersion>,
+}
+
+// Only a successful no-clobber publication supplies this proof. Length and
+// timestamps alone do not identify a file after replacement; identity alone
+// would not detect a later in-place change.
+#[derive(PartialEq, Eq)]
+struct PayloadBodyVersion {
+    #[cfg(unix)]
+    identity: (u64, u64),
+    #[cfg(unix)]
+    version: (u64, i64, i64, i64, i64),
+    #[cfg(windows)]
+    identity: (u64, [u8; 16]),
+    #[cfg(windows)]
+    version: (u64, i64, i64, i64),
+}
+
+impl PayloadBodyVersion {
+    #[cfg(unix)]
+    fn from_metadata(metadata: &std::fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+
+        (metadata.is_file() && metadata.ino() != 0).then(|| Self {
+            identity: (metadata.dev(), metadata.ino()),
+            version: (
+                metadata.len(),
+                metadata.mtime(),
+                metadata.mtime_nsec(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
+        })
+    }
+
+    fn from_file(file: &std::fs::File) -> Option<Self> {
+        #[cfg(unix)]
+        return Self::from_metadata(&file.metadata().ok()?);
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            use windows_sys::Win32::Storage::FileSystem::FILE_BASIC_INFO;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ID_INFO;
+            use windows_sys::Win32::Storage::FileSystem::FileBasicInfo;
+            use windows_sys::Win32::Storage::FileSystem::FileIdInfo;
+            use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandleEx;
+
+            let metadata = file.metadata().ok()?;
+            if !metadata.is_file() {
+                return None;
+            }
+            let handle = file.as_raw_handle().cast();
+            let mut identity = std::mem::MaybeUninit::<FILE_ID_INFO>::uninit();
+            let mut basic = std::mem::MaybeUninit::<FILE_BASIC_INFO>::uninit();
+            // SAFETY: both output buffers match their information class, and
+            // the file owns a live handle for the duration of the calls.
+            let (identity, basic) = unsafe {
+                if GetFileInformationByHandleEx(
+                    handle,
+                    FileIdInfo,
+                    identity.as_mut_ptr().cast(),
+                    std::mem::size_of::<FILE_ID_INFO>() as u32,
+                ) == 0
+                    || GetFileInformationByHandleEx(
+                        handle,
+                        FileBasicInfo,
+                        basic.as_mut_ptr().cast(),
+                        std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+                    ) == 0
+                {
+                    return None;
+                }
+                (identity.assume_init(), basic.assume_init())
+            };
+            let id = identity.FileId.Identifier;
+            (id != [0; 16] && basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0).then(|| {
+                Self {
+                    identity: (identity.VolumeSerialNumber, id),
+                    version: (
+                        metadata.len(),
+                        basic.CreationTime,
+                        basic.LastWriteTime,
+                        basic.ChangeTime,
+                    ),
+                }
+            })
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = file;
+            None
+        }
+    }
+
+    fn at_path(path: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        return Self::from_metadata(&std::fs::symlink_metadata(path).ok()?);
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
+
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .security_qos_flags(SECURITY_IDENTIFICATION)
+                .open(path)
+                .ok()?;
+            Self::from_file(&file)
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = path;
+            None
+        }
+    }
+}
 
 #[derive(Default)]
 struct PendingRollout {
@@ -446,7 +577,7 @@ pub(crate) async fn sync_payload_artifacts(path: &Path) -> io::Result<()> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .cloned()
+            .map(|(path, entry)| (Arc::clone(path), Arc::clone(entry)))
             .collect::<Vec<_>>();
         // Don't keep the full set alive during I/O after its last owner leaves.
         // An old barrier cannot acknowledge a successor's re-enrolled payloads.
@@ -455,8 +586,18 @@ pub(crate) async fn sync_payload_artifacts(path: &Path) -> io::Result<()> {
         if pending.is_empty() {
             return Ok(());
         }
-        let parallelism = MAX_CONCURRENT_PAYLOAD_SYNCS;
-        sync_payload_files(&pending, parallelism, |path| {
+        // Verify the published identity before skipping any body flush. Keep
+        // all enrollments pending until the namespace barrier also succeeds.
+        let unsynced = pending
+            .iter()
+            .filter(|(path, entry)| {
+                !entry.pre_synced.as_ref().is_some_and(|version| {
+                    PayloadBodyVersion::at_path(path).as_ref() == Some(version)
+                })
+            })
+            .map(|(path, _)| Arc::clone(path))
+            .collect::<Vec<_>>();
+        sync_payload_files(&unsynced, MAX_CONCURRENT_PAYLOAD_SYNCS, |path| {
             std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -467,9 +608,9 @@ pub(crate) async fn sync_payload_artifacts(path: &Path) -> io::Result<()> {
         std::fs::File::open(&directory)?.sync_all()?;
         if let Some(payloads) = generation.upgrade() {
             let mut current = payloads.lock().unwrap_or_else(PoisonError::into_inner);
-            for path in &pending {
+            for (path, enrolled) in &pending {
                 let key = path.as_ref();
-                if current.get(key).is_some_and(|entry| Arc::ptr_eq(entry, path)) {
+                if current.get(key).is_some_and(|entry| Arc::ptr_eq(entry, enrolled)) {
                     current.remove(key);
                 }
             }
@@ -619,46 +760,48 @@ fn reclaim_abandoned_payload_stages(
         if tag.is_empty() || !tag.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
             continue;
         }
-        let path = entry.path();
-        let metadata = std::fs::symlink_metadata(&path)?;
-        if !metadata.is_file()
-            || !now
-                .duration_since(metadata.modified()?)
-                .is_ok_and(|age| age >= PAYLOAD_STAGE_GRACE)
-        {
-            continue;
-        }
-        let owner = std::fs::File::options()
-            .read(true)
-            .write(true)
-            .open(&path)?;
-        match owner.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => continue,
-            Err(error) => return Err(error.into()),
-        }
-        // Recheck after admission; never remove a fresh/replaced pathname based
-        // on the inventory's age. Final CAS objects and legacy anonymous names
-        // are deliberately outside this private staging contract.
-        let current = std::fs::symlink_metadata(&path)?;
-        let held = owner.metadata()?;
-        if !current.is_file()
-            || current.len() != held.len()
-            || current.modified()? != held.modified()?
-            || current.created().ok() != held.created().ok()
-            || !now
-                .duration_since(current.modified()?)
-                .is_ok_and(|age| age >= PAYLOAD_STAGE_GRACE)
-        {
-            continue;
-        }
-        match std::fs::remove_file(&path) {
-            Ok(()) => removed += 1,
+        match reclaim_payload_stage(&entry.path(), now) {
+            Ok(true) => removed += 1,
+            Ok(false) => {}
+            // The publisher or another sweeper can settle this name after
+            // enumeration, including before either metadata read or the open.
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
     }
     Ok(removed)
+}
+
+fn reclaim_payload_stage(path: &Path, now: std::time::SystemTime) -> io::Result<bool> {
+    let old_enough = |modified| {
+        now.duration_since(modified)
+            .is_ok_and(|age| age >= PAYLOAD_STAGE_GRACE)
+    };
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.is_file() || !old_enough(metadata.modified()?) {
+        return Ok(false);
+    }
+    let owner = std::fs::File::options().read(true).write(true).open(path)?;
+    match owner.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
+        Err(error) => return Err(error.into()),
+    }
+    // Recheck after admission; never remove a fresh/replaced pathname based
+    // on the inventory's age. Final CAS objects and legacy anonymous names
+    // are deliberately outside this private staging contract.
+    let current = std::fs::symlink_metadata(path)?;
+    let held = owner.metadata()?;
+    if !current.is_file()
+        || current.len() != held.len()
+        || current.modified()? != held.modified()?
+        || current.created().ok() != held.created().ok()
+        || !old_enough(current.modified()?)
+    {
+        return Ok(false);
+    }
+    std::fs::remove_file(path)?;
+    Ok(true)
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -903,16 +1046,18 @@ fn publish_object(
         staged.as_file().sync_all()?;
         Ok::<_, io::Error>(staged)
     };
-    if destination.exists() {
+    let pre_synced = if destination.exists() {
         if verify().is_err() {
             stage()?
                 .persist(&destination)
                 .map_err(|error| error.error)?;
         }
+        None
     } else {
         match stage()?.persist_noclobber(&destination) {
-            // The destination is exactly the complete temporary file we wrote.
-            Ok(_) => {}
+            // Capture the version of the exact synced handle after publication,
+            // not a new path lookup which could observe a replacement.
+            Ok(file) => PayloadBodyVersion::from_file(&file),
             Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
                 if verify().is_err() {
                     error
@@ -920,14 +1065,16 @@ fn publish_object(
                         .persist(&destination)
                         .map_err(|error| error.error)?;
                 }
+                None
             }
             Err(error) => return Err(error.error),
         }
-    }
+    };
     // A preexisting object or a concurrent writer that won admission is
     // verified: never reference a partial, corrupted, or substituted object,
-    // including a preexisting symlink.
-    enroll_payload_path_for_sync(path, destination);
+    // including a preexisting symlink. Reused and repaired names still take
+    // the full barrier path.
+    enroll_payload_for_sync(path, destination, pre_synced);
     Ok(())
 }
 
@@ -1026,9 +1173,14 @@ fn read_object(path: &Path, bytes: u64) -> io::Result<Vec<u8>> {
             "rollout payload is missing, replaced, or incomplete",
         ));
     }
+    let (file, opened) = codex_file_system::open_regular_file_for_read(path)?;
+    if opened.len() != bytes {
+        return Err(io::Error::other(
+            "rollout payload is missing, replaced, or incomplete",
+        ));
+    }
     let mut payload = Vec::new();
-    std::fs::File::open(path)?
-        .take(bytes.saturating_add(1))
+    file.take(bytes.saturating_add(1))
         .read_to_end(&mut payload)?;
     Ok(payload)
 }
@@ -1217,6 +1369,14 @@ fn check_payload_type(
 }
 
 fn enroll_payload_path_for_sync(path: &Path, destination: PathBuf) {
+    enroll_payload_for_sync(path, destination, None);
+}
+
+fn enroll_payload_for_sync(
+    path: &Path,
+    destination: PathBuf,
+    pre_synced: Option<PayloadBodyVersion>,
+) {
     // A cold reader can observe the compressed representation. All custody
     // and durable barriers use the same materialized plain rollout key.
     let rollout = crate::compression::plain_rollout_path(path);
@@ -1234,6 +1394,6 @@ fn enroll_payload_path_for_sync(path: &Path, destination: PathBuf) {
     let replaced = payloads
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .replace(destination);
+        .insert(destination, Arc::new(PayloadEnrollment { pre_synced }));
     drop(replaced);
 }

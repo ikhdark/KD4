@@ -175,11 +175,15 @@ impl SearchRequestProcessor {
         connection_id: ConnectionId,
         params: FuzzyFileSearchSessionUpdateParams,
     ) -> Result<FuzzyFileSearchSessionUpdateResponse, JSONRPCErrorError> {
-        let FuzzyFileSearchSessionUpdateParams { session_id, query } = params;
+        let FuzzyFileSearchSessionUpdateParams {
+            session_id,
+            query,
+            query_id,
+        } = params;
         let found = {
             let sessions = self.fuzzy_search_sessions.lock().await;
             if let Some(session) = sessions.get(&(connection_id, session_id.clone())) {
-                session.update_query(query);
+                session.update_query(query, query_id);
                 true
             } else {
                 false

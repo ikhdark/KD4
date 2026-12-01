@@ -154,15 +154,17 @@ impl ToolCallAcceptanceGate {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum SamplingAdmission {
-    Allowed,
-    Fenced,
+#[derive(Debug)]
+pub(crate) enum SamplingAdmission<T = ()> {
+    Allowed(T),
+    Fenced(SamplingGenerationId),
+    Closed,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TerminalWakeResult {
     Applied,
+    PersistenceFailed,
     Stale,
 }
 
@@ -285,7 +287,7 @@ impl TurnTerminalCoordinator {
             .terminal_decision_gate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !accept() || self.claimed.load(Ordering::Acquire) {
+        if self.claimed.load(Ordering::Acquire) || self.interaction_released() || !accept() {
             return false;
         }
         self.wake_generation.fetch_add(1, Ordering::AcqRel);
@@ -293,23 +295,33 @@ impl TurnTerminalCoordinator {
             InterruptFenceState::PendingPersistence as u8,
             Ordering::Release,
         );
+        // An older generation is stale now, even while this output is still pending.
+        self.interrupt_resolution_notify.notify_waiters();
         true
     }
 
-    pub(crate) async fn acquire_sampling_admission(&self) -> Option<OwnedMutexGuard<()>> {
+    pub(crate) async fn acquire_sampling_admission(&self) -> SamplingAdmission<OwnedMutexGuard<()>> {
         let guard = Arc::clone(&self.sampling_admission_gate).lock_owned().await;
-        if self.interrupt_pending() {
-            None
-        } else {
-            Some(guard)
-        }
+        self.sampling_admission_with(guard)
     }
 
     pub(crate) fn sampling_admission(&self) -> SamplingAdmission {
+        self.sampling_admission_with(())
+    }
+
+    fn sampling_admission_with<T>(&self, permit: T) -> SamplingAdmission<T> {
+        let _decision = self
+            .terminal_decision_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.interrupt_fence_state().is_fenced() {
-            SamplingAdmission::Fenced
+            // Tie the refusal to this generation, not a later interrupt that
+            // might advance it before the caller starts waiting.
+            SamplingAdmission::Fenced(self.wake_generation_id())
+        } else if self.claimed.load(Ordering::Acquire) || self.interaction_released() {
+            SamplingAdmission::Closed
         } else {
-            SamplingAdmission::Allowed
+            SamplingAdmission::Allowed(permit)
         }
     }
 
@@ -359,21 +371,30 @@ impl TurnTerminalCoordinator {
         TerminalWakeResult::Applied
     }
 
-    pub(crate) fn interrupt_persistence_failed(&self) -> bool {
-        self.interrupt_fence_state() == InterruptFenceState::PersistenceFailed
-    }
-
     pub(crate) async fn wait_for_interrupt_resolution(
         &self,
         expected_generation: &SamplingGenerationId,
     ) -> TerminalWakeResult {
         loop {
             let notified = self.interrupt_resolution_notify.notified();
-            if !self.wake_generation_matches(expected_generation) {
-                return TerminalWakeResult::Stale;
-            }
-            if self.interrupt_fence_state() != InterruptFenceState::PendingPersistence {
-                return TerminalWakeResult::Applied;
+            {
+                // A newer interrupt's durable result cannot resolve an obsolete waiter.
+                let _decision = self
+                    .terminal_decision_gate
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !self.wake_generation_matches(expected_generation) {
+                    return TerminalWakeResult::Stale;
+                }
+                match self.interrupt_fence_state() {
+                    InterruptFenceState::PendingPersistence => {}
+                    InterruptFenceState::PersistenceFailed => {
+                        return TerminalWakeResult::PersistenceFailed;
+                    }
+                    InterruptFenceState::Open | InterruptFenceState::OutputDurable => {
+                        return TerminalWakeResult::Applied;
+                    }
+                }
             }
             notified.await;
         }
@@ -511,6 +532,7 @@ impl UserInputDismissal {
 
 pub(crate) struct PendingUserInput {
     pub(crate) call_id: String,
+    pub(crate) response_key: String,
     pub(crate) args: RequestUserInputArgs,
     pub(crate) dismissal: Option<UserInputDismissal>,
     pub(crate) tx_response: UserInputResponseSender,
@@ -626,12 +648,14 @@ impl TurnState {
     pub(crate) fn remove_matching_user_input(
         &mut self,
         key: &str,
+        reply_id: &str,
         call_id: Option<&str>,
     ) -> Option<PendingUserInput> {
         let pending = self.pending_user_input.get(key)?;
         let matches = match call_id {
-            Some(call_id) => call_id == pending.call_id,
-            None => self.user_input_request_counts.get(key) == Some(&1),
+            Some(call_id) => reply_id == key && call_id == pending.call_id,
+            None => reply_id == pending.response_key
+                || (reply_id == key && self.user_input_request_counts.get(key) == Some(&1)),
         };
         if matches {
             self.pending_user_input.remove(key)

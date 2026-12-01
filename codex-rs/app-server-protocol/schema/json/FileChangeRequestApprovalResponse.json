@@ -11,7 +11,7 @@
           "type": "string"
         },
         {
-          "description": "User approved the file changes and future changes to the same files should run without prompting.",
+          "description": "User approved these file changes and allows reuse for the same files in the same session and approval scope. This does not grant access to a directory.",
           "enum": [
             "acceptForSession"
           ],

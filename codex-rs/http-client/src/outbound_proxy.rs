@@ -9,10 +9,16 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::sync::Arc;
+use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::Weak;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use std::time::Instant;
+
+use tokio::sync::Notify;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use tokio::sync::Semaphore;
 
@@ -29,8 +35,10 @@ use thiserror::Error;
 const SYSTEM_PROXY_SUCCESS_CACHE_TTL: Duration = Duration::from_secs(60);
 const SYSTEM_PROXY_UNAVAILABLE_CACHE_TTL: Duration = Duration::from_secs(5);
 const SYSTEM_PROXY_CACHE_MAX_ENTRIES: usize = 256;
+// Bound native jobs from async callers without serializing distinct destinations.
+// The key lease below suppresses duplicate lookups across both sync and async callers.
 #[cfg(any(target_os = "windows", target_os = "macos"))]
-static ASYNC_SYSTEM_PROXY_RESOLUTION_PERMIT: Semaphore = Semaphore::const_new(1);
+static ASYNC_SYSTEM_PROXY_CAPACITY: Semaphore = Semaphore::const_new(8);
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -228,53 +236,96 @@ impl HttpClientFactory {
         &self,
         request_url: String,
     ) -> io::Result<OutboundProxyRoute> {
-        if matches!(
-            self.outbound_proxy_policy,
-            OutboundProxyPolicy::ReqwestDefault
-        ) {
-            return Ok(OutboundProxyRoute::TransportDefault);
-        }
-
-        if let Some(route) = self.cached_proxy_route(&request_url) {
-            return Ok(route);
-        }
-
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        return Ok(self.resolve_proxy_route(&request_url));
-
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
-        {
-            let permit = ASYNC_SYSTEM_PROXY_RESOLUTION_PERMIT
-                .acquire()
-                .await
-                .map_err(io::Error::other)?;
-            if let Some(route) = self.cached_proxy_route(&request_url) {
-                return Ok(route);
-            }
-            let factory = self.clone();
-            tokio::task::spawn_blocking(move || {
-                // Keep the permit with the blocking task: cancelling the caller must not allow a
-                // second PAC/WinHTTP lookup to start while this one is still running.
-                let _permit = permit;
-                factory.resolve_proxy_route(&request_url)
-            })
+        self.resolve_proxy_route_with_deadline(request_url, None)
             .await
-            .map_err(io::Error::other)
+            .map(|(route, _)| route)
+    }
+
+    /// Resolves a route and returns the exact cache decision used by this request.
+    #[doc(hidden)]
+    pub async fn resolve_proxy_route_with_deadline(
+        &self,
+        request_url: String,
+        deadline: Option<tokio::time::Instant>,
+    ) -> io::Result<(OutboundProxyRoute, ProxyDecisionToken)> {
+        check_resolution_deadline(deadline)?;
+        if self.outbound_proxy_policy == OutboundProxyPolicy::ReqwestDefault {
+            return Ok((OutboundProxyRoute::TransportDefault, ProxyDecisionToken(None)));
+        }
+        let env_proxy_kind = EnvProxyKind::from_request_url(&request_url);
+        let request_url = proxy_resolution_url(&request_url);
+        let Some(origin) = RequestOrigin::parse(&request_url) else {
+            return Ok((OutboundProxyRoute::Direct, ProxyDecisionToken(None)));
+        };
+        let key = system_proxy_cache_key(&request_url);
+        let resolved = if let Some(resolved) = cached_system_proxy_decision(&key) {
+            resolved
+        } else {
+            let gate = system_proxy_resolution_gate(key);
+            let lease = with_resolution_deadline(deadline, gate.acquire_async()).await?;
+            check_resolution_deadline(deadline)?;
+            if let Some(resolved) = cached_system_proxy_decision(&key) {
+                resolved
+            } else {
+                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                {
+                    let _lease = lease;
+                    lookup_system_proxy(key, &request_url, &origin, &|| false)
+                        .ok_or_else(proxy_resolution_interrupted)?
+                }
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                {
+                    let permit =
+                        with_resolution_deadline(deadline, ASYNC_SYSTEM_PROXY_CAPACITY.acquire())
+                            .await?
+                            .map_err(io::Error::other)?;
+                    check_resolution_deadline(deadline)?;
+                    let mut cancel = CancelSystemProxyLookup::default();
+                    let cancelled = Arc::clone(&cancel.cancelled);
+                    let request_url = request_url.into_owned();
+                    let worker = tokio::task::spawn_blocking(move || {
+                        // Keep custody until native work has either finished or been cancelled.
+                        let (_lease, _permit) = (lease, permit);
+                        let is_cancelled = || {
+                            cancelled.load(Ordering::Acquire)
+                                || check_resolution_deadline(deadline).is_err()
+                        };
+                        lookup_system_proxy(key, &request_url, &origin, &is_cancelled)
+                    });
+                    cancel.worker = Some(worker.abort_handle());
+                    let resolved = with_resolution_deadline(deadline, worker)
+                        .await?
+                        .map_err(io::Error::other)?;
+                    check_resolution_deadline(deadline)?;
+                    resolved.ok_or_else(proxy_resolution_interrupted)?
+                }
+            }
+        };
+        check_resolution_deadline(deadline)?;
+        Ok((
+            route_from_system_decision(env_proxy_kind, resolved.decision),
+            ProxyDecisionToken(Some((key, resolved.generation))),
+        ))
+    }
+
+    /// Retires a route only if it is still the decision used by the failed attempt.
+    #[doc(hidden)]
+    pub fn invalidate_cached_proxy_route_if_current(&self, token: ProxyDecisionToken) {
+        let Some((key, generation)) = token.0 else {
+            return;
+        };
+        if self.outbound_proxy_policy != OutboundProxyPolicy::RespectSystemProxy {
+            return;
+        }
+        let mut cache = lock_proxy_cache();
+        if cache.entries.get(&key).is_some_and(|entry| entry.resolved.generation == generation) {
+            cache.entries.remove(&key);
         }
     }
 
-    fn cached_proxy_route(&self, request_url: &str) -> Option<OutboundProxyRoute> {
-        let env_proxy_kind = EnvProxyKind::from_request_url(request_url);
-        let request_url = proxy_resolution_url(request_url);
-        if RequestOrigin::parse(&request_url).is_none() {
-            return Some(OutboundProxyRoute::Direct);
-        }
-        cached_system_proxy_decision(&request_url)
-            .map(|decision| route_from_system_decision(env_proxy_kind, decision))
-    }
-
-    /// Discard a failed pre-dispatch route so the next lookup consults the OS.
-    /// This never authorizes replay after a request may have reached its peer.
+    /// Discard cached OS routing when the caller intentionally invalidates by destination.
+    /// Connection failure handling should instead use the decision-scoped method so a stale
+    /// attempt cannot retire a newer result.
     pub fn invalidate_cached_proxy_route(&self, request_url: &str) {
         if self.outbound_proxy_policy != OutboundProxyPolicy::RespectSystemProxy {
             return;
@@ -283,11 +334,7 @@ impl HttpClientFactory {
             let key = system_proxy_cache_key(&proxy_resolution_url(request_url));
             let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             cache.entries.remove(&key);
-            // The resolution lock allows at most one publisher. Fence it only
-            // when this is the authority that was invalidated.
-            if cache.publisher == Some(key) {
-                cache.publisher = None;
-            }
+            cache.publishers.remove(&key);
         }
     }
 
@@ -426,9 +473,12 @@ impl EnvProxyKind {
 }
 
 fn proxy_resolution_url(request_url: &str) -> Cow<'_, str> {
-    if let Some(suffix) = request_url.strip_prefix("wss://") {
+    let Some((scheme, suffix)) = request_url.split_once("://") else {
+        return Cow::Borrowed(request_url);
+    };
+    if scheme.eq_ignore_ascii_case("wss") {
         Cow::Owned(format!("https://{suffix}"))
-    } else if let Some(suffix) = request_url.strip_prefix("ws://") {
+    } else if scheme.eq_ignore_ascii_case("ws") {
         Cow::Owned(format!("http://{suffix}"))
     } else {
         Cow::Borrowed(request_url)
@@ -501,8 +551,7 @@ fn configure_builder_for_resolved_route(
         OutboundProxyRoute::Fallback { .. } => Err(BuildRouteAwareHttpClientError::OrderedProxyRoutesRequireFacade),
         OutboundProxyRoute::Direct => Ok(builder.no_proxy()),
         OutboundProxyRoute::Proxy { url, no_proxy } => {
-            let no_proxy = no_proxy.as_deref().and_then(reqwest::NoProxy::from_string);
-            configure_concrete_proxy(builder, route_class, url, no_proxy)
+            configure_concrete_proxy(builder, route_class, url, no_proxy.as_deref())
         }
     }
 }
@@ -511,15 +560,23 @@ fn configure_concrete_proxy(
     builder: reqwest::ClientBuilder,
     route_class: ClientRouteClass,
     proxy_url: &str,
-    no_proxy: Option<reqwest::NoProxy>,
+    no_proxy: Option<&str>,
 ) -> Result<reqwest::ClientBuilder, BuildRouteAwareHttpClientError> {
-    let proxy = match reqwest::Proxy::all(proxy_url) {
-        Ok(proxy) => proxy,
-        Err(_source) => {
-            return Err(BuildRouteAwareHttpClientError::InvalidProxyConfig { route_class });
-        }
+    let invalid = |_| BuildRouteAwareHttpClientError::InvalidProxyConfig { route_class };
+    let proxy = reqwest::Proxy::all(proxy_url).map_err(invalid)?;
+    let proxy = if let Some(no_proxy) = no_proxy {
+        let no_proxy = no_proxy.to_owned();
+        let proxy_url = proxy_url.to_owned();
+        // A fixed client can follow redirects or serve other targets. Keep the snapshot
+        // and use our shared WebSocket bypass policy at every destination instead of
+        // freezing an initial bypass into a direct-only client.
+        reqwest::Proxy::custom(move |destination| {
+            (!proxy_bypasses_url(&no_proxy, destination.as_str())).then(|| proxy_url.clone())
+        })
+    } else {
+        proxy
     };
-    Ok(builder.no_proxy().proxy(proxy.no_proxy(no_proxy)))
+    Ok(builder.no_proxy().proxy(proxy))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -544,7 +601,7 @@ impl RequestOrigin {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum SystemProxyDecision {
     Direct,
     Proxy { url: String },
@@ -553,117 +610,253 @@ enum SystemProxyDecision {
     Unavailable { failure: RouteFailureClass },
 }
 
+/// Opaque identity of a concrete system decision, independent of the route's proxy secrets.
+#[derive(Clone, Copy)]
+pub struct ProxyDecisionToken(Option<([u8; 32], u64)>);
+
+#[derive(Clone)]
+struct ResolvedSystemProxy {
+    decision: SystemProxyDecision,
+    generation: u64,
+}
+
 fn resolve_system_proxy(request_url: &str, origin: &RequestOrigin) -> SystemProxyDecision {
-    let cache = SYSTEM_PROXY_CACHE.get_or_init(Default::default);
-    let cache_key = system_proxy_cache_key(request_url);
-    {
-        // Entries are self-contained; interrupted eviction or insertion leaves the
-        // remaining decisions valid, so poisoning need not disable proxy routing.
-        let mut cache = cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(decision) =
-            cached_system_proxy_decision_from_cache(&mut cache.entries, &cache_key, Instant::now())
-        {
-            return decision;
-        }
+    let key = system_proxy_cache_key(request_url);
+    if let Some(resolved) = cached_system_proxy_decision(&key) {
+        return resolved.decision;
     }
+    let _lease = system_proxy_resolution_gate(key).acquire_sync();
+    if let Some(resolved) = cached_system_proxy_decision(&key) {
+        return resolved.decision;
+    }
+    lookup_system_proxy(key, request_url, origin, &|| false)
+        .expect("synchronous proxy lookup was not cancelled")
+        .decision
+}
 
-    // Serialize misses, not cache hits. Keep ownership through publication, and recheck
-    // after waiting so competing callers still share a single platform lookup.
-    // This lock carries no state: a panicking resolver can safely be retried.
-    let _resolution = SYSTEM_PROXY_RESOLUTION_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut decisions = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(decision) =
-        cached_system_proxy_decision_from_cache(&mut decisions.entries, &cache_key, Instant::now())
-    {
-        return decision;
+fn lookup_system_proxy(
+    key: [u8; 32],
+    request_url: &str,
+    origin: &RequestOrigin,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Option<ResolvedSystemProxy> {
+    let mut cache = lock_proxy_cache();
+    // For async calls this also runs inside the blocking worker, not just before it was
+    // queued. An expired request must not begin native discovery on a late worker poll.
+    if is_cancelled() {
+        return None;
     }
-    decisions.publisher = Some(cache_key);
-    drop(decisions);
+    cache.next_generation = cache.next_generation.wrapping_add(1);
+    let generation = cache.next_generation;
+    cache.publishers.insert(key, generation);
+    drop(cache);
 
-    // PAC/WPAD can take seconds. Do not hold the cache lock across platform I/O:
-    // unrelated HTTP requests and WebSocket reconnects may already have cached routes.
-    let decision = resolve_platform_system_proxy(request_url, origin);
-    let mut cache = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if cache.publisher.take() == Some(cache_key) {
-        insert_system_proxy_cache_entry(&mut cache.entries, &cache_key, decision.clone(), Instant::now());
+    let publisher = SystemProxyPublisher { key, generation };
+    let decision = resolve_platform_system_proxy(request_url, origin, is_cancelled);
+    let mut cache = lock_proxy_cache();
+    if is_cancelled() {
+        return None;
     }
-    decision
+    let resolved = ResolvedSystemProxy { decision, generation };
+    if cache.publishers.get(&key) == Some(&generation) {
+        insert_system_proxy_cache_entry(&mut cache.entries, key, resolved.clone(), Instant::now());
+    }
+    drop(cache);
+    drop(publisher);
+    Some(resolved)
 }
 
 #[cfg(target_os = "macos")]
-fn resolve_platform_system_proxy(request_url: &str, origin: &RequestOrigin) -> SystemProxyDecision {
-    macos::resolve(request_url, origin)
+fn resolve_platform_system_proxy(
+    request_url: &str,
+    origin: &RequestOrigin,
+    is_cancelled: &dyn Fn() -> bool,
+) -> SystemProxyDecision {
+    macos::resolve(request_url, origin, is_cancelled)
 }
 
 #[cfg(target_os = "windows")]
-fn resolve_platform_system_proxy(request_url: &str, origin: &RequestOrigin) -> SystemProxyDecision {
-    windows::resolve(request_url, origin)
+fn resolve_platform_system_proxy(
+    request_url: &str,
+    origin: &RequestOrigin,
+    is_cancelled: &dyn Fn() -> bool,
+) -> SystemProxyDecision {
+    windows::resolve(request_url, origin, is_cancelled)
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn resolve_platform_system_proxy(
     _request_url: &str,
     _origin: &RequestOrigin,
+    _is_cancelled: &dyn Fn() -> bool,
 ) -> SystemProxyDecision {
     SystemProxyDecision::Unavailable {
         failure: RouteFailureClass::ProxyResolutionUnavailable,
     }
 }
 
-#[derive(Debug, Clone)]
+fn check_resolution_deadline(deadline: Option<tokio::time::Instant>) -> io::Result<()> {
+    if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+        Err(proxy_resolution_timeout())
+    } else {
+        Ok(())
+    }
+}
+
+fn proxy_resolution_timeout() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "system proxy resolution deadline expired")
+}
+
+fn proxy_resolution_interrupted() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "system proxy resolution cancelled")
+}
+
+async fn with_resolution_deadline<T>(
+    deadline: Option<tokio::time::Instant>,
+    work: impl std::future::Future<Output = T>,
+) -> io::Result<T> {
+    check_resolution_deadline(deadline)?;
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, work)
+            .await
+            .map_err(|_| proxy_resolution_timeout()),
+        None => Ok(work.await),
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[derive(Default)]
+struct CancelSystemProxyLookup {
+    cancelled: Arc<AtomicBool>,
+    worker: Option<tokio::task::AbortHandle>,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+impl Drop for CancelSystemProxyLookup {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(worker) = &self.worker {
+            // This prevents a queued blocking job from starting when possible.
+            // A running job instead observes the flag and closes its native work.
+            worker.abort();
+        }
+    }
+}
+
+#[derive(Default)]
+struct ResolutionGate {
+    busy: Mutex<bool>,
+    sync_ready: Condvar,
+    async_ready: Notify,
+}
+
+impl ResolutionGate {
+    fn acquire_sync(self: Arc<Self>) -> ResolutionLease {
+        let mut busy = self.busy.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *busy {
+            busy = self.sync_ready.wait(busy).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *busy = true;
+        drop(busy);
+        ResolutionLease(self)
+    }
+
+    async fn acquire_async(self: Arc<Self>) -> ResolutionLease {
+        loop {
+            // notify_waiters also marks a Notified future created before the state check.
+            let ready = self.async_ready.notified();
+            let acquired = {
+                let mut busy = self.busy.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if *busy {
+                    false
+                } else {
+                    *busy = true;
+                    true
+                }
+            };
+            if acquired {
+                drop(ready);
+                return ResolutionLease(self);
+            }
+            ready.await;
+        }
+    }
+}
+
+struct ResolutionLease(Arc<ResolutionGate>);
+
+impl Drop for ResolutionLease {
+    fn drop(&mut self) {
+        *self.0.busy.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+        self.0.sync_ready.notify_one();
+        self.0.async_ready.notify_waiters();
+    }
+}
+
+fn system_proxy_resolution_gate(key: [u8; 32]) -> Arc<ResolutionGate> {
+    let mut cache = lock_proxy_cache();
+    if let Some(gate) = cache.gates.get(&key).and_then(Weak::upgrade) {
+        return gate;
+    }
+    cache.gates.retain(|_, gate| gate.strong_count() != 0);
+    let gate = Arc::new(ResolutionGate::default());
+    cache.gates.insert(key, Arc::downgrade(&gate));
+    gate
+}
+
+struct SystemProxyPublisher {
+    key: [u8; 32],
+    generation: u64,
+}
+
+impl Drop for SystemProxyPublisher {
+    fn drop(&mut self) {
+        let mut cache = lock_proxy_cache();
+        if cache.publishers.get(&self.key) == Some(&self.generation) {
+            cache.publishers.remove(&self.key);
+        }
+    }
+}
+
 struct CachedSystemProxyDecision {
-    decision: SystemProxyDecision,
+    resolved: ResolvedSystemProxy,
     expires_at: Instant,
 }
 
 #[derive(Default)]
 struct SystemProxyCache {
     entries: HashMap<[u8; 32], CachedSystemProxyDecision>,
-    publisher: Option<[u8; 32]>,
+    gates: HashMap<[u8; 32], Weak<ResolutionGate>>,
+    publishers: HashMap<[u8; 32], u64>,
+    next_generation: u64,
 }
 
 static SYSTEM_PROXY_CACHE: OnceLock<Mutex<SystemProxyCache>> = OnceLock::new();
-static SYSTEM_PROXY_RESOLUTION_LOCK: Mutex<()> = Mutex::new(());
 
-fn cached_system_proxy_decision(request_url: &str) -> Option<SystemProxyDecision> {
-    let cache = SYSTEM_PROXY_CACHE.get_or_init(Default::default);
-    let key = system_proxy_cache_key(request_url);
-    // Only bounded in-memory work holds this lock. Waiting for a short cache mutation
-    // avoids turning a warm hit into a miss queued behind a slow platform lookup.
-    let mut cache = cache
+fn lock_proxy_cache() -> std::sync::MutexGuard<'static, SystemProxyCache> {
+    SYSTEM_PROXY_CACHE
+        .get_or_init(Default::default)
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    cached_system_proxy_decision_from_cache(&mut cache.entries, &key, Instant::now())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn cached_system_proxy_decision_from_cache(
-    cache: &mut HashMap<[u8; 32], CachedSystemProxyDecision>,
-    cache_key: &[u8; 32],
-    now: Instant,
-) -> Option<SystemProxyDecision> {
-    let cached = cache.get(cache_key)?;
-    if cached.expires_at > now {
-        return Some(cached.decision.clone());
+fn cached_system_proxy_decision(key: &[u8; 32]) -> Option<ResolvedSystemProxy> {
+    let mut cache = lock_proxy_cache();
+    let cached = cache.entries.get(key)?;
+    if cached.expires_at > Instant::now() {
+        return Some(cached.resolved.clone());
     }
-    cache.remove(cache_key);
+    cache.entries.remove(key);
     None
 }
 
 fn insert_system_proxy_cache_entry(
     cache: &mut HashMap<[u8; 32], CachedSystemProxyDecision>,
-    cache_key: &[u8; 32],
-    decision: SystemProxyDecision,
+    key: [u8; 32],
+    resolved: ResolvedSystemProxy,
     now: Instant,
 ) {
-    let ttl = match &decision {
+    let ttl = match &resolved.decision {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         SystemProxyDecision::Fallback { .. } => SYSTEM_PROXY_SUCCESS_CACHE_TTL,
         SystemProxyDecision::Direct | SystemProxyDecision::Proxy { .. } => {
@@ -674,7 +867,7 @@ fn insert_system_proxy_cache_entry(
 
     cache.retain(|_, cached| cached.expires_at > now);
     if cache.len() >= SYSTEM_PROXY_CACHE_MAX_ENTRIES
-        && !cache.contains_key(cache_key)
+        && !cache.contains_key(&key)
         && let Some(cache_key_to_evict) = cache
             .iter()
             .min_by_key(|(_, cached)| cached.expires_at)
@@ -683,9 +876,9 @@ fn insert_system_proxy_cache_entry(
         cache.remove(&cache_key_to_evict);
     }
     cache.insert(
-        *cache_key,
+        key,
         CachedSystemProxyDecision {
-            decision,
+            resolved,
             expires_at: now + ttl,
         },
     );
@@ -775,9 +968,11 @@ fn no_proxy_entry_matches_origin(entry: &str, origin: &RequestOrigin) -> bool {
         return wildcard_host_match(&entry, &origin.host);
     }
 
-    origin.host == entry
-        || (origin.host.parse::<std::net::IpAddr>().is_err()
-            && origin.host.ends_with(&format!(".{entry}")))
+    match (origin.host.parse::<std::net::IpAddr>(), entry.parse::<std::net::IpAddr>()) {
+        (Ok(address), Ok(rule)) => address == rule,
+        (Err(_), Err(_)) => origin.host == entry || origin.host.ends_with(&format!(".{entry}")),
+        _ => false,
+    }
 }
 
 fn wildcard_host_match(pattern: &str, host: &str) -> bool {
@@ -912,10 +1107,27 @@ fn proxy_url_from_hostport(proxy_scheme: &str, hostport: &str) -> ParsedProxyLis
     if hostport.is_empty() {
         return ParsedProxyListDecision::Unavailable;
     }
-    if hostport.contains("://") {
-        return ParsedProxyListDecision::Proxy(hostport.to_string());
+    let url = if hostport.contains("://") {
+        hostport.to_owned()
+    } else {
+        format!("{proxy_scheme}://{hostport}")
+    };
+    match validate_native_proxy_url(&url) {
+        Ok(_) => ParsedProxyListDecision::Proxy(url),
+        Err(RouteFailureClass::UnsupportedProxyScheme) => ParsedProxyListDecision::UnsupportedScheme,
+        Err(_) => ParsedProxyListDecision::Unavailable,
     }
-    ParsedProxyListDecision::Proxy(format!("{proxy_scheme}://{hostport}"))
+}
+
+fn validate_native_proxy_url(url: &str) -> Result<reqwest::Url, RouteFailureClass> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| RouteFailureClass::InvalidProxyConfig)?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(RouteFailureClass::UnsupportedProxyScheme);
+    }
+    if parsed.host().is_none() || parsed.port() == Some(0) {
+        return Err(RouteFailureClass::InvalidProxyConfig);
+    }
+    Ok(parsed)
 }
 
 fn proxy_env_value(upper: &str) -> Option<String> {

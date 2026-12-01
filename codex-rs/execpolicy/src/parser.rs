@@ -16,6 +16,10 @@ use starlark::values::none::NoneType;
 use std::cell::RefCell;
 use std::cell::RefMut;
 use std::collections::HashMap;
+use std::collections::HashSet;
+use std::fs::File;
+use std::io;
+use std::io::Read as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -35,6 +39,27 @@ use crate::rule::PrefixRule;
 use crate::rule::RuleRef;
 use crate::rule::validate_match_examples;
 use crate::rule::validate_not_match_examples;
+
+pub(crate) const MAX_POLICY_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_POLICY_EVAL_TICKS: u64 = 10_000_000;
+
+/// Read a UTF-8 policy file without reading more than the limit plus one byte.
+/// Like opening the file, this is blocking I/O.
+pub fn read_policy_file(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(MAX_POLICY_FILE_BYTES)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 == MAX_POLICY_FILE_BYTES {
+        match file.read_exact(&mut [0]) {
+            Ok(()) => return Err(io::Error::new(io::ErrorKind::InvalidData, Error::SourceTooLarge)),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {}
+            Err(error) => return Err(error),
+        }
+    }
+    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
 
 pub struct PolicyParser {
     builder: RefCell<PolicyBuilder>,
@@ -59,23 +84,48 @@ impl PolicyParser {
     /// Parses a policy, tagging parser errors with `policy_identifier` so failures include the
     /// identifier alongside line numbers.
     /// Examples are checked against the declarations available at the end of this file.
+    /// Each file is limited to 64 MiB and 10 million best-effort Starlark ticks.
     /// After an error, discard this parser: evaluation may have partially mutated it.
     pub fn parse(&mut self, policy_identifier: &str, policy_file_contents: &str) -> Result<()> {
+        Self::check_source_len(policy_file_contents)?;
+        self.parse_bounded(policy_identifier, policy_file_contents.to_owned())
+    }
+
+    /// Parse a policy string owned by the caller, without copying it.
+    pub fn parse_owned(
+        &mut self,
+        policy_identifier: &str,
+        policy_file_contents: String,
+    ) -> Result<()> {
+        Self::check_source_len(&policy_file_contents)?;
+        self.parse_bounded(policy_identifier, policy_file_contents)
+    }
+
+    fn check_source_len(source: &str) -> Result<()> {
+        if source.len() as u64 > MAX_POLICY_FILE_BYTES {
+            return Err(Error::SourceTooLarge);
+        }
+        Ok(())
+    }
+
+    fn parse_bounded(&mut self, policy_identifier: &str, policy_file_contents: String) -> Result<()> {
         let mut dialect = Dialect::Extended.clone();
         dialect.enable_f_strings = true;
-        let ast = AstModule::parse(
-            policy_identifier,
-            policy_file_contents.to_string(),
-            &dialect,
-        )
-        .map_err(Error::Starlark)?;
+        let ast =
+            AstModule::parse(policy_identifier, policy_file_contents, &dialect).map_err(Error::Starlark)?;
         let globals = self.globals.get_or_init(|| GlobalsBuilder::standard().with(policy_builtins).build());
         Module::with_temp_heap(|module| {
             let mut eval = Evaluator::new(&module);
             eval.extra = Some(&self.builder);
-            eval.eval_module(ast, globals)
-                .map(|_| ())
-                .map_err(Error::Starlark)
+            // Starlark ticks count function calls and loop progress, not wall time.
+            eval.set_max_tick_count(MAX_POLICY_EVAL_TICKS)
+                .map_err(|error| Error::Starlark(starlark::Error::new_other(error)))?;
+            eval.eval_module(ast, globals).map_err(Error::Starlark)?;
+            // The evaluator checks periodically; catch the final partial interval as well.
+            if eval.get_total_tick_count() > MAX_POLICY_EVAL_TICKS {
+                return Err(Error::EvaluationTooExpensive(MAX_POLICY_EVAL_TICKS));
+            }
+            Ok(())
         })?;
         self.builder.borrow_mut().validate_pending_examples()?;
         Ok(())
@@ -389,9 +439,11 @@ fn policy_builtins(builder: &mut GlobalsBuilder) {
 
         let rest: Arc<[PatternToken]> = remaining_tokens.to_vec().into();
 
+        let mut seen_programs = HashSet::new();
         let rules: Vec<RuleRef> = first_token
             .alternatives()
             .iter()
+            .filter(|head| seen_programs.insert(head.as_str()))
             .map(|head| {
                 Arc::new(PrefixRule {
                     pattern: PrefixPattern {
@@ -445,7 +497,9 @@ fn policy_builtins(builder: &mut GlobalsBuilder) {
     ) -> anyhow::Result<NoneType> {
         validate_host_executable_name(name)?;
 
+        let name_key = executable_lookup_key(name);
         let mut parsed_paths = Vec::new();
+        let mut seen_paths = HashSet::new();
         for value in paths.items {
             let raw = value.unpack_str().ok_or_else(|| {
                 Error::InvalidRule(format!(
@@ -460,18 +514,18 @@ fn policy_builtins(builder: &mut GlobalsBuilder) {
                 ))
                 .into());
             };
-            if path_name != executable_lookup_key(name) {
+            if path_name != name_key {
                 return Err(Error::InvalidRule(format!(
                     "host_executable path `{raw}` must have basename `{name}`"
                 ))
                 .into());
             }
-            if !parsed_paths.iter().any(|existing| existing == &path) {
+            if seen_paths.insert(path.clone()) {
                 parsed_paths.push(path);
             }
         }
 
-        policy_builder(eval).add_host_executable(executable_lookup_key(name), parsed_paths);
+        policy_builder(eval).add_host_executable(name_key, parsed_paths);
         Ok(NoneType)
     }
 }

@@ -2,6 +2,13 @@
 
 use codex_utils_absolute_path::AbsolutePathBuf;
 use schemars::JsonSchema;
+use schemars::r#gen::SchemaGenerator;
+use schemars::schema::ArrayValidation;
+use schemars::schema::InstanceType;
+use schemars::schema::ObjectValidation;
+use schemars::schema::Schema;
+use schemars::schema::SchemaObject;
+use schemars::schema::SubschemaValidation;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -15,8 +22,9 @@ pub struct SkillConfig {
     /// Path-based selector.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<AbsolutePathBuf>,
-    /// Name-based selector.
+    /// Name-based selector. Surrounding whitespace is ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1))]
     pub name: Option<String>,
     /// Local catalog applicability text; does not modify the provider's skill file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -35,8 +43,38 @@ pub struct SkillsConfig {
     #[schemars(skip)]
     pub include_instructions: Option<bool>,
 
+    /// Each rule must select a skill using either `path` or a non-blank `name`, not both.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(schema_with = "skill_rules_schema")]
     pub config: Vec<SkillConfig>,
+}
+
+fn skill_rules_schema(generator: &mut SchemaGenerator) -> Schema {
+    let require_selector = |name: &str| {
+        Schema::Object(SchemaObject {
+            object: Some(Box::new(ObjectValidation {
+                required: [name.to_owned()].into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        })
+    };
+    let rule = Schema::Object(SchemaObject {
+        subschemas: Some(Box::new(SubschemaValidation {
+            all_of: Some(vec![generator.subschema_for::<SkillConfig>()]),
+            one_of: Some(vec![require_selector("path"), require_selector("name")]),
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+    Schema::Object(SchemaObject {
+        instance_type: Some(InstanceType::Array.into()),
+        array: Some(Box::new(ArrayValidation {
+            items: Some(rule.into()),
+            ..Default::default()
+        })),
+        ..Default::default()
+    })
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]

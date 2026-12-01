@@ -76,7 +76,7 @@ pub(crate) async fn spawn_child_with_observation_async(
     configure_windows_command_args(cmd.as_std_mut(), program.as_os_str(), &args);
     cmd.current_dir(cwd);
     cmd.env_clear();
-    cmd.envs(env);
+    cmd.envs(codex_utils_pty::pipe::normalized_windows_environment(&env));
     cmd.creation_flags(creation_flags | WINDOWS_CREATE_SUSPENDED);
 
     // If this Codex process dies (including being killed via SIGKILL), we want

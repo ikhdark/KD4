@@ -266,10 +266,21 @@ pub fn parse_noprofile_powershell_command_into_plain_commands(
     command: &[String],
 ) -> Option<Vec<Vec<String>>> {
     let (shell, script) = extract_noprofile_powershell_command(command)?;
-    if !is_trusted_powershell_executable(shell) {
-        return None;
-    }
     try_parse_powershell_ast_commands(shell, script)
+}
+
+/// Parse a profile-free wrapper only after checking the same trusted host
+/// against the final child environment and working directory.
+pub fn parse_noprofile_powershell_command_into_plain_commands_in_state(
+    command: &[String],
+    cwd: &Path,
+    env: &HashMap<String, String>,
+) -> Option<Vec<Vec<String>>> {
+    let (shell, script) = extract_noprofile_powershell_command(command)?;
+    let verify_final_host = final_powershell_host_check(shell, cwd, env)?;
+    let analysis =
+        try_parse_powershell_ast_analysis_with_resolution(shell, script, None, verify_final_host)?;
+    Some(analysis.commands)
 }
 
 /// Return the semantic argv candidate for a single literal PowerShell native command.
@@ -281,9 +292,6 @@ pub fn parse_noprofile_powershell_command_into_direct_argv(
     command: &[String],
 ) -> Option<PowershellDirectArgvCandidate> {
     let (shell, script) = extract_noprofile_powershell_command(command)?;
-    if !is_trusted_powershell_executable(shell) {
-        return None;
-    }
     try_parse_powershell_ast_analysis(shell, script)?.direct_argv
 }
 
@@ -327,13 +335,14 @@ pub fn prove_noprofile_powershell_command_as_direct_argv(
     env: &HashMap<String, String>,
 ) -> Option<ProvenPowershellDirectArgv> {
     let (shell, script) = extract_noprofile_powershell_command(command)?;
-    if !is_trusted_powershell_executable(shell) {
-        return None;
-    }
-
     let resolution_state = powershell_resolution_state(cwd, env)?;
-    let analysis =
-        try_parse_powershell_ast_analysis_with_resolution(shell, script, &resolution_state)?;
+    let verify_final_host = final_powershell_host_check(shell, cwd, env)?;
+    let analysis = try_parse_powershell_ast_analysis_with_resolution(
+        shell,
+        script,
+        Some(&resolution_state),
+        verify_final_host,
+    )?;
     let candidate = analysis.direct_argv?;
     let powershell_path = canonical_exe(Path::new(&analysis.resolved_application?))?;
     let direct_path = resolve_direct_exe(&candidate.argv[0], &resolution_state.path)?;
@@ -361,10 +370,54 @@ fn powershell_resolution_state(
     cwd: &Path,
     env: &HashMap<String, String>,
 ) -> Option<PowershellResolutionState> {
+    let cwd = cwd.to_str()?;
+    let path = env_value_ignore_ascii_case(env, "PATH")?;
+    let pathext = env_value_ignore_ascii_case(env, "PATHEXT")?;
+    // Avoid copying state that cannot fit even before JSON escaping.
+    if !PowershellResolutionState::inputs_fit(cwd.len() + path.len() + pathext.len()) {
+        return None;
+    }
     Some(PowershellResolutionState {
-        cwd: cwd.to_str()?.to_owned(),
-        path: env_value_ignore_ascii_case(env, "PATH")?.to_owned(),
-        pathext: env_value_ignore_ascii_case(env, "PATHEXT")?.to_owned(),
+        cwd: cwd.to_owned(),
+        path: path.to_owned(),
+        pathext: pathext.to_owned(),
+    })
+}
+
+fn final_powershell_host_check(
+    shell: &str,
+    cwd: &Path,
+    env: &HashMap<String, String>,
+) -> Option<impl FnOnce(&Path) -> bool + Send + 'static> {
+    if !cwd.is_absolute() {
+        return None;
+    }
+    let (path, pathext) = if Path::new(shell).is_absolute() {
+        (None, None)
+    } else {
+        (
+            Some(env_value_ignore_ascii_case(env, "PATH")?),
+            Some(env_value_ignore_ascii_case(env, "PATHEXT")?),
+        )
+    };
+    if !PowershellResolutionState::inputs_fit(
+        shell.len() + cwd.as_os_str().len() + path.map_or(0, str::len) + pathext.map_or(0, str::len),
+    ) {
+        return None;
+    }
+    let shell = shell.to_owned();
+    let cwd = cwd.to_path_buf();
+    let path = path.map(str::to_owned);
+    let pathext = pathext.map(str::to_owned);
+    Some(move |trusted: &Path| {
+        native_executable_against_trusted_with_search(
+            &shell,
+            &cwd,
+            path.as_deref(),
+            pathext.as_deref(),
+            trusted,
+        )
+        .is_some()
     })
 }
 
@@ -427,11 +480,27 @@ pub(crate) fn trusted_native_executable(
     cwd: &Path,
     env: &HashMap<String, String>,
 ) -> Option<PathBuf> {
-    let requested = Path::new(executable);
-    let filename = requested.file_name()?.to_str()?;
-    let host_path = std::env::var("PATH").ok()?;
-    let trusted = resolve_direct_exe(filename, &host_path)?;
+    let trusted = resolve_host_native_executable(executable)?;
     native_executable_against_trusted(executable, cwd, env, &trusted)
+}
+
+pub(crate) fn trusted_native_executable_matching(
+    executable: &str,
+    cwd: &Path,
+    env: &HashMap<String, String>,
+    accepts_filename: impl FnOnce(&str) -> bool,
+) -> Option<PathBuf> {
+    let trusted = resolve_host_native_executable(executable)?;
+    if !accepts_filename(trusted.file_name()?.to_str()?) {
+        return None;
+    }
+    native_executable_against_trusted(executable, cwd, env, &trusted)
+}
+
+fn resolve_host_native_executable(executable: &str) -> Option<PathBuf> {
+    let filename = Path::new(executable).file_name()?.to_str()?;
+    let host_path = std::env::var("PATH").ok()?;
+    resolve_direct_exe(filename, &host_path)
 }
 
 fn native_executable_against_trusted(
@@ -440,13 +509,27 @@ fn native_executable_against_trusted(
     env: &HashMap<String, String>,
     trusted: &Path,
 ) -> Option<PathBuf> {
+    let (path, pathext) = if Path::new(executable).is_absolute() {
+        (None, None)
+    } else {
+        (
+            env_value_ignore_ascii_case(env, "PATH"),
+            env_value_ignore_ascii_case(env, "PATHEXT"),
+        )
+    };
+    native_executable_against_trusted_with_search(executable, cwd, path, pathext, trusted)
+}
+
+fn native_executable_against_trusted_with_search(
+    executable: &str,
+    cwd: &Path,
+    path: Option<&str>,
+    pathext: Option<&str>,
+    trusted: &Path,
+) -> Option<PathBuf> {
     let requested = Path::new(executable);
     let filename = requested.file_name()?.to_str()?;
-    let path = if requested.is_absolute() {
-        ""
-    } else {
-        env_value_ignore_ascii_case(env, "PATH")?
-    };
+    let path = if requested.is_absolute() { "" } else { path? };
     let resolved = resolve_direct_exe(executable, path)?;
     if !same_windows_path(trusted, &resolved) || !cwd.is_absolute() {
         return None;
@@ -467,7 +550,7 @@ fn native_executable_against_trusted(
                 return None;
             }
         }
-        let pathext = env_value_ignore_ascii_case(env, "PATHEXT")?;
+        let pathext = pathext?;
         for directory in std::env::split_paths(OsStr::new(path)) {
             if directory.as_os_str().is_empty() || !directory.is_absolute() {
                 return None;

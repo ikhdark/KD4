@@ -11,17 +11,24 @@ use std::time::Instant;
 
 use crate::DISABLED_HOOKS_PATH;
 use crate::GitToolingError;
+use crate::historical::GIT_ROUTING_ENV;
+use crate::historical::git_diagnostic;
+use crate::historical::strip_git_line_ending;
 use crate::info::get_git_repo_root;
 use crate::info::is_dubious_ownership_stderr;
 
-pub(crate) fn ensure_git_repository(path: &Path) -> Result<(), GitToolingError> {
-    match run_git_for_stdout(
+pub(crate) fn ensure_git_repository_with_control(
+    path: &Path,
+    control: &GitCommandControl,
+) -> Result<(), GitToolingError> {
+    match run_git_for_stdout_with_control(
         path,
         vec![
             OsString::from("rev-parse"),
             OsString::from("--is-inside-work-tree"),
         ],
         /*env*/ None,
+        control,
     ) {
         Ok(output) if output.trim() == "true" => Ok(()),
         Ok(_) => Err(GitToolingError::NotAGitRepository {
@@ -43,7 +50,15 @@ pub(crate) fn ensure_git_repository(path: &Path) -> Result<(), GitToolingError> 
 /// resolve and with 128 for every fatal failure, so a corrupt or unreadable
 /// repository is reported as an error rather than as "no HEAD yet".
 pub(crate) fn resolve_head(path: &Path) -> Result<Option<String>, GitToolingError> {
-    match run_git_for_stdout(
+    resolve_head_with_control(path, &GitCommandControl::new())
+}
+
+/// Controlled variant retains the same distinction between unborn HEAD and fatal Git errors.
+pub(crate) fn resolve_head_with_control(
+    path: &Path,
+    control: &GitCommandControl,
+) -> Result<Option<String>, GitToolingError> {
+    match run_git_for_stdout_with_control(
         path,
         vec![
             OsString::from("rev-parse"),
@@ -52,6 +67,7 @@ pub(crate) fn resolve_head(path: &Path) -> Result<Option<String>, GitToolingErro
             OsString::from("HEAD"),
         ],
         /*env*/ None,
+        control,
     ) {
         Ok(sha) => Ok(Some(sha)),
         Err(GitToolingError::GitCommand { status, .. }) if status.code() == Some(1) => Ok(None),
@@ -60,15 +76,24 @@ pub(crate) fn resolve_head(path: &Path) -> Result<Option<String>, GitToolingErro
 }
 
 pub(crate) fn resolve_repository_root(path: &Path) -> Result<PathBuf, GitToolingError> {
-    let root = run_git_for_stdout(
+    resolve_repository_root_with_control(path, &GitCommandControl::new())
+}
+
+pub(crate) fn resolve_repository_root_with_control(
+    path: &Path,
+    control: &GitCommandControl,
+) -> Result<PathBuf, GitToolingError> {
+    let root = run_git_for_stdout_exact_limited_with_control(
         path,
         vec![
             OsString::from("rev-parse"),
             OsString::from("--show-toplevel"),
         ],
         /*env*/ None,
+        DEFAULT_GIT_OUTPUT_LIMIT,
+        control,
     )?;
-    Ok(PathBuf::from(root))
+    Ok(PathBuf::from(strip_git_line_ending(&root)))
 }
 
 pub(crate) fn run_git_for_stdout<I, S>(
@@ -81,6 +106,20 @@ where
     S: AsRef<OsStr>,
 {
     run_git_for_stdout_exact(dir, args, env).map(|value| value.trim().to_string())
+}
+
+pub(crate) fn run_git_for_stdout_with_control<I, S>(
+    dir: &Path,
+    args: I,
+    env: Option<&[(OsString, OsString)]>,
+    control: &GitCommandControl,
+) -> Result<String, GitToolingError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    run_git_for_stdout_exact_limited_with_control(dir, args, env, DEFAULT_GIT_OUTPUT_LIMIT, control)
+        .map(|value| value.trim().to_string())
 }
 
 /// Source bytes and NUL-delimited path inventories must not be whitespace-trimmed.
@@ -106,11 +145,43 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let run = run_git(crate::git_executable(), dir, collect_git_args(args), env, stdout_limit)?;
-    String::from_utf8(run.output.stdout).map_err(|source| GitToolingError::GitOutputUtf8 {
-        command: build_command_string(&run.command),
-        source,
-    })
+    run_git_for_stdout_exact_limited_with_control(
+        dir,
+        args,
+        env,
+        stdout_limit,
+        &GitCommandControl::new(),
+    )
+}
+
+fn run_git_for_stdout_exact_limited_with_control<I, S>(
+    dir: &Path,
+    args: I,
+    env: Option<&[(OsString, OsString)]>,
+    stdout_limit: usize,
+    control: &GitCommandControl,
+) -> Result<String, GitToolingError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    control.check()?;
+    let run = run_git(
+        crate::git_executable(),
+        dir,
+        collect_git_args(args),
+        env,
+        stdout_limit,
+        control,
+    )?;
+    let stdout = String::from_utf8(run.output.stdout).map_err(|source| {
+        GitToolingError::GitOutputUtf8 {
+            command: build_command_string(&run.command),
+            source,
+        }
+    })?;
+    control.check()?;
+    Ok(stdout)
 }
 
 fn collect_git_args<I, S>(args: I) -> Vec<OsString>
@@ -129,10 +200,10 @@ fn run_git(
     args: Vec<OsString>,
     env: Option<&[(OsString, OsString)]>,
     stdout_limit: usize,
+    control: &GitCommandControl,
 ) -> Result<GitRun, GitToolingError> {
     let args_vec = git_args_with_hardening(&args, None);
-    let control = GitCommandControl::new();
-    let output = run_git_attempt(git, dir, &args_vec, env, stdout_limit, &control)?;
+    let output = run_git_attempt(git, dir, &args_vec, env, stdout_limit, control)?;
     if output.status.success() {
         return Ok(GitRun {
             command: args_vec,
@@ -142,12 +213,12 @@ fn run_git(
 
     let mut command_args = args_vec;
     let mut status = output.status;
-    let mut stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    if is_dubious_ownership_stderr(status.success(), stderr.as_bytes())
+    let mut stderr = output.stderr;
+    if is_dubious_ownership_stderr(status.success(), &stderr)
         && let Some(repo_root) = get_git_repo_root(dir)
     {
         let retry_args = git_args_with_hardening(&args, Some(repo_root.as_path()));
-        let retry_output = run_git_attempt(git, dir, &retry_args, env, stdout_limit, &control)?;
+        let retry_output = run_git_attempt(git, dir, &retry_args, env, stdout_limit, control)?;
         if retry_output.status.success() {
             return Ok(GitRun {
                 command: retry_args,
@@ -156,15 +227,13 @@ fn run_git(
         }
         command_args = retry_args;
         status = retry_output.status;
-        stderr = String::from_utf8_lossy(&retry_output.stderr)
-            .trim()
-            .to_string();
+        stderr = retry_output.stderr;
     }
 
     Err(GitToolingError::GitCommand {
         command: build_command_string(&command_args),
         status,
-        stderr,
+        stderr: git_diagnostic(&stderr),
     })
 }
 
@@ -196,6 +265,9 @@ fn run_git_attempt(
 ) -> Result<std::process::Output, GitToolingError> {
     let mut command = Command::new(git);
     command.current_dir(dir);
+    for &name in GIT_ROUTING_ENV {
+        command.env_remove(name);
+    }
     if let Some(envs) = env {
         for (key, value) in envs {
             command.env(key, value);
@@ -225,7 +297,7 @@ struct GitRun {
 pub(crate) const DEFAULT_GIT_OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
 const GIT_STDERR_LIMIT: usize = 1024 * 1024;
 
-/// One deadline/cancellation owner across all subprocesses of a patch operation.
+/// One deadline/cancellation owner across the subprocesses of a Git operation.
 #[derive(Clone)]
 pub(crate) struct GitCommandControl {
     deadline: Instant,
@@ -242,6 +314,10 @@ impl GitCommandControl {
 
     pub(crate) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
     }
 
     pub(crate) fn check(&self) -> std::io::Result<()> {
@@ -333,42 +409,87 @@ pub(crate) fn run_git_output_with_input(
         .stdin(stdin)
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     #[cfg(windows)]
     let managed = {
         use std::os::windows::process::CommandExt;
         command.creation_flags(codex_utils_pty::WINDOWS_CREATE_SUSPENDED);
         codex_utils_pty::ManagedRootProcess::reserve()?
     };
+    control.check()?;
     let mut child = SyncGitChild {
         child: command.spawn()?,
+        #[cfg(unix)]
+        group_settled: false,
         #[cfg(windows)]
         managed,
     };
     #[cfg(windows)]
-    child.managed.attach_and_resume(child.child.id())?;
+    {
+        control.check()?;
+        child.managed.attach_and_resume(child.child.id())?;
+    }
     let status = loop {
         control.check()?;
         check_git_output_limits(&stdout, &stderr, stdout_limit)?;
+        #[cfg(unix)]
+        if codex_utils_pty::process_group::has_exited_without_reaping(child.child.id())? {
+            // Signal the remaining group while the root still reserves its
+            // numeric PID; never signal a reusable PID after wait reaps it.
+            child.terminate_group()?;
+            let status = child.child.wait()?;
+            control.check()?;
+            break status;
+        }
+        #[cfg(not(unix))]
         if let Some(status) = child.child.try_wait()? {
             control.check()?;
             break status;
         }
         let remaining = control.deadline.saturating_duration_since(Instant::now());
-        if !remaining.is_zero() {
-            std::thread::sleep(Duration::from_millis(5).min(remaining));
+        let interval = Duration::from_millis(5).min(remaining);
+        if !interval.is_zero() {
+            #[cfg(windows)]
+            codex_utils_pty::process_group::wait_for_child_exit_timeout(
+                &child.child,
+                interval.as_millis() as u32,
+            )?;
+            #[cfg(not(windows))]
+            std::thread::sleep(interval);
         }
     };
-    read_git_output(stdout, stderr, status, stdout_limit)
+    let output = read_git_output(stdout, stderr, status, stdout_limit)?;
+    control.check()?;
+    Ok(output)
 }
 
 struct SyncGitChild {
     child: std::process::Child,
+    #[cfg(unix)]
+    group_settled: bool,
     #[cfg(windows)]
     managed: codex_utils_pty::ManagedRootProcess,
 }
 
+#[cfg(unix)]
+impl SyncGitChild {
+    fn terminate_group(&mut self) -> std::io::Result<()> {
+        if !self.group_settled {
+            codex_utils_pty::process_group::kill_process_group(self.child.id())?;
+            self.group_settled = true;
+        }
+        Ok(())
+    }
+}
+
 impl Drop for SyncGitChild {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        let _ = self.terminate_group();
         #[cfg(windows)]
         let _ = self.managed.terminate();
         if self.child.try_wait().ok().flatten().is_none() {

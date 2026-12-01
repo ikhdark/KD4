@@ -135,7 +135,7 @@ pub fn collect_code_mode_tool_definitions_with_input_schemas<'a>(
 ) -> Vec<CodeModeToolDefinition> {
     let mut tool_definitions = specs
         .into_iter()
-        .flat_map(code_mode_tool_definitions_for_spec)
+        .flat_map(|spec| code_mode_tool_definitions_for_spec(spec, Some(canonical_input_schemas)))
         .filter(|definition| codex_code_mode_protocol::is_code_mode_nested_tool(&definition.name))
         .collect::<Vec<_>>();
     tool_definitions.sort_by(|left, right| {
@@ -146,14 +146,7 @@ pub fn collect_code_mode_tool_definitions_with_input_schemas<'a>(
 
     tool_definitions
         .into_iter()
-        .map(|mut definition| {
-            if let Some(schema) = canonical_input_schemas.get(&definition.tool_name) {
-                // Render the canonical presentation, not provider map or set order.
-                // The registered runtime still validates the authoritative schema.
-                definition.input_schema = Some(crate::json_schema::canonical_schema(schema.clone()));
-            }
-            codex_code_mode_protocol::augment_tool_definition(definition)
-        })
+        .map(codex_code_mode_protocol::augment_tool_definition)
         .collect()
 }
 
@@ -167,20 +160,30 @@ pub fn code_mode_tool_definition_for_spec(spec: &ToolSpec) -> Option<CodeModeToo
     if matches!(spec, ToolSpec::Namespace(namespace) if namespace.tools.len() != 1) {
         return None;
     }
-    code_mode_tool_definitions_for_spec(spec).into_iter().next()
+    code_mode_tool_definitions_for_spec(spec, None).into_iter().next()
 }
 
-fn code_mode_tool_definitions_for_spec(spec: &ToolSpec) -> Vec<CodeModeToolDefinition> {
+fn code_mode_tool_definitions_for_spec(
+    spec: &ToolSpec,
+    canonical_input_schemas: Option<&std::collections::HashMap<ToolName, serde_json::Value>>,
+) -> Vec<CodeModeToolDefinition> {
+    let input_schema = |tool_name: &ToolName, parameters: &crate::JsonSchema| {
+        // The runtime still validates the authoritative schema.
+        canonical_input_schemas
+            .and_then(|schemas| schemas.get(tool_name))
+            .map(|schema| crate::json_schema::canonical_schema(schema.clone()))
+            .or_else(|| serde_json::to_value(parameters).ok())
+    };
     match spec {
         ToolSpec::Function(tool) => {
             let tool_name = ToolName::plain(tool.name.clone());
             let name = code_mode_name_for_tool_name(&tool_name);
             vec![CodeModeToolDefinition {
+                input_schema: input_schema(&tool_name, &tool.parameters),
                 tool_name,
                 name,
                 description: tool.description.clone().into(),
                 kind: CodeModeToolKind::Function,
-                input_schema: serde_json::to_value(&tool.parameters).ok(),
                 namespace_description: None,
                 default_timeout_ms: None,
                 output_schema: tool
@@ -193,11 +196,13 @@ fn code_mode_tool_definitions_for_spec(spec: &ToolSpec) -> Vec<CodeModeToolDefin
             let tool_name = ToolName::plain(tool.name.clone());
             let name = code_mode_name_for_tool_name(&tool_name);
             vec![CodeModeToolDefinition {
+                input_schema: canonical_input_schemas
+                    .and_then(|schemas| schemas.get(&tool_name))
+                    .map(|schema| crate::json_schema::canonical_schema(schema.clone())),
                 tool_name,
                 name,
                 description: tool.description.clone().into(),
                 kind: CodeModeToolKind::Freeform,
-                input_schema: None,
                 namespace_description: None,
                 default_timeout_ms: None,
                 output_schema: None,
@@ -210,12 +215,12 @@ fn code_mode_tool_definitions_for_spec(spec: &ToolSpec) -> Vec<CodeModeToolDefin
             .map(|(tool, tool_name)| match tool {
                 ResponsesApiNamespaceTool::Function(tool) => CodeModeToolDefinition {
                     name: code_mode_name_for_tool_name(&tool_name),
+                    input_schema: input_schema(&tool_name, &tool.parameters),
                     tool_name,
                     description: tool.description.clone().into(),
                     namespace_description: (!namespace.description.trim().is_empty())
                         .then(|| namespace.description.trim().into()),
                     kind: CodeModeToolKind::Function,
-                    input_schema: serde_json::to_value(&tool.parameters).ok(),
                     default_timeout_ms: None,
                     output_schema: tool
                         .output_schema
@@ -237,7 +242,7 @@ fn code_mode_tool_definitions_for_spec(spec: &ToolSpec) -> Vec<CodeModeToolDefin
             )
             .into(),
             kind: CodeModeToolKind::Function,
-            input_schema: serde_json::to_value(parameters).ok(),
+            input_schema: input_schema(&ToolName::plain("tool_search"), parameters),
             namespace_description: None,
             default_timeout_ms: None,
             output_schema: Some(code_mode_tool_search_output_schema()),

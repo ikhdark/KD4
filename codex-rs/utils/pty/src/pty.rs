@@ -21,7 +21,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use anyhow::Result;
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 use portable_pty::CommandBuilder;
 #[cfg(not(any(unix, windows)))]
 use portable_pty::native_pty_system;
@@ -104,52 +104,160 @@ impl ChildTerminator for RawPidTerminator {
 }
 
 
-#[cfg(not(unix))]
-fn platform_native_pty_system() -> Box<dyn portable_pty::PtySystem + Send> {
-    #[cfg(windows)]
-    {
-        Box::new(crate::win::ConPtySystem::default())
-    }
-    #[cfg(not(windows))]
-    {
-        native_pty_system()
-    }
-}
-
-// Keep the receiver asynchronous so aborting the owning ProcessHandle drops the
-// queue even when external sender clones remain. At most one native write is in
-// flight; terminating/releasing the process closes its PTY and releases that write.
+// A stalled ConPTY write must not occupy a worker needed to drain or close
+// the console. Keep the queue abortable and at most one native write in flight.
 #[cfg(not(unix))]
 fn spawn_pty_writer<W>(mut writer: W, mut receiver: mpsc::Receiver<crate::StdinPayload>) -> JoinHandle<()>
 where
     W: std::io::Write + Send + 'static,
 {
     tokio::spawn(async move {
-        #[cfg(windows)]
-        let mut windows_input = crate::WindowsTtyInputNormalizer::default();
-        while let Some(bytes) = receiver.recv().await {
-            #[cfg(windows)]
-            let normalized = windows_input.normalize(&bytes);
-            let result = tokio::task::spawn_blocking(move || {
-                // The blocking operation, not its abortable async waiter, owns
-                // custody while native WriteFile can still retain this input.
-                let custody = bytes;
+        let Some(first) = receiver.recv().await else {
+            return;
+        };
+        type WriteRequest = (crate::StdinPayload, oneshot::Sender<std::io::Result<()>>);
+        let (send, native_rx) = std::sync::mpsc::channel::<WriteRequest>();
+        if let Err(error) = std::thread::Builder::new()
+            .name("codex-pty-writer".into())
+            .spawn(move || {
                 #[cfg(windows)]
-                let bytes = &normalized;
-                #[cfg(not(windows))]
-                let bytes = &custody;
-                let result = writer.write_all(bytes).and_then(|()| writer.flush());
-                drop(custody);
-                (writer, result)
+                let mut windows_input = crate::WindowsTtyInputNormalizer::default();
+                while let Ok((custody, receipt)) = native_rx.recv() {
+                    #[cfg(windows)]
+                    let normalized = windows_input.normalize(&custody);
+                    #[cfg(windows)]
+                    let bytes = &normalized;
+                    #[cfg(not(windows))]
+                    let bytes = &custody;
+                    let result = writer.write_all(bytes).and_then(|()| writer.flush());
+                    let wrote = result.is_ok();
+                    // Native WriteFile can no longer retain the charged payload.
+                    drop(custody);
+                    if receipt.send(result).is_err() || !wrote {
+                        break;
+                    }
+                }
             })
-            .await;
-            match result {
-                Ok((returned_writer, Ok(()))) => writer = returned_writer,
-                // A closed or broken input must close the queue, not retain more input.
-                Ok((_, Err(_))) | Err(_) => break,
+        {
+            log::warn!("could not start native PTY writer: {error}");
+            return;
+        }
+        let mut next = Some(first);
+        while let Some(payload) = next {
+            let (receipt, complete) = oneshot::channel();
+            if send.send((payload, receipt)).is_err() || !matches!(complete.await, Ok(Ok(()))) {
+                break;
             }
+            next = receiver.recv().await;
         }
     })
+}
+
+#[cfg(windows)]
+struct ReaderStopped(Arc<AtomicBool>);
+
+#[cfg(windows)]
+impl Drop for ReaderStopped {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(windows)]
+type ConsoleContinuation = (
+    crate::win::conpty::ConPtyMasterPty,
+    Box<dyn std::io::Read + Send>,
+);
+
+/// Preserve attached descendants independently of the root and replay handles.
+/// The tool output channel has its own bounded cutoff; after that, discard
+/// descendant output so the native console's bounded pipe cannot stall them.
+#[cfg(windows)]
+fn retain_console_for_descendants(
+    console: ConsoleContinuation,
+    job: Arc<crate::win::JobObject>,
+    capture: tokio::task::AbortHandle,
+    capture_stopped: Arc<AtomicBool>,
+) {
+    use std::sync::atomic::Ordering;
+    let runtime = tokio::runtime::Handle::current();
+    let cutoff = std::time::Instant::now() + crate::process::RELEASED_OUTPUT_DRAIN_TIMEOUT;
+    let (terminal, reader) = console;
+    let mut terminal = Some(terminal);
+    let mut reader = Some(reader);
+    let mut scratch = [0_u8; 8_192];
+    let mut capture_cut = false;
+
+    // Each step is finite, including when the dedicated drain thread cannot
+    // start and the shared late-cleanup owner must keep the console alive.
+    let mut next_job_check = std::time::Instant::now();
+    let step = move || -> std::io::Result<()> {
+        let now = std::time::Instant::now();
+        let mut job_empty = false;
+        if now >= next_job_check {
+            // Keep draining and honor the capture cutoff when Job accounting
+            // itself is uncertain; only a positive empty observation releases it.
+            job_empty = matches!(job.active_process_count(), Ok(0));
+            next_job_check = now + Duration::from_millis(100);
+        }
+        if job_empty {
+            // Do not let the discard reader keep the output pipe open during
+            // console close, including a runtime that drops queued work inline.
+            drop(reader.take());
+            if let Some(terminal) = terminal.take() {
+                // ClosePseudoConsole can block; do not put it in the shared
+                // reconciliation queue or under an output task's lock.
+                runtime.spawn_blocking(move || drop(terminal));
+            }
+            return Ok(());
+        }
+        if !capture_cut && now >= cutoff {
+            capture.abort();
+            capture_cut = true;
+        }
+        if capture_stopped.load(Ordering::Acquire)
+            && let Some(reader) = reader.as_mut()
+        {
+            for _ in 0..16 {
+                match reader.read(&mut scratch) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+        Err(std::io::ErrorKind::WouldBlock.into())
+    };
+
+    // The continuation must outlive both ProcessHandle drop and its runtime.
+    let step_owner = Arc::new(StdMutex::new(Some(Box::new(step) as Box<dyn FnMut() -> std::io::Result<()> + Send>)));
+    let thread_owner = Arc::clone(&step_owner);
+    if let Err(error) = std::thread::Builder::new()
+        .name("codex-conpty-descendants".into())
+        .spawn(move || {
+            let mut step = thread_owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+            if let Some(step) = step.as_mut() {
+                while step().is_err() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        })
+    {
+        log::warn!("could not start ConPTY descendant drain; retaining its console: {error}");
+        crate::process::retain_process_reconciliation(
+            "codex-conpty-descendants",
+            move || {
+                let mut owner = step_owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(step) = owner.as_mut() {
+                    step()?;
+                    owner.take();
+                }
+                Ok(())
+            },
+            |error| log::error!("could not start ConPTY descendant reconciliation; console retained: {error}"),
+        );
+    }
 }
 
 // Native readers return WouldBlock when no bytes are available. Queue backpressure and
@@ -159,11 +267,14 @@ fn spawn_pty_reader<R>(
     mut reader: R,
     output: mpsc::Sender<Vec<u8>>,
     complete: Arc<AtomicBool>,
+    #[cfg(windows)] stopped: ReaderStopped,
 ) -> JoinHandle<()>
 where
     R: std::io::Read + Send + 'static,
 {
     tokio::spawn(async move {
+        #[cfg(windows)]
+        let _stopped = stopped;
         let mut buf = vec![0u8; 8_192];
         loop {
             let result = tokio::task::spawn_blocking(move || {
@@ -245,64 +356,81 @@ pub async fn spawn_process_with_inherited_fds(
     }
     #[cfg(not(unix))]
     {
-        let (program, args, cwd, env) = (
-            program.to_owned(),
-            args.to_vec(),
-            cwd.to_owned(),
-            env.clone(),
-        );
-        // Setup owns admission even if the observing caller is cancelled while
-        // the Windows loader is still running. An unclaimed result drops its
-        // ProcessHandle; the detached waiter retains the charge until exit.
-        let observation_context = crate::process_observation::ProcessObservationContext::current();
-        tokio::spawn(async move {
-            let setup = spawn_process_portable(program, args, cwd, env, size);
-            match observation_context {
-                Some(context) => context.scope(setup).await,
-                None => setup.await,
-            }
+        spawn_process_portable(program, args, cwd, env, size).await
+    }
+}
+
+#[cfg(not(unix))]
+async fn spawn_process_portable(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &HashMap<String, String>,
+    size: TerminalSize,
+) -> Result<SpawnedProcess> {
+    #[cfg(windows)]
+    {
+        use portable_pty::MasterPty;
+
+        let deadline = tokio::time::Instant::now() + crate::WINDOWS_PROCESS_OPERATION_TIMEOUT;
+        let admission = Arc::new(crate::ManagedRootProcess::reserve_with_reclaim_before(deadline).await?);
+        let (program, args, cwd, env) = (program.to_owned(), args.to_vec(), cwd.to_owned(), env.clone());
+        let runtime = tokio::runtime::Handle::current();
+        // Own native setup and waiter installation together. An unclaimed result
+        // drops its fully-owned session and the detached waiter retains admission.
+        crate::managed_process::run_windows_process_operation_before(deadline, move |launch| {
+            let command = crate::win::PsuedoCon::prepare_managed_command(&program, &args, &cwd, &env)?;
+            launch.check()?;
+            let (master, slave) = crate::win::ConPtySystem::default().open_owned(size.into())?;
+            let reader = master.try_clone_reader()?;
+            let console = (master.clone(), master.try_clone_reader()?);
+            let writer = master.take_writer()?;
+            let child = slave.spawn_prepared(command, &admission, launch)?;
+            let _runtime = runtime.enter();
+            Ok(finish_portable_pty_setup(
+                admission, Box::new(master), Box::new(slave), reader, writer, Box::new(child), console,
+            ))
+        })
+        .await
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let admission = Arc::new(crate::ManagedRootProcess::reserve_with_reclaim().await?);
+        let (program, args, cwd, env) = (program.to_owned(), args.to_vec(), cwd.to_owned(), env.clone());
+        let runtime = tokio::runtime::Handle::current();
+        let observation = crate::process_observation::ProcessObservationContext::current();
+        tokio::task::spawn_blocking(move || {
+            crate::process_observation::ProcessObservationContext::scope_sync(observation, || {
+                let system = native_pty_system();
+                let portable_pty::PtyPair { master, slave } = system.openpty(size.into())?;
+                let reader = master.try_clone_reader()?;
+                let writer = master.take_writer()?;
+                let mut command = CommandBuilder::new(program);
+                command.cwd(cwd);
+                command.env_clear();
+                command.args(args);
+                for (key, value) in env {
+                    command.env(key, value);
+                }
+                let child = slave.spawn_command(command)?;
+                let _runtime = runtime.enter();
+                Ok(finish_portable_pty_setup(admission, master, slave, reader, writer, child))
+            })
         })
         .await?
     }
 }
 
 #[cfg(not(unix))]
-async fn spawn_process_portable(
-    program: String,
-    args: Vec<String>,
-    cwd: std::path::PathBuf,
-    env: HashMap<String, String>,
-    size: TerminalSize,
-) -> Result<SpawnedProcess> {
-    let observation_context = crate::process_observation::ProcessObservationContext::current();
-    let (admission, master, slave, reader, writer, mut child) =
-        tokio::task::spawn_blocking(move || {
-            crate::process_observation::ProcessObservationContext::scope_sync(
-                observation_context,
-                || {
-                    let admission = crate::ManagedRootProcess::reserve()?;
-                    let pty_system = platform_native_pty_system();
-                    let portable_pty::PtyPair { master, slave } = pty_system.openpty(size.into())?;
-                    // Finish all fallible descriptor setup before starting the child.
-                    let reader = master.try_clone_reader()?;
-                    let writer = master.take_writer()?;
-
-                    let mut command_builder = CommandBuilder::new(program);
-                    command_builder.cwd(cwd);
-                    command_builder.env_clear();
-                    for arg in args {
-                        command_builder.arg(arg);
-                    }
-                    for (key, value) in env {
-                        command_builder.env(key, value);
-                    }
-                    let child = slave.spawn_command(command_builder)?;
-                    Ok::<_, anyhow::Error>((admission, master, slave, reader, writer, child))
-                },
-            )
-        })
-        .await??;
-
+fn finish_portable_pty_setup(
+    admission: Arc<crate::ManagedRootProcess>,
+    master: Box<dyn portable_pty::MasterPty + Send>,
+    slave: Box<dyn portable_pty::SlavePty + Send>,
+    reader: Box<dyn std::io::Read + Send>,
+    writer: Box<dyn std::io::Write + Send>,
+    mut child: Box<dyn portable_pty::Child + Send + Sync>,
+    #[cfg(windows)] console: ConsoleContinuation,
+) -> SpawnedProcess {
     #[cfg(windows)]
     let job = (child.as_mut() as &mut dyn portable_pty::Child)
         .downcast_mut::<crate::win::WinChild>()
@@ -316,13 +444,25 @@ async fn spawn_process_portable(
     capture
         .stderr
         .store(true, std::sync::atomic::Ordering::Release);
-    let reader_handle = spawn_pty_reader(reader, stdout_tx, Arc::clone(&capture.stdout));
+    #[cfg(windows)]
+    let capture_stopped = Arc::new(AtomicBool::new(false));
+    let reader_handle = spawn_pty_reader(
+        reader,
+        stdout_tx,
+        Arc::clone(&capture.stdout),
+        #[cfg(windows)]
+        ReaderStopped(Arc::clone(&capture_stopped)),
+    );
+    #[cfg(windows)]
+    let capture_task = reader_handle.abort_handle();
+    #[cfg(windows)]
+    let wait_job = job.clone();
 
     let writer_handle = spawn_pty_writer(writer, writer_rx);
 
     let pty_handles: SharedPtyHandles = Arc::new(StdMutex::new(Some(PtyHandles {
         _slave: if cfg!(windows) { Some(slave) } else { None },
-        _master: PtyMasterHandle::Resizable(master),
+        _master: PtyMasterHandle::Resizable(Arc::new(StdMutex::new(master))),
     })));
     #[cfg(windows)]
     let wait_pty_handles = Arc::clone(&pty_handles);
@@ -377,11 +517,21 @@ async fn spawn_process_portable(
         };
         publish_exit_status(&wait_exit_status, &wait_exit_code, code);
         let _ = exit_tx.send(code);
-        // ConPTY keeps its output pipe open until the pseudoconsole is closed,
-        // even after the root exits. Releasing it flushes the final frame and
-        // lets the reader observe EOF without every consumer doing so itself.
         #[cfg(windows)]
-        crate::process::release_pty_handles(&wait_pty_handles);
+        {
+            if let Some(job) = wait_job
+                && !matches!(job.active_process_count(), Ok(0))
+            {
+                retain_console_for_descendants(console, job, capture_task, capture_stopped);
+            } else {
+                // A known-empty console can close normally; keep the primary
+                // output reader alive to observe final native EOF.
+                let (terminal, reader) = console;
+                drop(reader);
+                tokio::task::spawn_blocking(move || drop(terminal));
+            }
+            crate::process::release_pty_handles(&wait_pty_handles);
+        }
     });
 
     let handle = ProcessHandle::new(
@@ -402,12 +552,12 @@ async fn spawn_process_portable(
     )
     .with_output_capture(capture);
 
-    Ok(SpawnedProcess {
+    SpawnedProcess {
         session: handle,
         stdout_rx,
         stderr_rx,
         exit_rx,
-    })
+    }
 }
 
 #[cfg(unix)]
@@ -420,7 +570,7 @@ async fn spawn_process_preserving_fds(
     size: TerminalSize,
     inherited_fds: &[RawFd],
 ) -> Result<SpawnedProcess> {
-    let admission = crate::ManagedRootProcess::reserve()?;
+    let admission = crate::ManagedRootProcess::reserve_with_reclaim().await?;
     let (master, slave) = open_unix_pty(size)?;
     let mut command = StdCommand::new(program);
     if let Some(arg0) = arg0 {
@@ -434,6 +584,7 @@ async fn spawn_process_preserving_fds(
     let stdin = slave.try_clone()?;
     let stdout = slave.try_clone()?;
     let stderr = slave.try_clone()?;
+    let borrows_inherited_fds = !inherited_fds.is_empty();
     let mut inherited_fds = inherited_fds.to_vec();
     inherited_fds.sort_unstable();
 
@@ -480,7 +631,27 @@ async fn spawn_process_preserving_fds(
     let writer = tokio::io::unix::AsyncFd::new(master.try_clone()?)?;
     let signal_master = master.try_clone()?;
 
-    let mut child = command.spawn()?;
+    let spawn = move || {
+        let child = command.spawn()?;
+        Ok(finish_unix_pty_setup(admission, master, slave, reader, writer, signal_master, child))
+    };
+    if !borrows_inherited_fds {
+        return crate::pipe::run_unix_spawn(spawn).await;
+    }
+    // The caller's descriptor owners must stay live until fork returns.
+    spawn()
+}
+
+#[cfg(unix)]
+fn finish_unix_pty_setup(
+    admission: crate::ManagedRootProcess,
+    master: File,
+    slave: File,
+    reader: tokio::io::unix::AsyncFd<File>,
+    writer: tokio::io::unix::AsyncFd<File>,
+    signal_master: File,
+    mut child: std::process::Child,
+) -> SpawnedProcess {
     let observation = crate::process_observation::observe_process_start(
         "unified_unix_pty",
         crate::process_observation::ProcessRole::RequestedRoot,
@@ -538,14 +709,23 @@ async fn spawn_process_preserving_fds(
     let exit_code = Arc::new(StdMutex::new(None));
     let wait_exit_code = Arc::clone(&exit_code);
     let wait_group = Arc::clone(&process_group);
+    let exit_observation_lost = Arc::new(AtomicBool::new(false));
+    let wait_observation_lost = Arc::clone(&exit_observation_lost);
     let wait_handle = tokio::spawn(async move {
         let _admission = admission;
-        wait_group.disarm_after_exit().await;
+        if let Err(error) = wait_group.disarm_after_exit().await {
+            log::warn!("failed to observe PTY exit before reaping: {error}");
+        }
         let mut warned = false;
         let code = loop {
-            match child.try_wait() {
+            match wait_group.try_reap(|| child.try_wait()) {
                 Ok(Some(status)) => break exit_code_from_status(status),
                 Ok(None) => {}
+                Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {
+                    log::warn!("PTY exit status unavailable: {error}");
+                    wait_observation_lost.store(true, std::sync::atomic::Ordering::Release);
+                    return;
+                }
                 Err(error) => {
                     if !warned {
                         log::warn!("failed to reap PTY child; retaining owner: {error}");
@@ -581,14 +761,15 @@ async fn spawn_process_preserving_fds(
         /*resizer*/ None,
     )
     .with_output_capture(capture)
-    .with_stdin_close_receipt(stdin_close_rx);
+    .with_stdin_close_receipt(stdin_close_rx)
+    .with_exit_observation_lost(exit_observation_lost);
 
-    Ok(SpawnedProcess {
+    SpawnedProcess {
         session: handle,
         stdout_rx,
         stderr_rx,
         exit_rx,
-    })
+    }
 }
 
 #[cfg(unix)]

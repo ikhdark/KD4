@@ -1,20 +1,26 @@
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
 use crate::ApplyPatchError;
 use crate::SourceHashRef;
 use crate::UpdateFileChunk;
 use crate::UpdateLineKind;
+use crate::json_edit::bounded_json_error;
 use codex_utils_path_uri::PathUri;
 use sha2::Digest;
 use sha2::Sha256;
 
 pub(crate) const PREFIX: &str = "codex-replace ";
+const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Derive an exact byte-preserving candidate; publication stays with the patch
 /// owner, including whole-patch preflight, conditional writes and rollback.
-pub(crate) fn replace(
+pub(crate) fn edit(
     path: &PathUri,
     source: &str,
     chunks: &[UpdateFileChunk],
-) -> Result<String, ApplyPatchError> {
+    materialize: bool,
+) -> Result<Option<String>, ApplyPatchError> {
     let invalid = |message: &str| {
         ApplyPatchError::ComputeReplacements(format!(
             "Invalid codex-replace in {}: {message}",
@@ -23,8 +29,9 @@ pub(crate) fn replace(
     };
     let current = hex::encode(Sha256::digest(source.as_bytes()));
     let mut replacements = Vec::new();
-    let mut sites = Vec::new();
-    for chunk in chunks {
+    let mut removed_bytes = 0usize;
+    let mut inserted_bytes = 0usize;
+    for (index, chunk) in chunks.iter().enumerate() {
         let descriptor = chunk
             .change_context
             .as_deref()
@@ -56,43 +63,113 @@ pub(crate) fn replace(
                 "expected one -JSON-string followed by one +JSON-string, without context or End of File markers",
             ));
         }
+        let bad_string = |line, error: serde_json::Error| {
+            invalid(&format!(
+                "chunk {} {line} line must contain one JSON string: {}",
+                index + 1,
+                bounded_json_error(&error)
+            ))
+        };
         let needle: String = serde_json::from_str(&chunk.old_lines[0])
-            .map_err(|_| invalid("the removed line must contain one JSON string"))?;
-        // Store replacement text once per chunk regardless of occurrence count.
+            .map_err(|error| bad_string("removed", error))?;
         let replacement: String = serde_json::from_str(&chunk.new_lines[0])
-            .map_err(|_| invalid("the added line must contain one JSON string"))?;
+            .map_err(|error| bad_string("added", error))?;
         if needle.is_empty() {
             return Err(invalid("the search string must not be empty"));
         }
-        let matches = source.match_indices(needle.as_str());
-        let observed = matches.clone().count();
+        let observed = source.matches(needle.as_str()).count();
         if observed != expected {
             return Err(ApplyPatchError::ComputeReplacements(format!(
                 "codex-replace count mismatch for {}: expected {expected} exact non-overlapping occurrences, found {observed}",
                 path.inferred_native_path_string()
             )));
         }
-        if chunks.len() == 1 {
-            return Ok(source.replace(needle.as_str(), &replacement));
+        if observed != 0 {
+            // The match iterator is non-overlapping, so one chunk's matched
+            // bytes cannot exceed the source length.
+            removed_bytes = removed_bytes
+                .checked_add(observed * needle.len())
+                .ok_or_else(|| invalid("replacement matches overlap across chunks"))?;
+            inserted_bytes = observed
+                .checked_mul(replacement.len())
+                .and_then(|bytes| inserted_bytes.checked_add(bytes))
+                .ok_or_else(|| invalid("replacement output size overflows"))?;
+            replacements.push((needle, replacement));
         }
-        let replacement_idx = replacements.len();
-        replacements.push(replacement);
-        sites.extend(matches.map(|(start, text)| (start, start + text.len(), replacement_idx)));
     }
 
     // Every chunk binds to the same original snapshot, including zero-count
     // assertions. Never search replacement bytes, nor allow ordered side effects.
-    sites.sort_unstable_by_key(|&(start, _, _)| start);
+    let kept_bytes = source
+        .len()
+        .checked_sub(removed_bytes)
+        .ok_or_else(|| invalid("replacement matches overlap across chunks"))?;
+    let output_bytes = kept_bytes
+        .checked_add(inserted_bytes)
+        .ok_or_else(|| invalid("replacement output size overflows"))?;
+    let output_limit = MAX_OUTPUT_BYTES.max(source.len());
+    if output_bytes > output_limit {
+        return Err(invalid(&format!(
+            "replacement output would require {output_bytes} bytes, exceeding its {output_limit}-byte limit (64 MiB or the existing file size, whichever is larger)"
+        )));
+    }
+
+    match replacements.as_slice() {
+        [] => return Ok(materialize.then(|| source.to_owned())),
+        [_] if !materialize => return Ok(None),
+        [(needle, replacement)] => {
+            let mut result = String::with_capacity(output_bytes);
+            let mut cursor = 0;
+            for (start, matched) in source.match_indices(needle.as_str()) {
+                result.push_str(&source[cursor..start]);
+                result.push_str(replacement);
+                cursor = start + matched.len();
+            }
+            result.push_str(&source[cursor..]);
+            return Ok(Some(result));
+        }
+        _ => {}
+    }
+
+    // Keep only the next match from each chunk instead of retaining and sorting
+    // a record per occurrence. All iterators scan the immutable source.
+    let mut matches = replacements
+        .iter()
+        .map(|(needle, _)| source.match_indices(needle.as_str()))
+        .collect::<Vec<_>>();
+    let mut sites = BinaryHeap::from(
+        matches
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(index, matches)| {
+                matches.next().map(|(start, _)| Reverse((start, index)))
+            })
+            .collect::<Vec<_>>(),
+    );
     let mut cursor = 0;
-    let mut result = String::with_capacity(source.len());
-    for (start, end, replacement_idx) in sites {
+    let mut result = materialize.then(|| String::with_capacity(output_bytes));
+    while let Some(Reverse((start, index))) = sites.pop() {
         if start < cursor {
             return Err(invalid("replacement matches overlap across chunks"));
         }
-        result.push_str(&source[cursor..start]);
-        result.push_str(&replacements[replacement_idx]);
-        cursor = end;
+        let (needle, replacement) = &replacements[index];
+        // The exact output size includes all removals, including later sites.
+        // Refuse rather than growing past that capacity if later overlapping
+        // sites already make the projected length impossible.
+        if let Some(result) = &mut result {
+            if start - cursor + replacement.len() > output_bytes - result.len() {
+                return Err(invalid("replacement matches overlap across chunks"));
+            }
+            result.push_str(&source[cursor..start]);
+            result.push_str(replacement);
+        }
+        cursor = start + needle.len();
+        if let Some((next, _)) = matches[index].next() {
+            sites.push(Reverse((next, index)));
+        }
     }
-    result.push_str(&source[cursor..]);
+    if let Some(result) = &mut result {
+        result.push_str(&source[cursor..]);
+    }
     Ok(result)
 }

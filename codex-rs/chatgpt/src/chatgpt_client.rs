@@ -1,41 +1,30 @@
 use codex_core::config::Config;
 use codex_http_client::ClientRouteClass;
 use codex_http_client::RouteAwareClientPool;
+use codex_login::AuthManager;
 use codex_login::CodexAuth;
 use codex_login::default_client::create_client_pool;
 
 use anyhow::Context;
 use serde::de::DeserializeOwned;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::time::Instant;
+use tokio::time::timeout_at;
 
 const OAI_PRODUCT_SKU_HEADER: &str = "OAI-Product-Sku";
 const CODEX_PRODUCT_SKU: &str = "codex";
-const CHATGPT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
 
-/// Make a GET request to the ChatGPT backend API.
+/// One read budget includes transport, credential recovery, retries and body collection.
+/// If no auth manager owns the caller's snapshot, issue just the original request.
 pub(crate) async fn chatgpt_get_request<T: DeserializeOwned>(
-    chatgpt_base_url: &str,
+    url: &str,
     auth: &CodexAuth,
+    auth_manager: Option<&Arc<AuthManager>>,
     http_clients: &RouteAwareClientPool,
-    path: String,
-) -> anyhow::Result<T> {
-    chatgpt_get_request_with_timeout(
-        chatgpt_base_url,
-        auth,
-        http_clients,
-        path,
-        Some(CHATGPT_REQUEST_TIMEOUT),
-    )
-    .await
-}
-
-pub(crate) async fn chatgpt_get_request_with_timeout<T: DeserializeOwned>(
-    chatgpt_base_url: &str,
-    auth: &CodexAuth,
-    http_clients: &RouteAwareClientPool,
-    path: String,
-    timeout: Option<Duration>,
+    timeout: Duration,
 ) -> anyhow::Result<T> {
     anyhow::ensure!(
         auth.uses_codex_backend(),
@@ -46,45 +35,91 @@ pub(crate) async fn chatgpt_get_request_with_timeout<T: DeserializeOwned>(
         "ChatGPT account ID not available, please re-run `codex login`"
     );
 
-    let url = format!("{}/{}", chatgpt_base_url, path.trim_start_matches('/'));
-    let mut request = http_clients
-        .get(&url)
-        .headers(codex_model_provider::auth_provider_from_auth(auth).to_auth_headers())
-        .header(OAI_PRODUCT_SKU_HEADER, CODEX_PRODUCT_SKU)
-        .header("Content-Type", "application/json");
+    let deadline = Instant::now() + timeout;
+    let provider = match auth_manager {
+        Some(manager) => codex_model_provider::auth_provider_from_auth_manager(
+            Arc::clone(manager),
+            auth,
+        ),
+        None => codex_model_provider::auth_provider_from_auth(auth),
+    };
+    let mut recovery = auth_manager.map(|manager| manager.unauthorized_recovery());
 
-    if let Some(timeout) = timeout {
-        request = request.timeout(timeout);
-    }
+    loop {
+        let mut headers = Default::default();
+        provider.try_add_auth_headers(&mut headers)?;
+        let request = http_clients
+            .get(url)
+            .headers(headers)
+            .header(OAI_PRODUCT_SKU_HEADER, CODEX_PRODUCT_SKU)
+            .header("Content-Type", "application/json")
+            .deadline(deadline);
+        let mut response = timeout_at(
+            deadline,
+            codex_http_client::with_dispatch_guard(provider.dispatch_guard(), request.send()),
+        )
+        .await
+        .context("ChatGPT read timed out")?
+        .context("Failed to send request")?;
 
-    let mut response = request.send().await.context("Failed to send request")?;
-
-    if response.status().is_success() {
-        let result: T = response
-            .json()
-            .await
-            .context("Failed to parse JSON response")?;
-        Ok(result)
-    } else {
         let status = response.status();
+        if status.is_success() {
+            let result = timeout_at(deadline, response.json())
+                .await
+                .context("ChatGPT read timed out")?
+                .context("Failed to parse JSON response")?;
+            provider.validate_auth_scope()?;
+            return Ok(result);
+        }
+
+        let body_deadline = deadline.min(Instant::now() + ERROR_BODY_TIMEOUT);
         let mut body = Vec::new();
-        // Stop reading once the diagnostic prefix is full, even if the server
-        // keeps sending data or never finishes its error response.
-        while body.len() < MAX_ERROR_BODY_BYTES {
-            match response.chunk().await {
-                Ok(Some(chunk)) => {
+        let limit = loop {
+            if body.len() == MAX_ERROR_BODY_BYTES {
+                break " [body read limit reached]";
+            }
+            if Instant::now() >= body_deadline {
+                break " [body read timed out]";
+            }
+            match timeout_at(body_deadline, response.chunk()).await {
+                Ok(Ok(Some(chunk))) => {
                     let remaining = MAX_ERROR_BODY_BYTES - body.len();
                     body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
                 }
-                Ok(None) | Err(_) => break,
+                Ok(Ok(None) | Err(_)) => break "",
+                Err(_) => break " [body read timed out]",
+            }
+        };
+        drop(response);
+        if status.as_u16() == 401
+            && let Some(recovery) = &mut recovery
+            && let Some(revision) = provider.auth_recovery_revision()
+        {
+            // A reload that found the same credentials does not warrant another GET.
+            let mut changed = false;
+            while recovery.has_next() && Instant::now() < deadline {
+                match timeout_at(
+                    deadline,
+                    recovery.next_with_auth_revision(revision, Some(auth)),
+                )
+                .await
+                {
+                    Ok(Ok(step)) if step.auth_state_changed() == Some(false) => continue,
+                    Ok(Ok(step)) if step.auth_state_changed() == Some(true) => {
+                        changed = true;
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            if changed && provider.validate_auth_scope().is_ok() && Instant::now() < deadline {
+                continue;
             }
         }
-        let read_limit_reached = body.len() == MAX_ERROR_BODY_BYTES;
-        let mut body = String::from_utf8_lossy(&body).into_owned();
-        if read_limit_reached {
-            body.push_str(" [body read limit reached]");
-        }
-        anyhow::bail!("Request failed with status {status}: {body}")
+        anyhow::bail!(
+            "Request failed with status {status}: {}{limit}",
+            String::from_utf8_lossy(&body)
+        );
     }
 }
 

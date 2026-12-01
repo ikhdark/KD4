@@ -19,7 +19,11 @@ mod workspace_metadata;
 pub use workspace_metadata::GitWorkspaceMetadata;
 
 /// Platform null device used to keep internal Git commands from invoking hooks.
+#[cfg(windows)]
 pub const DISABLED_HOOKS_PATH: &str = "NUL";
+
+#[cfg(not(windows))]
+pub const DISABLED_HOOKS_PATH: &str = "/dev/null";
 
 pub use apply::ApplyGitRequest;
 pub use apply::ApplyGitResult;
@@ -69,6 +73,7 @@ pub use info::get_has_changes;
 pub use info::get_head_commit_hash;
 pub use info::get_head_commit_hash_result;
 pub use info::git_diff_to_remote;
+pub use info::git_diff_to_remote_result;
 pub use info::recent_commits;
 pub use info::resolve_root_git_project_for_trust;
 pub use info::resolve_root_git_project_for_trust_from_checkout;
@@ -89,4 +94,7 @@ pub use status::GitStatusView;
 pub use status::inspect_status;
 pub use working_tree::ObservedFile;
 pub use working_tree::WorkingTreeObservation;
+pub use working_tree::WorkingTreeWaitObservation;
+pub use working_tree::inspect_status_with_ownership_candidates;
 pub use working_tree::observe_working_tree;
+pub use working_tree::observe_working_tree_with_wait_observer;

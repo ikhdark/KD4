@@ -3,6 +3,7 @@ use codex_http_client::HttpClient;
 use codex_http_client::HttpClientBuilder;
 use codex_http_client::HttpResponse;
 use codex_model_provider_info::LMSTUDIO_OSS_PROVIDER_ID;
+use codex_model_provider_info::local::local_endpoint_url;
 use std::io;
 use std::path::PathBuf;
 
@@ -78,7 +79,7 @@ impl LMStudioClient {
     }
 
     async fn check_server(&self) -> io::Result<HttpResponse> {
-        let url = format!("{}/models", self.base_url.trim_end_matches('/'));
+        let url = local_endpoint_url(&self.base_url, "/models", /*strip_ollama_v1*/ false)?;
         // Setup can run before logging is initialized, so the returned error is
         // the only place the transport cause (refused, timeout, proxy) surfaces.
         let resp = self
@@ -106,7 +107,8 @@ impl LMStudioClient {
     /// Complete a minimal warm-up response, not just its HTTP status headers.
     /// This does not guarantee that LM Studio keeps the model resident afterward.
     pub async fn load_model(&self, model: &str) -> io::Result<()> {
-        let url = format!("{}/responses", self.base_url.trim_end_matches('/'));
+        let url =
+            local_endpoint_url(&self.base_url, "/responses", /*strip_ollama_v1*/ false)?;
 
         let request_body = serde_json::json!({
             "model": model,
@@ -156,7 +158,7 @@ impl LMStudioClient {
 
     // Return the list of models available on the LM Studio server.
     pub async fn fetch_models(&self) -> io::Result<Vec<String>> {
-        let url = format!("{}/models", self.base_url.trim_end_matches('/'));
+        let url = local_endpoint_url(&self.base_url, "/models", /*strip_ollama_v1*/ false)?;
         let response = self
             .client
             .get(&url)

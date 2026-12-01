@@ -49,6 +49,8 @@ use tokio::io::AsyncBufReadExt;
 use tokio::io::BufReader;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
+use tokio::time::Instant;
+use tokio::time::timeout_at;
 use tracing::info;
 use tracing::warn;
 
@@ -121,6 +123,7 @@ pub struct StdioServerCommand {
     env: Option<HashMap<OsString, OsString>>,
     env_vars: Vec<McpServerEnvVar>,
     cwd: Option<String>,
+    startup_deadline: Option<Instant>,
 }
 
 /// Client-side rmcp transport for a launched MCP stdio server.
@@ -195,7 +198,13 @@ impl StdioServerCommand {
             env,
             env_vars,
             cwd,
+            startup_deadline: None,
         }
+    }
+
+    pub(super) fn with_startup_deadline(mut self, deadline: Option<Instant>) -> Self {
+        self.startup_deadline = deadline;
+        self
     }
 }
 
@@ -271,12 +280,15 @@ impl LocalStdioServerLauncher {
             env,
             env_vars,
             cwd,
+            startup_deadline,
         } = command;
         let program_name = program.to_string_lossy().into_owned();
         let envs = create_env_for_mcp_server(env, &env_vars).map_err(io::Error::other)?;
         let cwd = cwd.map(PathBuf::from).unwrap_or(fallback_cwd);
-        let resolved_program =
-            program_resolver::resolve(program, &envs, &cwd).map_err(io::Error::other)?;
+        let resolution_deadline =
+            startup_deadline.unwrap_or_else(|| Instant::now() + WINDOWS_PROCESS_OPERATION_TIMEOUT);
+        let (resolved_program, envs, cwd) =
+            program_resolver::resolve_for_startup(program, envs, cwd, resolution_deadline).await?;
 
         let mut command = Command::new(resolved_program);
         command
@@ -412,20 +424,39 @@ impl StdioServerProcessHandle {
         }
     }
 
-
     pub(crate) async fn terminate(&self) -> io::Result<()> {
-        let termination_permit = Arc::clone(&self.inner.termination_gate)
-            .acquire_owned()
-            .await
-            .map_err(|_| io::Error::other("MCP process termination gate was closed"))?;
-        if self.inner.terminated.load(Ordering::Acquire) {
+        if self.termination_confirmed() {
             return Ok(());
+        }
+
+        // The native operation retains the permit even if its observer was
+        // cancelled. Waiting behind it must not start a second, unbounded clock.
+        let deadline = Instant::now() + WINDOWS_PROCESS_OPERATION_TIMEOUT;
+        let termination_permit =
+            timeout_at(deadline, Arc::clone(&self.inner.termination_gate).acquire_owned())
+                .await
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "MCP process termination is still in progress",
+                    )
+                })?
+                .map_err(|_| io::Error::other("MCP process termination gate was closed"))?;
+        if self.termination_confirmed() {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "MCP process termination deadline elapsed waiting for the gate",
+            ));
         }
 
         let result = match &self.inner.kind {
             StdioServerProcessKind::Local(_) => {
                 let inner = Arc::clone(&self.inner);
-                return run_windows_process_operation(WINDOWS_PROCESS_OPERATION_TIMEOUT, move || {
+                return run_windows_process_operation(remaining, move || {
                     // Keep both native ownership and gate custody if the async
                     // observer is cancelled before the job is confirmed empty.
                     let _termination_permit = termination_permit;
@@ -559,6 +590,7 @@ impl ExecutorStdioServerLauncher {
             env,
             env_vars,
             cwd,
+            startup_deadline: _,
         } = command;
         let Some(cwd) = cwd else {
             return Err(io::Error::other(

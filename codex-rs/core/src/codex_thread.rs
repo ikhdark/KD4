@@ -271,6 +271,15 @@ impl CodexThread {
         self.codex.request_shutdown().await
     }
 
+    /// Signal this exact agent without acquiring the ordinary submission/residency gate.
+    /// Preserve lazy rollouts in the shutdown persistence owner, not before signaling.
+    pub(crate) async fn request_agent_shutdown(&self) -> CodexResult<String> {
+        self.codex.session.materialize_rollout_on_shutdown
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.out_of_band_elicitations.close();
+        self.codex.submit(Op::Shutdown).await
+    }
+
     /// Wait until the underlying session loop has terminated.
     pub async fn wait_until_terminated(&self) {
         let _ = self.codex.session_loop_termination.clone().await;
@@ -318,6 +327,10 @@ impl CodexThread {
     /// join by itself. Keep the abnormal outcome distinct from an orderly drain.
     pub(crate) async fn retire_stopped_generation(&self) -> CodexResult<StoppedThreadRetirement> {
         self.request_shutdown().await?;
+        self.wait_for_stopped_generation().await
+    }
+
+    pub(crate) async fn wait_for_stopped_generation(&self) -> CodexResult<StoppedThreadRetirement> {
         let termination = self.codex.submission_loop_termination().await;
         let confirmation = self.confirm_retirement().await;
         match termination {
@@ -939,6 +952,12 @@ impl CodexThread {
                     .map_err(|error| CodexErr::InvalidRequest(error.to_string()))?;
             }
         }
+        self.codex.session.input_queue.check_response_item_batch(&items)
+            .map_err(|limit| CodexErr::InvalidRequest(format!(
+                "pending input limit exceeded ({max_items} items or {max_bytes} bytes); retry with smaller input",
+                max_items = limit.max_items,
+                max_bytes = limit.max_bytes,
+            )))?;
         let turn_context = self.codex.session.new_default_turn().await;
         if self.codex.session.reference_context_item().await.is_none() {
             // This history-only API runs without run_turn, so it owns its initial step.
@@ -1071,6 +1090,11 @@ impl CodexThread {
 
     pub async fn config_snapshot(&self) -> ThreadConfigSnapshot {
         self.codex.thread_config_snapshot().await
+    }
+
+    /// Compares an explicit resume hint without copying instructions into every settings snapshot.
+    pub async fn base_instructions_match(&self, requested: &str) -> bool {
+        self.codex.session.get_base_instructions().await.text == requested
     }
 
     /// Returns the files that supplied the thread's loaded model instructions.

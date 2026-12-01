@@ -2948,8 +2948,13 @@ fn file_change_counts(changes: &[codex_app_server_protocol::FileUpdateChange]) -
         match &change.kind {
             PatchChangeKind::Add => counts.add += 1,
             PatchChangeKind::Delete => counts.delete += 1,
-            PatchChangeKind::Update { move_path: Some(_) } => counts.move_ += 1,
-            PatchChangeKind::Update { move_path: None } => counts.update += 1,
+            PatchChangeKind::Update {
+                move_path: Some(_), ..
+            }
+            | PatchChangeKind::Update {
+                move_path_uri: Some(_), ..
+            } => counts.move_ += 1,
+            PatchChangeKind::Update { .. } => counts.update += 1,
         }
     }
     counts

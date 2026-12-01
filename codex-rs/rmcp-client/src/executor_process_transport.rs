@@ -41,15 +41,16 @@ use rmcp::transport::Transport;
 use serde_json::from_slice;
 use serde_json::to_vec;
 use tokio::sync::broadcast;
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio::time::timeout_at;
-use tracing::debug;
 use tracing::info;
 use tracing::warn;
 
 static PROCESS_COUNTER: AtomicUsize = AtomicUsize::new(1);
 /// Longest stderr diagnostic line retained for logging; longer lines are dropped.
 pub(super) const MCP_STDERR_MAX_LINE_BYTES: usize = 1024 * 1024;
+const MCP_STDERR_LOG_QUEUE_CAPACITY: usize = 16;
 /// Longest stdout JSON-RPC message accepted before the transport closes.
 ///
 /// Tool results routinely carry multi-megabyte base64 payloads such as
@@ -135,9 +136,137 @@ enum ReceiveState {
     Interrupted,
 }
 
-struct PendingOutputRecovery {
-    deadline: Instant,
-    trigger: Option<ExecProcessEvent>,
+enum OutputRecovery {
+    // A cancelled receive keeps the consumed trigger and the original deadline.
+    Pending {
+        deadline: Instant,
+        trigger: Option<ExecProcessEvent>,
+    },
+    // The observed snapshot has been validated. Keep its unconsumed suffix
+    // across receive calls and do not admit pushed events ahead of it.
+    Replaying(std::vec::IntoIter<ExecProcessEvent>),
+}
+
+enum StderrDiagnostic {
+    Line(Vec<u8>),
+    Oversized,
+}
+
+struct StderrDiagnostics {
+    line: Vec<u8>,
+    discarding: bool,
+    sender: mpsc::Sender<StderrDiagnostic>,
+    dropped: Arc<AtomicUsize>,
+}
+
+impl StderrDiagnostics {
+    fn new(program_name: Arc<str>) -> Self {
+        let (sender, receiver) = mpsc::channel(MCP_STDERR_LOG_QUEUE_CAPACITY);
+        let dropped = Arc::new(AtomicUsize::new(0));
+        tokio::spawn(Self::log(receiver, program_name, Arc::clone(&dropped)));
+        Self {
+            line: Vec::new(),
+            discarding: false,
+            sender,
+            dropped,
+        }
+    }
+
+    fn push(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let newline = memchr(b'\n', bytes);
+            let len = newline.unwrap_or(bytes.len());
+            if !self.discarding {
+                if len > MCP_STDERR_MAX_LINE_BYTES - self.line.len() {
+                    self.line.clear();
+                    self.discarding = true;
+                    self.enqueue();
+                } else {
+                    self.line.extend_from_slice(&bytes[..len]);
+                }
+            }
+            let Some(newline) = newline else { break };
+            if self.discarding {
+                self.discarding = false;
+            } else {
+                if self.line.last() == Some(&b'\r') {
+                    self.line.pop();
+                }
+                self.enqueue();
+            }
+            bytes = &bytes[newline + 1..];
+        }
+    }
+
+    fn finish(mut self) {
+        if !self.line.is_empty() {
+            self.enqueue();
+        }
+    }
+
+    fn enqueue(&mut self) {
+        match self.sender.try_reserve() {
+            Ok(permit) => permit.send(if self.discarding {
+                StderrDiagnostic::Oversized
+            } else {
+                StderrDiagnostic::Line(std::mem::take(&mut self.line))
+            }),
+            Err(error) => {
+                self.line.clear();
+                if matches!(error, mpsc::error::TrySendError::Full(())) {
+                    self.dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    async fn log(
+        mut receiver: mpsc::Receiver<StderrDiagnostic>,
+        program_name: Arc<str>,
+        dropped: Arc<AtomicUsize>,
+    ) {
+        let mut batch = Vec::new();
+        loop {
+            let closed = receiver
+                .recv_many(&mut batch, MCP_STDERR_LOG_QUEUE_CAPACITY)
+                .await
+                == 0;
+            let dropped_count = dropped.swap(0, Ordering::Relaxed);
+            if closed && dropped_count == 0 {
+                return;
+            }
+            let program_name = Arc::clone(&program_name);
+            // Subscriber I/O and rendering run off the protocol executor.
+            // Only one bounded batch can be in flight in addition to the queue.
+            let Ok(drained) = tokio::task::spawn_blocking(move || {
+                for diagnostic in batch.drain(..) {
+                    match diagnostic {
+                        StderrDiagnostic::Line(line) => info!(
+                            "MCP server stderr ({program_name}): {}",
+                            String::from_utf8_lossy(&line)
+                        ),
+                        StderrDiagnostic::Oversized => warn!(
+                            "MCP server stderr line exceeded the {MCP_STDERR_MAX_LINE_BYTES}-byte limit ({program_name}); discarding diagnostic"
+                        ),
+                    }
+                }
+                if dropped_count != 0 {
+                    warn!(
+                        "Dropped {dropped_count} MCP server stderr diagnostics ({program_name}); logging queue was full"
+                    );
+                }
+                batch
+            })
+            .await
+            else {
+                return;
+            };
+            if closed {
+                return;
+            }
+            batch = drained;
+        }
+    }
 }
 
 // Remote public implementation.
@@ -163,14 +292,14 @@ pub(super) struct ExecutorProcessTransport {
     events: ExecProcessEventReceiver,
 
     /// Human-readable program name used only in diagnostics.
-    program_name: String,
+    program_name: Arc<str>,
 
     /// Buffered child stdout bytes that have not yet formed a complete
     /// newline-delimited JSON-RPC message.
     stdout: LineBuffer,
 
-    /// Buffered stderr bytes for diagnostic logging.
-    stderr: LineBuffer,
+    /// Optional stderr framing and nonblocking diagnostic delivery until EOF.
+    stderr: Option<StderrDiagnostics>,
 
     /// Only an ordered process close proves that stdout ended without loss.
     receive_state: ReceiveState,
@@ -182,9 +311,7 @@ pub(super) struct ExecutorProcessTransport {
     last_seq: u64,
     exit_known: bool,
 
-    // Retain the consumed trigger and its original deadline if rmcp drops a
-    // receive future. The receive future still owns the read itself.
-    pending_output_recovery: Option<PendingOutputRecovery>,
+    output_recovery: Option<OutputRecovery>,
 }
 
 impl ExecutorProcessTransport {
@@ -194,16 +321,18 @@ impl ExecutorProcessTransport {
         // process event log will replay anything that landed before this
         // subscriber was attached.
         let events = process.subscribe_events();
+        let program_name: Arc<str> = program_name.into();
+        let stderr = Some(StderrDiagnostics::new(Arc::clone(&program_name)));
         Self {
             process,
             events,
             program_name,
             stdout: LineBuffer::default(),
-            stderr: LineBuffer::default(),
+            stderr,
             receive_state: ReceiveState::Open,
             last_seq: 0,
             exit_known: false,
-            pending_output_recovery: None,
+            output_recovery: None,
         }
     }
 
@@ -253,6 +382,7 @@ impl Transport<RoleClient> for ExecutorProcessTransport {
     async fn close(&mut self) -> std::result::Result<(), Self::Error> {
         // `StdioServerTransport` terminates through its shared process handle
         // before closing this byte adapter.
+        self.stderr = None;
         Ok(())
     }
 }
@@ -269,23 +399,41 @@ impl ExecutorProcessTransport {
                 // Complete lines have been drained. Never decode an
                 // unterminated suffix after an interrupted stream.
                 self.stdout.clear();
-                self.flush_stderr();
+                self.output_recovery = None;
+                if let Some(stderr) = self.stderr.take() {
+                    stderr.finish();
+                }
                 return None;
             }
 
-            if let Some(recovery) = &self.pending_output_recovery {
-                let deadline = recovery.deadline;
-                let failure_context = if recovery.trigger.is_some() {
-                    "Failed to recover remote MCP output sequence"
-                } else {
-                    "Failed to recover remote MCP server output stream"
-                };
-                if let Err(error) = self.recover_events(deadline).await {
-                    warn!("{failure_context} ({}): {error}", self.program_name);
-                    self.pending_output_recovery = None;
-                    self.receive_state = ReceiveState::Interrupted;
+            match &mut self.output_recovery {
+                Some(OutputRecovery::Pending { deadline, trigger }) => {
+                    let deadline = *deadline;
+                    let failure_context = if trigger.is_some() {
+                        "Failed to recover remote MCP output sequence"
+                    } else {
+                        "Failed to recover remote MCP server output stream"
+                    };
+                    if let Err(error) = self.recover_events(deadline).await {
+                        warn!("{failure_context} ({}): {error}", self.program_name);
+                        self.output_recovery = None;
+                        self.receive_state = ReceiveState::Interrupted;
+                    }
+                    continue;
                 }
-                continue;
+                Some(OutputRecovery::Replaying(events)) => {
+                    // Cooperate before removing an event so cancellation
+                    // cannot consume it without advancing the replay cursor.
+                    tokio::task::consume_budget().await;
+                    if let Some(event) = events.next() {
+                        self.handle_process_event(event);
+                    } else {
+                        self.output_recovery = None;
+                    }
+                    // Inspect stdout before consuming the next recovered event.
+                    continue;
+                }
+                None => {}
             }
 
             match self.events.recv().await {
@@ -376,7 +524,7 @@ impl ExecutorProcessTransport {
     }
 
     fn begin_output_recovery(&mut self, trigger: Option<ExecProcessEvent>) {
-        self.pending_output_recovery = Some(PendingOutputRecovery {
+        self.output_recovery = Some(OutputRecovery::Pending {
             deadline: Instant::now() + OUTPUT_RECOVERY_TIMEOUT,
             trigger,
         });
@@ -385,8 +533,9 @@ impl ExecutorProcessTransport {
     async fn recover_events(&mut self, deadline: Instant) -> io::Result<()> {
         Self::check_output_recovery_deadline(deadline)?;
         // wait_ms=0 only skips the server's long poll; queueing and reply
-        // delivery can still stall. With no byte cap this read is a single
-        // snapshot through its reported sequence, including terminal events.
+        // delivery can still stall. The replay interpreter needs an uncapped
+        // read: for a capped read, lifecycle flags describe the whole process,
+        // not the output prefix named by next_seq.
         let response = timeout_at(
             deadline,
             self.process.read(
@@ -399,10 +548,9 @@ impl ExecutorProcessTransport {
         .map_err(|_| Self::output_recovery_timeout())?
         .map_err(io::Error::other)?;
         Self::check_output_recovery_deadline(deadline)?;
-        let trigger = self
-            .pending_output_recovery
-            .take()
-            .and_then(|recovery| recovery.trigger);
+        let Some(OutputRecovery::Pending { trigger, .. }) = self.output_recovery.take() else {
+            unreachable!("reading output recovery without a pending trigger state");
+        };
         // A retained read can include valid output before its first gap.
         // Replay in sequence order and stop at that gap rather than dropping
         // the entire validated prefix or interpreting a later close as EOF.
@@ -413,16 +561,11 @@ impl ExecutorProcessTransport {
             trigger,
         )
         .map_err(io::Error::other)?;
-        for event in recovered {
-            // Do not promote a late terminal event to clean EOF. Any complete
-            // lines already buffered still drain on the interrupted path.
-            Self::check_output_recovery_deadline(deadline)?;
-            self.handle_process_event(event);
-            if self.receive_state != ReceiveState::Open {
-                return Ok(());
-            }
-        }
-        Self::check_output_recovery_deadline(deadline)
+        // The deadline bounds acquisition and validation. A validated
+        // snapshot does not become late while rmcp consumes its messages.
+        Self::check_output_recovery_deadline(deadline)?;
+        self.output_recovery = Some(OutputRecovery::Replaying(recovered.into_iter()));
+        Ok(())
     }
 
     fn check_output_recovery_deadline(deadline: Instant) -> io::Result<()> {
@@ -468,15 +611,17 @@ impl ExecutorProcessTransport {
             // Stderr is intentionally out-of-band. It should help debug server
             // startup failures without entering rmcp framing.
             ExecOutputStream::Stderr => {
-                self.push_stderr(&bytes);
+                if let Some(stderr) = &mut self.stderr {
+                    stderr.push(&bytes);
+                }
             }
         }
     }
 
     fn take_stdout_message(&mut self) -> Option<RxJsonRpcMessage<RoleClient>> {
         // A normal MCP stdio server emits one JSON-RPC message per newline.
-        // At clean EOF, accept a final unterminated line like local rmcp's
-        // `decode_eof` handling.
+        // At an ordered clean EOF, preserve the remote adapter's acceptance
+        // of a final unterminated message.
         loop {
             let line = match self.stdout.take_line() {
                 Some(line) => line,
@@ -486,52 +631,28 @@ impl ExecutorProcessTransport {
                 None => return None,
             };
             let line = Self::trim_trailing_carriage_return(line);
+            // Blank lines are harmless stdio padding, not protocol frames.
+            if line
+                .iter()
+                .all(|byte| matches!(*byte, b' ' | b'\t' | b'\r'))
+            {
+                continue;
+            }
             match from_slice::<RxJsonRpcMessage<RoleClient>>(&line) {
                 Ok(message) => return Some(message),
                 Err(error) => {
-                    debug!(
-                        "Failed to parse remote MCP server message ({}): {error}",
+                    // An unparseable frame cannot be correlated to a pending
+                    // request. End the receive stream instead of inventing a
+                    // response or retrying an operation that might have run.
+                    warn!(
+                        "Malformed remote MCP server message ({}): {error}; closing transport",
                         self.program_name
                     );
+                    self.receive_state = ReceiveState::Interrupted;
+                    return None;
                 }
             }
         }
-    }
-
-    fn push_stderr(&mut self, bytes: &[u8]) {
-        // Keep stderr line-oriented in logs so a chatty MCP server does not
-        // produce one log record per byte chunk.
-        if self
-            .stderr
-            .extend_from_slice(bytes, MCP_STDERR_MAX_LINE_BYTES)
-            .is_err()
-        {
-            warn!(
-                "MCP server stderr line exceeded the {MCP_STDERR_MAX_LINE_BYTES}-byte limit ({}); discarding buffered diagnostics",
-                self.program_name
-            );
-            self.stderr.clear();
-            return;
-        }
-        while let Some(line) = self.stderr.take_line() {
-            let line = Self::trim_trailing_carriage_return(line);
-            info!(
-                "MCP server stderr ({}): {}",
-                self.program_name,
-                String::from_utf8_lossy(&line)
-            );
-        }
-    }
-
-    fn flush_stderr(&mut self) {
-        let Some(line) = self.stderr.take_remaining() else {
-            return;
-        };
-        info!(
-            "MCP server stderr ({}): {}",
-            self.program_name,
-            String::from_utf8_lossy(&line)
-        );
     }
 
     fn trim_trailing_carriage_return(mut line: BytesMut) -> BytesMut {

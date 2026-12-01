@@ -128,7 +128,7 @@ pub(crate) fn parse_user_message_content(message: &[ContentItem]) -> UserMessage
                     text_elements: Vec::new(),
                 });
             }
-            ContentItem::InputImage { image_url, detail } => {
+            ContentItem::InputImage { image_url, detail, .. } => {
                 content.push(UserInput::Image {
                     image_url: image_url.clone(),
                     detail: *detail,
@@ -222,7 +222,9 @@ pub fn parse_turn_item(item: &ResponseItem) -> Option<TurnItem> {
                 raw_content,
             }))
         }
-        ResponseItem::WebSearchCall { id, action, .. } => {
+        ResponseItem::WebSearchCall {
+            id, status, action, ..
+        } => {
             let (action, query) = match action {
                 Some(action) => (action.clone(), web_search_action_detail(action)),
                 None => (WebSearchAction::Other, String::new()),
@@ -231,6 +233,7 @@ pub fn parse_turn_item(item: &ResponseItem) -> Option<TurnItem> {
                 id: id.as_deref().unwrap_or_default().to_string(),
                 query,
                 action,
+                status: status.clone(),
             }))
         }
         ResponseItem::ImageGenerationCall {

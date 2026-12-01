@@ -15,7 +15,8 @@ use codex_http_client::HttpClientBuilder;
 use codex_http_client::HttpResponse;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_model_provider_info::OLLAMA_OSS_PROVIDER_ID;
-use codex_model_provider_info::local::ollama_host_root;
+use codex_model_provider_info::local::local_endpoint_url;
+use codex_model_provider_info::local::ollama_uses_openai_compat;
 
 const OLLAMA_CONNECTION_ERROR: &str = "No running Ollama server detected. Start it with: `ollama serve` (after installing). Install instructions: https://github.com/ollama/ollama?tab=readme-ov-file#ollama";
 /// Bounds each metadata request made during setup, so a server that accepts the connection but
@@ -27,7 +28,7 @@ const MAX_PULL_LINE_BYTES: usize = 1024 * 1024;
 /// Client for interacting with a local Ollama instance.
 pub struct OllamaClient {
     client: HttpClient,
-    host_root: String,
+    base_url: String,
     uses_openai_compat: bool,
     setup_timeout: Duration,
 }
@@ -78,8 +79,7 @@ impl OllamaClient {
                 "Ollama provider must have a base_url",
             )
         })?;
-        let uses_openai_compat = base_url.trim_end_matches('/').ends_with("/v1");
-        let host_root = ollama_host_root(base_url).to_owned();
+        let uses_openai_compat = ollama_uses_openai_compat(base_url)?;
         let client = HttpClientBuilder::new()
             .connect_timeout(Duration::from_secs(5))
             .build_with_transport_default_proxy_async()
@@ -87,7 +87,7 @@ impl OllamaClient {
             .map_err(io::Error::other)?;
         let client = Self {
             client,
-            host_root,
+            base_url: base_url.clone(),
             uses_openai_compat,
             setup_timeout: SETUP_REQUEST_TIMEOUT,
         };
@@ -97,9 +97,9 @@ impl OllamaClient {
     /// Probe whether the server is reachable by hitting the appropriate health endpoint.
     async fn probe_server(&self) -> io::Result<HttpResponse> {
         let url = if self.uses_openai_compat {
-            format!("{}/v1/models", self.host_root.trim_end_matches('/'))
+            local_endpoint_url(&self.base_url, "/models", /*strip_ollama_v1*/ false)?
         } else {
-            format!("{}/api/tags", self.host_root.trim_end_matches('/'))
+            local_endpoint_url(&self.base_url, "/api/tags", /*strip_ollama_v1*/ true)?
         };
         let resp = self
             .client
@@ -115,7 +115,7 @@ impl OllamaClient {
                         io::ErrorKind::TimedOut,
                         format!(
                             "Ollama server at {} accepted the connection but did not respond within {}s",
-                            self.host_root,
+                            self.base_url,
                             self.setup_timeout.as_secs_f32()
                         ),
                     )
@@ -128,7 +128,7 @@ impl OllamaClient {
         } else {
             tracing::warn!(
                 "Failed to probe server at {}: HTTP {}",
-                self.host_root,
+                self.base_url,
                 resp.status()
             );
             Err(io::Error::other(format!(
@@ -143,7 +143,7 @@ impl OllamaClient {
     /// A rejected listing is an error rather than an empty list, so callers cannot mistake it
     /// for a server without the model.
     pub async fn fetch_models(&self) -> io::Result<Vec<String>> {
-        let tags_url = format!("{}/api/tags", self.host_root.trim_end_matches('/'));
+        let tags_url = local_endpoint_url(&self.base_url, "/api/tags", /*strip_ollama_v1*/ true)?;
         let resp = self
             .client
             .get(tags_url)
@@ -170,7 +170,8 @@ impl OllamaClient {
 
     /// Query the server for its version string, returning `None` when unavailable.
     pub async fn fetch_version(&self) -> io::Result<Option<Version>> {
-        let version_url = format!("{}/api/version", self.host_root.trim_end_matches('/'));
+        let version_url =
+            local_endpoint_url(&self.base_url, "/api/version", /*strip_ollama_v1*/ true)?;
         let resp = self
             .client
             .get(version_url)
@@ -208,7 +209,7 @@ impl OllamaClient {
         &self,
         model: &str,
     ) -> io::Result<BoxStream<'static, PullEvent>> {
-        let url = format!("{}/api/pull", self.host_root.trim_end_matches('/'));
+        let url = local_endpoint_url(&self.base_url, "/api/pull", /*strip_ollama_v1*/ true)?;
         let resp = self
             .client
             .post(url)

@@ -17,6 +17,7 @@ use crate::engine::ScopedRunGate;
 use crate::engine::command_runner::CommandRunResult;
 use crate::engine::dispatcher;
 use crate::engine::output_parser;
+use crate::engine::output_parser::OutputParseError;
 use crate::schema::NullableString;
 use crate::schema::SubagentCommandInputFields;
 use crate::schema::UserPromptSubmitCommandInput;
@@ -44,14 +45,13 @@ pub(crate) fn preview(
     handlers: &[ConfiguredHandler],
     gate: &ScopedRunGate<'_>,
 ) -> Vec<HookRunSummary> {
-    dispatcher::select_handlers(
+    dispatcher::matching_handlers(
         handlers,
         HookEventName::UserPromptSubmit,
         /*matcher_input*/ None,
     )
-    .into_iter()
     .filter(|handler| gate.admits(handler))
-    .map(|handler| dispatcher::running_summary(&handler))
+    .map(dispatcher::running_summary)
     .collect()
 }
 
@@ -61,12 +61,13 @@ pub(crate) async fn run(
     request: UserPromptSubmitRequest,
     gate: &ScopedRunGate<'_>,
 ) -> ContextInjectingHookOutcome {
-    let mut matched = dispatcher::select_handlers(
+    let matched: Vec<_> = dispatcher::matching_handlers(
         handlers,
         HookEventName::UserPromptSubmit,
         /*matcher_input*/ None,
-    );
-    matched.retain(|handler| gate.claim(handler));
+    )
+    .filter_map(|handler| gate.claim(handler))
+    .collect();
     if matched.is_empty() {
         return ContextInjectingHookOutcome::default();
     }
@@ -137,21 +138,29 @@ fn parse_completed(
     let mut stop_reason = None;
     let mut additional_contexts_for_model = Vec::new();
 
-    match run_result.error.as_deref() {
-        Some(error) => {
+    match (run_result.output_failure, run_result.error.as_deref()) {
+        (Some(failure), _) => {
+            status = HookRunStatus::Blocked;
+            should_stop = true;
+            stop_reason = Some(format!(
+                "UserPromptSubmit hook blocked the prompt because its output could not be used: {}",
+                failure.message()
+            ));
+            entries.push(HookOutputEntry {
+                kind: HookOutputEntryKind::Error,
+                text: common::command_failure_message(failure.message(), &run_result.stderr),
+            });
+        }
+        (_, Some(error)) => {
             status = HookRunStatus::Failed;
             entries.push(HookOutputEntry {
                 kind: HookOutputEntryKind::Error,
-                text: error.to_string(),
+                text: common::command_failure_message(error, &run_result.stderr),
             });
         }
-        None => match run_result.exit_code {
-            Some(0) => {
-                let trimmed_stdout = run_result.stdout.trim();
-                if trimmed_stdout.is_empty() {
-                } else if let Some(parsed) =
-                    output_parser::parse_user_prompt_submit(&run_result.stdout)
-                {
+        (_, None) => match run_result.exit_code {
+            Some(0) => match output_parser::parse_user_prompt_submit(&run_result.stdout) {
+                Ok(parsed) => {
                     if let Some(system_message) = parsed.universal.system_message {
                         entries.push(HookOutputEntry {
                             kind: HookOutputEntryKind::Warning,
@@ -195,21 +204,23 @@ fn parse_completed(
                             });
                         }
                     }
-                } else if output_parser::looks_like_json(&run_result.stdout) {
-                    status = HookRunStatus::Failed;
-                    entries.push(HookOutputEntry {
-                        kind: HookOutputEntryKind::Error,
-                        text: "hook returned invalid user prompt submit JSON output".to_string(),
-                    });
-                } else {
-                    let additional_context = trimmed_stdout.to_string();
+                }
+                Err(OutputParseError::Empty) => {}
+                Err(OutputParseError::NonJson) => {
                     common::append_additional_context(
                         &mut entries,
                         &mut additional_contexts_for_model,
-                        additional_context,
+                        run_result.stdout.trim().to_string(),
                     );
                 }
-            }
+                Err(error) => {
+                    status = HookRunStatus::Failed;
+                    entries.push(HookOutputEntry {
+                        kind: HookOutputEntryKind::Error,
+                        text: common::output_parse_error_message("UserPromptSubmit", &error),
+                    });
+                }
+            },
             Some(2) => {
                 if let Some(reason) = common::trimmed_non_empty(&run_result.stderr) {
                     status = HookRunStatus::Blocked;

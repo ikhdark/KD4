@@ -5,7 +5,15 @@ import type { AbsolutePathBuf } from "./AbsolutePathBuf";
 import type { ImageGenerationUsage } from "./ImageGenerationUsage";
 import type { JsonValue } from "./serde_json/JsonValue";
 
-export type ImageGenerationItem = { id: string, status: string, revisedPrompt: string | null, result: string | null, error?: JsonValue, savedPath?: AbsolutePathBuf,
+export type ImageGenerationItem = { id: string, status: string, revisedPrompt: string | null,
+/**
+ * Inline image data as base64, including when the consumer cannot open the saved path.
+ */
+result: string | null, error?: JsonValue,
+/**
+ * Path on the Codex host, which remote consumers may not be able to open.
+ */
+savedPath?: AbsolutePathBuf,
 /**
  * Separate image-model receipt; never add these tokens to text inference.
  */

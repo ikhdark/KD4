@@ -1,16 +1,22 @@
 mod activation;
 pub(crate) mod git;
 
+use self::activation::InstalledMarketplaceMetadata;
 use self::activation::activate_marketplace_root;
-pub(crate) use self::activation::installed_marketplace_source_identity;
+pub(crate) use self::activation::check_git_marketplace_metadata_size;
 use self::activation::installed_marketplace_metadata_matches;
-use self::activation::write_installed_marketplace_metadata;
+pub(crate) use self::activation::installed_marketplace_source_identity;
+use self::activation::read_installed_marketplace_metadata;
+pub(crate) use self::activation::recorded_git_marketplace_source_matches;
+pub(crate) use self::activation::write_installed_marketplace_metadata;
 use self::git::clone_git_source;
 use self::git::git_remote_revision;
 use crate::installed_marketplaces::marketplace_install_root;
+use crate::installed_marketplaces::try_lock_marketplace_operation;
 use crate::marketplace::validate_marketplace_root;
 use crate::marketplace_add::MarketplaceSource;
 use crate::marketplace_add::canonicalize_configured_git_source;
+use crate::marketplace_add::canonicalize_git_sparse_paths;
 use crate::marketplace_policy::MarketplacePolicy;
 use codex_config::CONFIG_TOML_FILE;
 use codex_config::ConfigLayerSource;
@@ -24,11 +30,13 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+use tempfile::TempDir;
 
 /// Reload the initiating operation's layers and overrides, from a blocking worker.
 pub type ConfigLayerReload = Arc<dyn Fn() -> std::io::Result<ConfigLayerStack> + Send + Sync>;
 
 const MARKETPLACE_UPGRADE_GIT_TIMEOUT: Duration = Duration::from_secs(30);
+const MARKETPLACE_UPGRADE_PREPARE_CONCURRENCY: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfiguredMarketplaceUpgradeError {
@@ -49,6 +57,12 @@ struct ConfiguredGitMarketplace {
     source: MarketplaceSource,
     sparse_paths: Vec<String>,
     last_revision: Option<String>,
+}
+
+struct PreparedMarketplaceUpgrade {
+    observed_metadata: Option<InstalledMarketplaceMetadata>,
+    remote_revision: String,
+    staged: Option<(TempDir, String)>,
 }
 
 #[derive(Default)]
@@ -94,32 +108,71 @@ pub fn upgrade_configured_git_marketplaces(
     selected_marketplaces.dedup();
     let mut upgraded_roots = Vec::new();
     let policy = MarketplacePolicy::from_requirements(config_layer_stack.requirements());
-    for marketplace in marketplaces {
-        if let Err(message) = policy.validate_source(&marketplace.source) {
-            errors.push(ConfiguredMarketplaceUpgradeError {
-                marketplace_name: marketplace.name,
-                message,
+    let base_config = AbsolutePathBuf::resolve_path_against_base(CONFIG_TOML_FILE, codex_home);
+    let jobs = marketplaces
+        .into_iter()
+        .map(|marketplace| {
+            let record_in_base_config =
+                marketplace_is_base_config_entry(config_layer_stack, &base_config, &marketplace.name);
+            (marketplace, record_in_base_config)
+        })
+        .collect::<Vec<_>>();
+    let prepare = |(marketplace, record_in_base_config): &(ConfiguredGitMarketplace, bool)| {
+        policy.validate_source(&marketplace.source)?;
+        prepare_marketplace_upgrade(
+            codex_home,
+            &install_root,
+            marketplace,
+            reload_config,
+            &base_config,
+            *record_in_base_config,
+        )
+    };
+    // Bound both concurrent Git work and the number of private checkouts.
+    // Publish each batch in configured order, after all network work has settled.
+    for batch in jobs.chunks(MARKETPLACE_UPGRADE_PREPARE_CONCURRENCY) {
+        let prepared = if let [job] = batch {
+            vec![prepare(job)]
+        } else {
+            std::thread::scope(|scope| {
+                let prepare = &prepare;
+                let workers = batch
+                    .iter()
+                    .map(|job| std::thread::Builder::new().spawn_scoped(scope, move || prepare(job)))
+                    .collect::<Vec<_>>();
+                workers
+                    .into_iter()
+                    .zip(batch)
+                    .map(|(worker, job)| match worker {
+                        Ok(worker) => worker
+                            .join()
+                            .unwrap_or_else(|_| Err("marketplace upgrade worker panicked".to_string())),
+                        // If the OS cannot start a worker, still process the
+                        // selected marketplace on this blocking caller.
+                        Err(_) => prepare(job),
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        for ((marketplace, record_in_base_config), prepared) in batch.iter().zip(prepared) {
+            let result = prepared.and_then(|prepared| {
+                publish_marketplace_upgrade(
+                    codex_home,
+                    &install_root,
+                    marketplace,
+                    reload_config,
+                    &base_config,
+                    *record_in_base_config,
+                    prepared,
+                )
             });
-            continue;
-        }
-        let base_config = AbsolutePathBuf::resolve_path_against_base(CONFIG_TOML_FILE, codex_home);
-        let record_in_base_config = config_layer_stack.layers_high_to_low().into_iter()
-            .find(|layer| layer.config.get("marketplaces")
-                .and_then(|marketplaces| marketplaces.get(&marketplace.name)).is_some())
-            .is_some_and(|layer| matches!(
-                &layer.name,
-                ConfigLayerSource::User { file, profile: None } if file == &base_config
-            ));
-        match upgrade_configured_git_marketplace(
-            codex_home, &install_root, &marketplace, reload_config, record_in_base_config,
-        ) {
-            Ok(Some(upgraded_root)) => upgraded_roots.push(upgraded_root),
-            Ok(None) => {}
-            Err(err) => {
-                errors.push(ConfiguredMarketplaceUpgradeError {
-                    marketplace_name: marketplace.name,
-                    message: err,
-                });
+            match result {
+                Ok(Some(upgraded_root)) => upgraded_roots.push(upgraded_root),
+                Ok(None) => {}
+                Err(message) => errors.push(ConfiguredMarketplaceUpgradeError {
+                    marketplace_name: marketplace.name.clone(),
+                    message,
+                }),
             }
         }
     }
@@ -131,26 +184,25 @@ pub fn upgrade_configured_git_marketplaces(
     }
 }
 
-/// Records the activation metadata the up-to-date check requires, so a Git marketplace
-/// installed by `marketplace add` is not cloned again by the next auto-upgrade.
-pub(crate) fn write_added_git_marketplace_metadata(
-    root: &Path,
+fn marketplace_is_base_config_entry(
+    stack: &ConfigLayerStack,
+    base_config: &AbsolutePathBuf,
     marketplace_name: &str,
-    url: &str,
-    ref_name: Option<&str>,
-    sparse_paths: &[String],
-    revision: &str,
-) -> Result<(), String> {
-    let marketplace = ConfiguredGitMarketplace {
-        name: marketplace_name.to_string(),
-        source: MarketplaceSource::Git {
-            url: url.to_string(),
-            ref_name: ref_name.map(str::to_string),
-        },
-        sparse_paths: sparse_paths.to_vec(),
-        last_revision: Some(revision.to_string()),
-    };
-    write_installed_marketplace_metadata(root, &marketplace, revision)
+) -> bool {
+    stack
+        .layers_high_to_low()
+        .into_iter()
+        .find(|layer| {
+            layer.config.get("marketplaces")
+                .and_then(|marketplaces| marketplaces.get(marketplace_name))
+                .is_some()
+        })
+        .is_some_and(|layer| {
+            matches!(
+                &layer.name,
+                ConfigLayerSource::User { file, profile: None } if file == base_config
+            )
+        })
 }
 
 fn load_configured_git_marketplaces(
@@ -191,7 +243,15 @@ pub(crate) fn configured_git_marketplace_source_identity(
     let marketplace = parse_configured_git_marketplace(name, marketplace)?
         .ok_or_else(|| "marketplace is not configured as a Git source".to_string())?;
     let (source, ref_name) = marketplace.git_source();
-    activation::git_source_identity(source, ref_name, &marketplace.sparse_paths)
+    git_marketplace_source_identity(source, ref_name, &marketplace.sparse_paths)
+}
+
+pub(crate) fn git_marketplace_source_identity(
+    source: &str,
+    ref_name: Option<&str>,
+    sparse_paths: &[String],
+) -> Result<String, String> {
+    activation::git_source_identity(source, ref_name, sparse_paths)
 }
 
 fn parse_configured_git_marketplace(
@@ -220,41 +280,54 @@ fn parse_configured_git_marketplace(
         source.ok_or_else(|| "configured Git marketplace is missing source".to_string())?;
     let source = canonicalize_configured_git_source(&raw_source, ref_name)
         .map_err(|err| format!("invalid configured Git marketplace source: {err}"))?;
+    let mut sparse_paths = sparse_paths.unwrap_or_default();
+    canonicalize_git_sparse_paths(&mut sparse_paths);
     Ok(Some(ConfiguredGitMarketplace {
         name: name.to_string(),
         source,
-        sparse_paths: sparse_paths.unwrap_or_default(),
+        sparse_paths,
         last_revision,
     }))
 }
 
-fn upgrade_configured_git_marketplace(
+fn prepare_marketplace_upgrade(
     codex_home: &Path,
     install_root: &Path,
     marketplace: &ConfiguredGitMarketplace,
     reload_config: &ConfigLayerReload,
+    base_config: &AbsolutePathBuf,
     record_in_base_config: bool,
-) -> Result<Option<AbsolutePathBuf>, String> {
+) -> Result<PreparedMarketplaceUpgrade, String> {
     validate_plugin_segment(&marketplace.name, "marketplace name")?;
-    let _operation = crate::installed_marketplaces::try_lock_marketplace_operation(codex_home, &marketplace.name)
-        .map_err(|err| format!("marketplace operation is busy or unavailable: {err}"))?;
-    ensure_configured_git_marketplace_unchanged(reload_config, marketplace)?;
     let (source, ref_name) = marketplace.git_source();
     let destination = install_root.join(&marketplace.name);
-    if let Some(installed_source) = installed_marketplace_source_identity(&destination)?
-        && installed_source != activation::git_source_identity(source, ref_name, &marketplace.sparse_paths)?
-    {
-        return Err(format!(
-            "marketplace `{}` is installed from a different source/ref; remove it before changing its source",
-            marketplace.name
-        ));
-    }
+    let (observed_metadata, existing_root_valid) = {
+        let _operation = try_lock_marketplace_operation(codex_home, &marketplace.name)
+            .map_err(|err| format!("marketplace operation is busy or unavailable: {err}"))?;
+        ensure_configured_git_marketplace_unchanged(
+            reload_config,
+            marketplace,
+            base_config,
+            record_in_base_config,
+        )?;
+        ensure_installed_marketplace_source(&destination, marketplace)?;
+        (
+            read_installed_marketplace_metadata(&destination)?,
+            valid_marketplace_name(&destination, marketplace),
+        )
+    };
+
+    // Network lookup and checkout run against private staging, not the live lease.
+    check_git_marketplace_metadata_size(source, ref_name, &marketplace.sparse_paths)?;
     let remote_revision = git_remote_revision(source, ref_name, MARKETPLACE_UPGRADE_GIT_TIMEOUT)?;
-    if validate_marketplace_root(&destination)
-        .is_ok_and(|marketplace_name| marketplace_name == marketplace.name)
-        && installed_marketplace_metadata_matches(&destination, marketplace, &remote_revision)
+    if existing_root_valid
+        && observed_metadata.as_ref().is_some_and(|metadata| metadata.revision == remote_revision)
     {
-        return Ok(None);
+        return Ok(PreparedMarketplaceUpgrade {
+            observed_metadata,
+            remote_revision,
+            staged: None,
+        });
     }
 
     let staging_parent = install_root.join(".staging");
@@ -289,7 +362,83 @@ fn upgrade_configured_git_marketplace(
             marketplace.name
         ));
     }
-    write_installed_marketplace_metadata(staged_dir.path(), marketplace, &activated_revision)?;
+    write_installed_marketplace_metadata(
+        staged_dir.path(),
+        source,
+        ref_name,
+        &marketplace.sparse_paths,
+        &activated_revision,
+    )?;
+
+    Ok(PreparedMarketplaceUpgrade {
+        observed_metadata,
+        remote_revision,
+        staged: Some((staged_dir, activated_revision)),
+    })
+}
+
+fn valid_marketplace_name(destination: &Path, marketplace: &ConfiguredGitMarketplace) -> bool {
+    validate_marketplace_root(destination)
+        .is_ok_and(|marketplace_name| marketplace_name == marketplace.name)
+}
+
+fn ensure_installed_marketplace_source(
+    destination: &Path,
+    marketplace: &ConfiguredGitMarketplace,
+) -> Result<(), String> {
+    let (source, ref_name) = marketplace.git_source();
+    if let Some(installed_source) = installed_marketplace_source_identity(destination)?
+        && installed_source
+            != activation::git_source_identity(source, ref_name, &marketplace.sparse_paths)?
+    {
+        return Err(format!(
+            "marketplace `{}` is installed from a different source/ref; remove it before changing its source",
+            marketplace.name
+        ));
+    }
+    Ok(())
+}
+
+fn publish_marketplace_upgrade(
+    codex_home: &Path,
+    install_root: &Path,
+    marketplace: &ConfiguredGitMarketplace,
+    reload_config: &ConfigLayerReload,
+    base_config: &AbsolutePathBuf,
+    record_in_base_config: bool,
+    prepared: PreparedMarketplaceUpgrade,
+) -> Result<Option<AbsolutePathBuf>, String> {
+    let _operation = try_lock_marketplace_operation(codex_home, &marketplace.name)
+        .map_err(|err| format!("marketplace operation is busy or unavailable: {err}"))?;
+    ensure_configured_git_marketplace_unchanged(
+        reload_config,
+        marketplace,
+        base_config,
+        record_in_base_config,
+    )?;
+    let destination = install_root.join(&marketplace.name);
+    ensure_installed_marketplace_source(&destination, marketplace)?;
+    let candidate_revision = prepared.staged.as_ref().map_or(
+        prepared.remote_revision.as_str(),
+        |(_, revision)| revision.as_str(),
+    );
+    if valid_marketplace_name(&destination, marketplace)
+        && installed_marketplace_metadata_matches(&destination, marketplace, candidate_revision)
+    {
+        return Ok(None);
+    }
+    let changed = || format!(
+        "installed marketplace `{}` changed while auto-upgrade was in flight; retry the request",
+        marketplace.name
+    );
+    // A profile's configured last_revision need not change when another
+    // writer publishes a newer checkout. Compare installed metadata as well
+    // to avoid overwriting a concurrent update with a stale prepared checkout.
+    if read_installed_marketplace_metadata(&destination)? != prepared.observed_metadata {
+        return Err(changed());
+    }
+    let (staged_dir, activated_revision) = prepared.staged.ok_or_else(changed)?;
+    let (source, ref_name) = marketplace.git_source();
 
     let last_updated = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let update = MarketplaceConfigUpdate {
@@ -301,7 +450,12 @@ fn upgrade_configured_git_marketplace(
         sparse_paths: &marketplace.sparse_paths,
     };
     activate_marketplace_root(&destination, &marketplace.name, staged_dir, || {
-        ensure_configured_git_marketplace_unchanged(reload_config, marketplace)?;
+        ensure_configured_git_marketplace_unchanged(
+            reload_config,
+            marketplace,
+            base_config,
+            record_in_base_config,
+        )?;
         // Profiles and non-user layers own their source settings. The installed
         // metadata above already records the revision without creating a user override.
         if !record_in_base_config {
@@ -333,10 +487,16 @@ impl ConfiguredGitMarketplace {
 fn ensure_configured_git_marketplace_unchanged(
     reload_config: &ConfigLayerReload,
     expected: &ConfiguredGitMarketplace,
+    base_config: &AbsolutePathBuf,
+    record_in_base_config: bool,
 ) -> Result<(), String> {
-    let current = read_configured_git_marketplace(reload_config, &expected.name)?;
+    let current = read_configured_git_marketplace(reload_config, &expected.name, base_config)?;
     match current {
-        Some(current) if current == *expected => Ok(()),
+        Some((current, currently_in_base_config))
+            if current == *expected && currently_in_base_config == record_in_base_config =>
+        {
+            Ok(())
+        }
         Some(_) => Err(format!(
             "configured marketplace `{}` changed while auto-upgrade was in flight",
             expected.name
@@ -351,7 +511,8 @@ fn ensure_configured_git_marketplace_unchanged(
 fn read_configured_git_marketplace(
     reload_config: &ConfigLayerReload,
     marketplace_name: &str,
-) -> Result<Option<ConfiguredGitMarketplace>, String> {
+    base_config: &AbsolutePathBuf,
+) -> Result<Option<(ConfiguredGitMarketplace, bool)>, String> {
     let stack = reload_config()
         .map_err(|err| format!("failed to reload config while checking marketplace upgrade: {err}"))?;
     let config = stack.effective_config();
@@ -366,5 +527,9 @@ fn read_configured_git_marketplace(
     if let Some(marketplace) = &marketplace {
         MarketplacePolicy::from_requirements(stack.requirements()).validate_source(&marketplace.source)?;
     }
-    Ok(marketplace)
+    Ok(marketplace.map(|marketplace| {
+        let record_in_base_config =
+            marketplace_is_base_config_entry(&stack, base_config, marketplace_name);
+        (marketplace, record_in_base_config)
+    }))
 }

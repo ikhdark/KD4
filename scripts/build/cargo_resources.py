@@ -66,6 +66,20 @@ class ResourceCoordinationTimeout(TimeoutError):
     """Another process kept coordination.lock past one 10s acquisition grace."""
 
 
+def host_logical_processor_count(kernel32=None) -> int | None:
+    """Native host topology, independent of Python's worker-count settings."""
+    if os.name == "nt":
+        api = kernel32 or ctypes.WinDLL("kernel32", use_last_error=True)
+        query = api.GetActiveProcessorCount
+        query.argtypes, query.restype = [w.WORD], w.DWORD
+        return query(0xffff) or None  # ALL_PROCESSOR_GROUPS
+    try:
+        count = os.sysconf("SC_NPROCESSORS_ONLN")
+    except (AttributeError, OSError, ValueError):
+        return None
+    return count if count > 0 else None
+
+
 class WindowsResources:
     def __init__(self):
         if os.name != "nt":
@@ -80,10 +94,14 @@ class WindowsResources:
             "IsProcessInJob": ([w.HANDLE, w.HANDLE, ctypes.POINTER(w.BOOL)], w.BOOL),
             "GetCurrentProcess": ([], w.HANDLE),
             "GetSystemTimes": ([ctypes.POINTER(w.FILETIME)] * 3, w.BOOL),
+            "GetActiveProcessorCount": ([w.WORD], w.DWORD),
+            "GetActiveProcessorGroupCount": ([], w.WORD),
         }
         for name, (args, result) in signatures.items():
             function = getattr(self.api, name)
             function.argtypes, function.restype = args, result
+        self.host_processor_count = host_logical_processor_count(self.api)
+        self.processor_groups = self.api.GetActiveProcessorGroupCount()
 
     def exclusive(self, path):
         handle = self.api.CreateFileW(str(path), 0xC0000000, 0, None, 4, 0x80, None)
@@ -157,20 +175,25 @@ class WindowsResources:
         query.argtypes, query.restype = [ctypes.POINTER(Performance), w.DWORD], w.BOOL
         if not query(ctypes.byref(info), info.cb):
             raise ctypes.WinError(ctypes.get_last_error())
-        times = [w.FILETIME() for _ in range(3)]
-        if not self.api.GetSystemTimes(*(ctypes.byref(value) for value in times)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        idle, kernel, user = [(value.dwHighDateTime << 32) | value.dwLowDateTime for value in times]
-        return {
+        snapshot = {
             "commitBytes": info.commit * info.page, "commitLimitBytes": info.limit * info.page,
             "physicalBytes": info.physical * info.page, "availablePhysicalBytes": info.available * info.page,
-            "systemCpuIdle100ns": idle, "systemCpuTotal100ns": kernel + user,
+            "systemCpuIdle100ns": None, "systemCpuTotal100ns": None,
         }
+        # On multi-group systems these counters are not host-wide.
+        if self.processor_groups == 1:
+            times = [w.FILETIME() for _ in range(3)]
+            if self.api.GetSystemTimes(*(ctypes.byref(value) for value in times)):
+                idle, kernel, user = [(value.dwHighDateTime << 32) | value.dwLowDateTime for value in times]
+                snapshot.update(systemCpuIdle100ns=idle, systemCpuTotal100ns=kernel + user)
+            else:
+                snapshot["systemCpuError"] = str(ctypes.WinError(ctypes.get_last_error()))
+        return snapshot
 
 
-class PagingCounters:
+class PdhCounters:
     """English PDH names work on localized Windows; failure is explicit telemetry."""
-    def __init__(self):
+    def __init__(self, paths):
         self.api = ctypes.WinDLL("pdh")
         self.handle = w.HANDLE()
         self.counters = {}
@@ -187,8 +210,7 @@ class PagingCounters:
             function.argtypes, function.restype = args, result
         try:
             self._ok(self.api.PdhOpenQueryW(None, 0, ctypes.byref(self.handle)))
-            for name, path in (("pagesInputPerSecond", r"\Memory\Pages Input/sec"),
-                               ("pagesOutputPerSecond", r"\Memory\Pages Output/sec")):
+            for name, path in paths:
                 counter = w.HANDLE()
                 self._ok(self.api.PdhAddEnglishCounterW(self.handle, path, 0, ctypes.byref(counter)))
                 self.counters[name] = counter
@@ -224,6 +246,57 @@ class PagingCounters:
         if self.handle:
             self.api.PdhCloseQuery(self.handle)
             self.handle = None
+
+
+class PagingCounters(PdhCounters):
+    def __init__(self):
+        super().__init__((
+            ("pagesInputPerSecond", r"\Memory\Pages Input/sec"),
+            ("pagesOutputPerSecond", r"\Memory\Pages Output/sec"),
+        ))
+
+
+class SystemCpuCounters:
+    """Use the provider's host aggregate where GetSystemTimes is group-local."""
+    def __init__(self, api):
+        self.group_count = api.processor_groups
+        self.pdh = self.error = None
+        if self.group_count > 1:
+            # Numbered Processor Information instances can be NUMA nodes, not
+            # scheduling groups. The provider's unqualified _Total spans both.
+            try:
+                self.pdh = PdhCounters((("cpu", r"\Processor Information(_Total)\% Processor Time"),))
+            except OSError as error:
+                self.error = str(error)
+        elif not self.group_count:
+            self.error = "no active processor groups reported"
+
+    def sample(self, system, previous):
+        source = ("GetSystemTimes" if self.group_count == 1 else
+                  "PDH Processor Information(_Total)" if self.group_count > 1 else None)
+        system.update(systemCpuScope="host", systemCpuSource=source,
+                      systemCpuProcessorGroups=self.group_count or None)
+        if self.error:
+            system["systemCpuError"] = self.error
+            return None
+        if self.pdh is not None:
+            values = self.pdh.sample()
+            if "error" in values:
+                system["systemCpuError"] = values["error"]
+                return None
+            return values["cpu"]
+        if previous is not None:
+            idle_key, total_key = "systemCpuIdle100ns", "systemCpuTotal100ns"
+            if all(snapshot[key] is not None for snapshot in (system, previous) for key in (idle_key, total_key)):
+                total = system[total_key] - previous[total_key]
+                idle = system[idle_key] - previous[idle_key]
+                if total > 0 and 0 <= idle <= total:
+                    return 100 * (total - idle) / total
+        return None
+
+    def close(self):
+        if self.pdh is not None:
+            self.pdh.close()
 
 
 def _safe_directory(root):
@@ -357,53 +430,117 @@ def _jobs_value(value, logical):
     return max(1, logical + jobs) if jobs < 0 else jobs
 
 
+def _jobs_option_edits(command, start, jobs, logical, *, option="--jobs", short_jobs=True):
+    edits = []
+    i = start
+    while i < len(command):
+        token = command[i]
+        if token == "--":
+            break
+        # An option's data is not a job flag. In particular a quoted watch
+        # --config value is already one argv element, not another option.
+        if token in {"--config", "--target-dir", "--manifest-path", "--target", "--profile", "--cargo-profile",
+                     "-p", "--package", "-F", "--features", "--bin", "--example", "--test", "--bench",
+                     "--exclude", "--color", "-Z"}:
+            i += 2
+            continue
+        first = i
+        cluster = re.fullmatch(r"-([qvrhVln]*)j(.*)", token) if short_jobs else None
+        if token == option or (short_jobs and token == "-j") or (cluster and not cluster[2]):
+            if i + 1 == len(command) or command[i + 1] == "--":
+                raise ValueError(f"{token} requires a Cargo job count")
+            i += 1
+            count = command[i].removeprefix("=")
+        elif token.startswith(option + "="):
+            count = token.split("=", 1)[1]
+        elif cluster:
+            count = cluster[2].removeprefix("=")
+        else:
+            i += 1
+            continue
+        jobs = min(jobs, _jobs_value(count, logical))
+        prefix = ("-" + cluster[1],) if cluster and cluster[1] else ()
+        i += 1
+        edits.append((first, i, prefix))
+    edits.insert(0, (start, start, (option, str(jobs))))
+    return edits, jobs
+
+
 def budget_command(command, jobs, env):
-    """Clamp direct Cargo job options; opaque wrappers receive the same env cap."""
-    from scripts.build.rust_build_status import _cargo_subcommand_index
+    """Clamp explicit CLI jobs on known Cargo builds; opaque wrappers get the env cap."""
+    from scripts.build.rust_build_status import (
+        CARGO_COMPILING_COMMANDS,
+        CARGO_NEXTEST_COMMANDS,
+        NEXTEST_GLOBAL_OPTIONS_WITH_VALUES,
+        _cargo_program_index,
+        _cargo_subcommand_index,
+        _cargo_watch_arg_edits,
+        _cargo_watch_execs,
+        _cargo_watch_words,
+    )
+
     result = list(command)
     logical = os.cpu_count() or 1
     if env.get("CARGO_BUILD_JOBS"):
         jobs = min(jobs, _jobs_value(env["CARGO_BUILD_JOBS"], logical))
-    start = 0
-    if result and Path(result[0]).stem.lower() == "rustup" and result[1:2] == ["run"]:
-        start = 4 if result[2:3] == ["--install"] else 3
-    if len(result) > start and Path(result[start]).stem.lower() == "cargo":
-        index = _cargo_subcommand_index(result[start:])
-        index = index + start if index is not None else None
-        if index is not None and result[index] in {
-            "build", "b", "check", "c", "rustc", "clippy", "doc", "d", "run", "r", "test", "t", "bench",
-        }:
-            rebuilt = result[:index + 1]
-            i = index + 1
-            while i < len(result):
-                token = result[i]
-                if token == "--":
-                    rebuilt.extend(result[i:])
-                    break
-                if token in ("-j", "--jobs"):
-                    if i + 1 == len(result):
-                        raise ValueError(f"{token} requires a Cargo job count")
-                    jobs = min(jobs, _jobs_value(result[i + 1], logical))
-                    i += 2
-                    continue
-                cluster = re.fullmatch(r"-([qvr]*)j(.*)", token)
-                if token.startswith("--jobs="):
-                    jobs = min(jobs, _jobs_value(token.split("=", 1)[1], logical))
-                elif cluster is not None:
-                    prefix, count = cluster.groups()
-                    if not count:
-                        i += 1
-                        if i == len(result):
-                            raise ValueError(f"{token} requires a Cargo job count")
-                        count = result[i]
-                    jobs = min(jobs, _jobs_value(count.removeprefix("="), logical))
-                    if prefix:
-                        rebuilt.append(f"-{prefix}")
-                else:
-                    rebuilt.append(token)
-                i += 1
-            # Insert before -- so rustc/program arguments retain their meaning.
-            result = rebuilt[:index + 1] + ["--jobs", str(jobs)] + rebuilt[index + 1:]
+    cargo_index = _cargo_program_index(result)
+    if cargo_index is None:
+        return result, jobs
+    subcommand = _cargo_subcommand_index(result[cargo_index:])
+    if subcommand is None:
+        return result, jobs
+    index = cargo_index + subcommand
+    command_name = result[index]
+    if command_name == "watch":
+        execs, insertion, _, shell = _cargo_watch_execs(result, index)
+        if not execs:
+            execs = [(insertion + 1, "", "check")]
+            result[insertion:insertion] = ["-x", "check"]
+        caps = []
+        for exec_index, prefix, text in execs:
+            words = _cargo_watch_words(text, shell=shell)
+            argv = [word[0] for word in words]
+            if argv and argv[0] == "clean":
+                continue
+            if not argv or argv[0] not in CARGO_COMPILING_COMMANDS:
+                raise ValueError("Cargo resource budget requires a known Cargo watch build command")
+            edits, cap = _jobs_option_edits(argv, 1, jobs, logical)
+            caps.append(cap)
+            result[exec_index] = prefix + _cargo_watch_arg_edits(text, words, edits, shell=shell)
+        # Cargo-watch chains exec commands serially. Reserve enough for its
+        # largest child, but leave each child's smaller explicit cap intact.
+        return result, max(caps, default=jobs)
+    option, short_jobs = "--jobs", True
+    if command_name == "nextest":
+        nextest = _cargo_subcommand_index(
+            result, start_index=index + 1,
+            global_options_with_values=NEXTEST_GLOBAL_OPTIONS_WITH_VALUES | {"--config"},
+        )
+        if nextest is None or result[nextest] not in CARGO_NEXTEST_COMMANDS:
+            return result, jobs
+        end = result.index("--", nextest + 1) if "--" in result[nextest + 1:] else len(result)
+        # Already-built binaries and archives do not compile. Adding a
+        # Nextest build option would conflict with those valid reuse paths.
+        if result[nextest] != "archive" and any(
+            token.partition("=")[0] in {"--archive-file", "--binaries-metadata"}
+            for token in result[nextest + 1:end]
+        ):
+            return result, jobs
+        index = nextest
+        option, short_jobs = "--build-jobs", False
+    elif command_name not in CARGO_COMPILING_COMMANDS:
+        return result, jobs
+    elif command_name == "llvm-cov" and index + 1 < len(result):
+        mode = result[index + 1]
+        if mode in {"report", "clean", "show-env"}:
+            return result, jobs
+        if mode in {"run", "test", "nextest", "nextest-archive"}:
+            index += 1
+        if mode in {"nextest", "nextest-archive"}:
+            option, short_jobs = "--build-jobs", False
+    edits, jobs = _jobs_option_edits(result, index + 1, jobs, logical, option=option, short_jobs=short_jobs)
+    for first, end, replacement in reversed(edits):
+        result[first:end] = replacement
     return result, jobs
 
 
@@ -426,6 +563,7 @@ class BuildLease:
         self.handle = None
         self.job = None
         self.paging = None
+        self.system_cpu = None
         self.last_poll = 0.0
         self.started_at = None
         self.rows = []
@@ -581,13 +719,15 @@ class BuildLease:
             # A stalled holder must not stop the build; later polls rebalance.
             self.record["coordinationSkips"] = self.record.get("coordinationSkips", 0) + 1
         self.paging = PagingCounters()
+        self.system_cpu = SystemCpuCounters(self.api)
+        self.record["hostLogicalProcessorCount"] = self.api.host_processor_count
         self.poll()
 
     def poll(self, force=False):
-        now = time.perf_counter()
-        if not self.job or (not force and now - self.last_poll < 0.5):
+        scheduled_at = time.perf_counter()
+        if not self.job or (not force and scheduled_at - self.last_poll < 0.5):
             return
-        self.last_poll = now
+        self.last_poll = scheduled_at
         try:
             with self.api.coordination(self.root):
                 rows = _active(self.api, self.root)
@@ -597,37 +737,47 @@ class BuildLease:
             # A stalled holder must not kill the running build: skip this sample.
             self.record["coordinationSkips"] = self.record.get("coordinationSkips", 0) + 1
             return
-        sample = {"elapsedSeconds": now - self.started_at, "activeBuilds": len(rows),
-                  "cpuRate": rate,
-                  "job": self.job.build_resource_receipt(), "system": self.api.snapshot(),
+        job = self.job.build_resource_receipt()
+        observed_at = time.perf_counter()  # Timestamp the CPU observation, not the earlier lock attempt.
+        system = self.api.snapshot()
+        previous = self.rows[-1] if self.rows else None
+        system_percent = self.system_cpu.sample(system, previous["system"] if previous else None) if self.system_cpu else None
+        sample = {"elapsedSeconds": observed_at - self.started_at, "activeBuilds": len(rows),
+                  "cpuRate": rate, "job": job, "system": system,
                   "paging": self.paging.sample() if self.paging else {"error": "not initialized"}}
-        if self.rows:
-            previous = self.rows[-1]
+        if previous is not None:
             elapsed = sample["elapsedSeconds"] - previous["elapsedSeconds"]
+            host_count = self.api.host_processor_count
             sample["buildCpuPercentOfHost"] = 100 * (
-                sample["job"]["totalCpuSeconds"] - previous["job"]["totalCpuSeconds"]
-            ) / (elapsed * (os.cpu_count() or 1)) if elapsed else None
-            total = sample["system"]["systemCpuTotal100ns"] - previous["system"]["systemCpuTotal100ns"]
-            idle = sample["system"]["systemCpuIdle100ns"] - previous["system"]["systemCpuIdle100ns"]
-            sample["systemCpuPercent"] = 100 * (total - idle) / total if total else None
+                job["totalCpuSeconds"] - previous["job"]["totalCpuSeconds"]
+            ) / (elapsed * host_count) if elapsed > 0 and host_count else None
+            sample["systemCpuPercent"] = system_percent
         self.rows.append(sample)
 
     def stopped(self, job):
+        # The tree has stopped (or cleanup failed); a final poll may still wait for coordination.
+        stopped_at = time.perf_counter()
         try:
             try:
-                self.poll(force=True)
-            except Exception as error:
-                self.record["measurementError"] = f"{type(error).__name__}: {error}"
-            terminal = job.build_resource_receipt()
-            elapsed = time.perf_counter() - self.started_at if self.started_at is not None else 0
-            self.record.update(terminal=terminal, compileTreeMs=elapsed * 1000,
-                averageCpuPercentOfHost=100 * terminal["totalCpuSeconds"] / (elapsed * (os.cpu_count() or 1)) if elapsed else None)
+                terminal = job.build_resource_receipt()
+                elapsed = stopped_at - self.started_at if self.started_at is not None else 0
+                host_count = self.api.host_processor_count
+                self.record.update(terminal=terminal, compileTreeMs=elapsed * 1000,
+                    averageCpuPercentOfHost=100 * terminal["totalCpuSeconds"] / (elapsed * host_count)
+                    if elapsed > 0 and host_count else None)
+            finally:
+                try:
+                    self.poll(force=True)
+                except Exception as error:
+                    self.record["measurementError"] = f"{type(error).__name__}: {error}"
         except Exception as error:
             # Telemetry failure must not mask the command or cleanup failure.
             self.record["measurementError"] = f"{type(error).__name__}: {error}"
         finally:
             if self.paging:
                 self.paging.close()
+            if self.system_cpu:
+                self.system_cpu.close()
             self.job = None
 
     def release(self, quarantined=False):
@@ -679,6 +829,8 @@ class BuildLease:
             record["measurementScope"] = {
                 "jobPeaks": "kernel lifetime committed-memory peaks; not resident working set or pagefile I/O",
                 "systemMemory": "0.5s samples; observed peak is not a lifetime system peak",
+                "buildCpu": "owning job lifetime CPU time divided by elapsed time and active host logical processor count",
+                "systemCpu": "whole-host interval utilization; unavailable when host-wide counters cannot be read",
                 "paging": "PDH system-wide physical page input/output rates; not attributable to this build",
                 "pageFaults": "job faults include soft faults; not a hard-paging count",
                 "resourceWait": "elapsed resource admission interval, including retried lane probes",

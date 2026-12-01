@@ -74,6 +74,15 @@ pub(crate) fn agent_status_from_task(
     agent_status_and_handoff_from_task(task, observed_status).map(|(status, _)| status)
 }
 
+/// A current, admitted attempt with no loaded actor and no receipt can still
+/// accept work. Do not project it as nonexistent or as a terminal notification.
+pub(crate) fn cold_agent_status_from_task(task: &AgentTask) -> Option<AgentStatus> {
+    agent_status_from_task(task, None).or_else(|| {
+        (task.receipt.is_none() && !task.current_attempt.state.is_terminal())
+            .then_some(AgentStatus::Interrupted)
+    })
+}
+
 /// Needs intervention, not a failure of the worker's turn. Keep the legacy
 /// AgentStatus projection for wire clients; the completion envelope has the
 /// authoritative disposition from the same attempt as the projected report.

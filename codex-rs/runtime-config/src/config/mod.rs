@@ -122,7 +122,6 @@ use std::sync::Arc;
 use crate::config::permissions::BUILT_IN_WORKSPACE_PROFILE;
 use crate::config::permissions::builtin_permission_profile;
 use crate::config::permissions::compile_permission_profile_selection;
-use crate::config::permissions::compile_permission_profile_workspace_roots;
 use crate::config::permissions::default_builtin_permission_profile_name;
 use crate::config::permissions::validate_user_permission_profile_names;
 use crate::config_lock::config_without_lock_controls;
@@ -519,6 +518,9 @@ pub struct Config {
     /// requirements).
     pub config_layer_stack: Arc<ConfigLayerStack>,
 
+    /// Explicit session inputs to reapply over refreshed layers, not a snapshot of resolved values.
+    session_config_overrides: Arc<ConfigOverrides>,
+
     /// Warnings collected during config load that should be shown on startup.
     pub startup_warnings: Vec<String>,
 
@@ -730,15 +732,15 @@ pub struct Config {
 
     /// Optional fixed port to use for the local HTTP callback server used during MCP OAuth login.
     ///
-    /// When unset, Codex will bind to an ephemeral port chosen by the OS.
+    /// When unset, use the port from a plain HTTP loopback callback URL, or an OS-chosen ephemeral port.
     /// Plugin-install OAuth logins that share a fixed port run one at a time.
     pub mcp_oauth_callback_port: Option<u16>,
 
     /// Optional redirect URI to use during MCP OAuth login.
     ///
     /// When set, this URI is used in the OAuth authorization request instead
-    /// of the local listener address. The local callback listener still binds
-    /// to 127.0.0.1 (using `mcp_oauth_callback_port` when provided).
+    /// of the local listener address. For forwarding, use `mcp_oauth_callback_port`
+    /// to set the local listener port independently of the advertised URI.
     pub mcp_oauth_callback_url: Option<String>,
 
     /// Combined provider map (defaults plus user-defined providers).
@@ -763,7 +765,7 @@ pub struct Config {
 
     /// A context-pressure retirement also leaves reasoning older than
     /// its kept generations out of sampling requests. Stored history is
-    /// unchanged. Enabled by default; set false to retain older reasoning.
+    /// unchanged. The runtime policy always enables this behavior.
     pub pressure_reasoning_retirement: bool,
 
     /// User-configured maximum number of agent threads that can be open concurrently.
@@ -953,7 +955,15 @@ pub struct MultiAgentV2Config {
 }
 
 impl MultiAgentV2Config {
-    fn defaults_for_max_concurrency(max_concurrent_threads_per_session: usize) -> Self {
+    fn defaults_for_max_concurrency(
+        max_concurrent_threads_per_session: usize,
+        agent_max_threads: Option<usize>,
+    ) -> Self {
+        let advertised_slots = v2_agent_child_capacity(
+            agent_max_threads,
+            max_concurrent_threads_per_session,
+        )
+        .saturating_add(1);
         Self {
             max_concurrent_threads_per_session,
             min_wait_timeout_ms: MULTI_AGENT_MIN_WAIT_TIMEOUT_MS,
@@ -962,11 +972,11 @@ impl MultiAgentV2Config {
             usage_hint_text: None,
             root_agent_usage_hint_text: Some(default_multi_agent_v2_usage_hint_text(
                 DEFAULT_MULTI_AGENT_V2_ROOT_AGENT_USAGE_HINT_TEXT,
-                max_concurrent_threads_per_session,
+                advertised_slots,
             )),
             subagent_usage_hint_text: Some(default_multi_agent_v2_usage_hint_text(
                 DEFAULT_MULTI_AGENT_V2_SUBAGENT_USAGE_HINT_TEXT,
-                max_concurrent_threads_per_session,
+                advertised_slots,
             )),
             multi_agent_mode_hint_text: None,
             tool_namespace: Some(DEFAULT_MULTI_AGENT_V2_TOOL_NAMESPACE.to_string()),
@@ -981,6 +991,7 @@ impl Default for MultiAgentV2Config {
     fn default() -> Self {
         Self::defaults_for_max_concurrency(
             MULTI_AGENT_V2_DEFAULT_MAX_CONCURRENT_THREADS_PER_SESSION,
+            None,
         )
     }
 }
@@ -1151,30 +1162,8 @@ impl ConfigBuilder {
                 .unwrap_or(&codex_config::NoopThreadConfigLoader),
         )
         .await?;
-        let merged_toml = config_layer_stack.effective_config();
-
-        // Note that each layer in ConfigLayerStack should have resolved
-        // relative paths to absolute paths based on the parent folder of the
-        // respective config file, so we should be safe to deserialize without
-        // AbsolutePathBufGuard here.
-        let config_toml: ConfigToml = match merged_toml.try_into() {
-            Ok(config_toml) => config_toml,
-            Err(err) => {
-                if let Some(config_error) = codex_config::first_layer_config_error::<ConfigToml>(
-                    &config_layer_stack,
-                    codex_config::CONFIG_TOML_FILE,
-                )
-                .await
-                {
-                    return Err(codex_config::io_error_from_config_error(
-                        std::io::ErrorKind::InvalidData,
-                        config_error,
-                        Some(err),
-                    ));
-                }
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, err));
-            }
-        };
+        // Each layer has resolved paths relative to its own configuration source.
+        let config_toml: ConfigToml = config_layer_stack.deserialize_effective_config()?;
         let config_lock_settings = config_toml
             .debug
             .as_ref()
@@ -1204,6 +1193,7 @@ impl ConfigBuilder {
                 harness_overrides,
                 codex_home,
                 lock_config_layer_stack,
+                ignore_project_config,
             )
             .await?;
             config.config_lock_toml = Some(Arc::new(expected_lock_config));
@@ -1218,6 +1208,7 @@ impl ConfigBuilder {
             harness_overrides,
             codex_home,
             config_layer_stack,
+            ignore_project_config,
         )
         .await
     }
@@ -1235,11 +1226,19 @@ impl Config {
         }
     }
 
-    pub fn validate_multi_agent_v2_config(&self) -> std::io::Result<()> {
-        if self.features.enabled(Feature::MultiAgentV2)
-            && self.agent_max_threads.is_some()
+    pub fn has_conflicting_multi_agent_v2_limits(&self) -> bool {
+        self.agent_max_threads.is_some()
             && self.multi_agent_v2.max_concurrent_threads_per_session
-                != codex_features::MULTI_AGENT_V2_DEFAULT_MAX_CONCURRENT_THREADS_PER_SESSION
+                != MULTI_AGENT_V2_DEFAULT_MAX_CONCURRENT_THREADS_PER_SESSION
+    }
+
+    pub fn validate_multi_agent_v2_config(
+        &self,
+        version: MultiAgentVersion,
+    ) -> std::io::Result<()> {
+        if (self.features.enabled(Feature::MultiAgentV2)
+            || version.runtime_version() == MultiAgentVersion::V2)
+            && self.has_conflicting_multi_agent_v2_limits()
         {
             Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -1254,14 +1253,15 @@ impl Config {
         &self,
         multi_agent_version: MultiAgentVersion,
     ) -> Option<usize> {
-        self.agent_max_threads.or(match multi_agent_version.runtime_version() {
-            MultiAgentVersion::V2 => Some(
-                self.multi_agent_v2
-                    .max_concurrent_threads_per_session
-                    .saturating_sub(1),
-            ),
-            MultiAgentVersion::Disabled | MultiAgentVersion::V1 => DEFAULT_AGENT_MAX_THREADS,
-        })
+        match multi_agent_version.runtime_version() {
+            MultiAgentVersion::V2 => Some(v2_agent_child_capacity(
+                self.agent_max_threads,
+                self.multi_agent_v2.max_concurrent_threads_per_session,
+            )),
+            MultiAgentVersion::Disabled | MultiAgentVersion::V1 => {
+                self.agent_max_threads.or(DEFAULT_AGENT_MAX_THREADS)
+            }
+        }
     }
 
     pub fn legacy_sandbox_policy(&self) -> SandboxPolicy {
@@ -1480,10 +1480,11 @@ impl Config {
             cfg,
             ConfigOverrides {
                 cwd: Some(self.cwd.to_path_buf()),
-                ..Default::default()
+                ..self.session_config_overrides.as_ref().clone()
             },
             refreshed_config.codex_home.clone(),
             config_layer_stack,
+            /*ignore_project_config*/ false,
         )
         .await
     }
@@ -1532,6 +1533,7 @@ impl Config {
             ConfigOverrides::default(),
             codex_home,
             ConfigLayerStack::default(),
+            /*ignore_project_config*/ false,
         )
         .await
     }
@@ -1596,8 +1598,12 @@ pub async fn load_config_toml_with_layer_stack(
     .await
     .inspect_err(|_| candidate.reject_loaded_candidate())?;
 
-    let merged_toml = config_layer_stack.effective_config();
-    let cfg = deserialize_config_toml_with_base(merged_toml, codex_home).inspect_err(|err| {
+    let cfg = {
+        // Keep the startup base for any relative path not resolved by its layer.
+        let _guard = AbsolutePathBufGuard::new(codex_home);
+        config_layer_stack.deserialize_effective_config()
+    }
+    .inspect_err(|err| {
         candidate.reject_loaded_candidate();
         tracing::error!(target: "codex_core::config", "Failed to deserialize overridden config: {err}");
     })?;
@@ -2113,7 +2119,7 @@ fn resolve_permission_config_syntax(
 }
 
 /// Optional overrides for user configuration (e.g., from CLI flags).
-#[derive(Default, Debug, Clone)]
+#[derive(Default, Debug, Clone, PartialEq)]
 pub struct ConfigOverrides {
     pub model: Option<String>,
     pub review_model: Option<String>,
@@ -2205,13 +2211,27 @@ fn resolve_code_mode_config(config_toml: &ConfigToml) -> CodeModeConfig {
     }
 }
 
-fn resolve_multi_agent_v2_config(config_toml: &ConfigToml) -> MultiAgentV2Config {
+fn v2_agent_child_capacity(agent_max_threads: Option<usize>, configured_slots: usize) -> usize {
+    let configured_children = configured_slots.saturating_sub(1);
+    if configured_slots == MULTI_AGENT_V2_DEFAULT_MAX_CONCURRENT_THREADS_PER_SESSION {
+        agent_max_threads.unwrap_or(configured_children)
+    } else {
+        configured_children
+    }
+}
+
+fn resolve_multi_agent_v2_config(
+    config_toml: &ConfigToml,
+    agent_max_threads: Option<usize>,
+) -> MultiAgentV2Config {
     let base = multi_agent_v2_toml_config(config_toml.features.as_ref());
     let max_concurrent_threads_per_session = base
         .and_then(|config| config.max_concurrent_threads_per_session)
         .unwrap_or(MULTI_AGENT_V2_DEFAULT_MAX_CONCURRENT_THREADS_PER_SESSION);
-    let default =
-        MultiAgentV2Config::defaults_for_max_concurrency(max_concurrent_threads_per_session);
+    let default = MultiAgentV2Config::defaults_for_max_concurrency(
+        max_concurrent_threads_per_session,
+        agent_max_threads,
+    );
     let min_wait_timeout_ms = base
         .and_then(|config| config.min_wait_timeout_ms)
         .unwrap_or(default.min_wait_timeout_ms);
@@ -2375,42 +2395,6 @@ pub fn resolve_bootstrap_http_client_factory(
     })
 }
 
-pub fn resolve_web_search_mode_for_turn(
-    web_search_mode: &Constrained<WebSearchMode>,
-    permission_profile: &PermissionProfile,
-) -> WebSearchMode {
-    let preferred = web_search_mode.value();
-
-    if matches!(permission_profile, PermissionProfile::Disabled)
-        && !matches!(preferred, WebSearchMode::Disabled | WebSearchMode::Indexed)
-    {
-        for mode in [
-            WebSearchMode::Live,
-            WebSearchMode::Cached,
-            WebSearchMode::Disabled,
-        ] {
-            if web_search_mode.can_set(&mode).is_ok() {
-                return mode;
-            }
-        }
-    } else {
-        if web_search_mode.can_set(&preferred).is_ok() {
-            return preferred;
-        }
-        for mode in [
-            WebSearchMode::Cached,
-            WebSearchMode::Live,
-            WebSearchMode::Disabled,
-        ] {
-            if web_search_mode.can_set(&mode).is_ok() {
-                return mode;
-            }
-        }
-    }
-
-    WebSearchMode::Disabled
-}
-
 fn validate_multi_agent_v2_wait_timeout(label: &str, value: i64) -> std::io::Result<()> {
     if value < MULTI_AGENT_MIN_WAIT_TIMEOUT_MS {
         return Err(std::io::Error::new(
@@ -2496,10 +2480,11 @@ impl Config {
 
     pub(crate) async fn load_config_with_layer_stack(
         fs: &dyn ExecutorFileSystem,
-        cfg: ConfigToml,
+        mut cfg: ConfigToml,
         overrides: ConfigOverrides,
         codex_home: AbsolutePathBuf,
         config_layer_stack: ConfigLayerStack,
+        ignore_project_config: bool,
     ) -> std::io::Result<Self> {
         // Keep the large config-construction future off small caller stacks.
         Box::pin(async move {
@@ -2546,6 +2531,7 @@ impl Config {
             .unwrap_or_default()
             .to_vec();
 
+        let session_config_overrides = Arc::new(overrides.clone());
         // Destructure ConfigOverrides fully to ensure all overrides are applied.
         let ConfigOverrides {
             model,
@@ -2636,10 +2622,16 @@ impl Config {
             .into_iter()
             .map(|path| AbsolutePathBuf::resolve_path_against_base(path, resolved_cwd.as_path()))
             .collect();
-        let project_discovery = config_layer_stack
-            .project_discovery()
-            .filter(|discovery| discovery.matches(&resolved_cwd, fs));
-        let repo_root = if let Some(discovery) = project_discovery {
+        let project_discovery = if ignore_project_config {
+            None
+        } else {
+            config_layer_stack
+                .project_discovery()
+                .filter(|discovery| discovery.matches(&resolved_cwd, fs))
+        };
+        let repo_root = if ignore_project_config {
+            None
+        } else if let Some(discovery) = project_discovery {
             discovery.git_trust_root().cloned()
         } else {
             resolve_root_git_project_for_trust(fs, &resolved_cwd).await
@@ -2694,13 +2686,6 @@ impl Config {
                 permission_config_syntax,
                 Some(PermissionConfigSyntax::Profiles)
             );
-        let custom_permission_profiles = permission_profile_catalog_from_permissions(
-            &config_layer_stack,
-            effective_permission_selection.profiles.as_ref(),
-        )?
-        .into_iter()
-        .filter(|profile| !is_builtin_permission_profile_name(&profile.id))
-        .collect();
         let using_implicit_builtin_profile = permission_config_syntax.is_none()
             && effective_permission_selection.selected_profile_id.is_none();
         let should_seed_legacy_workspace_roots = effective_permission_selection
@@ -2762,17 +2747,16 @@ impl Config {
             } else {
                 None
             };
-            let (mut file_system_sandbox_policy, network_sandbox_policy) =
-                compile_permission_profile_selection(
-                    effective_permission_selection.profiles.as_ref(),
-                    default_permissions,
-                    builtin_workspace_write_settings,
-                    &mut startup_warnings,
-                )?;
-            let mut configured_workspace_roots = compile_permission_profile_workspace_roots(
+            let (
+                mut file_system_sandbox_policy,
+                network_sandbox_policy,
+                mut configured_workspace_roots,
+            ) = compile_permission_profile_selection(
                 effective_permission_selection.profiles.as_ref(),
                 default_permissions,
+                builtin_workspace_write_settings,
                 resolved_cwd.as_path(),
+                &mut startup_warnings,
             )?;
             if using_implicit_builtin_profile
                 && default_permissions == BUILT_IN_WORKSPACE_PROFILE
@@ -2886,6 +2870,14 @@ impl Config {
                     }),
             )
         };
+        let custom_permission_profiles = permission_profile_catalog_from_permissions(
+            &config_layer_stack,
+            effective_permission_selection.profiles.as_ref(),
+            active_permission_profile.as_ref().map(|profile| profile.id.as_str()),
+        )?
+        .into_iter()
+        .filter(|profile| !is_builtin_permission_profile_name(&profile.id))
+        .collect();
         let effective_approval_policy_override = approval_policy_override.or(headless_approval_policy);
         let approval_policy_was_explicit =
             effective_approval_policy_override.is_some() || cfg.approval_policy.is_some();
@@ -2914,24 +2906,23 @@ impl Config {
         let experimental_request_user_input_enabled =
             resolve_experimental_request_user_input_enabled(&cfg);
         let code_mode = resolve_code_mode_config(&cfg);
-        let multi_agent_v2 = resolve_multi_agent_v2_config(&cfg);
+        let agent_max_threads = cfg.agents.as_ref().and_then(|agents| agents.max_threads);
+        let multi_agent_v2 = resolve_multi_agent_v2_config(&cfg, agent_max_threads);
         let terminal_resize_reflow = resolve_terminal_resize_reflow_config(&cfg);
-
-        let agent_roles =
-            agent_roles::load_agent_roles(fs, &cfg, &config_layer_stack, &mut startup_warnings)
-                .await?;
 
         let openai_base_url = cfg
             .openai_base_url
             .clone()
             .filter(|value| !value.is_empty());
 
-        let model_providers =
-            merge_configured_model_providers(built_in_model_providers(openai_base_url), cfg.model_providers)
-                .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidData, message))?;
+        let model_providers = merge_configured_model_providers(
+            built_in_model_providers(openai_base_url),
+            std::mem::take(&mut cfg.model_providers),
+        )
+        .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidData, message))?;
 
         let model_provider_id = model_provider
-            .or(cfg.model_provider)
+            .or_else(|| cfg.model_provider.take())
             .unwrap_or_else(|| "openai".to_string());
         let model_provider = model_providers
             .get(&model_provider_id)
@@ -2944,19 +2935,6 @@ impl Config {
                 std::io::Error::new(std::io::ErrorKind::NotFound, message)
             })?
             .clone();
-
-        if cfg.web_search.is_some_and(|mode| mode != WebSearchMode::Disabled)
-            && !model_provider.supports_hosted_web_search
-        {
-            startup_warnings.push(format!(
-                "Provider `{model_provider_id}` does not support hosted web search. Search requires a registered standalone web tool; compatible custom providers can opt in with model_providers.{model_provider_id}.supports_hosted_web_search = true."
-            ));
-        }
-
-        let shell_environment_policy = cfg.shell_environment_policy.into();
-        let allow_login_shell = cfg.allow_login_shell.unwrap_or(true);
-
-        let history = cfg.history.unwrap_or_default();
 
         if multi_agent_v2.max_concurrent_threads_per_session
             < MULTI_AGENT_V2_MIN_CONCURRENT_THREADS_PER_SESSION
@@ -2999,7 +2977,6 @@ impl Config {
             ));
         }
         validate_multi_agent_v2_tool_namespace(multi_agent_v2.tool_namespace.as_deref())?;
-        let agent_max_threads = cfg.agents.as_ref().and_then(|agents| agents.max_threads);
         if agent_max_threads == Some(0) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -3036,6 +3013,68 @@ impl Config {
                 "agents.job_max_runtime_seconds must fit within a 64-bit signed integer",
             ));
         }
+
+        let compact_prompt = compact_prompt
+            .or_else(|| cfg.compact_prompt.take())
+            .and_then(|value| {
+                let trimmed = value.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            });
+
+        // These reads share no inputs beyond the already resolved configuration.
+        // Inspect their results in a fixed order, regardless of I/O completion order.
+        let (agent_roles, base_instructions, compact_prompt, model_catalog) = tokio::join!(
+            agent_roles::load_agent_roles(fs, &cfg, &config_layer_stack, &mut startup_warnings),
+            async {
+                match base_instructions {
+                    Some(instructions) => Ok(Some(instructions)),
+                    None => Self::try_read_non_empty_file(
+                        fs,
+                        cfg.model_instructions_file.as_ref(),
+                        "model instructions file",
+                    )
+                    .await
+                    .map(|instructions| instructions.or_else(|| cfg.instructions.clone())),
+                }
+            },
+            async {
+                match compact_prompt {
+                    Some(prompt) => Ok(Some(prompt)),
+                    None => Self::try_read_non_empty_file(
+                        fs,
+                        cfg.experimental_compact_prompt_file.as_ref(),
+                        "experimental compact prompt file",
+                    )
+                    .await,
+                }
+            },
+            async {
+                match cfg.model_catalog_json.clone() {
+                    None => Ok(None),
+                    Some(path) => tokio::task::spawn_blocking(move || load_model_catalog(Some(path)))
+                        .await
+                        .map_err(std::io::Error::other)?,
+                }
+            },
+        );
+        let agent_roles = agent_roles?;
+        let base_instructions = base_instructions?;
+        let compact_prompt = compact_prompt?;
+        let model_catalog = model_catalog?;
+
+        if cfg.web_search.is_some_and(|mode| mode != WebSearchMode::Disabled)
+            && !model_provider.supports_hosted_web_search
+        {
+            startup_warnings.push(format!(
+                "Provider `{model_provider_id}` does not support hosted web search. Search requires a registered standalone web tool; compatible custom providers can opt in with model_providers.{model_provider_id}.supports_hosted_web_search = true."
+            ));
+        }
+
+        let shell_environment_policy = cfg.shell_environment_policy.into();
+        let allow_login_shell = cfg.allow_login_shell.unwrap_or(true);
+
+        let history = cfg.history.unwrap_or_default();
+
         let agent_interrupt_message_enabled = cfg
             .agents
             .as_ref()
@@ -3075,28 +3114,6 @@ impl Config {
                 .map_or(service_tier, |tier| tier.request_value().to_string())
         });
 
-        let compact_prompt = compact_prompt.or(cfg.compact_prompt).and_then(|value| {
-            let trimmed = value.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
-        });
-
-        // File paths have already been resolved against their defining config
-        // layer (or the explicit deserialization base) before this read.
-        let model_instructions_path = cfg.model_instructions_file.as_ref();
-        let base_instructions = match base_instructions {
-            Some(instructions) => Some(instructions),
-            None => Self::try_read_non_empty_file(
-                fs,
-                model_instructions_path,
-                "model instructions file",
-            )
-            .await?
-            .or(cfg.instructions.clone()),
-        };
         let developer_instructions = developer_instructions.or(cfg.developer_instructions);
         let include_permissions_instructions = cfg.include_permissions_instructions.unwrap_or(true);
         let include_collaboration_mode_instructions =
@@ -3110,26 +3127,9 @@ impl Config {
                     .then_some(Personality::Pragmatic)
             });
 
-        let experimental_compact_prompt_path = cfg.experimental_compact_prompt_file.as_ref();
-        let compact_prompt = match compact_prompt {
-            Some(prompt) => Some(prompt),
-            None => Self::try_read_non_empty_file(
-                fs,
-                experimental_compact_prompt_path,
-                "experimental compact prompt file",
-            )
-            .await?,
-        };
         let review_model = override_review_model.or(cfg.review_model);
 
         let check_for_update_on_startup = cfg.check_for_update_on_startup.unwrap_or(true);
-        let model_catalog = match cfg.model_catalog_json.clone() {
-            None => None,
-            Some(path) => tokio::task::spawn_blocking(move || load_model_catalog(Some(path)))
-                .await
-                .map_err(std::io::Error::other)??,
-        };
-
         let log_dir = cfg
             .log_dir
             .as_ref()
@@ -3264,6 +3264,7 @@ impl Config {
                 .unwrap_or(true),
             config_lock_toml: None,
             config_layer_stack: Arc::new(config_layer_stack),
+            session_config_overrides,
             history,
             ephemeral: ephemeral.unwrap_or_default(),
             extra_config: None,

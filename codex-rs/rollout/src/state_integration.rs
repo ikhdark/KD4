@@ -42,6 +42,8 @@ const BACKFILL_RESUME_DELAY: Duration = Duration::from_secs(1);
 /// One pass, after which it hands the claim back and resumes from its checkpoint.
 const BACKFILL_PASS_BOUND: Duration = Duration::from_secs(20);
 const MAX_CONCURRENT_ROLLOUT_PATH_VALIDATIONS: usize = 8;
+/// Bound extra SQLite queries and relocation inventories when stale rows dominate.
+const MAX_DB_LIST_REFILL_QUERIES: usize = 3;
 /// Thread identities named in a page's stale-path record.
 const STALE_PATH_SAMPLE_IDS: usize = 3;
 const _: () = assert!(
@@ -143,14 +145,22 @@ fn spawn_backfill_refresh(
             let Some(runtime) = weak.upgrade() else {
                 break;
             };
-            refresh_backfill_once(
+            let refresh = refresh_backfill_once(
                 &runtime,
                 &codex_home,
                 &default_model_provider_id,
                 &mut backfill_memo,
             )
             .await;
-            let remainder = backfill_memo.last_pass_remainder();
+            let Ok(remainder) = refresh else {
+                // A failed refresh never entered the traversal. Keep its memo and
+                // checkpoint, but don't schedule from the previous pass's result.
+                delay = uncertified_retry;
+                uncertified_retry = uncertified_retry
+                    .saturating_mul(2)
+                    .min(BACKFILL_REFRESH_INTERVAL);
+                continue;
+            };
             // Archive and delete wait on certification (`await_thread_index`), and a
             // rollout that a live writer changed mid-extraction leaves the pass
             // unresolved. Retry an uncertified index soon, backing off to the refresh
@@ -190,28 +200,28 @@ fn spawn_backfill_refresh(
 /// One periodic reconciliation pass: reopen coverage completed at least one
 /// interval ago, then reconcile within a bound. `memo` holds this runtime's
 /// earlier outcomes, so only rollouts whose inputs changed are read again.
+/// Failure to start is distinct from an unclaimed pass or discovery continuation.
 async fn refresh_backfill_once(
     runtime: &codex_state::StateRuntime,
     codex_home: &Path,
     default_model_provider_id: &str,
     memo: &mut metadata::BackfillMemo,
-) -> Option<metadata::BackfillPassReport> {
+) -> anyhow::Result<Option<metadata::PassRemainder>> {
     if let Err(error) = runtime.request_backfill_refresh(60).await {
         warn!(%error, "rollout metadata reconciliation remains pending");
-        return None;
+        return Err(error);
     }
     let stop_at = tokio::time::Instant::now() + BACKFILL_PASS_BOUND;
-    Some(
-        metadata::backfill_sessions_until(
-            runtime,
-            codex_home,
-            default_model_provider_id,
-            metadata::BACKFILL_LEASE_SECONDS,
-            memo,
-            || tokio::time::Instant::now() >= stop_at,
-        )
-        .await,
+    metadata::backfill_sessions_until(
+        runtime,
+        codex_home,
+        default_model_provider_id,
+        metadata::BACKFILL_LEASE_SECONDS,
+        memo,
+        || tokio::time::Instant::now() >= stop_at,
     )
+    .await;
+    Ok(memo.last_pass_remainder())
 }
 
 fn emit_startup_warning(message: &str) {
@@ -379,6 +389,49 @@ pub async fn list_threads_db(
     project_id: Option<Option<&str>>,
     search_term: Option<&str>,
 ) -> Option<codex_state::ThreadsPage> {
+    list_threads_db_matching(
+        context, codex_home, page_size, cursor, sort_key, sort_direction, allowed_sources,
+        model_providers, cwd_filters, relation_filter, archived, project_id, search_term, None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn list_search_threads_db(
+    context: Option<&codex_state::StateRuntime>,
+    codex_home: &Path,
+    page_size: usize,
+    cursor: Option<&Cursor>,
+    sort_key: ThreadSortKey,
+    sort_direction: SortDirection,
+    allowed_sources: &[SessionSource],
+    archived: bool,
+    candidate_ids: &[ThreadId],
+) -> Option<codex_state::ThreadsPage> {
+    list_threads_db_matching(
+        context, codex_home, page_size, cursor, sort_key, sort_direction, allowed_sources,
+        None, None, None, archived, None, None, Some(candidate_ids),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn list_threads_db_matching(
+    context: Option<&codex_state::StateRuntime>,
+    codex_home: &Path,
+    page_size: usize,
+    cursor: Option<&Cursor>,
+    sort_key: ThreadSortKey,
+    sort_direction: SortDirection,
+    allowed_sources: &[SessionSource],
+    model_providers: Option<&[String]>,
+    cwd_filters: Option<&[PathBuf]>,
+    relation_filter: Option<codex_state::ThreadRelationFilter>,
+    archived: bool,
+    project_id: Option<Option<&str>>,
+    search_term: Option<&str>,
+    candidate_ids: Option<&[ThreadId]>,
+) -> Option<codex_state::ThreadsPage> {
     let ctx = context?;
     // StateRuntime's home is the SQLite root, not the rollout root used for path repair.
 
@@ -409,100 +462,110 @@ pub async fn list_threads_db(
         sort_direction,
         search_term,
     };
-    let page = match relation_filter {
-        Some(relation_filter) => {
-            ctx.list_threads_by_relation(page_size, relation_filter, filters)
-                .await
-        }
-        None => ctx.list_threads(page_size, filters).await,
+    // Relationship-filtered listings intentionally treat persisted state as authoritative.
+    if let Some(relation_filter) = relation_filter {
+        return ctx.list_threads_by_relation(page_size, relation_filter, filters)
+            .await
+            .map_err(|err| warn!("state db list_threads failed: {err}"))
+            .ok();
+    }
+
+    let mut result = codex_state::ThreadsPage {
+        items: Vec::new(),
+        parent_thread_ids: Default::default(),
+        next_anchor: anchor.clone(),
+        num_scanned_rows: 0,
     };
-    match page {
-        Ok(mut page) => {
-            // Relationship-filtered listings intentionally treat persisted state as authoritative.
-            if relation_filter.is_some() {
-                return Some(page);
+    let mut dropped_stale_paths = 0usize;
+    let mut stale_sample = Vec::new();
+    for _ in 0..=MAX_DB_LIST_REFILL_QUERIES {
+        let filters = codex_state::ThreadFilterOptions {
+            anchor: result.next_anchor.as_ref(),
+            ..filters
+        };
+        let remaining = page_size - result.items.len();
+        let page = match match candidate_ids {
+            Some(ids) => ctx.list_threads_for_search(remaining, filters, ids).await,
+            None => ctx.list_threads(remaining, filters).await,
+        } {
+            Ok(page) => page,
+            Err(err) => {
+                warn!("state db list_threads failed: {err}");
+                return None;
             }
-            let items = page.items;
-            let mut valid_items = Vec::with_capacity(items.len());
-            let validated = futures::stream::iter(items)
-                .map(|item| async move {
-                    let existing_path =
-                        crate::compression::existing_rollout_path(item.rollout_path.as_path())
-                            .await;
-                    let existing_path = match existing_path {
-                        Some(path)
-                            if crate::list::read_session_meta_line(&path)
-                                .await
-                                .is_ok_and(|header| header.meta.id != item.id) =>
-                        {
-                            None
-                        }
-                        other => other,
-                    };
-                    (item, existing_path)
-                })
-                .buffered(MAX_CONCURRENT_ROLLOUT_PATH_VALIDATIONS)
-                .collect::<Vec<_>>()
-                .await;
-            // One inventory of both rollout roots serves every stale row on this
-            // page. A filename walk per row cost two traversals of both roots for
-            // each of them, on every listing that reached such rows.
-            let stale_ids = validated
-                .iter()
-                .filter(|(_, existing_path)| existing_path.is_none())
-                .map(|(item, _)| item.id)
-                .collect::<Vec<_>>();
-            let relocations =
-                crate::list::find_listed_rollout_relocations(codex_home, &stale_ids).await;
-            let mut dropped_stale_paths = 0usize;
-            let mut stale_sample = Vec::new();
-            for (mut item, existing_path) in validated {
-                if let Some(existing_path) = existing_path {
-                    item.rollout_path = existing_path;
-                    valid_items.push(item);
-                    continue;
-                }
-                // A rollout may have moved between active/archive directories
-                // without the state row following it. Repair only a verified
-                // file; absence is not permission to delete thread metadata.
-                let relocated = relocations.get(&item.id).cloned();
-                if let Some((path, is_archived)) = relocated {
-                    codex_state::record_fallback(
-                        "find_thread_path",
-                        "db_unavailable",
-                        /*telemetry_override*/ None,
-                    );
-                    read_repair_rollout_path(Some(ctx), Some(item.id), Some(is_archived), &path)
-                        .await;
-                    if is_archived == archived {
-                        item.rollout_path = path;
-                        valid_items.push(item);
+        };
+        result.num_scanned_rows = result.num_scanned_rows.saturating_add(page.num_scanned_rows);
+        result.next_anchor = page.next_anchor;
+        let mut parent_thread_ids = page.parent_thread_ids;
+        let mut validated = futures::stream::iter(page.items.into_iter().enumerate())
+            .map(|(position, item)| async move {
+                let existing_path =
+                    crate::compression::existing_rollout_path(item.rollout_path.as_path()).await;
+                let existing_path = match existing_path {
+                    Some(path)
+                        if crate::list::read_session_meta_line(&path)
+                            .await
+                            .is_ok_and(|header| header.meta.id != item.id) =>
+                    {
+                        None
                     }
+                    other => other,
+                };
+                (position, item, existing_path)
+            })
+            .buffer_unordered(MAX_CONCURRENT_ROLLOUT_PATH_VALIDATIONS)
+            .collect::<Vec<_>>()
+            .await;
+        validated.sort_unstable_by_key(|(position, _, _)| *position);
+
+        // One inventory of both roots serves all stale rows in this batch.
+        let stale_ids = validated
+            .iter()
+            .filter(|(_, _, existing_path)| existing_path.is_none())
+            .map(|(_, item, _)| item.id)
+            .collect::<Vec<_>>();
+        let relocations = crate::list::find_listed_rollout_relocations(codex_home, &stale_ids).await;
+        for (_, mut item, existing_path) in validated {
+            item.rollout_path = if let Some(existing_path) = existing_path {
+                existing_path
+            } else if let Some((path, is_archived)) = relocations.get(&item.id) {
+                // Repair only a verified relocation, never delete on apparent absence.
+                codex_state::record_fallback(
+                    "find_thread_path",
+                    "db_unavailable",
+                    /*telemetry_override*/ None,
+                );
+                read_repair_rollout_path(Some(ctx), Some(item.id), Some(*is_archived), path).await;
+                if *is_archived != archived {
                     continue;
                 }
+                path.clone()
+            } else {
                 if dropped_stale_paths < STALE_PATH_SAMPLE_IDS {
                     stale_sample.push(item.id.to_string());
                 }
                 dropped_stale_paths += 1;
+                continue;
+            };
+            if let Some(parent_id) = parent_thread_ids.remove(&item.id) {
+                result.parent_thread_ids.insert(item.id, parent_id);
             }
-            if dropped_stale_paths > 0 {
-                // One record per page with a few identities. The log store keeps
-                // every level, so a line per row, at any level, let one listing
-                // over retained rows of removed rollouts displace everything else.
-                warn!(
-                    dropped_stale_paths,
-                    sample_thread_ids = %stale_sample.join(","),
-                    "state db discrepancy during list_threads_db: stale_db_path_dropped"
-                );
-            }
-            page.items = valid_items;
-            Some(page)
+            result.items.push(item);
         }
-        Err(err) => {
-            warn!("state db list_threads failed: {err}");
-            None
+        // Resume from the database's last inspected row, not the last surviving
+        // row. This makes even an empty bounded page advance past stale rows.
+        if result.items.len() == page_size || result.next_anchor.is_none() {
+            break;
         }
     }
+    if dropped_stale_paths > 0 {
+        warn!(
+            dropped_stale_paths,
+            sample_thread_ids = %stale_sample.join(","),
+            "state db discrepancy during list_threads_db: stale_db_path_dropped"
+        );
+    }
+    Some(result)
 }
 
 /// Look up the rollout path for a thread id using SQLite.
@@ -551,6 +614,7 @@ pub async fn reconcile_rollout(
         default_provider,
         archived_only,
         /*populate_cache*/ false,
+        None,
         &mut None,
     )
     .await
@@ -619,6 +683,30 @@ pub async fn reconcile_search_rollout(
     archived: bool,
     observe: bool,
 ) -> (bool, Option<SearchReconciliationObservation>) {
+    reconcile_search_rollout_matching(ctx, rollout_path, default_provider, archived, None, observe)
+        .await
+}
+
+pub async fn reconcile_search_rollout_for_id(
+    ctx: &codex_state::StateRuntime,
+    rollout_path: &Path,
+    default_provider: &str,
+    archived: bool,
+    id: ThreadId,
+    observe: bool,
+) -> (bool, Option<SearchReconciliationObservation>) {
+    reconcile_search_rollout_matching(ctx, rollout_path, default_provider, archived, Some(id), observe)
+        .await
+}
+
+async fn reconcile_search_rollout_matching(
+    ctx: &codex_state::StateRuntime,
+    rollout_path: &Path,
+    default_provider: &str,
+    archived: bool,
+    expected_id: Option<ThreadId>,
+    observe: bool,
+) -> (bool, Option<SearchReconciliationObservation>) {
     let mut observation = observe.then(SearchReconciliationObservation::new);
     let succeeded = reconcile_rollout_from_file(
         ctx,
@@ -626,6 +714,7 @@ pub async fn reconcile_search_rollout(
         default_provider,
         Some(archived),
         /*populate_cache*/ true,
+        expected_id,
         &mut observation,
     )
     .await;
@@ -641,6 +730,7 @@ async fn reconcile_rollout_from_file(
     default_provider: &str,
     archived_only: Option<bool>,
     populate_cache: bool,
+    expected_id: Option<ThreadId>,
     observation: &mut Option<SearchReconciliationObservation>,
 ) -> bool {
     let (Ok(expected), Ok(source_version)) = (
@@ -672,6 +762,11 @@ async fn reconcile_rollout_from_file(
         observation.metadata_id = Some(outcome.metadata.id);
     }
     SearchReconciliationObservation::advance(observation);
+    if expected_id.is_some_and(|id| id != outcome.metadata.id) {
+        // Path identity changed after search admission. Never reconcile this
+        // row into a lane belonging to a different canonical thread.
+        return false;
+    }
     let parent_thread_id = outcome.parent_thread_id;
     let mut metadata = outcome.metadata;
     metadata.cwd = normalize_cwd_for_state_db(&metadata.cwd);

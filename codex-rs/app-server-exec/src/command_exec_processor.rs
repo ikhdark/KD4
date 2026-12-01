@@ -307,6 +307,11 @@ impl CommandExecRequestProcessor {
         if process_id.is_none() && (tty || stream_stdin || stream_stdout_stderr) {
             return Err(invalid_request("command/exec tty or streaming requires a client-supplied processId"));
         }
+        if disable_timeout && process_id.is_none() {
+            return Err(invalid_request(
+                "command/exec disableTimeout requires a client-supplied processId",
+            ));
+        }
         let timeout_ms = timeout_ms.map(|timeout| u64::try_from(timeout)
             .map_err(|_| invalid_params(format!("command/exec timeoutMs must be non-negative, got {timeout}")))).transpose()?;
         let cwd = cwd.map_or_else(|| self.fallback_cwd.clone(), |cwd| self.fallback_cwd.join(cwd));

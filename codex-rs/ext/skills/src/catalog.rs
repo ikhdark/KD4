@@ -67,6 +67,7 @@ pub struct SkillResourceId {
     id: String,
     environment_path: Option<EnvironmentSkillResource>,
     bound_root: Option<codex_exec_server::ResolvedSelectedCapabilityRoot>,
+    host_catalog_locator: Option<String>,
 }
 
 impl SkillResourceId {
@@ -75,6 +76,7 @@ impl SkillResourceId {
             id: id.into(),
             environment_path: None,
             bound_root: None,
+            host_catalog_locator: None,
         }
     }
 
@@ -90,11 +92,21 @@ impl SkillResourceId {
                 path,
             }),
             bound_root: None,
+            host_catalog_locator: None,
         }
     }
 
     pub fn as_str(&self) -> &str {
         &self.id
+    }
+
+    pub(crate) fn with_host_catalog_locator(mut self, locator: String) -> Self {
+        self.host_catalog_locator = Some(locator);
+        self
+    }
+
+    pub(crate) fn host_catalog_locator(&self) -> Option<&str> {
+        self.host_catalog_locator.as_deref()
     }
 
     pub(crate) fn with_bound_root(
@@ -206,6 +218,9 @@ impl SkillCatalogEntry {
 pub struct SkillCatalog {
     /// Work remaining in bounded orchestrator discovery, distinct from warnings.
     pub continuation: Option<SkillDiscoveryContinuation>,
+    /// At least one discovery source failed or omitted potentially matching entries.
+    /// Advisory diagnostics alone do not make the inventory incomplete.
+    pub discovery_incomplete: bool,
     pub entries: Vec<SkillCatalogEntry>,
     pub warnings: Vec<String>,
 }
@@ -214,33 +229,51 @@ pub struct SkillCatalog {
 pub struct SkillDiscoveryContinuation {
     pub cursor: Option<String>,
     pub resource_offset: usize,
+    pub(crate) pending_page: Option<crate::provider::OrchestratorResourcePage>,
     pub seen_cursors: HashSet<String>,
     /// This bounded attempt stopped on a repeated cursor; an explicit listing can retry.
     pub blocked: bool,
 }
 
 impl SkillCatalog {
+    /// Whether this snapshot can establish absence or an unambiguous plain name.
+    pub fn is_complete(&self) -> bool {
+        !self.discovery_incomplete && self.continuation.is_none()
+    }
+
     pub(crate) fn discovery_blocked(&self) -> bool {
         self.continuation.as_ref().is_some_and(|progress| progress.blocked)
     }
 
-    /// Merge an immutable snapshot, cloning only entries that survive precedence.
-    pub(crate) fn extend_ref(&mut self, other: &Self) {
-        let mut seen: HashSet<_> = self.entries.iter()
-            .map(|entry| (&entry.authority, &entry.id)).collect();
-        let additions = other.entries.iter()
-            .filter(|entry| seen.insert((&entry.authority, &entry.id)))
-            .cloned().collect::<Vec<_>>();
-        self.entries.extend(additions);
-        self.warnings.extend(other.warnings.iter().cloned());
-        if other.continuation.is_some() {
-            self.continuation = other.continuation.clone();
+    /// Merge ordered immutable snapshots using one membership index.
+    pub(crate) fn extend_refs<'a>(&mut self, others: impl IntoIterator<Item = &'a Self>) {
+        let mut seen: HashSet<_> = self
+            .entries
+            .iter()
+            .map(|entry| (&entry.authority, &entry.id))
+            .collect();
+        let mut additions = Vec::new();
+        for other in others {
+            additions.extend(
+                other
+                    .entries
+                    .iter()
+                    .filter(|entry| seen.insert((&entry.authority, &entry.id)))
+                    .cloned(),
+            );
+            self.warnings.extend(other.warnings.iter().cloned());
+            self.discovery_incomplete |= other.discovery_incomplete;
+            if other.continuation.is_some() {
+                self.continuation = other.continuation.clone();
+            }
         }
+        self.entries.extend(additions);
     }
 
     pub fn extend(&mut self, other: SkillCatalog) {
         self.extend_entries(other.entries);
         self.warnings.extend(other.warnings);
+        self.discovery_incomplete |= other.discovery_incomplete;
         if other.continuation.is_some() {
             self.continuation = other.continuation;
         }

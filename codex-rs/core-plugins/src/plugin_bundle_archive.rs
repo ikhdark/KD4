@@ -87,11 +87,21 @@ fn append_plugin_tree<W: Write>(
     entry_count: &mut usize,
     payload_bytes: &mut u64,
 ) -> io::Result<()> {
-    let mut entries = fs::read_dir(current)?
-        .take(MAX_PLUGIN_ARCHIVE_ENTRIES - *entry_count + 1)
-        .collect::<Result<Vec<_>, io::Error>>()?;
-    if entries.len() > MAX_PLUGIN_ARCHIVE_ENTRIES - *entry_count {
-        return Err(io::Error::other("plugin archive exceeds entry limit"));
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(current)? {
+        let entry = entry?;
+        // A plugin can be the repository root or a Git worktree. Omit its
+        // Git metadata, not ordinary runtime files or nested package paths.
+        if current == plugin_root && entry.file_name() == ".git" {
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() || file_type.is_file() {
+                continue;
+            }
+        }
+        if entries.len() >= MAX_PLUGIN_ARCHIVE_ENTRIES - *entry_count {
+            return Err(io::Error::other("plugin archive exceeds entry limit"));
+        }
+        entries.push(entry);
     }
     entries.sort_by_key(fs::DirEntry::file_name);
     for entry in entries {

@@ -1,5 +1,7 @@
 use std::sync::Arc;
+use std::sync::Mutex;
 
+use codex_protocol::approvals::validate_mcp_elicitation_form_schema;
 use rmcp::RoleClient;
 use rmcp::model::ClientConfig;
 use rmcp::model::ClientResult;
@@ -27,6 +29,7 @@ use crate::rmcp_client::SendElicitation;
 use crate::rmcp_client::SendProgress;
 use crate::rmcp_client::SendResourceChanged;
 use crate::rmcp_client::SendToolListChanged;
+use crate::rmcp_client::SessionLiveness;
 
 const MCP_PROGRESS_TOKEN_META_KEY: &str = "progressToken";
 const MCP_ELICITATION_CREATE_METHOD: &str = "elicitation/create";
@@ -48,6 +51,7 @@ pub(crate) struct ElicitationClientService {
     send_elicitation: Arc<SendElicitation>,
     send_tool_list_changed: Arc<SendToolListChanged>,
     pause_state: ElicitationPauseRegistry,
+    liveness: Arc<Mutex<SessionLiveness>>,
 }
 
 impl ElicitationClientService {
@@ -79,12 +83,18 @@ impl ElicitationClientService {
             send_elicitation,
             send_tool_list_changed,
             pause_state,
+            liveness: Arc::default(),
         }
     }
 
     pub(crate) fn with_fresh_progress_routes(mut self) -> Self {
         self.handler.progress_routes = Arc::default();
+        self.liveness = Arc::default();
         self
+    }
+
+    pub(crate) fn liveness(&self) -> &Arc<Mutex<SessionLiveness>> {
+        &self.liveness
     }
 
     pub(crate) fn progress_routes(&self) -> &Arc<ProgressRoutes> {
@@ -100,15 +110,42 @@ impl ElicitationClientService {
         request: Elicitation,
         context: RequestContext<RoleClient>,
     ) -> Result<ElicitationResponse, rmcp::ErrorData> {
+        if let Elicitation::Mcp(rmcp::model::ElicitRequestParams::FormElicitationParams {
+            requested_schema,
+            ..
+        }) = &request
+        {
+            // RMCP has already normalized absent optional schema keywords.
+            // Reject invalid forms before invoking the callback (including its
+            // policy-based auto-approval and pending user interaction paths).
+            let schema = serde_json::to_value(requested_schema)
+                .map_err(|err| rmcp::ErrorData::invalid_params(err.to_string(), None))?;
+            validate_mcp_elicitation_form_schema(&schema)
+                .map_err(|err| rmcp::ErrorData::invalid_params(err, None))?;
+        }
         let RequestContext { id, meta, .. } = context;
         // Operation timing is distinct from the global UI pause owned by the
         // caller. Concurrent uncorrelated dialogs use the registry's bounded
         // policy rather than silently spending the eliciting operation's budget.
         let _pause = self.pause_state.enter();
+        let is_mcp = matches!(&request, Elicitation::Mcp(_));
+        let is_url = matches!(
+            &request,
+            Elicitation::Mcp(rmcp::model::ElicitRequestParams::UrlElicitationParams { .. })
+        );
         let request = restore_context_meta(request, meta);
-        (self.send_elicitation)(id, request)
+        let mut response = (self.send_elicitation)(id, request)
             .await
-            .map_err(|err| rmcp::ErrorData::internal_error(err.to_string(), None))
+            .map_err(|err| rmcp::ErrorData::internal_error(err.to_string(), None))?;
+        if is_mcp && let Err(reason) = normalize_mcp_response(&mut response, is_url) {
+            tracing::warn!(reason, "invalid MCP elicitation response");
+            return Ok(ElicitationResponse {
+                action: ElicitationAction::Decline,
+                content: None,
+                meta: None,
+            });
+        }
+        Ok(response)
     }
 }
 
@@ -127,7 +164,6 @@ impl Service<RoleClient> for ElicitationClientService {
                 let response = self
                     .create_elicitation(Elicitation::Mcp(request.params), context)
                     .await?;
-                // Preserve arbitrary JSON metadata, including values outside RMCP's object type.
                 let result = elicitation_response_result(response)?;
                 Ok(ClientResult::CustomResult(result))
             }
@@ -229,6 +265,48 @@ fn restore_context_meta(
     request
 }
 
+fn normalize_mcp_response(
+    response: &mut ElicitationResponse,
+    is_url: bool,
+) -> Result<(), &'static str> {
+    if response.meta.as_ref().is_some_and(Value::is_null) {
+        response.meta = None;
+    }
+    if response.meta.as_ref().is_some_and(|meta| !meta.is_object()) {
+        return Err("_meta must be an object");
+    }
+    if response.content.as_ref().is_some_and(Value::is_null) {
+        response.content = None;
+    }
+    match response.action {
+        ElicitationAction::Accept if is_url => {
+            // The regular core route historically expands omitted accept content
+            // into an empty object. URL acceptance must not carry form content.
+            if response
+                .content
+                .as_ref()
+                .is_some_and(|content| !content.as_object().is_some_and(Map::is_empty))
+            {
+                return Err("URL acceptance must not contain form content");
+            }
+            response.content = None;
+        }
+        ElicitationAction::Accept => {
+            if !response.content.as_ref().is_some_and(Value::is_object) {
+                return Err("form acceptance must contain an object");
+            }
+        }
+        ElicitationAction::Decline | ElicitationAction::Cancel => {
+            if response.content.is_some() {
+                return Err("decline or cancel must not contain form content");
+            }
+        }
+        _ => return Err("unsupported action"),
+    }
+    Ok(())
+}
+
+// The opt-in `openai/form` extension still uses its own opaque metadata.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CreateElicitationResultWithMeta {

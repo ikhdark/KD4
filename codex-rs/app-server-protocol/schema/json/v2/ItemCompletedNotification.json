@@ -501,6 +501,7 @@
     "ImageGenerationUsage": {
       "properties": {
         "inputTokens": {
+          "description": "Total image-model input tokens, not an uncached count. The cached/uncached split is unknown.",
           "format": "uint64",
           "minimum": 0.0,
           "type": [
@@ -1571,6 +1572,7 @@
               "description": "Separate image-model receipt; never add these tokens to text inference."
             },
             "result": {
+              "description": "Inline image data as base64, including when the consumer cannot open the saved path.",
               "type": [
                 "string",
                 "null"
@@ -1590,7 +1592,8 @@
                 {
                   "type": "null"
                 }
-              ]
+              ],
+              "description": "Path on the Codex host, which remote consumers may not be able to open."
             },
             "status": {
               "type": "string"
@@ -2003,7 +2006,26 @@
       "type": "integer"
     },
     "item": {
-      "$ref": "#/definitions/ThreadItem"
+      "allOf": [
+        {
+          "$ref": "#/definitions/ThreadItem"
+        }
+      ],
+      "description": "MCP calls in this event have reached a terminal status.",
+      "not": {
+        "properties": {
+          "status": {
+            "const": "inProgress"
+          },
+          "type": {
+            "const": "mcpToolCall"
+          }
+        },
+        "required": [
+          "status",
+          "type"
+        ]
+      }
     },
     "threadId": {
       "type": "string"

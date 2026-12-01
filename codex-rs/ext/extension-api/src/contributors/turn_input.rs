@@ -51,6 +51,8 @@ pub struct TurnInputContext {
     /// Selected capability roots that are ready in this step.
     pub ready_selected_capability_roots: Vec<SelectedCapabilityRoot>,
     pub bound_selected_capability_roots: Vec<codex_exec_server::ResolvedSelectedCapabilityRoot>,
+    /// False when at least one selected root was not ready in this observation.
+    pub selected_capability_roots_complete: bool,
     /// Current filesystem permissions for each turn environment.
     pub file_system_sandboxes: Vec<EnvironmentFileSystemSandbox>,
 }

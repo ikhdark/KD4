@@ -224,17 +224,13 @@ async fn handle_owned(
                 input_csv_path: input_path.display().to_string(),
                 output_csv_path: output_csv_path.display().to_string(),
             },
-            items.as_slice(),
+            items,
             || cancellation_token.is_cancelled(),
         )
         .await
         .map_err(|err| {
             FunctionCallError::RespondToModel(format!("failed to create agent job: {err}"))
         })?;
-    // The parser's file/record/ID tracker already ended; release the last import
-    // materialization before any worker setup, execution or final export awaits.
-    drop(items);
-
     let requested_concurrency = args.max_concurrency.or(args.max_workers);
     let options_result = tokio::select! {
         biased;

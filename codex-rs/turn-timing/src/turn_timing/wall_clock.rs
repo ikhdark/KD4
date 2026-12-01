@@ -25,8 +25,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::ToolActionClass;
-use super::dependency::request_end;
-use super::dependency::tool_owner_end;
+use super::dependency::{Inputs, handler_spans};
 use super::tool_action_class;
 
 const SCHEMA_VERSION: u16 = 1;
@@ -177,7 +176,7 @@ fn class_name(name: &str) -> String {
 struct ToolOperation<'a> {
     call: &'a TurnTimingToolCall,
     envelope: Option<Span>,
-    execution: Option<Span>,
+    execution: Vec<Span>,
     dispatch_wait: Option<Span>,
     children: Vec<Span>,
     has_children: bool,
@@ -190,93 +189,63 @@ struct Operations<'a> {
     gaps: BTreeSet<&'static str>,
 }
 
-/// Nested release boundaries keyed by (cell, runtime call), built once per turn.
-/// Same rule as the graph's per-call lookup: the first matching row decides.
-fn nested_releases(timing: &TurnTiming) -> HashMap<(Option<&str>, Option<&str>), Option<u64>> {
-    let mut index = HashMap::new();
-    let rows = timing
-        .measurement_evidence
-        .as_ref()
-        .and_then(|evidence| evidence.get("nestedDependencies"))
-        .and_then(|packet| packet.get("rows"))
-        .and_then(Value::as_array);
-    for row in rows.into_iter().flatten() {
-        index
-            .entry((row["cellId"].as_str(), row["runtimeCallId"].as_str()))
-            .or_insert_with(|| row.get("releasedAtMs").and_then(Value::as_u64));
-    }
-    index
-}
-
 impl<'a> Operations<'a> {
-    fn collect(timing: &'a TurnTiming, duration: u64) -> Self {
+    fn collect(timing: &'a TurnTiming, duration: u64, inputs: &Inputs<'a>) -> Self {
         let clip = |(start, end): Span| (start.min(duration), end.min(duration));
-        let releases = nested_releases(timing);
         let mut gaps = BTreeSet::new();
         let mut models = Vec::new();
         for request in &timing.model_requests {
-            match span(ns(request.dispatch_ms), ns(request_end(timing, request))) {
-                Some(envelope) => models.push((request, clip(envelope))),
-                // A request that never reached transport entry is not an execution.
-                None if request.dispatch_ms.is_some() => {
-                    gaps.insert("model_request_endpoint_missing");
+            if request.dispatch_ms.is_none() {
+                continue; // Not a physical transport entry.
+            }
+            match inputs.model_attempts(request) {
+                Some(attempts) => {
+                    for attempt in attempts {
+                        if attempt.end > duration {
+                            gaps.insert("model_request_endpoint_invalid");
+                        } else {
+                            models.push((request, (attempt.start, attempt.end)));
+                        }
+                    }
                 }
-                None => {}
+                None => {
+                    // The logical envelope is not a substitute for missing
+                    // physical endpoints: it can include transport backoff.
+                    gaps.insert("model_physical_attempt_span_missing_or_ambiguous");
+                }
             }
         }
-        let mut tools = timing
-            .tool_calls
-            .iter()
-            .map(|call| {
-                let release = match call.source {
-                    TurnTimingToolCallSource::Direct => call.delivered_at_ms,
-                    TurnTimingToolCallSource::CodeMode => releases
-                        .get(&(call.parent_cell_id.as_deref(), call.runtime_tool_call_id.as_deref()))
-                        .copied()
-                        .flatten(),
-                };
-                let end = release.or_else(|| tool_owner_end(timing, call));
-                let envelope = span(ns(call.accepted_at_ms), ns(end)).map(clip);
-                if envelope.is_none() {
-                    gaps.insert("tool_envelope_endpoint_missing");
-                }
-                let execution =
-                    span(ns(call.handler_entry_at_ms), ns(call.handler_exit_at_ms)).map(clip);
-                if execution.is_none() && call.handler_entry_at_ms.is_some() {
-                    gaps.insert("tool_execution_endpoint_missing");
-                }
-                ToolOperation {
-                    call,
-                    envelope,
-                    execution,
-                    dispatch_wait: span(ns(call.accepted_at_ms), ns(call.handler_entry_at_ms))
-                        .map(clip),
-                    children: Vec::new(),
-                    has_children: false,
-                }
-            })
-            .collect::<Vec<_>>();
-        // Nested calls name the model-visible call ID of their direct parent.
-        let mut parents: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (index, operation) in tools.iter().enumerate() {
-            if operation.call.source == TurnTimingToolCallSource::Direct {
-                parents
-                    .entry(operation.call.call_id.as_str())
-                    .or_default()
-                    .push(index);
+        let mut tools = timing.tool_calls.iter().map(|call| {
+            let end = inputs.delivered_release(call).or_else(|| inputs.tool_owner_end(call));
+            let envelope = span(ns(call.accepted_at_ms), ns(end)).map(clip);
+            if envelope.is_none() {
+                gaps.insert("tool_envelope_endpoint_missing");
             }
-        }
+            let execution = if let Some(spans) = handler_spans(call) {
+                spans.into_iter().map(clip).collect()
+            } else {
+                gaps.insert("tool_execution_endpoint_missing");
+                Vec::new()
+            };
+            ToolOperation {
+                call, envelope, execution,
+                dispatch_wait: span(ns(call.accepted_at_ms), ns(call.handler_entry_at_ms)).map(clip),
+                children: Vec::new(), has_children: false,
+            }
+        }).collect::<Vec<_>>();
+        let indices = timing.tool_calls.iter().enumerate()
+            .map(|(index, call)| (call.execution_id.0.as_str(), index))
+            .collect::<HashMap<_, _>>();
         let mut links = Vec::new();
+        let mut unresolved = BTreeSet::new();
         for (index, operation) in tools.iter().enumerate() {
             if operation.call.source != TurnTimingToolCallSource::CodeMode {
                 continue;
             }
-            let Some(parent) = operation.call.parent_call_id.as_deref() else {
-                continue;
-            };
-            match parents.get(parent).map(Vec::as_slice) {
-                Some([parent]) => links.push((*parent, index)),
-                _ => {
+            match inputs.nested_parent(operation.call, true) {
+                Some(parent) => links.push((indices[parent.execution_id.0.as_str()], index)),
+                None => {
+                    unresolved.extend(operation.call.parent_call_id.as_deref());
                     gaps.insert("nested_parent_ambiguous_or_missing");
                 }
             }
@@ -287,19 +256,18 @@ impl<'a> Operations<'a> {
                 tools[parent].children.push(envelope);
             }
         }
-        // One continuation dispatch is shared by every result it resumed.
-        let mut dispatches = BTreeMap::new();
-        for call in &timing.tool_calls {
-            if let (Some(resumed), Some(wait)) =
-                (ns(call.model_resumed_at_ms), call.ready_to_sample_to_dispatch_ns)
-            {
-                dispatches.entry(resumed).or_insert(wait);
+        if !unresolved.is_empty() {
+            for operation in &mut tools {
+                // An ambiguous older wrapper cannot be counted alongside
+                // its possible child as definite leaf work.
+                if operation.call.source == TurnTimingToolCallSource::Direct
+                    && unresolved.contains(operation.call.call_id.as_str())
+                {
+                    operation.has_children = true;
+                }
             }
         }
-        let sampling_ready = dispatches
-            .into_iter()
-            .map(|(resumed, wait)| clip((resumed.saturating_sub(wait), resumed)))
-            .collect();
+        let sampling_ready = sampling_ready_spans(timing, duration, &mut gaps);
         Self {
             models,
             tools,
@@ -317,7 +285,7 @@ impl<'a> Operations<'a> {
                 self.tools
                     .iter()
                     .filter(|operation| !operation.has_children)
-                    .filter_map(|operation| operation.execution),
+                    .flat_map(|operation| operation.execution.iter().copied()),
             )
             .collect()
     }
@@ -330,6 +298,61 @@ impl<'a> Operations<'a> {
             .chain(self.sampling_ready.iter().copied())
             .collect()
     }
+}
+
+fn sampling_ready_spans(
+    timing: &TurnTiming, duration: u64, gaps: &mut BTreeSet<&'static str>,
+) -> Vec<Span> {
+    if let Some(packet) = timing.measurement_evidence.as_ref()
+        .and_then(|evidence| evidence.get("samplingReadySpans"))
+    {
+        if packet["complete"] != true {
+            gaps.insert("sampling_ready_inventory_incomplete");
+        }
+        let Some(rows) = packet["rows"].as_array() else {
+            gaps.insert("sampling_ready_inventory_incomplete");
+            return Vec::new();
+        };
+        let mut requests = HashMap::new();
+        for request in &timing.model_requests {
+            if let Some(id) = request.sampling_request_id.as_deref() {
+                requests.entry(id).and_modify(|row| *row = None).or_insert(Some(request));
+            }
+        }
+        let mut dispatches = BTreeMap::new();
+        for row in rows {
+            let Some((request_id, attempt_id)) = row["samplingRequestId"].as_str()
+                .zip(row["physicalAttemptId"].as_str())
+            else {
+                gaps.insert("sampling_ready_dispatch_ambiguous_or_invalid");
+                continue;
+            };
+            let endpoints = requests.get(request_id).copied().flatten().and_then(|request| {
+                let ready = span(row["readyAtNs"].as_u64(), row["dispatchedAtNs"].as_u64())?;
+                (ready.1 <= duration
+                    && request.dispatch_ms == Some(ready.1 / 1_000_000)
+                    && request.physical_attempt_ids.iter().any(|id| id == attempt_id))
+                    .then_some(ready)
+            });
+            if dispatches.entry((request_id, attempt_id)).and_modify(|entry| *entry = None)
+                .or_insert(endpoints).is_none()
+            {
+                gaps.insert("sampling_ready_dispatch_ambiguous_or_invalid");
+            }
+        }
+        return dispatches.into_values().flatten().collect();
+    }
+    // Historical packets had only tool-carried readiness for continuations.
+    let mut dispatches = BTreeMap::new();
+    for call in &timing.tool_calls {
+        if let (Some(resumed), Some(wait)) =
+            (ns(call.model_resumed_at_ms), call.ready_to_sample_to_dispatch_ns)
+        {
+            dispatches.entry(resumed).or_insert(wait);
+        }
+    }
+    dispatches.into_iter().map(|(resumed, wait)|
+        (resumed.saturating_sub(wait).min(duration), resumed.min(duration))).collect()
 }
 
 struct PathAnalysis<'a> {
@@ -541,6 +564,7 @@ fn critical_path_duration(path: &Result<PathAnalysis<'_>, Value>) -> Value {
             "handoffNs": analysis.handoff,
             "retryHandoffNs": analysis.retry_handoff,
         },
+        "compositionBasis": "physical_model_transport_and_tool_handler_segments; wait_includes_instrumented_await_envelopes",
         "pathNodeCount": analysis.path.len(),
         "contiguous": analysis.contiguous,
         "longestPathNodes": longest,
@@ -631,11 +655,18 @@ fn share(numerator: u64, exclusive: u64, duration: u64, valid: bool) -> Value {
     })
 }
 
-fn sum_ms(calls: &[TurnTimingToolCall], field: impl Fn(&TurnTimingToolCall) -> Option<u64>) -> u64 {
-    calls
-        .iter()
-        .filter_map(|call| ns(field(call)))
+fn sum_tool_durations(
+    calls: &[TurnTimingToolCall], precise: impl Fn(&TurnTimingToolCall) -> Option<u64>,
+    ms: impl Fn(&TurnTimingToolCall) -> Option<u64>,
+) -> u64 {
+    calls.iter().filter_map(|call| precise(call).or_else(|| ns(ms(call))))
         .fold(0u64, u64::saturating_add)
+}
+
+/// Do not claim a zero positioned union for a positive measured wait whose
+/// endpoint offsets both rounded to the same millisecond.
+fn queue_position(position: Option<Span>, precise: Option<u64>) -> Option<Span> {
+    position.filter(|&(start, end)| start != end || precise.is_none_or(|duration| duration == 0))
 }
 
 fn scheduler_latency(ops: &Operations<'_>, timing: &TurnTiming) -> Value {
@@ -649,14 +680,15 @@ fn scheduler_latency(ops: &Operations<'_>, timing: &TurnTiming) -> Value {
     json!({
         "status": status(&ops.gaps),
         "valueNs": length(&all),
+        "scope": "application_ready_to_dispatch_waits_not_os_scheduler_contention",
         "toolDispatch": summary(&tool_waits),
         "samplingDispatch": summary(&ops.sampling_ready),
         "toolDispatchComponentsNs": {
-            "itemToFirstPoll": sum_ms(calls, |call| call.item_to_first_poll_ms),
-            "parallelGateWait": sum_ms(calls, |call| call.parallel_gate_wait_ms),
-            "authorizationCoordination": sum_ms(calls, |call| call.authorization_state_coordination_ms),
-            "preToolHook": sum_ms(calls, |call| call.pre_tool_hook_ms),
-            "workspaceEvidenceBefore": sum_ms(calls, |call| call.workspace_evidence_before_ms),
+            "itemToFirstPoll": sum_tool_durations(calls, |call| call.duration_ns.item_to_first_poll, |call| call.item_to_first_poll_ms),
+            "parallelGateWait": sum_tool_durations(calls, |call| call.duration_ns.parallel_gate_wait, |call| call.parallel_gate_wait_ms),
+            "authorizationCoordination": sum_tool_durations(calls, |call| call.duration_ns.authorization_state_coordination, |call| call.authorization_state_coordination_ms),
+            "preToolHook": sum_tool_durations(calls, |call| call.duration_ns.pre_tool_hook, |call| call.pre_tool_hook_ms),
+            "workspaceEvidenceBefore": sum_tool_durations(calls, |call| call.duration_ns.workspace_evidence_before, |call| call.workspace_evidence_before_ms),
         },
         "gaps": reasons(&ops.gaps),
     })
@@ -771,19 +803,22 @@ fn queueing_attribution(ops: &Operations<'_>, timing: &TurnTiming, duration: u64
         tool_row(
             "tool:first_poll",
             "runtime_dispatch",
-            ns(call.item_to_first_poll_ms),
-            span(ns(call.accepted_at_ms), ns(call.first_poll_at_ms)),
+            call.duration_ns.item_to_first_poll.or_else(|| ns(call.item_to_first_poll_ms)),
+            queue_position(span(ns(call.accepted_at_ms), ns(call.first_poll_at_ms)),
+                call.duration_ns.item_to_first_poll),
         );
         tool_row(
             ADMISSION_ENVELOPE,
             "first_poll_to_admission_envelope",
-            ns(call.parallel_gate_wait_ms),
-            span(ns(call.first_poll_at_ms), ns(call.parallel_gate_admitted_at_ms)),
+            call.duration_ns.parallel_gate_wait.or_else(|| ns(call.parallel_gate_wait_ms)),
+            queue_position(span(ns(call.first_poll_at_ms), ns(call.parallel_gate_admitted_at_ms)),
+                call.duration_ns.parallel_gate_wait),
         );
         tool_row(
             "tool:authorization_coordination",
             "admission_policy",
-            ns(call.authorization_state_coordination_ms),
+            call.duration_ns.authorization_state_coordination
+                .or_else(|| ns(call.authorization_state_coordination_ms)),
             None,
         );
     }
@@ -831,7 +866,11 @@ fn queueing_attribution(ops: &Operations<'_>, timing: &TurnTiming, duration: u64
         .take(MAX_QUEUE_ROWS)
         .map(|(source, row, union)| {
             json!({"source": source, "kind": row.kind, "count": row.count, "sumNs": row.sum,
-                "unionNs": union, "maxNs": row.max, "enqueueWaitNs": row.enqueue_wait})
+                "unionNs": union, "maxNs": row.max, "enqueueWaitNs": row.enqueue_wait,
+                "unionResolution": match source.as_str() {
+                    "tool:first_poll" | ADMISSION_ENVELOPE if union.is_some() => Some("millisecond_endpoint_offsets"),
+                    _ => None,
+                }})
         })
         .collect::<Vec<_>>();
     json!({
@@ -880,7 +919,7 @@ fn concurrency_metrics(ops: &Operations<'_>, timing: &TurnTiming, duration: u64)
         "overlappableNs": overlappable, "sequentialExecutionNs": sequential, "gaps": gaps});
     let serialized = intersect(&ready, &active);
     let serialization = json!({"status": state, "valueNs": length(&serialized), "upperBound": true,
-        "parallelGateWaitNs": sum_ms(&timing.tool_calls, |call| call.parallel_gate_wait_ms),
+        "parallelGateWaitNs": sum_tool_durations(&timing.tool_calls, |call| call.duration_ns.parallel_gate_wait, |call| call.parallel_gate_wait_ms),
         "gaps": gaps});
     (efficiency, effective, overlap, opportunity, serialization)
 }
@@ -1138,31 +1177,34 @@ fn recovery_amplification(ops: &Operations<'_>, timing: &TurnTiming, path: &Resu
     })
 }
 
-fn delegation(ops: &Operations<'_>, timing: &TurnTiming) -> Value {
-    let Some(agents) = timing
-        .measurement_evidence
-        .as_ref()
-        .map(|evidence| &evidence["causalAgents"])
-        .filter(|agents| agents.is_object())
+fn delegation(ops: &Operations<'_>, timing: &TurnTiming, inputs: &Inputs<'_>) -> Value {
+    let Some(agents) = timing.measurement_evidence.as_ref()
+        .map(|evidence| &evidence["causalAgents"]).filter(|agents| agents.is_object())
     else {
         return json!({"status": "available", "children": 0, "joined": 0, "rows": []});
     };
-    let envelope = |execution: &str| ops.tools.iter()
-        .find(|operation| operation.call.execution_id.0 == execution)
-        .and_then(|operation| operation.envelope);
-    let mut spawns: BTreeMap<&str, (&str, u64)> = BTreeMap::new();
-    let mut joins: BTreeMap<&str, Vec<(&str, u64)>> = BTreeMap::new();
+    let envelopes = ops.tools.iter().map(|operation|
+        (operation.call.execution_id.0.as_str(), operation.envelope)).collect::<HashMap<_, _>>();
+    let envelope = |execution: &str| {
+        inputs.tool(execution)?;
+        envelopes.get(execution).copied().flatten()
+    };
+    let mut spawns = BTreeMap::new();
+    let mut joins = BTreeMap::<&str, Vec<(&str, u64)>>::new();
+    let mut gaps = BTreeSet::new();
+    if agents["complete"] != true {
+        gaps.insert("incomplete_causal_agent_inventory");
+    }
     for row in agents["rows"].as_array().into_iter().flatten() {
         let (Some(child), Some(execution), Some(at)) = (
-            row["childSession"].as_str(),
-            row["executionId"].as_str(),
-            ns(row["atMs"].as_u64()),
+            row["childSession"].as_str(), row["executionId"].as_str(), ns(row["atMs"].as_u64()),
         ) else {
+            gaps.insert("invalid_causal_agent_observation");
             continue;
         };
         match row["kind"].as_str() {
             Some("spawn") => {
-                spawns.entry(child).or_insert((execution, at));
+                spawns.entry(child).and_modify(|spawn| *spawn = None).or_insert(Some((execution, at)));
             }
             Some("join") => joins.entry(child).or_default().push((execution, at)),
             _ => {}
@@ -1172,48 +1214,89 @@ fn delegation(ops: &Operations<'_>, timing: &TurnTiming) -> Value {
     let add = |total: &mut Option<u64>, value: Option<u64>| {
         *total = total.zip(value).map(|(total, value)| total.saturating_add(value));
     };
-    let mut gaps = BTreeSet::new();
-    if agents["complete"] != true {
-        gaps.insert("incomplete_causal_agent_inventory");
-    }
+    let mut spawn_spans = Vec::new();
+    let mut selected_join_spans = Vec::new();
     let mut joined = 0usize;
     let mut rows = Vec::new();
-    for (child, (spawn_execution, spawn_at)) in &spawns {
-        let join = joins.get(child).and_then(|rows| rows.iter()
-            .filter(|(_, at)| at >= spawn_at).min_by_key(|(_, at)| *at));
-        let overhead = envelope(spawn_execution).map(|(start, end)| end - start);
-        let Some((join_execution, join_at)) = join else {
+    for (child, spawn) in &spawns {
+        let Some((spawn_execution, spawn_at)) = *spawn else {
+            gaps.insert("ambiguous_causal_agent_spawn");
+            add(&mut totals[0], None);
+            rows.push(json!({"childSession": child, "joined": null, "spawnOverheadNs": null}));
+            continue;
+        };
+        let spawn_span = envelope(spawn_execution)
+            .filter(|(start, end)| *start <= spawn_at && spawn_at <= *end);
+        let overhead = spawn_span.map(|(start, end)| end - start);
+        spawn_spans.extend(spawn_span);
+        add(&mut totals[0], overhead);
+        if overhead.is_none() {
+            gaps.insert("delegation_tool_endpoint_missing_or_invalid");
+        }
+
+        let mut selected: Option<(&str, u64)> = None;
+        let mut ambiguous = false;
+        for &(execution, at) in joins.get(child).into_iter().flatten() {
+            if at < spawn_at { continue; }
+            match selected {
+                Some((_, earlier)) if earlier < at => {}
+                Some((chosen, earlier)) if earlier == at => { ambiguous |= chosen != execution; }
+                _ => {
+                    selected = Some((execution, at));
+                    ambiguous = false;
+                }
+            }
+        }
+        let Some((join_execution, join_at)) = selected else {
             rows.push(json!({"childSession": child, "spawnAtNs": spawn_at, "joined": false,
                 "spawnOverheadNs": overhead}));
             continue;
         };
         joined += 1;
         let delegated = join_at - spawn_at;
-        let blocked = envelope(join_execution)
-            .filter(|(start, end)| start <= join_at && join_at <= end)
-            .map(|(start, _)| join_at - start.max(*spawn_at));
-        let concurrent = blocked.map(|blocked| delegated - blocked);
-        let break_even = overhead.zip(blocked).map(|(overhead, blocked)| overhead.saturating_add(blocked));
-        if break_even.is_none() {
+        let selected_join_span = (!ambiguous).then(|| envelope(join_execution)).flatten()
+            .filter(|(start, end)| *start <= join_at && join_at <= *end)
+            .map(|(start, _)| (start.max(spawn_at), join_at));
+        selected_join_spans.extend(selected_join_span);
+        let selected_join = selected_join_span.map(|(start, end)| end - start);
+        let outside_join = selected_join.map(|span| delegated - span);
+        let break_even = overhead.zip(selected_join).map(|(overhead, span)| overhead.saturating_add(span));
+        if ambiguous {
+            gaps.insert("ambiguous_causal_agent_join");
+        } else if selected_join.is_none() {
             gaps.insert("delegation_tool_endpoint_missing_or_invalid");
         }
-        for (total, value) in totals.iter_mut().zip([overhead, blocked, concurrent, break_even]) {
+        for (total, value) in totals[1..].iter_mut().zip([selected_join, outside_join, break_even]) {
             add(total, value);
         }
         rows.push(json!({"childSession": child, "spawnAtNs": spawn_at, "joinAtNs": join_at,
             "joined": true, "spawnOverheadNs": overhead, "delegatedSpanNs": delegated,
-            "parentBlockedNs": blocked, "parentConcurrentNs": concurrent,
+            "selectedJoinEnvelopeNs": selected_join, "outsideSelectedJoinEnvelopeNs": outside_join,
+            "parentBlockedNs": selected_join, "parentConcurrentNs": outside_join,
             "breakEvenLatencyNs": break_even}));
     }
     let omitted = rows.len().saturating_sub(MAX_DELEGATION_ROWS);
     rows.truncate(MAX_DELEGATION_ROWS);
+    let observed_spawn_sum = length(&spawn_spans);
+    let spawn_union = length(&merged(spawn_spans.clone()));
+    let join_union = length(&merged(selected_join_spans.clone()));
+    spawn_spans.extend(selected_join_spans);
     json!({
         "status": status(&gaps),
         "gaps": reasons(&gaps),
         "children": spawns.len(),
         "joined": joined,
-        "totalsNs": {"spawnOverhead": totals[0], "parentBlocked": totals[1],
-            "parentConcurrent": totals[2], "breakEvenLatency": totals[3]},
+        "totalsBasis": "per_child_sums_shared_executions_count_per_child",
+        "joinEnvelopeBasis": "selected_join_tool_acceptance_clipped_to_spawn_through_observed_join_not_measured_blocking",
+        "outsideJoinEnvelopeBasis": "may_include_other_waits_or_idle_time_not_productive_concurrency",
+        "breakEvenBasis": "per_joined_child_spawn_overhead_plus_selected_join_envelope_not_savings",
+        "legacyAliases": {"parentBlocked": "selectedJoinEnvelope", "parentConcurrent": "outsideSelectedJoinEnvelope"},
+        "observedSpawnOverheadSumNs": observed_spawn_sum,
+        "totalsNs": {"spawnOverhead": totals[0], "selectedJoinEnvelope": totals[1],
+            "outsideSelectedJoinEnvelope": totals[2], "breakEvenLatency": totals[3],
+            "parentBlocked": totals[1], "parentConcurrent": totals[2]},
+        "parentElapsedUnionsNs": {"spawnOverhead": spawn_union, "selectedJoinEnvelope": join_union,
+            "spawnOrSelectedJoinEnvelope": length(&merged(spawn_spans)), "lowerBound": !gaps.is_empty()},
         "rows": rows,
         "omittedRows": omitted,
         "childWorkComparison": {"status": "requires_child_capture",
@@ -1252,7 +1335,8 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Value {
             && timeline.dropped_intervals == 0
             && timeline.duration_ns == duration
     });
-    let mut ops = Operations::collect(timing, duration);
+    let inputs = Inputs::new(timing);
+    let mut ops = Operations::collect(timing, duration, &inputs);
     if !request_inventory_complete(timing) {
         ops.gaps.insert("incomplete_request_inventory");
     }
@@ -1312,7 +1396,7 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Value {
             "parallelismOpportunityRatio": opportunity,
             "avoidableSerializationTime": serialization,
             "recoveryLatencyAmplification": recovery_amplification(&ops, timing, &path, duration),
-            "delegationBreakEvenLatency": delegation(&ops, timing),
+            "delegationBreakEvenLatency": delegation(&ops, timing, &inputs),
             "endToEndSpeedupEfficiency": {
                 "status": "requires_matched_comparison",
                 "comparison": COMPARISON,

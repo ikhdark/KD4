@@ -9,9 +9,9 @@ use tokio::sync::Mutex;
 use tokio::sync::MutexGuard;
 
 /// A minimal LRU cache protected by a Tokio mutex.
-/// Uncontended calls work with or without a Tokio runtime.
-/// Unless a multi-thread runtime can support blocking, contended calls bypass
-/// the cache. This cache is best-effort storage, not authoritative state.
+/// Operations work with or without a Tokio runtime and never wait for the
+/// mutex. Contended calls bypass the cache: it is best-effort storage, not
+/// authoritative state.
 pub struct BlockingLruCache<K, V> {
     inner: Mutex<LruCache<K, V>>,
 }
@@ -31,7 +31,7 @@ where
     /// Returns a clone of the cached value for `key`, or computes and inserts it.
     /// Computation runs without the cache lock, so unrelated lookups and reentrant
     /// access can proceed. Concurrent misses may compute more than once; an entry
-    /// inserted during computation wins over the computed value.
+    /// inserted during computation wins if the cache can be reacquired.
     pub fn get_or_insert_with(&self, key: K, value: impl FnOnce() -> V) -> V
     where
         V: Clone,
@@ -40,7 +40,7 @@ where
             return v;
         }
         let v = value();
-        if let Some(mut guard) = lock_if_runtime(&self.inner) {
+        if let Some(mut guard) = self.try_lock() {
             if let Some(v) = guard.get(&key) {
                 return v.clone();
             }
@@ -57,61 +57,53 @@ where
         Q: Hash + Eq + ?Sized,
         V: Clone,
     {
-        let mut guard = lock_if_runtime(&self.inner)?;
+        let mut guard = self.try_lock()?;
         guard.get(key).cloned()
     }
 
-    /// Inserts `value` for `key`, returning the previous entry if it existed.
+    /// Inserts `value` for `key` if the lock is available, returning the prior
+    /// entry. Returns `None` on contention or when no entry was replaced.
     pub fn insert(&self, key: K, value: V) -> Option<V> {
-        let mut guard = lock_if_runtime(&self.inner)?;
+        let mut guard = self.try_lock()?;
         guard.put(key, value)
     }
 
-    /// Removes the entry for `key` if it exists, returning it.
+    /// Removes the entry for `key` if it exists and the lock is available.
+    /// Returns `None` on contention or when the key is absent.
     pub fn remove<Q>(&self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let mut guard = lock_if_runtime(&self.inner)?;
+        let mut guard = self.try_lock()?;
         guard.pop(key)
     }
 
-    /// Clears all entries from the cache.
+    /// Clears all entries if the lock is available; otherwise does nothing.
+    /// Use [`Self::with_mut`] if the caller needs to observe completion.
     pub fn clear(&self) {
-        if let Some(mut guard) = lock_if_runtime(&self.inner) {
+        if let Some(mut guard) = self.try_lock() {
             guard.clear();
         }
     }
 
     /// Executes `callback` on the stored cache, or returns `None` without calling
-    /// it when contention cannot be resolved by blocking.
+    /// it if the lock is already held. Reentrant cache calls also bypass the
+    /// cache until the callback returns.
     pub fn with_mut<R>(&self, callback: impl FnOnce(&mut LruCache<K, V>) -> R) -> Option<R> {
-        let mut guard = lock_if_runtime(&self.inner)?;
+        let mut guard = self.try_lock()?;
         Some(callback(&mut guard))
     }
 
-    /// Provides direct access to the cache guard.
-    /// Returns `None` on contention unless a multi-thread runtime supports blocking.
-    pub fn blocking_lock(&self) -> Option<MutexGuard<'_, LruCache<K, V>>> {
-        lock_if_runtime(&self.inner)
+    /// Provides direct, nonblocking access to the cache guard.
+    /// Keep the guard in synchronous code and release it before awaiting.
+    pub fn try_lock(&self) -> Option<MutexGuard<'_, LruCache<K, V>>> {
+        self.inner.try_lock().ok()
     }
-}
 
-fn lock_if_runtime<K, V>(m: &Mutex<LruCache<K, V>>) -> Option<MutexGuard<'_, LruCache<K, V>>>
-where
-    K: Eq + Hash,
-{
-    if let Ok(guard) = m.try_lock() {
-        return Some(guard);
-    }
-    let runtime = tokio::runtime::Handle::try_current().ok()?;
-    if runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
-        Some(tokio::task::block_in_place(|| m.blocking_lock()))
-    } else {
-        // Blocking here can prevent the task holding the mutex from progressing,
-        // and block_in_place panics on a current-thread runtime.
-        None
+    /// Historical name for [`Self::try_lock`]. Returns `None` on contention.
+    pub fn blocking_lock(&self) -> Option<MutexGuard<'_, LruCache<K, V>>> {
+        self.try_lock()
     }
 }
 

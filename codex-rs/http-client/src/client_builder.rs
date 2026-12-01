@@ -18,6 +18,7 @@ use crate::chatgpt_cloudflare_cookies::ChatGptCookieStore;
 use crate::client::RequestLogging;
 use crate::custom_ca::CustomCaPolicy;
 use crate::custom_ca::build_reqwest_client_with_custom_ca_policy;
+use crate::route_aware_client_pool::RouteClientCache;
 use crate::with_chatgpt_cloudflare_cookie_store;
 
 /// Configures an [`HttpClient`] without exposing the underlying HTTP implementation.
@@ -166,8 +167,13 @@ impl HttpClientBuilder {
     ) -> Result<HttpClient, BuildRouteAwareHttpClientError> {
         self.chatgpt_cookie_store = http_client_factory.chatgpt_cookie_store();
         let route = http_client_factory.resolve_proxy_route(request_url);
-        if matches!(&route, OutboundProxyRoute::Fallback { .. }) {
-            return self.build_for_resolved_route(http_client_factory, route_class, &route);
+        if let OutboundProxyRoute::Fallback { routes } = &route {
+            let (primary, remaining) = split_fallback_routes(routes, route_class)?;
+            let timeout = self.configured_timeout();
+            self.track_fallback_redirects = true;
+            let cache = RouteClientCache::new(http_client_factory.clone(), route_class, self);
+            let primary_client = cache.build_concrete(primary)?;
+            return Ok(primary_client.with_fallbacks(primary, remaining, cache, timeout));
         }
         let (builder, request_logging, custom_ca_policy) = self.into_reqwest_parts();
         let inner = http_client_factory.build_reqwest_client_for_resolved_route(
@@ -186,26 +192,6 @@ impl HttpClientBuilder {
         route_class: ClientRouteClass,
         route: &OutboundProxyRoute,
     ) -> Result<HttpClient, BuildRouteAwareHttpClientError> {
-        if let OutboundProxyRoute::Fallback { routes } = route {
-            // PAC/WPAD bypass has already been applied to the destination.
-            // Never guess an ambient or per-candidate bypass while deciding
-            // whether caller proxy credentials may follow a fallback.
-            if routes.iter().any(|route| !matches!(route,
-                OutboundProxyRoute::Direct | OutboundProxyRoute::Proxy { no_proxy: None, .. }
-            )) {
-                return Err(BuildRouteAwareHttpClientError::InvalidProxyConfig { route_class });
-            }
-            let timeout = self.configured_timeout();
-            self.track_fallback_redirects = true;
-            let mut candidates = routes.iter().map(|route| {
-                self.clone().build_for_resolved_route(http_client_factory, route_class, route)
-                    .map(|client| (client, route))
-            });
-            let (primary, primary_route) = candidates.next()
-                .ok_or(BuildRouteAwareHttpClientError::InvalidProxyConfig { route_class })??;
-            let fallbacks = candidates.collect::<Result<Vec<_>, _>>()?;
-            return Ok(primary.with_fallbacks(primary_route, fallbacks, timeout));
-        }
         self.chatgpt_cookie_store = http_client_factory.chatgpt_cookie_store();
         // The facade applies these only to independent requests. Manual redirect hops already
         // carry the defaults that survived redirect transformations.
@@ -312,6 +298,25 @@ impl HttpClientBuilder {
         }
         builder
     }
+}
+
+pub(crate) fn split_fallback_routes(
+    routes: &[OutboundProxyRoute],
+    route_class: ClientRouteClass,
+) -> Result<(&OutboundProxyRoute, &[OutboundProxyRoute]), BuildRouteAwareHttpClientError> {
+    // PAC/WPAD bypass has already been applied. Never guess an ambient or
+    // per-candidate bypass when deciding whether proxy credentials may follow.
+    let (primary, remaining) = routes
+        .split_first()
+        .ok_or(BuildRouteAwareHttpClientError::InvalidProxyConfig { route_class })?;
+    if !is_concrete_fallback_route(primary) {
+        return Err(BuildRouteAwareHttpClientError::InvalidProxyConfig { route_class });
+    }
+    Ok((primary, remaining))
+}
+
+pub(crate) fn is_concrete_fallback_route(route: &OutboundProxyRoute) -> bool {
+    matches!(route, OutboundProxyRoute::Direct | OutboundProxyRoute::Proxy { no_proxy: None, .. })
 }
 
 impl Default for HttpClientBuilder {

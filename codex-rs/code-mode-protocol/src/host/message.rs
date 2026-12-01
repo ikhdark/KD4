@@ -14,6 +14,7 @@ use super::SessionId;
 use super::SupportedProtocolVersions;
 use super::WireCellId;
 use super::WireExecuteRequest;
+use super::WireNestedParentJoin;
 use super::WireNestedToolCall;
 use super::WireRuntimeResponse;
 use super::WireWaitOutcome;
@@ -181,6 +182,13 @@ pub enum HostToClient {
         /// Absent from peers that predate this field.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cause: Option<CancellationCause>,
+    },
+    #[serde(rename = "cell/nestedParentJoined")]
+    NestedParentJoined {
+        session_id: SessionId,
+        cell_id: WireCellId,
+        runtime_tool_call_id: String,
+        observation: WireNestedParentJoin,
     },
     #[serde(rename = "cell/closed")]
     CellClosed {

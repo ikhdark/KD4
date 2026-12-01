@@ -133,13 +133,13 @@ pub(crate) fn build_personality_update_item(
     let previous = previous?;
 
     let personality = next.personality?;
-    if Some(personality) == previous.personality && previous.model == next.model_info.slug {
+    let previous_personality = previous.personality.flatten();
+    if Some(personality) == previous_personality && previous.model == next.model_info.slug {
         return None;
     }
 
     if personality == Personality::None {
-        return previous
-            .personality
+        return previous_personality
             .filter(|previous| *previous != Personality::None)
             .map(|_| PersonalitySpecInstructions::reset().render());
     }
@@ -265,6 +265,8 @@ pub(crate) fn build_settings_update_items(
     next: &TurnContext,
     exec_policy: &Policy,
     personality_feature_enabled: bool,
+    permissions_already_represented: bool,
+    personality_already_represented: bool,
 ) -> Vec<ResponseItem> {
     // TODO(ccunningham): build_settings_update_items still does not cover every
     // model-visible item emitted by build_initial_context. Persist the remaining
@@ -278,10 +280,18 @@ pub(crate) fn build_settings_update_items(
         } else {
             build_model_switch_update_item(previous_turn_settings, next)
         },
-        build_permissions_update_item(previous, next, exec_policy),
+        if permissions_already_represented {
+            None
+        } else {
+            build_permissions_update_item(previous, next, exec_policy)
+        },
         build_collaboration_mode_update_item(previous, next),
         build_multi_agent_mode_update_item(previous, next),
-        build_personality_update_item(previous, next, personality_feature_enabled),
+        if personality_already_represented {
+            None
+        } else {
+            build_personality_update_item(previous, next, personality_feature_enabled)
+        },
     ]
     .into_iter()
     .flatten()

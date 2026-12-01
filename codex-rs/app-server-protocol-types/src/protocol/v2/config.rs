@@ -12,6 +12,8 @@ use codex_protocol::config_types::WebSearchToolConfig;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use schemars::JsonSchema;
+use schemars::r#gen::SchemaGenerator;
+use schemars::schema::Schema;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
@@ -158,12 +160,23 @@ pub struct AppToolConfig {
     pub approval_mode: Option<AppToolApproval>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export_to = "v2/")]
 pub struct AppToolsConfig {
     #[serde(default, flatten)]
     pub tools: HashMap<String, AppToolConfig>,
+}
+
+impl JsonSchema for AppToolsConfig {
+    fn schema_name() -> String {
+        "AppToolsConfig".to_owned()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        // Schemars drops the value constraint when deriving a flattened map.
+        HashMap::<String, AppToolConfig>::json_schema(generator)
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -179,7 +192,7 @@ pub struct AppConfig {
     pub tools: Option<AppToolsConfig>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, TS)]
 #[ts(export_to = "v2/")]
 #[ts(as = "AppsConfigTypeScript")]
 pub struct AppsConfig {
@@ -187,6 +200,25 @@ pub struct AppsConfig {
     pub default: Option<AppsDefaultConfig>,
     #[serde(default, flatten)]
     pub apps: HashMap<String, AppConfig>,
+}
+
+impl JsonSchema for AppsConfig {
+    fn schema_name() -> String {
+        "AppsConfig".to_owned()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let mut schema = HashMap::<String, AppConfig>::json_schema(generator).into_object();
+        let mut default = generator
+            .subschema_for::<Option<AppsDefaultConfig>>()
+            .into_object();
+        default.metadata().default = Some(JsonValue::Null);
+        schema
+            .object()
+            .properties
+            .insert("_default".to_owned(), default.into());
+        schema.into()
+    }
 }
 
 /// TypeScript index values must also admit the reserved `_default` property.
@@ -351,6 +383,8 @@ pub struct ConfigReadParams {
 pub struct ConfigReadResponse {
     #[experimental(nested)]
     pub config: Config,
+    /// Origin metadata for each effective configuration path. Entries can share
+    /// the same layer. For selected-path diagnostics, request `explainPaths` instead.
     pub origins: HashMap<String, ConfigLayerMetadata>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -599,8 +633,10 @@ pub struct ConfigEdit {
 #[ts(export_to = "v2/")]
 pub struct TextPosition {
     /// 1-based line number.
+    #[schemars(range(min = 1))]
     pub line: usize,
     /// 1-based column number (in Unicode scalar values).
+    #[schemars(range(min = 1))]
     pub column: usize,
 }
 

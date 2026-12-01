@@ -35,6 +35,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use ts_rs::TS;
 
@@ -413,6 +414,10 @@ pub struct WebSearchItem {
     pub id: String,
     pub query: String,
     pub action: WebSearchAction,
+    /// Provider-reported status; absent when the outcome was not recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub status: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema, PartialEq)]
@@ -632,6 +637,14 @@ impl UserMessageItem {
                 // Text element ranges are relative to each text chunk; offset them so they align
                 // with the concatenated message returned by `message()`.
                 for elem in text_elements {
+                    // Older or injected input can carry stale spans. Do not rebase a range
+                    // that cannot be sliced from its own chunk on UTF-8 boundaries.
+                    if text
+                        .get(elem.byte_range.start..elem.byte_range.end)
+                        .is_none()
+                    {
+                        continue;
+                    }
                     let byte_range = ByteRange {
                         start: offset + elem.byte_range.start,
                         end: offset + elem.byte_range.end,
@@ -719,10 +732,19 @@ impl HookPromptFragment {
     }
 }
 
+const HOOK_PROMPT_ITEM_ID_BASE: &str = "msg_hook_prompt";
+const HOOK_PROMPT_ITEM_ID_PREFIX: &str = "msg_hook_prompt_";
+
+/// Recognize the durable namespace reserved for host-emitted hook messages.
+/// A user-supplied XML snippet alone is not hook provenance.
+pub fn is_hook_prompt_message_id(id: &str) -> bool {
+    id.starts_with(HOOK_PROMPT_ITEM_ID_PREFIX)
+}
+
 pub fn build_hook_prompt_message(fragments: &[HookPromptFragment]) -> Option<ResponseItem> {
     let content = fragments
         .iter()
-        .filter(|fragment| !fragment.hook_run_id.trim().is_empty())
+        .filter(|fragment| !fragment.text.trim().is_empty())
         .filter_map(|fragment| {
             serialize_hook_prompt_fragment(&fragment.text, &fragment.hook_run_id)
                 .map(|text| ContentItem::InputText { text })
@@ -734,12 +756,51 @@ pub fn build_hook_prompt_message(fragments: &[HookPromptFragment]) -> Option<Res
     }
 
     Some(ResponseItem::Message {
-        id: Some(ResponseItemId::new("msg")),
+        id: Some(ResponseItemId::new(HOOK_PROMPT_ITEM_ID_BASE)),
         role: "user".to_string(),
         content,
         phase: None,
         internal_chat_message_metadata_passthrough: None,
     })
+}
+
+/// Remove execution IDs from newly emitted hook messages only in a model
+/// request. The durable inputs keep their original XML and provenance for
+/// event mapping and history reconstruction.
+pub fn project_hook_prompt_messages_for_model(
+    mut input: Arc<[ResponseItem]>,
+) -> Arc<[ResponseItem]> {
+    fn is_host_hook_prompt(item: &ResponseItem) -> bool {
+        matches!(item, ResponseItem::Message { id: Some(id), role, .. }
+            if role == "user" && is_hook_prompt_message_id(id))
+    }
+
+    if !input.iter().any(is_host_hook_prompt) {
+        return input;
+    }
+    for item in Arc::make_mut(&mut input)
+        .iter_mut()
+        .filter(|item| is_host_hook_prompt(item))
+    {
+        let ResponseItem::Message { content, .. } = item else {
+            continue;
+        };
+        for part in content {
+            let ContentItem::InputText { text } = part else {
+                continue;
+            };
+            // Match the serializer's opening tag without re-decoding or
+            // otherwise rewriting the escaped prompt content.
+            const OPEN: &str = "<hook_prompt";
+            const ATTR: &str = "<hook_prompt hook_run_id=\"";
+            if let Some((value, _)) = text.strip_prefix(ATTR).and_then(|rest| rest.split_once("\">"))
+            {
+                let attribute_end = ATTR.len() + value.len() + 1;
+                text.replace_range(OPEN.len()..attribute_end, "");
+            }
+        }
+    }
+    input
 }
 
 pub fn parse_hook_prompt_message(

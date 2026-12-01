@@ -72,7 +72,6 @@ use codex_api::WebsocketTelemetry;
 pub use codex_api::X_CODEX_TURN_STATE_HEADER;
 use codex_api::auth_header_telemetry;
 use codex_api::build_session_headers;
-use codex_api::create_text_param_for_request;
 use codex_api::response_create_client_metadata;
 use codex_client::TransportPhaseObservation;
 use codex_http_client::ClientRouteClass;
@@ -107,7 +106,6 @@ use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::TokenUsage;
 use codex_protocol::protocol::W3cTraceContext;
-use codex_tools::create_tools_json_for_responses_api;
 use eventsource_stream::Event;
 use eventsource_stream::EventStreamError;
 use futures::StreamExt;
@@ -349,8 +347,8 @@ impl ModelAttemptClock {
         // Fixed control vocabulary bounds memory; receipt batches above share
         // this existing clock lock without IO, awaits or nested locks.
         if !matches!(observation.phase, "created" | "queued" | "in_progress" | "completed"
-            | "failed" | "incomplete" | "reasoning_started" | "reasoning_finished" | "safety_buffering"
-            | "scoped_output_tokens" | "server_timing") {
+            | "completed_rejected" | "failed" | "incomplete" | "reasoning_started"
+            | "reasoning_finished" | "safety_buffering" | "scoped_output_tokens" | "server_timing") {
             return;
         }
         let now_us = self.elapsed_us();
@@ -384,7 +382,9 @@ impl ModelAttemptClock {
             version: 1, ..Default::default()
         });
         evidence.invalid |= observation.invalid_source_fields || now_us == u64::MAX;
-        if observation.phase == "completed" {
+        // A locally rejected completion can still carry owned diagnostic data,
+        // but only an accepted completion can qualify the attempt's output receipts.
+        if matches!(observation.phase, "completed" | "completed_rejected") {
             evidence.reasoning_input = observation.reasoning_input;
             evidence.prompt_cache_diagnostics_invalid |= observation.prompt_cache_diagnostics_invalid;
             if let Some(diagnostics) = observation.prompt_cache_diagnostics {
@@ -963,7 +963,7 @@ impl ModelStreamDeliveryObserver {
             return;
         };
         self.summary.complete = complete;
-        let mut offsets = clock
+        let offsets = clock
             .offsets
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -991,6 +991,7 @@ impl ModelStreamDeliveryObserver {
             receipts.text_complete &= complete;
             receipts
         });
+        drop(offsets);
         self.summary.physical_attempt_id = identity.physical_attempt_id.clone();
         let first_token_process_us = self.summary.token_receipts.as_ref().and_then(|receipts| {
             if !receipts.complete || receipts.invalid || !self.summary.complete
@@ -1008,8 +1009,9 @@ impl ModelStreamDeliveryObserver {
             clock.started_at_us.checked_add(first)
         });
         let json = self.summary.bounded_json();
-        offsets.stream_delivery_json = Some(json.clone());
-        drop(offsets);
+        clock.offsets.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stream_delivery_json = Some(json.clone());
         // Never hold the clock mutex while acquiring turn state. This reuses
         // bounded physical-attempt retention and checkpoint persistence.
         if let Some(timing) = self.turn_timing.as_ref() {
@@ -1059,12 +1061,11 @@ struct ModelAttemptGuard {
     terminal_usage: Option<TokenUsage>,
     response_id: Option<String>,
     provider_completed: bool,
-    _diagnostic_permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    provider_success_recorded: bool,
 }
 
 impl ModelAttemptGuard {
-    fn with_diagnostic_permit(mut self, permit: Arc<tokio::sync::OwnedSemaphorePermit>) -> Self {
-        self._diagnostic_permit = Some(permit);
+    fn diagnostics_only(mut self) -> Self {
         self.details_only = true;
         self
     }
@@ -1086,7 +1087,6 @@ impl ModelAttemptGuard {
         generation: Option<ModelAttemptGenerationMetadata>,
     ) -> Self {
         Self {
-            _diagnostic_permit: None,
             turn_timing: None,
             details_only: false,
             session_telemetry,
@@ -1106,6 +1106,7 @@ impl ModelAttemptGuard {
             terminal_usage: None,
             response_id: None,
             provider_completed: false,
+            provider_success_recorded: false,
         }
     }
 
@@ -1165,19 +1166,11 @@ impl ModelAttemptGuard {
         }
     }
 
-    fn finish(
-        &mut self,
+    fn record_terminal_outcome(
+        &self,
         outcome: ModelAttemptOutcome,
-        input_tokens: Option<i64>,
-        cached_input_tokens: Option<i64>,
-        output_items: &[ResponseItem],
+        physical_identity: &ResponseAttemptIdentity,
     ) {
-        if self.emitted {
-            return;
-        }
-        self.emitted = true;
-        self.clock.mark_completed();
-        let physical_identity = self.physical_response_identity();
         if let Some(timing) = &self.turn_timing {
             let outcome = match outcome {
                 ModelAttemptOutcome::Success => "success",
@@ -1195,6 +1188,31 @@ impl ModelAttemptGuard {
                 &self.sampling_request_id,
                 &physical_identity.physical_attempt_id,
             );
+        }
+    }
+
+    fn finish(
+        &mut self,
+        outcome: ModelAttemptOutcome,
+        input_tokens: Option<i64>,
+        cached_input_tokens: Option<i64>,
+        output_items: &[ResponseItem],
+    ) {
+        if self.emitted {
+            return;
+        }
+        self.emitted = true;
+        // Consumer abandonment after provider completion is not a failed
+        // sampling attempt. Keep the terminal outcome already published.
+        let outcome = if self.provider_success_recorded {
+            ModelAttemptOutcome::Success
+        } else {
+            outcome
+        };
+        self.clock.mark_completed();
+        let physical_identity = self.physical_response_identity();
+        if !self.provider_success_recorded {
+            self.record_terminal_outcome(outcome, &physical_identity);
         }
         let uncached_input_tokens = self
             .terminal_usage
@@ -1552,7 +1570,6 @@ enum ModelAttemptState {
 struct PendingModelAttempt {
     essential: Box<ModelAttemptGuard>,
     turn_timing: Option<Arc<TurnTimingState>>,
-    _diagnostic_permit: Arc<tokio::sync::OwnedSemaphorePermit>,
     identity: ResponseAttemptIdentity,
     clock: ModelAttemptClock,
     task: AbortOnDropHandle<ModelAttemptGuard>,
@@ -1611,7 +1628,6 @@ impl ModelAttemptState {
         task: tokio::task::JoinHandle<ModelAttemptGuard>,
         measurement_cancellation: CancellationToken,
         turn_timing: Option<Arc<TurnTimingState>>,
-        permit: Arc<tokio::sync::OwnedSemaphorePermit>,
     ) -> Self {
         essential.turn_timing = turn_timing.clone();
         Self::Pending(PendingModelAttempt {
@@ -1619,7 +1635,6 @@ impl ModelAttemptState {
             clock: essential.clock(),
             essential: Box::new(essential),
             turn_timing,
-            _diagnostic_permit: permit,
             task: AbortOnDropHandle::new(task),
             measurement_cancellation,
         })
@@ -1644,7 +1659,6 @@ impl ModelAttemptState {
             Self::Ready(attempt) => Some(*attempt),
             Self::Pending(mut pending) => match (&mut pending.task).await {
                 Ok(mut attempt) => {
-                    attempt._diagnostic_permit = Some(Arc::clone(&pending._diagnostic_permit));
                     attempt.details_only = true;
                     Some(attempt)
                 }
@@ -1662,6 +1676,21 @@ impl ModelAttemptState {
         }
     }
 
+    fn completion_guard(&mut self) -> &mut ModelAttemptGuard {
+        match self {
+            Self::Ready(guard) => guard.as_mut(),
+            Self::Pending(pending) => pending.essential.as_mut(),
+        }
+    }
+
+    fn record_success_before_relay(&mut self, response_id: &str, usage: Option<&TokenUsage>) {
+        let guard = self.completion_guard();
+        guard.provider_completed = true;
+        guard.observe_terminal_usage(Some(response_id), usage);
+        guard.record_terminal_outcome(ModelAttemptOutcome::Success, &guard.physical_response_identity());
+        guard.provider_success_recorded = true;
+    }
+
     fn finish_essential(
         &mut self,
         outcome: ModelAttemptOutcome,
@@ -1670,12 +1699,11 @@ impl ModelAttemptState {
         items: &[ResponseItem],
         provider_completed: bool,
     ) {
-        let guard = match self {
-            Self::Ready(guard) => guard.as_mut(),
-            Self::Pending(pending) => pending.essential.as_mut(),
-        };
+        let guard = self.completion_guard();
         guard.provider_completed = provider_completed;
-        guard.observe_terminal_usage(response_id, usage);
+        if !guard.provider_success_recorded {
+            guard.observe_terminal_usage(response_id, usage);
+        }
         guard.finish(
             outcome,
             usage.and_then(TokenUsage::known_input),
@@ -2366,6 +2394,8 @@ pub struct RetainedRequestCapture {
     pub replay_snapshot: Option<codex_conversation::context_manager::SamplingReplaySnapshot>,
     /// Whether dispatch proceeded while this capture was being retained.
     pub dispatch_overlapped: bool,
+    /// Preparation may run before the marker, but the body can only publish after it.
+    pub publication_gate: Option<oneshot::Receiver<()>>,
 }
 
 pub type RetainedRequestCaptureCallback = Arc<
@@ -2566,10 +2596,23 @@ impl CanonicalPrefixHash {
         &mut self,
         items: impl IntoIterator<Item = &'a ResponseItem>,
     ) -> serde_json::Result<()> {
+        self.extend_iter_cancellable(items, None)
+    }
+
+    fn extend_iter_cancellable<'a>(
+        &mut self,
+        items: impl IntoIterator<Item = &'a ResponseItem>,
+        cancellation: Option<&CancellationToken>,
+    ) -> serde_json::Result<()> {
         // Reuse scratch storage within this pass, not across requests. Large
         // histories otherwise allocate and grow a fresh JSON buffer per item.
         let mut serialized = Vec::new();
         for item in items {
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                return Err(serde_json::Error::io(std::io::Error::other(
+                    "websocket history hashing cancelled",
+                )));
+            }
             let normalized = normalized_websocket_history_item(item, self.strip_ids);
             serialized.clear();
             serde_json::to_writer(&mut serialized, &normalized)?;
@@ -2587,9 +2630,17 @@ impl CanonicalPrefixHash {
 
 /// Hashes verified against the exact current request during preparation. This
 /// value travels with that request and is discarded whenever its input changes.
+#[derive(Debug)]
 struct VerifiedRequestHistory {
     prefix: CanonicalPrefixHash,
     properties: [u8; 32],
+}
+
+#[derive(Debug)]
+struct PendingWebsocketHistory {
+    task: AbortOnDropHandle<serde_json::Result<VerifiedRequestHistory>>,
+    _cancel_on_drop: tokio_util::sync::DropGuard,
+    stable_context_fingerprint: [u8; 32],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2623,6 +2674,7 @@ struct WebsocketSession {
     connection: Option<ApiWebSocketConnection>,
     /// Local transport lifetime identity, also present without startup capture.
     diagnostic_connection_id: Option<String>,
+    preconnected_timing: Option<PreconnectedWebsocketTiming>,
     /// True only for the transport selected by startup-dial adoption, not a
     /// fresh turn preconnect that also reports connection reuse at dispatch.
     adopted_startup_dial: bool,
@@ -2638,11 +2690,56 @@ struct WebsocketSession {
     /// Set only for ancestry admitted to the shared cache after a completed turn.
     cached_accepted_ancestry: bool,
     last_request_history: Option<WebsocketHistoryBaseline>,
+    pending_history: Option<PendingWebsocketHistory>,
     next_history_generation: u64,
     last_response_rx: Option<oneshot::Receiver<LastResponse>>,
     last_response: Option<Arc<LastResponse>>,
     last_response_from_untraced_warmup: bool,
     connection_reused: StdMutex<bool>,
+}
+
+/// Retained on the successfully established socket, not on a sampling request.
+#[derive(Debug, Default)]
+struct PreconnectedWebsocketTiming {
+    intervals: Vec<codex_http_client::TransportIntervalObservation>,
+    actual_count: u32,
+}
+
+impl PreconnectedWebsocketTiming {
+    const LIMIT: usize = 32;
+
+    fn observe(&mut self, interval: codex_http_client::TransportIntervalObservation) {
+        self.actual_count = self.actual_count.saturating_add(1);
+        if self.intervals.len() < Self::LIMIT {
+            self.intervals.push(interval);
+        }
+    }
+
+    fn into_diagnostics(self) -> serde_json::Value {
+        use codex_protocol::timing::process_monotonic_ns_at;
+        let intervals = self
+            .intervals
+            .into_iter()
+            .filter_map(|interval| {
+                let start = u64::try_from(process_monotonic_ns_at(interval.started_at)?).ok()?;
+                let end = u64::try_from(process_monotonic_ns_at(interval.completed_at)?).ok()?;
+                Some(serde_json::json!({
+                    "phase": interval.phase,
+                    "provenance": interval.provenance,
+                    "outcome": interval.outcome,
+                    "startedAtNs": start,
+                    "completedAtNs": end,
+                    "durationNs": end.checked_sub(start)?,
+                }))
+            })
+            .collect::<Vec<_>>();
+        serde_json::json!({
+            "clockDomainId": codex_protocol::timing::process_clock_domain_id(),
+            "actualCount": self.actual_count,
+            "retentionComplete": intervals.len() == self.actual_count as usize,
+            "intervals": intervals,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2731,7 +2828,7 @@ fn websocket_setup_fingerprint(
 ) -> Option<WebsocketSetupFingerprint> {
     let websocket_url = provider.websocket_url_for_path("responses").ok()?;
     let mut headers = provider.headers.clone();
-    api_auth.try_add_auth_headers(&mut headers).ok()?;
+    api_auth.try_add_connection_fingerprint_headers(&mut headers).ok()?;
     let connection_identity = api_auth.connection_identity();
     if connection_identity.is_some() {
         headers.remove(http::header::AUTHORIZATION);
@@ -2784,14 +2881,16 @@ fn responses_request_json_serialization_matches(
         (None, None) => true,
         _ => false,
     };
-    fn schema(text: &Option<TextControls>) -> Option<&serde_json::Value> {
+    fn schema(text: &Option<TextControls>) -> Option<&Arc<serde_json::Value>> {
         text.as_ref()
             .and_then(|text| text.format.as_ref())
             .map(|format| &format.schema)
     }
     tools_match
         && match (schema(&previous.text), schema(&current.text)) {
-            (Some(previous), Some(current)) => ordered_json_values_match(previous, current),
+            (Some(previous), Some(current)) => {
+                Arc::ptr_eq(previous, current) || ordered_json_values_match(previous, current)
+            }
             (None, None) => true,
             _ => false,
         }
@@ -2945,6 +3044,7 @@ impl WebsocketSession {
         self.last_request = None;
         self.cached_accepted_ancestry = false;
         self.last_request_history = None;
+        self.pending_history = None;
         self.next_history_generation = 0;
         self.last_response_rx = None;
         self.last_response = None;
@@ -3086,13 +3186,20 @@ impl ModelClient {
             // its failure stays fatal.
             let pre_send_marker_guard =
                 turn_timing.map(|timing| timing.begin_local_phase(TurnLocalPhase::Persistence));
-            self.retain_request_capture(RetainedRequestEvidence::PreSendMarker {
+            let marker = RetainedRequestEvidence::PreSendMarker {
                 identity: capture.identity.clone(),
                 model: capture.logical_request.model.clone(),
-            }).await?;
-            drop(pre_send_marker_guard);
+            };
+            let (permit, publication_gate) = oneshot::channel();
             capture.dispatch_overlapped = true;
-            return Ok(self.spawn_request_capture(capture));
+            capture.publication_gate = Some(publication_gate);
+            let pending = self.spawn_request_capture(capture);
+            self.retain_request_capture(marker).await?;
+            drop(pre_send_marker_guard);
+            // A failed preparation may already have dropped the receiver;
+            // its original error remains owned by the pending capture.
+            let _ = permit.send(());
+            return Ok(pending);
         }
         let retained_capture_guard =
             turn_timing.map(|timing| timing.begin_local_phase(TurnLocalPhase::Persistence));
@@ -3383,7 +3490,7 @@ impl ModelClient {
 
     fn request_schema_cache_key(
         prompt: &Prompt,
-        text: &Option<TextControls>,
+        verbosity: Option<VerbosityConfig>,
     ) -> serde_json::Result<RequestSchemaCacheKey> {
         let artifact_digest = prompt.tools.digest();
         let tool_identity = prompt
@@ -3393,9 +3500,10 @@ impl ModelClient {
             .unwrap_or(artifact_digest);
         // Cache the representation the provider actually receives. Using
         // Value equality here would also merge differently ordered properties.
-        let serialized = serde_json::to_vec(&(tool_identity, text))?;
+        let schema_identity = prompt.request_output_schema_identity()?;
+        let serialized = serde_json::to_vec(&(tool_identity, schema_identity, verbosity))?;
         let mut hasher = Sha256::new();
-        hasher.update(b"codex.request-schema-cache.v2");
+        hasher.update(b"codex.request-schema-cache.v3");
         hasher.update((serialized.len() as u64).to_be_bytes());
         hasher.update(serialized);
         Ok(RequestSchemaCacheKey(hasher.finalize().into()))
@@ -3406,12 +3514,7 @@ impl ModelClient {
         prompt: &Prompt,
         verbosity: Option<VerbosityConfig>,
     ) -> Result<RequestSchemaCacheValue> {
-        let text = create_text_param_for_request(
-            verbosity,
-            &prompt.output_schema,
-            prompt.output_schema_strict,
-        );
-        let key = Self::request_schema_cache_key(prompt, &text)?;
+        let key = Self::request_schema_cache_key(prompt, verbosity)?;
         {
             let mut cache = self
                 .state
@@ -3425,8 +3528,8 @@ impl ModelClient {
         }
 
         let value = RequestSchemaCacheValue {
-            tools: create_tools_json_for_responses_api(prompt.tools.specs())?.into(),
-            text,
+            tools: prompt.tools.responses_api_tools()?,
+            text: prompt.request_text_controls(verbosity),
         };
         let mut cache = self
             .state
@@ -3503,15 +3606,16 @@ impl ModelClient {
         use_stable_context_fallback: bool,
         use_tool_history_fallback: bool,
     ) -> Result<ResponsesApiRequest> {
+        // The sparse wire projection below owns both downsize and Lite stripping.
         let mut input = if use_tool_history_fallback {
             prompt.get_formatted_tool_history_fallback_input_for_request(
-                model_info.use_responses_lite,
+                /*use_responses_lite*/ false,
                 use_stable_context_fallback,
             )
         } else if use_stable_context_fallback {
-            prompt.get_formatted_fallback_input_for_request(model_info.use_responses_lite)
+            prompt.get_formatted_fallback_input_for_request(/*use_responses_lite*/ false)
         } else {
-            prompt.get_formatted_input_for_request(model_info.use_responses_lite)
+            prompt.get_formatted_input_for_request(/*use_responses_lite*/ false)
         };
         // Saved updates remain durable, but must not reach an unsupported model/provider.
         // A remote-v2 compaction request keeps the same effort update item as the sampling
@@ -3558,19 +3662,20 @@ impl ModelClient {
                 )));
             }
         }
-        input = crate::image_preparation::for_model_image_detail(
+        let mut input = crate::image_preparation::for_model_image_detail(
             input,
             model_info.supports_image_detail_original,
-        );
+            model_info.use_responses_lite,
+        ).map_err(|error| CodexErr::InvalidRequest(error.to_string()))?;
         let is_openai = self.state.provider.info().is_openai();
-        if !is_openai
-            && input
-                .iter()
-                .any(|item| item.internal_chat_message_metadata_passthrough().is_some())
-        {
-            Arc::make_mut(&mut input)
-                .iter_mut()
-                .for_each(ResponseItem::clear_internal_chat_message_metadata_passthrough);
+        if !is_openai {
+            input.rewrite_items(|item| {
+                item.internal_chat_message_metadata_passthrough().map(|_| {
+                    let mut rewritten = item.clone();
+                    rewritten.clear_internal_chat_message_metadata_passthrough();
+                    rewritten
+                })
+            });
         }
         let verbosity = if model_info.support_verbosity {
             self.state.model_verbosity.or(model_info.default_verbosity)
@@ -3607,14 +3712,13 @@ impl ModelClient {
                 prefix.as_ref(),
                 [ResponseItem::Message { .. }, ResponseItem::AdditionalTools { .. }]
             ) {
-                codex_conversation::stable_context::envelope_shared_context_indices(&input)
+                codex_conversation::stable_context::envelope_shared_context_indices(input.history_iter())
             } else {
                 Vec::new()
             };
             (
                 Arc::<str>::default(),
-                codex_api::ResponsesInput::with_shared_prefix(prefix, input)
-                    .with_hoisted_history(1, hoisted),
+                input.with_shared_envelope(prefix).with_hoisted_history(1, hoisted),
                 None,
             )
         } else if is_openai
@@ -3632,14 +3736,13 @@ impl ModelClient {
             // content now participates in the normal incremental prefix check.
             (
                 Arc::<str>::default(),
-                codex_api::ResponsesInput::with_prefix(
-                    vec![base_developer_message(&prompt.base_instructions)],
-                    input,
+                input.with_shared_envelope(
+                    vec![base_developer_message(&prompt.base_instructions)].into(),
                 ),
                 Some(tools),
             )
         } else {
-            (Arc::clone(&prompt.base_instructions), input.into(), Some(tools))
+            (Arc::clone(&prompt.base_instructions), input, Some(tools))
         };
         let reasoning = Self::build_reasoning(model_info, effort, summary);
         let mut include = if reasoning.is_some() {
@@ -3725,19 +3828,13 @@ impl ModelClient {
         let strip_all_ids = self.strip_all_response_item_ids();
         // Keep durable IDs intact in history, including legacy IDs that
         // cannot be sent to the provider.
-        let should_strip_id = |item: &ResponseItem| omit_response_item_id_from_wire(item, strip_all_ids);
-        if !input.iter().any(should_strip_id) {
-            return;
-        }
-        input.update_segments(|input| {
-            if !input.iter().any(should_strip_id) {
-                return;
+        input.rewrite_items(|item| {
+            if !omit_response_item_id_from_wire(item, strip_all_ids) {
+                return None;
             }
-            for item in Arc::make_mut(input).iter_mut() {
-                if should_strip_id(item) {
-                    item.set_id(/*new_id*/ None);
-                }
-            }
+            let mut rewritten = item.clone();
+            rewritten.set_id(/*new_id*/ None);
+            Some(rewritten)
         });
     }
 
@@ -3827,12 +3924,6 @@ impl ModelClient {
         routing_hint: Option<HeaderValue>,
         transport_session_id: &str,
     ) -> std::result::Result<ApiWebSocketConnection, ApiError> {
-        let mut headers = self
-            .build_websocket_headers(responses_metadata, transport_session_id)
-            .await;
-        if let Some(routing_hint) = routing_hint {
-            headers.insert(X_CODEX_ROUTING_HINT_HEADER, routing_hint);
-        }
         let websocket_telemetry = ModelClientSession::build_websocket_telemetry(
             session_telemetry,
             auth_context.clone(),
@@ -3843,13 +3934,23 @@ impl ModelClient {
         let start = Instant::now();
         let result = match tokio::time::timeout(
             websocket_connect_timeout,
-            ApiWebSocketResponsesClient::new(api_provider, api_auth).connect(
-                &self.http_client_factory,
-                headers,
-                codex_login::default_client::default_headers(),
-                /*turn_state*/ None,
-                Some(websocket_telemetry),
-            ),
+            async {
+                let mut headers = self
+                    .build_websocket_headers(responses_metadata, transport_session_id)
+                    .await;
+                if let Some(routing_hint) = routing_hint {
+                    headers.insert(X_CODEX_ROUTING_HINT_HEADER, routing_hint);
+                }
+                ApiWebSocketResponsesClient::new(api_provider, api_auth)
+                    .connect(
+                        &self.http_client_factory,
+                        headers,
+                        codex_login::default_client::default_headers(),
+                        /*turn_state*/ None,
+                        Some(websocket_telemetry),
+                    )
+                    .await
+            },
         )
         .await
         {
@@ -4097,6 +4198,7 @@ impl ModelClientSession {
     fn reset_websocket_session(&mut self) {
         self.websocket_session.connection = None;
         self.websocket_session.diagnostic_connection_id = None;
+        self.websocket_session.preconnected_timing = None;
         self.websocket_session.adopted_startup_dial = false;
         if let Some(observation) = self.websocket_session.startup_observation.take() {
             observation.release("connection_reset");
@@ -4173,6 +4275,7 @@ impl ModelClientSession {
         self.websocket_session.last_request = None;
         self.websocket_session.cached_accepted_ancestry = false;
         self.websocket_session.last_request_history = None;
+        self.websocket_session.pending_history = None;
         self.websocket_session.last_response_rx = None;
         self.websocket_session.last_response = None;
         self.websocket_session.last_response_from_untraced_warmup = false;
@@ -4194,22 +4297,38 @@ impl ModelClientSession {
         // These measurements never authorize previous_response_id reuse.
     }
 
+    fn compute_websocket_history(
+        request: &ResponsesApiRequest,
+        strip_ids: bool,
+        cancellation: Option<&CancellationToken>,
+    ) -> serde_json::Result<VerifiedRequestHistory> {
+        let mut prefix = CanonicalPrefixHash::empty(strip_ids);
+        prefix.extend_iter_cancellable(request.input.iter(), cancellation)?;
+        Ok(VerifiedRequestHistory {
+            prefix,
+            properties: responses_request_properties_fingerprint(request)?,
+        })
+    }
+
+    async fn resolve_pending_websocket_history(&mut self) {
+        let Some(pending) = self.websocket_session.pending_history.take() else {
+            return;
+        };
+        let proof = match pending.task.await {
+            Ok(proof) => proof,
+            Err(err) => {
+                trace!(target: "codex_core::client", %err, "websocket history hashing task unavailable");
+                return;
+            }
+        };
+        self.remember_verified_request_history(pending.stable_context_fingerprint, proof);
+    }
+
     fn remember_verified_request_history(
         &mut self,
-        request: &ResponsesApiRequest,
         stable_context_fingerprint: [u8; 32],
-        verified: Option<VerifiedRequestHistory>,
+        proof: serde_json::Result<VerifiedRequestHistory>,
     ) {
-        let (request_prefix, request_properties_fingerprint) = match verified {
-            Some(verified) => (Ok(verified.prefix), Ok(verified.properties)),
-            None => (
-                CanonicalPrefixHash::from_iter(
-                    request.input.iter(),
-                    self.client.strip_all_response_item_ids(),
-                ),
-                responses_request_properties_fingerprint(request),
-            ),
-        };
         self.websocket_session.next_history_generation = self
             .websocket_session
             .next_history_generation
@@ -4217,8 +4336,11 @@ impl ModelClientSession {
             .max(1);
         let generation = self.websocket_session.next_history_generation;
         self.websocket_session.last_request_history =
-            match (request_prefix, request_properties_fingerprint) {
-                (Ok(request_prefix), Ok(request_properties_fingerprint)) => {
+            match proof {
+                Ok(VerifiedRequestHistory {
+                    prefix: request_prefix,
+                    properties: request_properties_fingerprint,
+                }) => {
                     Some(WebsocketHistoryBaseline {
                         generation,
                         request_prefix,
@@ -4229,11 +4351,10 @@ impl ModelClientSession {
                             WEBSOCKET_HISTORY_NORMALIZATION_POLICY_VERSION,
                     })
                 }
-                (request_prefix, request_properties_fingerprint) => {
+                Err(err) => {
                     trace!(target: "codex_core::client",
                         history_generation = generation,
-                        prefix_hash_error = ?request_prefix.err(),
-                        properties_hash_error = ?request_properties_fingerprint.err(),
+                        %err,
                         "websocket history hashing unavailable; retaining full-comparison fallback"
                     );
                     None
@@ -4252,8 +4373,15 @@ impl ModelClientSession {
         transport_session_id: String,
         compression: Compression,
         use_responses_lite: bool,
-    ) -> ApiResponsesOptions {
-        ApiResponsesOptions {
+    ) -> Result<ApiResponsesOptions> {
+        // A provider returning no header is distinct from a timed-out provider.
+        let attestation = tokio::time::timeout(
+            self.client.state.provider.info().websocket_connect_timeout(),
+            self.client.generate_attestation_header_for(),
+        )
+        .await
+        .map_err(|_| CodexErr::RequestTimeout)?;
+        Ok(ApiResponsesOptions {
             session_id: Some(transport_session_id),
             thread_id: Some(responses_metadata.thread_id.to_string()),
             session_source: Some(self.client.state.session_source.clone()),
@@ -4267,7 +4395,7 @@ impl ModelClientSession {
                     self.client
                         .build_responses_compatibility_headers(responses_metadata),
                 );
-                if let Some(header_value) = self.client.generate_attestation_header_for().await {
+                if let Some(header_value) = attestation {
                     headers.insert(X_OAI_ATTESTATION_HEADER, header_value);
                 }
                 add_responses_lite_header(&mut headers, use_responses_lite);
@@ -4275,7 +4403,7 @@ impl ModelClientSession {
             },
             compression,
             turn_state: Some(Arc::clone(&self.turn_state)),
-        }
+        })
     }
 
     fn get_incremental_items_with_history(
@@ -4759,6 +4887,15 @@ impl ModelClientSession {
             && error.retry_after().is_some_and(|advice| !advice.remaining_delay().is_zero())
     }
 
+    fn is_ordinary_startup_dial_failure(error: &CodexErr) -> bool {
+        !Self::has_pending_websocket_retry_advice(error)
+            && match error {
+                CodexErr::ConnectionFailed(_) | CodexErr::RequestTimeout => true,
+                CodexErr::UnexpectedStatus(error) => error.status.is_server_error(),
+                _ => false,
+            }
+    }
+
     pub fn startup_websocket_preconnect_failure(
         &self,
         error: CodexErr,
@@ -4799,11 +4936,21 @@ impl ModelClientSession {
         );
         let failure_setup = self.preconnect_failure_setup.clone();
         let turn_timing = self.turn_timing.clone();
+        let dial_budget = STARTUP_DIAL_HEDGE.saturating_add(
+            self.client.state.provider.info().websocket_connect_timeout(),
+        );
         self.pending_websocket_preconnect_opportunistic = false;
         self.pending_websocket_preconnect = Some(AbortOnDropHandle::new(tokio::spawn(
             async move {
+                let deadline = tokio::time::Instant::now() + dial_budget;
+                let fresh_dial = async {
+                    tokio::time::timeout_at(deadline, fresh_dial)
+                        .await
+                        .unwrap_or(Err(CodexErr::RequestTimeout))
+                };
                 tokio::pin!(fresh_dial);
                 let mut hedged = false;
+                let mut fresh_failure = None;
                 let startup = match tokio::time::timeout(STARTUP_DIAL_HEDGE, &mut startup_dial).await
                 {
                     Ok(startup) => startup,
@@ -4814,12 +4961,22 @@ impl ModelClientSession {
                         }
                         tokio::select! {
                             startup = &mut startup_dial => startup,
-                            // Returning aborts the stalled dial.
                             fresh = &mut fresh_dial => {
-                                if let Some(timing) = &turn_timing {
-                                    timing.record_startup_dial_outcome("fresh_after_hedge", true);
+                                if fresh.as_ref().is_ok_and(Option::is_some)
+                                    || fresh.as_ref().is_err_and(|error| !Self::is_ordinary_startup_dial_failure(error))
+                                {
+                                    if let Some(timing) = &turn_timing {
+                                        timing.record_startup_dial_outcome("fresh_after_hedge", true);
+                                    }
+                                    return fresh;
                                 }
-                                return fresh;
+                                match tokio::time::timeout_at(deadline, &mut startup_dial).await {
+                                    Ok(startup) => {
+                                        fresh_failure = Some(fresh);
+                                        startup
+                                    }
+                                    Err(_) => return fresh,
+                                }
                             },
                         }
                     }
@@ -4853,14 +5010,20 @@ impl ModelClientSession {
                             return Err(error);
                         }
                         warn!(target: "codex_core::client", "startup websocket preconnect failed; dialing again: {error:#}");
-                        fresh_dial.await
+                        match fresh_failure {
+                            Some(fresh) => fresh,
+                            None => fresh_dial.await,
+                        }
                     }
                     Err(error) => {
                         if let Some(timing) = &turn_timing {
                             timing.record_startup_dial_outcome("startup_join_failed", hedged);
                         }
                         warn!(target: "codex_core::client", "startup websocket preconnect join failed; dialing again: {error}");
-                        fresh_dial.await
+                        match fresh_failure {
+                            Some(fresh) => fresh,
+                            None => fresh_dial.await,
+                        }
                     }
                 }
             }
@@ -5010,6 +5173,7 @@ impl ModelClientSession {
                     ),
                     routing_hint,
                     transport_session_id,
+                    preconnect: true,
                 })
                 .await
             {
@@ -5099,6 +5263,7 @@ impl ModelClientSession {
             request_route_telemetry,
             routing_hint,
             transport_session_id,
+            preconnect,
         } = params;
         let setup_fingerprint = websocket_setup_fingerprint(&api_provider, api_auth.as_ref());
         self.failed_websocket_setup = None;
@@ -5125,6 +5290,7 @@ impl ModelClientSession {
         if needs_new {
             self.invalidate_incremental_history("websocket reconnect");
             self.websocket_session.diagnostic_connection_id = Some(Uuid::now_v7().to_string());
+            self.websocket_session.preconnected_timing = None;
             // Recovery may happen in the same turn that invalidated the cache. Take a fresh
             // publication epoch before connecting, so a later fallback can still revoke it.
             // Never restore publication rights to a speculative or explicitly revoked owner.
@@ -5137,20 +5303,40 @@ impl ModelClientSession {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .epoch;
             }
-            let new_conn = match self
-                .client
-                .connect_websocket(
-                    session_telemetry,
-                    api_provider,
-                    api_auth,
-                    responses_metadata,
-                    auth_context,
-                    request_route_telemetry,
-                    routing_hint.clone(),
-                    &transport_session_id,
-                )
-                .await
-            {
+            let connect = self.client.connect_websocket(
+                session_telemetry,
+                api_provider,
+                api_auth,
+                responses_metadata,
+                auth_context,
+                request_route_telemetry,
+                routing_hint.clone(),
+                &transport_session_id,
+            );
+            let (result, preconnected_timing) = if preconnect {
+                // Initialize the process clock before the first connector callback,
+                // even when a startup dial precedes the first turn.
+                let _ = codex_protocol::timing::process_clock_domain_id();
+                let capture = Arc::new(StdMutex::new(PreconnectedWebsocketTiming::default()));
+                let owner = Arc::clone(&capture);
+                let observer: codex_http_client::TransportIntervalObserver =
+                    Arc::new(move |interval| {
+                        owner
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .observe(interval);
+                    });
+                let (result, _) =
+                    codex_http_client::capture_transport_timing_observed(connect, Some(observer))
+                        .await;
+                let captured = std::mem::take(
+                    &mut *capture.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+                (result, Some(captured))
+            } else {
+                (connect.await, None)
+            };
+            let new_conn = match result {
                 Ok(new_conn) => new_conn,
                 Err(err) => {
                     self.failed_websocket_setup = setup_fingerprint;
@@ -5161,6 +5347,7 @@ impl ModelClientSession {
                 }
             };
             self.websocket_session.connection = Some(new_conn);
+            self.websocket_session.preconnected_timing = preconnected_timing;
             // The handshake header stays fixed for this connection's lifetime; reused
             // requests are attributed to it, not to the hint their own request would build.
             self.websocket_session.routing_hint = routing_hint;
@@ -5271,7 +5458,7 @@ impl ModelClientSession {
                             compression,
                             model_info.use_responses_lite,
                         )
-                        .await;
+                        .await?;
 
                     let request_transformation_guard = self
                         .turn_timing
@@ -5328,9 +5515,9 @@ impl ModelClientSession {
                     }
                     attempt_clock.record_request_projection(&request, model_info.use_responses_lite);
                     drop(request_transformation_guard);
-                    if let Some(timing) = self.turn_timing.as_ref() {
-                        self.logical_context_hash.record(&request, timing);
-                    }
+                    let logical_context_hash = self.turn_timing.as_ref().map(|_| {
+                        self.logical_context_hash.start(request.clone())
+                    });
                     let request_session_telemetry =
                         session_telemetry_for_request(session_telemetry, &request);
                     let attempt_identity = new_attempt_identity(sampling_request_id);
@@ -5395,6 +5582,7 @@ impl ModelClientSession {
                             transport_request: None,
                             replay_snapshot: prompt.replay_snapshot.clone(),
                             dispatch_overlapped: false,
+                            publication_gate: None,
                         },
                         self.turn_timing.as_ref(),
                     ).await?;
@@ -5418,9 +5606,9 @@ impl ModelClientSession {
                     self.request_entered_transport = true;
                     self.websocket_session.cached_accepted_ancestry = false;
                     let stream_result = client
-                        .stream_request_with_dispatch_ready(&request, options, {
+                        .stream_request_with_payload_observer(&request, options, turn_timing.is_some(), {
                             let dispatched_identity = attempt_identity.clone();
-                            move |request_bytes| {
+                            move |request_bytes, digest| {
                                 let dispatch = measurement_owner
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -5428,11 +5616,12 @@ impl ModelClientSession {
                                 *measurement_dispatch_for_callback
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dispatch);
-                                if let Some(timing) = turn_timing.as_ref() {
-                                    timing.record_model_request_payload(
+                                if let Some(timing) = turn_timing.as_ref() && let Some(digest) = digest {
+                                    timing.record_model_request_payload_digest(
                                         &dispatched_identity.sampling_request_id,
                                         &dispatched_identity.physical_attempt_id,
-                                        &request_bytes,
+                                        digest,
+                                        request_bytes.len(),
                                     );
                                 }
                                 let _ = dispatched_request_for_callback.set(request_bytes);
@@ -5440,6 +5629,9 @@ impl ModelClientSession {
                             }
                         })
                         .await;
+                    if let (Some(timing), Some(task)) = (&self.turn_timing, logical_context_hash) {
+                        self.logical_context_hash.collect(task, timing).await;
+                    }
                     self.stream_retry_source =
                         request_telemetry.completed_transport_source(None, stream_result.is_err());
                     if stream_result.is_ok() {
@@ -5476,7 +5668,7 @@ impl ModelClientSession {
                                 self.turn_timing
                                     .clone()
                                     .map(|timing| (timing, attempt_identity.clone())),
-                                Arc::clone(&permit),
+                                permit,
                             ));
                         let fallback_stable_context_manifest = prompt.stable_context_manifest.clone();
                         let prompt_context_measurements = Arc::clone(&self.prompt_context_measurements);
@@ -5492,7 +5684,6 @@ impl ModelClientSession {
                         let attempt_task_clock = attempt_clock.clone();
                         let attempt_task_telemetry = request_session_telemetry.clone();
                         let turn_id = responses_metadata.turn_id.clone();
-                        let diagnostic_permit = Arc::clone(&permit);
                         let attempt_task = tokio::spawn(async move {
                         let mut measurement_task = measurement_task;
                         let PostDispatchRequestMeasurements {
@@ -5508,6 +5699,7 @@ impl ModelClientSession {
                                 }
                             }
                         };
+                        measurements.selected_representation = Some(selected_representation);
                         measurements.record_stable_context(
                             &stable_context_manifest,
                             /*baseline_generation*/ None,
@@ -5561,14 +5753,13 @@ impl ModelClientSession {
                             attempt_task_clock,
                             turn_id,
                             generation,
-                        ).with_diagnostic_permit(diagnostic_permit)
+                        ).diagnostics_only()
                     }.in_current_span());
                         Some(ModelAttemptState::pending(
                             essential_attempt,
                             attempt_task,
                             measurement_cancellation,
                             self.turn_timing.clone(),
-                            permit,
                         ))
                     } else {
                         if let Some(timing) = self.turn_timing.as_ref() {
@@ -5846,6 +6037,7 @@ impl ModelClientSession {
                     request_route_telemetry: RequestRouteTelemetry::for_endpoint(
                         RESPONSES_ENDPOINT,
                     ),
+                    preconnect: false,
                 });
             let connection_result = if let Some(observer) = dial_observer {
                 codex_http_client::capture_transport_timing_observed(
@@ -5874,8 +6066,14 @@ impl ModelClientSession {
                 } else { "connectFailure" };
                 let connection = self.websocket_session.diagnostic_connection_id.clone()
                     .unwrap_or_else(|| format!("setup:{}", identity.physical_attempt_id));
+                let preconnect = if connection_result.is_ok() {
+                    self.websocket_session.preconnected_timing.take()
+                        .map(PreconnectedWebsocketTiming::into_diagnostics)
+                } else {
+                    None
+                };
                 timing.record_connection_observation(&identity.sampling_request_id,
-                    &identity.physical_attempt_id, &connection, kind, connection_started);
+                    &identity.physical_attempt_id, &connection, kind, connection_started, preconnect);
             }
             match connection_result {
                 Ok(_) => {}
@@ -5970,6 +6168,7 @@ impl ModelClientSession {
                     Ok(fallback_request)
                 }))
             };
+            self.resolve_pending_websocket_history().await;
             let (mut ws_request, tool_history_fail_open_override, mut verified_history) =
                 self.prepare_websocket_request(
                     ws_payload,
@@ -6038,7 +6237,6 @@ impl ModelClientSession {
             } else {
                 ModelAttemptProviderBaseline::FreshFullReplay
             };
-            stamp_ws_stream_request_start_ms(&mut ws_request);
             let ResponsesWsRequest::ResponseCreate(ws_payload) = &mut ws_request;
             self.client
                 .prepare_response_items_for_request(&mut ws_payload.input);
@@ -6053,13 +6251,10 @@ impl ModelClientSession {
                 Some(logical_request)
             };
             drop(request_transformation_guard);
-            if let (Some(timing), Some(logical_request)) =
-                (self.turn_timing.as_ref(), logical_request_for_measurement.as_ref())
-            {
-                // Attribute cache usage to the selected full input, not the
-                // discarded projection or the transport's incremental suffix.
-                self.logical_context_hash.record(logical_request, timing);
-            }
+            // Hash the selected full input, not the transport suffix.
+            let logical_context_hash = self.turn_timing.as_ref()
+                .zip(logical_request_for_measurement.as_ref())
+                .map(|(_, request)| self.logical_context_hash.start(request.clone()));
             let websocket_connection =
                 self.websocket_session.connection.as_ref().ok_or_else(|| {
                     self.client.state.provider.map_api_error(ApiError::Stream(
@@ -6120,6 +6315,8 @@ impl ModelClientSession {
                 clock.mark_queue_finished();
             }
             let _sampling_admission = sampling_admission?;
+            // Keep replay capture and transmitted metadata byte-identical.
+            stamp_ws_stream_request_preparation_ms(&mut ws_request);
             let mut pending_capture = None;
             if !warmup && let Some(identity) = attempt_identity.as_ref() {
                 pending_capture = self.client.retain_or_overlap_request_capture(
@@ -6135,6 +6332,7 @@ impl ModelClientSession {
                         transport_request: Some(ws_request.clone()),
                         replay_snapshot: prompt.replay_snapshot.clone(),
                         dispatch_overlapped: false,
+                        publication_gate: None,
                     },
                     self.turn_timing.as_ref(),
                 ).await?;
@@ -6181,9 +6379,23 @@ impl ModelClientSession {
             let diagnostic_connection_id = self.websocket_session.diagnostic_connection_id.clone();
             let startup_connection_id = self.websocket_session.startup_observation.as_ref()
                 .map(|observation| observation.connection_id().to_owned());
+            let stable_context_fingerprint = prompt.stable_context_manifest.fingerprint();
+            let pending_history = (!warmup && verified_history.is_none()).then(|| {
+                let request = request.clone();
+                let strip_ids = self.client.strip_all_response_item_ids();
+                let cancellation = CancellationToken::new();
+                let cancel_on_drop = cancellation.clone().drop_guard();
+                PendingWebsocketHistory {
+                    task: AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
+                        Self::compute_websocket_history(&request, strip_ids, Some(&cancellation))
+                    })),
+                    _cancel_on_drop: cancel_on_drop,
+                    stable_context_fingerprint,
+                }
+            });
             self.request_entered_transport = true;
             let stream_result = websocket_connection
-                .stream_request_with_observers(
+                .stream_request_with_payload_observer(
                     &ws_request,
                     connection_reused,
                     Some(Arc::clone(&self.turn_state)),
@@ -6193,7 +6405,8 @@ impl ModelClientSession {
                             clock.mark_queue_started();
                         }
                     },
-                    move |request_bytes| {
+                    !warmup && turn_timing.is_some(),
+                    move |request_bytes, digest| {
                         if let Some(identity) = dispatched_identity.as_ref() {
                             let dispatch = measurement_owner
                                 .lock()
@@ -6206,11 +6419,13 @@ impl ModelClientSession {
                         if !warmup
                             && let Some(timing) = turn_timing.as_ref()
                             && let Some(identity) = dispatched_identity.as_ref()
+                            && let Some(digest) = digest
                         {
-                            timing.record_model_request_payload(
+                            timing.record_model_request_payload_digest(
                                 &identity.sampling_request_id,
                                 &identity.physical_attempt_id,
-                                &request_bytes,
+                                digest,
+                                request_bytes.len(),
                             );
                         }
                         let _ = dispatched_request_for_callback.set(request_bytes);
@@ -6266,6 +6481,9 @@ impl ModelClientSession {
                     response_telemetry,
                 )
                 .await;
+            if let (Some(timing), Some(task)) = (&self.turn_timing, logical_context_hash) {
+                self.logical_context_hash.collect(task, timing).await;
+            }
             // Stream open can return an error event without a send. The socket
             // owner runs this callback after queue/auth checks and before sending.
             let may_have_sent = dispatched_request.get().is_some();
@@ -6303,7 +6521,7 @@ impl ModelClientSession {
                                 self.turn_timing
                                     .clone()
                                     .map(|timing| (timing, attempt_identity.clone())),
-                                Arc::clone(&permit),
+                                permit,
                             ));
                         let fallback_stable_context_manifest =
                             prompt.stable_context_manifest.clone();
@@ -6320,7 +6538,6 @@ impl ModelClientSession {
                         let attempt_task_clock = attempt_clock;
                         let attempt_task_telemetry = request_session_telemetry.clone();
                         let turn_id = responses_metadata.turn_id.clone();
-                        let diagnostic_permit = Arc::clone(&permit);
                         let attempt_task = tokio::spawn(async move {
                         let mut measurement_task = measurement_task;
                         let PostDispatchRequestMeasurements {
@@ -6336,6 +6553,7 @@ impl ModelClientSession {
                                 }
                             }
                         };
+                        measurements.selected_representation = Some(selected_representation);
                         measurements.record_stable_context(
                             &stable_context_manifest,
                             baseline_generation,
@@ -6385,14 +6603,13 @@ impl ModelClientSession {
                             attempt_task_clock,
                             turn_id,
                             generation,
-                        ).with_diagnostic_permit(diagnostic_permit)
+                        ).diagnostics_only()
                     }.in_current_span());
                         Some(ModelAttemptState::pending(
                             essential,
                             attempt_task,
                             measurement_cancellation,
                             self.turn_timing.clone(),
-                            permit,
                         ))
                     } else {
                         if let Some(timing) = self.turn_timing.as_ref() {
@@ -6426,11 +6643,19 @@ impl ModelClientSession {
             self.effective_input = Some(request.input.clone());
             self.effective_consumption_input = Some(selected_representation.source_input(prompt));
             if may_have_sent {
-                self.remember_verified_request_history(
-                    &request,
-                    prompt.stable_context_manifest.fingerprint(),
-                    verified_history,
-                );
+                self.websocket_session.last_request_history = None;
+                self.websocket_session.pending_history = pending_history;
+                if let Some(verified) = verified_history {
+                    self.remember_verified_request_history(stable_context_fingerprint, Ok(verified));
+                } else if warmup {
+                    // Startup compatibility consumes its empty proof immediately.
+                    let proof = Self::compute_websocket_history(
+                        &request,
+                        self.client.strip_all_response_item_ids(),
+                        None,
+                    );
+                    self.remember_verified_request_history(stable_context_fingerprint, proof);
+                }
                 self.tool_history_fail_open_pending = selected_representation.tool_history_fallback;
                 self.websocket_session.last_request = Some(request);
                 self.websocket_session.last_response_from_untraced_warmup = warmup;
@@ -6873,11 +7098,10 @@ impl ModelClientSession {
     }
 }
 
-/// Stamp a ResponsesWsRequest with the current time.
-///
-/// Meant to be called just before sending the request over the socket, to capture realistic
-/// transport timing.
-fn stamp_ws_stream_request_start_ms(request: &mut ResponsesWsRequest) {
+/// Stamp the last pre-capture preparation boundary using the legacy wire key.
+/// This precedes retention, encoding, and socket admission. For transport
+/// timing use the separate socket send-entry receipt.
+fn stamp_ws_stream_request_preparation_ms(request: &mut ResponsesWsRequest) {
     let ResponsesWsRequest::ResponseCreate(payload) = request;
     payload
         .client_metadata
@@ -7182,7 +7406,6 @@ where
                         token_usage,
                         ..
                     }) => {
-                        delivery.publish(true);
                         let response_id = response_id.clone();
                         let token_usage = token_usage.clone();
                         feedback_tags!(last_model_response_id = &response_id);
@@ -7193,13 +7416,7 @@ where
                             // Provider truth must exist before optional trace IO or
                             // a backpressured relay can suspend this task. Pending
                             // diagnostics enrich it; they do not own its existence.
-                            attempt.finish_essential(
-                                ModelAttemptOutcome::Success,
-                                Some(&response_id),
-                                token_usage.as_ref(),
-                                &items_added,
-                                true,
-                            );
+                            attempt.record_success_before_relay(&response_id, token_usage.as_ref());
                         }
                         // Explicit, bounded KDR rendezvous: observe producer truth
                         // before cancellation can prevent terminal relay delivery.
@@ -7252,6 +7469,7 @@ where
                             .await
                             .is_err()
                         {
+                            delivery.publish(true);
                             if let Some(identity) = terminal_delivery_identity.as_ref() {
                                 tracing::info!(target: "codex_core::client",
                                     { event.name = "codex.model_terminal_delivery",
@@ -7273,6 +7491,16 @@ where
                         }
                         drop(tx_event);
                         drop(api_stream);
+                        delivery.publish(true);
+                        if let Some(attempt) = attempt.as_mut() {
+                            attempt.finish_essential(
+                                ModelAttemptOutcome::Success,
+                                Some(&response_id),
+                                token_usage.as_ref(),
+                                &items_added,
+                                true,
+                            );
+                        }
                         let mut resolved_attempt = resolve_model_attempt(&mut attempt).await;
                         if let Some(usage) = &token_usage
                             && let (Some(input), Some(output)) =
@@ -7475,6 +7703,7 @@ struct WebsocketConnectParams<'a> {
     request_route_telemetry: RequestRouteTelemetry,
     routing_hint: Option<HeaderValue>,
     transport_session_id: String,
+    preconnect: bool,
 }
 
 // Hints are constructed below as model=... with an optional ;tier=... suffix.
@@ -7552,10 +7781,9 @@ async fn handle_unauthorized(
     retry_diagnostics: Option<(&TurnTimingState, Option<&ResponseAttemptIdentity>)>,
 ) -> Result<UnauthorizedRecoveryExecution> {
     let debug = extract_response_debug_context(&transport);
-    if let Some(recovery) = auth_recovery
-        && recovery.has_next()
-    {
-        if let Some((timing, source)) = retry_diagnostics {
+    let mut retry_diagnostics = retry_diagnostics;
+    while let Some(recovery) = auth_recovery.as_mut().filter(|recovery| recovery.has_next()) {
+        if let Some((timing, source)) = retry_diagnostics.take() {
             timing.record_retry_decision_for_source(
                 source,
                 codex_turn_timing::retries::RetryTrigger::Authentication,
@@ -7596,6 +7824,11 @@ async fn handle_unauthorized(
                     debug.auth_error.as_deref(),
                     debug.auth_error_code.as_deref(),
                 );
+                // A no-op reload has advanced recovery to refresh but has
+                // not made the rejected credentials worth sending again.
+                if step_result.auth_state_changed() == Some(false) && recovery.has_next() {
+                    continue;
+                }
                 Ok(UnauthorizedRecoveryExecution { mode, phase })
             }
             Err(RefreshTokenError::Permanent(failed)) => {
@@ -7713,6 +7946,7 @@ struct ApiTelemetry {
     websocket_response: Option<(ResponseAttemptIdentity, ModelAttemptClock)>,
     websocket_response_timing: Option<std::sync::Weak<TurnTimingState>>,
     first_response_event: AtomicBool,
+    websocket_poll_count: AtomicU64,
     model_request: Option<ModelRequestTelemetryContext>,
     session_telemetry: SessionTelemetry,
     auth_context: AuthRequestTelemetryContext,
@@ -7771,6 +8005,7 @@ impl ApiTelemetry {
             websocket_response: None,
             websocket_response_timing: None,
             first_response_event: AtomicBool::new(false),
+            websocket_poll_count: AtomicU64::new(0),
             session_telemetry,
             auth_context,
             request_route_telemetry,
@@ -8298,6 +8533,15 @@ impl WebsocketTelemetry for ApiTelemetry {
         result: &std::result::Result<Option<std::result::Result<Message, Error>>, ApiError>,
         duration: Duration,
     ) {
+        self.on_ws_event_with_ingress(result, duration, None);
+    }
+
+    fn on_ws_event_with_ingress(
+        &self,
+        result: &std::result::Result<Option<std::result::Result<Message, Error>>, ApiError>,
+        duration: Duration,
+        raw_ingress_residence: Option<Duration>,
+    ) {
         if matches!(result, Ok(Some(Ok(Message::Text(text)))) if !text.is_empty())
             || matches!(result, Ok(Some(Ok(Message::Binary(bytes)))) if !bytes.is_empty())
         {
@@ -8305,7 +8549,16 @@ impl WebsocketTelemetry for ApiTelemetry {
                 clock.mark_websocket_first_message();
             }
         }
-        if let Some((identity, _)) = &self.websocket_response {
+        if let Some((identity, _)) = &self.websocket_response
+            && {
+                let ordinal = self.websocket_poll_count.fetch_add(1, Ordering::Relaxed);
+                // Keep first, termination and error polls. Successful routine
+                // polls are sampled; the exact kind metrics and provider
+                // timing receipts below still observe every event.
+                ordinal % 64 == 0
+                    || !matches!(result, Ok(Some(Ok(message))) if !message.is_close())
+            }
+        {
             self.session_telemetry.record_model_transport_identity(
                 &self.logical_request_id,
                 Some(&identity.sampling_request_id),
@@ -8318,7 +8571,8 @@ impl WebsocketTelemetry for ApiTelemetry {
                 connection_id = %self.logical_request_id,
                 sampling_request_id = %identity.sampling_request_id,
                 physical_attempt_id = %identity.physical_attempt_id,
-                duration_us = u64::try_from(duration.as_micros()).unwrap_or(u64::MAX) },
+                duration_us = u64::try_from(duration.as_micros()).unwrap_or(u64::MAX),
+                raw_ingress_residence_us = raw_ingress_residence.map(|value| u64::try_from(value.as_micros()).unwrap_or(u64::MAX)) },
                 "websocket response observation"
             );
         }

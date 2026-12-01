@@ -53,6 +53,8 @@ use super::watch;
 use crate::thread_state::ResumeSubscriptionFence;
 use crate::thread_status::ThreadStatusSubscription;
 use codex_protocol::error::CodexErr;
+use futures::FutureExt;
+use futures::future::Either;
 use tokio::sync::mpsc;
 
 pub(super) const THREAD_UNLOADING_DELAY: Duration = Duration::from_secs(5 * 60);
@@ -665,13 +667,66 @@ pub(super) async fn supervise_unsubscribed_thread(
         .thread_state_manager
         .thread_state(conversation_id)
         .await;
-    ensure_listener_task_running(
-        listener_task_context,
+    let result = ensure_listener_task_running(
+        listener_task_context.clone(),
         conversation_id,
-        conversation,
-        thread_state,
+        Arc::clone(&conversation),
+        Arc::clone(&thread_state),
     )
-    .await
+    .await;
+    if result.is_err() {
+        let pending = &listener_task_context.pending_thread_unloads;
+        let gate = pending.admission_gate(conversation_id);
+        // Match the normal attachment gate. If another connection gained
+        // custody, it owns attachment; don't retire its runtime here.
+        let retire = {
+            let Ok(_admission) = gate.acquire().await else {
+                return result;
+            };
+            let has_listener = thread_state.lock().await.listener_matches(&conversation);
+            if has_listener
+                || !listener_task_context
+                    .thread_state_manager
+                    .subscribed_connection_ids(conversation_id)
+                    .await
+                    .is_empty()
+                || !listener_task_context
+                    .thread_manager
+                    .get_thread(conversation_id)
+                    .await
+                    .is_ok_and(|current| Arc::ptr_eq(&current, &conversation))
+            {
+                return result;
+            }
+            let mut state = pending.state.lock().await;
+            state.eligible.remove(&conversation_id);
+            state.eligibility_owners.remove(&conversation_id);
+            state.unloading.insert(conversation_id)
+        };
+        if retire {
+            // Listener registration can fail after the creator has left (for
+            // example, native watcher creation). Publish the reap owner before
+            // any await so the stopped generation cannot be stranded again.
+            tokio::spawn(async move {
+                retry_owned_thread_retirement(conversation_id, || {
+                    finish_thread_unload(
+                        &listener_task_context.thread_manager,
+                        &listener_task_context.outgoing,
+                        &listener_task_context.pending_thread_unloads,
+                        &listener_task_context.thread_state_manager,
+                        &listener_task_context.thread_watch_manager,
+                        listener_task_context.thread_queue_processor.as_ref(),
+                        conversation_id,
+                        &conversation,
+                        /*emit_thread_closed*/ true,
+                        /*allow_confirmed_loop_failure*/ true,
+                    )
+                })
+                .await;
+            });
+        }
+    }
+    result
 }
 
 pub(super) fn log_listener_attach_result(
@@ -763,6 +818,7 @@ pub(super) async fn ensure_listener_task_running(
     tokio::spawn(async move {
         unloading_state.register_listener(listener_generation).await;
         let mut shutdown_observed = false;
+        let mut prefer_event = false;
         loop {
             tokio::select! {
                 biased;
@@ -770,63 +826,67 @@ pub(super) async fn ensure_listener_task_running(
                     // Listener was superseded or the thread is being torn down.
                     break;
                 }
-                listener_command = listener_command_rx.recv() => {
-                    let Some(listener_command) = listener_command else {
-                        break;
-                    };
-                    handle_thread_listener_command(
-                        conversation_id,
-                        &conversation,
-                        &thread_state_manager,
-                        &thread_state,
-                        &thread_watch_manager,
-                        &outgoing_for_task,
-                        &pending_thread_unloads,
-                        listener_command,
-                    )
-                    .await;
-                }
-                event = conversation.next_event() => {
-                    let event = match event {
-                        Ok(event) => event,
-                        Err(err) => {
-                            listener_command_rx.close();
-                            if !shutdown_observed {
-                                tracing::warn!("thread.next_event() failed with: {err}");
-                                for connection_id in thread_state_manager.subscribed_connection_ids(conversation_id).await {
-                                    outgoing_for_task.fail_connection_delivery(connection_id).await;
+                // Give each intake the first poll after the other wins. Resume
+                // response/replay and live events still share one serial owner.
+                work = next_listener_work(&mut listener_command_rx, &conversation, prefer_event) => match work {
+                    ListenerWork::Command(None) => break,
+                    ListenerWork::Command(Some(listener_command)) => {
+                        prefer_event = true;
+                        handle_thread_listener_command(
+                            conversation_id,
+                            &conversation,
+                            &thread_state_manager,
+                            &thread_state,
+                            &thread_watch_manager,
+                            &outgoing_for_task,
+                            &pending_thread_unloads,
+                            listener_command,
+                        )
+                        .await;
+                    }
+                    ListenerWork::Event(event) => {
+                        prefer_event = false;
+                        let event = match event {
+                            Ok(event) => event,
+                            Err(err) => {
+                                listener_command_rx.close();
+                                if !shutdown_observed {
+                                    tracing::warn!("thread.next_event() failed with: {err}");
+                                    for connection_id in thread_state_manager.subscribed_connection_ids(conversation_id).await {
+                                        outgoing_for_task.fail_connection_delivery(connection_id).await;
+                                    }
                                 }
+                                // EOF follows actual terminal-producer drain on a
+                                // normal shutdown. On failure, core intake is fenced;
+                                // retain an exact-instance shutdown/reap owner before
+                                // removing anything from the runtime registry.
+                                if pending_thread_unloads.begin(conversation_id).await {
+                                    unload_thread_without_subscribers(
+                                        thread_manager.clone(),
+                                        outgoing_for_task.clone(),
+                                        pending_thread_unloads.clone(),
+                                        thread_state_manager.clone(),
+                                        thread_watch_manager.clone(),
+                                        thread_queue_processor.clone(),
+                                        conversation_id,
+                                        conversation.clone(),
+                                        EvictionCompletion(None),
+                                    ).await;
+                                }
+                                break;
                             }
-                            // EOF follows actual terminal-producer drain on a
-                            // normal shutdown. On failure, core intake is fenced;
-                            // retain an exact-instance shutdown/reap owner before
-                            // removing anything from the runtime registry.
-                            if pending_thread_unloads.begin(conversation_id).await {
-                                unload_thread_without_subscribers(
-                                    thread_manager.clone(),
-                                    outgoing_for_task.clone(),
-                                    pending_thread_unloads.clone(),
-                                    thread_state_manager.clone(),
-                                    thread_watch_manager.clone(),
-                                    thread_queue_processor.clone(),
-                                    conversation_id,
-                                    conversation.clone(),
-                                    EvictionCompletion(None),
-                                ).await;
-                            }
-                            break;
-                        }
-                    };
-                    shutdown_observed |= matches!(&event.msg, EventMsg::ShutdownComplete);
+                        };
+                        shutdown_observed |= matches!(&event.msg, EventMsg::ShutdownComplete);
 
-                    process_thread_listener_event(
-                        &event_context,
-                        conversation_id,
-                        &conversation,
-                        &thread_state,
-                        event,
-                    ).await;
-                }
+                        process_thread_listener_event(
+                            &event_context,
+                            conversation_id,
+                            &conversation,
+                            &thread_state,
+                            event,
+                        ).await;
+                    },
+                },
                 unloading_trigger = unloading_state.wait_for_unloading_trigger() => {
                     let Some(unloading_trigger) = unloading_trigger else {
                         break;
@@ -906,6 +966,29 @@ pub(super) async fn ensure_listener_task_running(
     Ok(())
 }
 
+enum ListenerWork {
+    Command(Option<ThreadListenerCommand>),
+    Event(Result<codex_protocol::protocol::Event, CodexErr>),
+}
+
+async fn next_listener_work(
+    commands: &mut mpsc::Receiver<ThreadListenerCommand>,
+    conversation: &CodexThread,
+    prefer_event: bool,
+) -> ListenerWork {
+    let command = std::pin::pin!(commands.recv().map(ListenerWork::Command));
+    let event = std::pin::pin!(conversation.next_event().map(ListenerWork::Event));
+    if prefer_event {
+        match futures::future::select(event, command).await {
+            Either::Left((work, _)) | Either::Right((work, _)) => work,
+        }
+    } else {
+        match futures::future::select(command, event).await {
+            Either::Left((work, _)) | Either::Right((work, _)) => work,
+        }
+    }
+}
+
 /// Processes one core event in the listener subscription order.
 async fn process_thread_listener_event(
     context: &ListenerTaskContext,
@@ -936,9 +1019,19 @@ async fn process_thread_listener_event(
             || matches!(&event.msg, EventMsg::TurnComplete(completed)
             if completed.error.is_some())
             || queue_completed && summary_failed);
-    if queue_paused && let Some(queue) = &context.thread_queue_processor {
-        queue.pause(conversation_id, &event.id).await;
-    }
+    // A terminal event is still real even when durable queue pause failed.
+    // Deliver its normal notifications, but don't acknowledge a settled Stop.
+    let queue_pause_error = if queue_paused && let Some(queue) = &context.thread_queue_processor {
+        queue.pause(conversation_id, &event.id).await.err().map(|mut error| {
+            error.message = format!(
+                "turn ended, but queued prompts were not durably paused: {}",
+                error.message
+            );
+            error
+        })
+    } else {
+        None
+    };
     let (active_turn_id, raw_events_enabled, reconciled_wait_items) = {
         let mut state = thread_state.lock().await;
         let reconciled_wait_items =
@@ -992,6 +1085,7 @@ async fn process_thread_listener_event(
         context.thread_watch_manager.clone(),
         Arc::clone(&context.thread_list_state_permit),
         context.fallback_model_provider.clone(),
+        queue_pause_error,
     )
     .await;
     if queue_completed
@@ -1265,45 +1359,65 @@ pub(super) async fn handle_pending_thread_resume_request(
     let mut stream_prefix = Vec::new();
     let mut resume_turns = None;
     let mut indexed_initial_page = None;
+    let history_items = pending.history_items;
+    let (history_items, prepared) = if let Some(history_items) = history_items {
+        let (needs_index, needs_current_history) = {
+            let state = thread_state.lock().await;
+            state.resume_history_preparation_needs()
+        };
+        match tokio::task::spawn_blocking(move || {
+            let prepared = crate::thread_state::ThreadState::prepare_resume_history(
+                &history_items,
+                needs_index,
+                needs_current_history,
+            );
+            (Some(history_items), Some(prepared))
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                outgoing
+                    .send_error(
+                        pending.request_id,
+                        internal_error(format!("thread resume history task failed: {error}")),
+                    )
+                    .await;
+                return;
+            }
+        }
+    } else {
+        (None, None)
+    };
     let active_turn = {
         let mut state = thread_state.lock().await;
         if state.listener_generation != pending.listener_generation
             || state.listener_command_tx().is_none()
         {
             Err(resume_listener_changed_error(conversation_id))
-        } else if let Some(history_items) = pending.history_items.as_deref() {
-            if let Err(error) = codex_rollout::ensure_rollout_source_integrity(history_items) {
-                if pending.include_turns || pending.initial_turns_page.is_some() {
-                    Err(internal_error(error.to_string()))
-                } else {
-                    // Metadata-only admission returns no persisted history. Do
-                    // not seed or mark a partial index complete for later pages.
-                    if needs_stream_prefix {
-                        stream_prefix = state.active_stream_replay();
-                    }
-                    Ok(state.active_turn_snapshot())
+        } else {
+            let seeded = match prepared {
+                Some(Ok(prepared)) => state.seed_resume_history_for_listener(
+                    prepared,
+                    pending.listener_generation,
+                    pending.history_generation,
+                ),
+                Some(Err(error)) if pending.include_turns || pending.initial_turns_page.is_some() => {
+                    drop(state);
+                    outgoing.send_error(pending.request_id, internal_error(error.to_string())).await;
+                    return;
                 }
-            } else if !state.seed_resume_history_for_listener(
-                history_items,
-                pending.listener_generation,
-                pending.history_generation,
-            ) {
-                Err(resume_listener_changed_error(conversation_id))
-            } else {
+                Some(Err(_)) => true,
+                None => state.resume_history_is_seeded_for_current_listener(),
+            };
+            if seeded {
                 if needs_stream_prefix {
                     stream_prefix = state.active_stream_replay();
                 }
                 Ok(state.active_turn_snapshot())
+            } else {
+                Err(resume_listener_changed_error(conversation_id))
             }
-        } else if !state.resume_history_is_seeded_for_current_listener() {
-            Err(internal_error(format!(
-                "thread {conversation_id} resume history is not initialized for the active listener"
-            )))
-        } else {
-            if needs_stream_prefix {
-                stream_prefix = state.active_stream_replay();
-            }
-            Ok(state.active_turn_snapshot())
         }
     };
     let active_turn = match active_turn {
@@ -1313,7 +1427,7 @@ pub(super) async fn handle_pending_thread_resume_request(
             return;
         }
     };
-    let history_items = pending.history_items.unwrap_or_default();
+    let history_items = history_items.unwrap_or_default();
     let listener_has_live_in_progress_turn;
     {
         // No listener event can interleave this capture and subscription commit.
@@ -1364,19 +1478,25 @@ pub(super) async fn handle_pending_thread_resume_request(
     let connection_id = request_id.connection_id;
     let thread = pending.thread_summary;
     let (mut thread, token_usage_snapshot, history_items, active_turn) = if pending.include_turns {
-        // Attribution needs the reconstructed history, not just the live index.
-        // Keep that CPU work (and disposal of its replaced turns) off Tokio's
-        // async workers without changing this listener command's event boundary.
+        // The live index already owns the response payloads. Reconstruct
+        // only identities for historical token attribution, not a second
+        // complete collection of command, message, and tool payloads.
         match tokio::task::spawn_blocking(move || {
             let mut thread = thread;
-            let usage = populate_thread_turns_from_history_with_token_usage(
-                &mut thread,
-                &history_items,
-                active_turn.as_ref(),
-            );
-            if let Some(turns) = resume_turns {
+            let usage = if let Some(turns) = resume_turns {
+                let usage = super::token_usage_replay::snapshot_from_history(
+                    &history_items,
+                    active_turn.as_ref(),
+                );
                 thread.turns = turns;
-            }
+                usage
+            } else {
+                populate_thread_turns_from_history_with_token_usage(
+                    &mut thread,
+                    &history_items,
+                    active_turn.as_ref(),
+                )
+            };
             (thread, usage, history_items, active_turn)
         })
         .await
@@ -1545,13 +1665,18 @@ pub(super) async fn handle_pending_thread_resume_request(
     let experimental_api_enabled = thread_state_manager
         .connection_supports_experimental_api(connection_id)
         .await;
-    outgoing
+    if !outgoing
         .replay_requests_to_connection_for_thread(
             connection_id,
             conversation_id,
             experimental_api_enabled,
         )
-        .await;
+        .await
+    {
+        // The resume response may already be on the wire. The replay owner
+        // retires a stalled route rather than retrying a partial publication.
+        return;
+    }
     // App-server owns resume response and snapshot ordering, so wait until
     // replay completes before letting extensions react to the idle thread.
     conversation.emit_thread_idle_lifecycle_if_idle().await;

@@ -2,7 +2,7 @@
 //! remain owned by history; these notifications seed the ordinary live consumer,
 //! never its completed-item replay path.
 use codex_app_server_protocol_types::ServerNotification;
-use codex_app_server_protocol_projection::item_event_to_server_notification;
+use codex_app_server_protocol_projection::stream_item_event_to_server_notification;
 use codex_protocol::items::TurnItem;
 use codex_protocol::protocol::EventMsg;
 use std::collections::HashSet;
@@ -102,7 +102,12 @@ impl ActiveStreamReplay {
             _ => return,
         };
         self.thread_id = Some(thread_id.clone());
-        let notification = item_event_to_server_notification(event.clone(), &thread_id, turn_id);
+        let Some(notification) =
+            stream_item_event_to_server_notification(event.clone(), &thread_id, turn_id)
+        else {
+            self.mark_incomplete(item_id);
+            return;
+        };
         // Adjacent deltas append in place: one-byte deltas must not cause a
         // full-prefix clone, serialization or history replay on every event.
         if let Some(last) = self.entries.last_mut()

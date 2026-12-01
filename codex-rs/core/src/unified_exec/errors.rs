@@ -46,6 +46,8 @@ pub(crate) enum UnifiedExecError {
     UnknownProcessId { process_id: u32 },
     #[error("failed to write to stdin")]
     WriteToStdin,
+    #[error("stdin chunk contains {actual} bytes; limit is {limit} bytes; input was not accepted")]
+    StdinInputTooLarge { actual: usize, limit: usize },
     #[error(
         "stdin is closed for this session; input was not delivered. Start commands needing input with pipe_stdin=true or tty=true. A closed pipe cannot be reopened; rerunning may repeat effects."
     )]

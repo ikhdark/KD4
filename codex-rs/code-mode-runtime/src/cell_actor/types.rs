@@ -3,6 +3,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use codex_code_mode_protocol::CancellationCause;
 use codex_code_mode_protocol::NestedCancellation;
@@ -103,6 +104,13 @@ pub(crate) trait CellHost: Send + Sync + 'static {
         text: String,
         cancellation_token: CancellationToken,
     ) -> impl Future<Output = Result<(), String>> + Send;
+
+    fn nested_parent_joined(
+        &self,
+        runtime_tool_call_id: &str,
+        suspended_at: Instant,
+        resumed_at: Instant,
+    );
 
     fn commit_completion(
         &self,

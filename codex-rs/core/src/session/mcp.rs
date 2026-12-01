@@ -2,6 +2,7 @@ use super::*;
 use crate::mcp::McpRuntimeProjection;
 use crate::turn_timing::InteractiveWaitKind;
 use codex_exec_server::ResolvedSelectedCapabilityRoot;
+use codex_mcp::McpStartupOrigin;
 use codex_protocol::capabilities::CapabilityRootLocation;
 use codex_protocol::mcp_approval_meta::APPROVAL_KIND_KEY as MCP_ELICITATION_APPROVAL_KIND_KEY;
 use codex_protocol::mcp_approval_meta::APPROVAL_KIND_TOOL_SUGGESTION as MCP_ELICITATION_APPROVAL_KIND_TOOL_SUGGESTION;
@@ -316,6 +317,7 @@ impl Session {
                     &available_environment_ids,
                     expected_runtime,
                     Some(selected_context.clone()),
+                    /*refresh_id*/ None,
                 )
                 .await;
             if runtime.available_environment_ids() == available_environment_ids
@@ -510,6 +512,7 @@ impl Session {
         clippy::await_holding_invalid_type,
         reason = "the projection lock must serialize the final compare-and-publish state transition"
     )]
+    #[allow(clippy::too_many_arguments)]
     async fn refresh_mcp_servers_inner(
         &self,
         binding: &McpRequestBinding<'_>,
@@ -519,6 +522,7 @@ impl Session {
 
         expected_runtime: Arc<McpRuntimeSnapshot>,
         bound_context: Option<McpRuntimeContext>,
+        refresh_id: Option<String>,
     ) -> Arc<McpRuntimeSnapshot> {
         let auth = self.services.auth_manager.auth().await;
         // auth() deliberately returns None for the observation that crosses an
@@ -593,7 +597,7 @@ impl Session {
             mcp_config.auth_keyring_backend_kind,
             auth_statuses,
             binding.approval_policy,
-            binding.sub_id.to_string(),
+            McpStartupOrigin::new(binding.sub_id.to_string(), refresh_id),
             self.get_tx_event(),
             mcp_startup_cancellation_token.clone(),
             (*binding.permission_profile).clone(),
@@ -674,6 +678,7 @@ impl Session {
         }
 
         let McpServerRefreshConfig {
+            refresh_id,
             mcp_servers,
             mcp_oauth_credentials_store_mode,
             auth_keyring_backend_kind,
@@ -765,6 +770,7 @@ impl Session {
                 &available_environment_ids,
                 expected_runtime,
                 None,
+                refresh_id,
             )
             .await;
         // A lost compare-and-publish race returns the winning runtime. Only
@@ -821,6 +827,7 @@ impl Session {
         let runtime = self.services.latest_mcp_runtime();
         let config = self.get_config().await;
         let refresh_config = McpServerRefreshConfig {
+            refresh_id: None,
             // The refresh replaces the whole catalog, so it needs the built-in, plugin and
             // extension servers too, not only the ones declared in config.
             mcp_servers: serde_json::to_value(self.runtime_mcp_servers(&config).await)?,
@@ -894,6 +901,7 @@ impl Session {
             &available_environment_ids,
             expected_runtime,
             None,
+            /*refresh_id*/ None,
         )
         .await;
     }

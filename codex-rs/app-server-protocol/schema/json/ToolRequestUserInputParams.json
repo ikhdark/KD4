@@ -75,6 +75,7 @@
       "type": "string"
     },
     "questions": {
+      "description": "Question IDs must be unique within this request: each ID has one entry in the response's `answers` map.",
       "items": {
         "$ref": "#/definitions/ToolRequestUserInputQuestion"
       },

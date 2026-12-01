@@ -8,22 +8,61 @@ pub const CODEX_THREAD_ID_ENV_VAR: &str = "CODEX_THREAD_ID";
 pub const EXEC_SERVER_AUTH_TOKEN_ENV_VAR: &str = "CODEX_EXEC_SERVER_AUTH_TOKEN";
 
 /// Apply an explicit overlay after an earlier environment layer.
-///
-/// Windows names are case-insensitive. Within a layer, the lexicographically
-/// last spelling wins, independently of HashMap iteration order. Across layers,
-/// the overlay always wins.
+/// Windows names are ASCII case-insensitive. Within a layer, the
+/// lexicographically last spelling wins; across layers, the overlay wins.
+/// On other platforms, case-distinct names remain independent.
 pub fn apply_env_overlay(env: &mut HashMap<String, String>, overlay: HashMap<String, String>) {
-    // Normalize both layers, including inherited or exact environments which
-    // may already contain aliases. Do not sort the combined layers: doing so
-    // would let spelling override explicit overlay precedence.
-    let inherited = std::mem::take(env);
-    for layer in [inherited, overlay] {
-        let mut entries = layer.into_iter().collect::<Vec<_>>();
-        entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
-        for (key, value) in entries {
-            env.retain(|existing, _| !existing.eq_ignore_ascii_case(&key));
-            env.insert(key, value);
+    #[cfg(windows)]
+    {
+        *env = WindowsEnvironment::from_layer(std::mem::take(env))
+            .with_overlay(overlay)
+            .into_map();
+    }
+    #[cfg(not(windows))]
+    env.extend(overlay);
+}
+
+#[cfg(windows)]
+struct WindowsEnvironment(HashMap<String, (String, String)>);
+
+#[cfg(windows)]
+impl WindowsEnvironment {
+    fn from_layer(layer: impl IntoIterator<Item = (String, String)>) -> Self {
+        let mut indexed: HashMap<String, (String, String)> = HashMap::new();
+        for (key, value) in layer {
+            match indexed.entry(key.to_ascii_lowercase()) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    if key >= entry.get().0 {
+                        entry.insert((key, value));
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert((key, value));
+                }
+            }
         }
+        Self(indexed)
+    }
+
+    fn with_overlay(mut self, overlay: impl IntoIterator<Item = (String, String)>) -> Self {
+        self.0.extend(Self::from_layer(overlay).0);
+        self
+    }
+
+    fn insert(&mut self, key: String, value: String) {
+        self.0.insert(key.to_ascii_lowercase(), (key, value));
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.0.contains_key(&key.to_ascii_lowercase())
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.0.retain(|_, (key, _)| keep(key));
+    }
+
+    fn into_map(self) -> HashMap<String, String> {
+        self.0.into_values().collect()
     }
 }
 
@@ -79,11 +118,16 @@ where
     // not commands spawned by those peers. Scope this to inheritance: a
     // launcher can still explicitly grant a fresh capability to its child.
     env_map.retain(|key, _| !key.eq_ignore_ascii_case(EXEC_SERVER_AUTH_TOKEN_ENV_VAR));
-    apply_env_overlay(&mut env_map, HashMap::new());
+    #[cfg(windows)]
+    let mut env_map = WindowsEnvironment::from_layer(env_map);
 
     // Windows command lookup needs PATHEXT, but the policy's explicit exclude
     // and include-only filters remain authoritative.
-    if !env_map.keys().any(|k| k.eq_ignore_ascii_case("PATHEXT")) {
+    #[cfg(windows)]
+    let needs_pathext = !env_map.contains_key("PATHEXT");
+    #[cfg(not(windows))]
+    let needs_pathext = !env_map.keys().any(|k| k.eq_ignore_ascii_case("PATHEXT"));
+    if needs_pathext {
         env_map.insert("PATHEXT".to_string(), ".COM;.EXE;.BAT;.CMD".to_string());
     }
 
@@ -98,30 +142,41 @@ where
             EnvironmentVariablePattern::new_case_insensitive("*SECRET*"),
             EnvironmentVariablePattern::new_case_insensitive("*TOKEN*"),
         ];
+        #[cfg(windows)]
+        env_map.retain(|k| !matches_any(k, &default_excludes));
+        #[cfg(not(windows))]
         env_map.retain(|k, _| !matches_any(k, &default_excludes));
     }
 
     // Step 3 - Apply custom excludes.
     if !policy.exclude.is_empty() {
+        #[cfg(windows)]
+        env_map.retain(|k| !matches_any(k, &policy.exclude));
+        #[cfg(not(windows))]
         env_map.retain(|k, _| !matches_any(k, &policy.exclude));
     }
 
     // Step 4 - Apply user-provided overrides.
-    apply_env_overlay(&mut env_map, policy.r#set.clone());
+    #[cfg(windows)]
+    let mut env_map = env_map.with_overlay(policy.r#set.clone());
+    #[cfg(not(windows))]
+    env_map.extend(policy.r#set.clone());
 
     // Step 5 - If include_only is non-empty, keep only the matching vars.
     if !policy.include_only.is_empty() {
+        #[cfg(windows)]
+        env_map.retain(|k| matches_any(k, &policy.include_only));
+        #[cfg(not(windows))]
         env_map.retain(|k, _| matches_any(k, &policy.include_only));
     }
 
     // Step 6 - Populate the thread ID environment variable when provided.
     if let Some(thread_id) = thread_id {
-        apply_env_overlay(
-            &mut env_map,
-            HashMap::from([(CODEX_THREAD_ID_ENV_VAR.to_string(), thread_id.to_string())]),
-        );
+        env_map.insert(CODEX_THREAD_ID_ENV_VAR.to_string(), thread_id.to_string());
     }
 
+    #[cfg(windows)]
+    let env_map = env_map.into_map();
     env_map
 }
 

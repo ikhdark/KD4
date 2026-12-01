@@ -17,6 +17,7 @@ use crate::engine::ScopedRunGate;
 use crate::engine::command_runner::CommandRunResult;
 use crate::engine::dispatcher;
 use crate::engine::output_parser;
+use crate::engine::output_parser::OutputParseError;
 use crate::schema::NullableString;
 use crate::schema::SessionStartCommandInput;
 use crate::schema::SubagentStartCommandInput;
@@ -101,14 +102,13 @@ pub(crate) fn preview(
     request: &SessionStartRequest,
     gate: &ScopedRunGate<'_>,
 ) -> Vec<HookRunSummary> {
-    dispatcher::select_handlers(
+    dispatcher::matching_handlers(
         handlers,
         request.target.event_name(),
         Some(request.target.matcher_input()),
     )
-    .into_iter()
     .filter(|handler| gate.admits(handler))
-    .map(|handler| dispatcher::running_summary(&handler))
+    .map(dispatcher::running_summary)
     .collect()
 }
 
@@ -119,12 +119,13 @@ pub(crate) async fn run(
     turn_id: Option<String>,
     gate: &ScopedRunGate<'_>,
 ) -> ContextInjectingHookOutcome {
-    let mut matched = dispatcher::select_handlers(
+    let matched: Vec<_> = dispatcher::matching_handlers(
         handlers,
         request.target.event_name(),
         Some(request.target.matcher_input()),
-    );
-    matched.retain(|handler| gate.claim(handler));
+    )
+    .filter_map(|handler| gate.claim(handler))
+    .collect();
     if matched.is_empty() {
         return ContextInjectingHookOutcome::default();
     }
@@ -236,75 +237,64 @@ fn parse_completed(
             status = HookRunStatus::Failed;
             entries.push(HookOutputEntry {
                 kind: HookOutputEntryKind::Error,
-                text: error.to_string(),
+                text: common::command_failure_message(error, &run_result.stderr),
             });
         }
         None => match run_result.exit_code {
             Some(0) => {
-                let trimmed_stdout = run_result.stdout.trim();
-                if trimmed_stdout.is_empty() {
-                } else if let Some(parsed) = match handler.event_name {
-                    HookEventName::SessionStart => {
-                        output_parser::parse_session_start(&run_result.stdout)
+                let parse: fn(&str) -> _ = match handler.event_name {
+                    HookEventName::SessionStart => output_parser::parse_session_start,
+                    HookEventName::SubagentStart => output_parser::parse_subagent_start,
+                    event_name => panic!("expected start hook event, got {event_name:?}"),
+                };
+                match parse(&run_result.stdout) {
+                    Ok(parsed) => {
+                        if let Some(system_message) = parsed.universal.system_message {
+                            entries.push(HookOutputEntry {
+                                kind: HookOutputEntryKind::Warning,
+                                text: system_message,
+                            });
+                        }
+                        if let Some(additional_context) = parsed.additional_context {
+                            common::append_additional_context(
+                                &mut entries,
+                                &mut additional_contexts_for_model,
+                                additional_context,
+                            );
+                        }
+                        let _ = parsed.universal.suppress_output;
+                        if handler.event_name == HookEventName::SessionStart
+                            && !parsed.universal.continue_processing
+                        {
+                            status = HookRunStatus::Stopped;
+                            should_stop = true;
+                            stop_reason = parsed.universal.stop_reason.clone();
+                            if let Some(stop_reason_text) = parsed.universal.stop_reason {
+                                entries.push(HookOutputEntry {
+                                    kind: HookOutputEntryKind::Stop,
+                                    text: stop_reason_text,
+                                });
+                            }
+                        }
                     }
-                    HookEventName::SubagentStart => {
-                        output_parser::parse_subagent_start(&run_result.stdout)
-                    }
-                    event_name => {
-                        panic!("expected start hook event, got {event_name:?}")
-                    }
-                } {
-                    if let Some(system_message) = parsed.universal.system_message {
-                        entries.push(HookOutputEntry {
-                            kind: HookOutputEntryKind::Warning,
-                            text: system_message,
-                        });
-                    }
-                    if let Some(additional_context) = parsed.additional_context {
+                    Err(OutputParseError::Empty) => {}
+                    Err(OutputParseError::NonJson) => {
                         common::append_additional_context(
                             &mut entries,
                             &mut additional_contexts_for_model,
-                            additional_context,
+                            run_result.stdout.trim().to_string(),
                         );
                     }
-                    let _ = parsed.universal.suppress_output;
-                    if handler.event_name == HookEventName::SessionStart
-                        && !parsed.universal.continue_processing
-                    {
-                        status = HookRunStatus::Stopped;
-                        should_stop = true;
-                        stop_reason = parsed.universal.stop_reason.clone();
-                        if let Some(stop_reason_text) = parsed.universal.stop_reason {
-                            entries.push(HookOutputEntry {
-                                kind: HookOutputEntryKind::Stop,
-                                text: stop_reason_text,
-                            });
-                        }
+                    Err(error) => {
+                        status = HookRunStatus::Failed;
+                        entries.push(HookOutputEntry {
+                            kind: HookOutputEntryKind::Error,
+                            text: common::output_parse_error_message(
+                                &format!("{:?}", handler.event_name),
+                                &error,
+                            ),
+                        });
                     }
-                } else if output_parser::looks_like_json(&run_result.stdout) {
-                    status = HookRunStatus::Failed;
-                    entries.push(HookOutputEntry {
-                        kind: HookOutputEntryKind::Error,
-                        text: match handler.event_name {
-                            HookEventName::SessionStart => {
-                                "hook returned invalid session start JSON output"
-                            }
-                            HookEventName::SubagentStart => {
-                                "hook returned invalid subagent start JSON output"
-                            }
-                            event_name => {
-                                panic!("expected start hook event, got {event_name:?}")
-                            }
-                        }
-                        .to_string(),
-                    });
-                } else {
-                    let additional_context = trimmed_stdout.to_string();
-                    common::append_additional_context(
-                        &mut entries,
-                        &mut additional_contexts_for_model,
-                        additional_context,
-                    );
                 }
             }
             Some(exit_code) => {

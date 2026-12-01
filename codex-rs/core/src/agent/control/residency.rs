@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::Weak;
 use std::time::Duration;
+use tokio::sync::OwnedRwLockWriteGuard;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -76,6 +77,12 @@ enum UnloadOneResult {
     Reserved(V2ResidencySlot),
     WaitingForLateShutdown,
     Retry,
+    Unavailable,
+}
+
+enum EvictionPreparation {
+    Ready(Arc<CodexThread>, OwnedRwLockWriteGuard<()>),
+    Stale,
     Unavailable,
 }
 
@@ -204,59 +211,89 @@ impl V2Residency {
         }
         let deadline = Instant::now() + RESIDENCY_ACQUISITION_TIMEOUT;
         let result = timeout_at(deadline, async {
-        let mut attempted = HashSet::new();
-        loop {
-            if Instant::now() >= deadline {
-                return Err(residency_acquisition_timeout());
-            }
-            if self.try_reserve_pending_slot(capacity, deadline) {
-                return Ok(V2ResidencySlot {
-                    residency: Arc::clone(&self),
-                    active: true,
-                });
-            }
-            match self
-                .try_unload_one_resident(
-                    manager,
-                    protected_thread_id,
-                    &mut attempted,
-                    deadline,
-                )
-                .await
-            {
-                UnloadOneResult::Reserved(slot) => {
-                    // An eviction transfers its charge atomically, but a role
-                    // may now request less capacity than existing occupancy.
-                    let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let fits = state.residents.len().saturating_add(state.pending_slots)
-                        .saturating_add(state.evicting.len()) <= capacity;
-                    drop(state);
-                    if fits { return Ok(slot); }
-                    drop(slot);
-                    return Err(CodexErr::AgentLimitReached { max_threads: capacity });
+            let mut attempted = HashSet::new();
+            let mut deferred = HashSet::new();
+            let mut retrying_deferred = false;
+            loop {
+                if Instant::now() >= deadline {
+                    return Err(residency_acquisition_timeout());
                 }
-                UnloadOneResult::WaitingForLateShutdown => {
-                    // Cleanup retains occupancy. An undelivered slot releases itself on drop.
-                    return Err(CodexErr::AgentLimitReached {
-                        max_threads: capacity,
-                    });
+                if let Some(slot) = self.try_reserve_pending_slot(capacity, deadline) {
+                    return Ok(slot);
                 }
-                UnloadOneResult::Retry => continue,
-                UnloadOneResult::Unavailable => {
-                    return Err(CodexErr::AgentLimitReached {
-                        max_threads: capacity,
-                    });
+                match self
+                    .try_unload_one_resident(
+                        manager,
+                        protected_thread_id,
+                        &mut attempted,
+                        (!retrying_deferred).then_some(&mut deferred),
+                        deadline,
+                    )
+                    .await
+                {
+                    UnloadOneResult::Reserved(slot) => {
+                        // The confirmed eviction atomically transferred its charge.
+                        // Under a lowered cap, release surplus charges and keep
+                        // reclaiming under the same deadline until the slot fits.
+                        let state = self
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let fits = state
+                            .residents
+                            .len()
+                            .saturating_add(state.pending_slots)
+                            .saturating_add(state.evicting.len())
+                            <= capacity;
+                        drop(state);
+                        if fits {
+                            return Ok(slot);
+                        }
+                        drop(slot);
+                    }
+                    UnloadOneResult::WaitingForLateShutdown => {
+                        // The detached cleanup still owns its charge; reserve only
+                        // if a separate release made space (or cleanup just finished).
+                        return self.try_reserve_pending_slot(capacity, deadline).ok_or(
+                            CodexErr::AgentLimitReached {
+                                max_threads: capacity,
+                            },
+                        );
+                    }
+                    UnloadOneResult::Retry => {}
+                    UnloadOneResult::Unavailable => {
+                        // A pending slot or resident may have been released during
+                        // the scan. Recheck atomically before returning capacity.
+                        if let Some(slot) = self.try_reserve_pending_slot(capacity, deadline) {
+                            return Ok(slot);
+                        }
+                        if deferred.is_empty() {
+                            return Err(CodexErr::AgentLimitReached {
+                                max_threads: capacity,
+                            });
+                        }
+                        // All other candidates had a chance. If time remains, retry
+                        // only the candidates deferred by the first pass's fair share.
+                        for thread_id in deferred.drain() {
+                            attempted.remove(&thread_id);
+                        }
+                        retrying_deferred = true;
+                    }
                 }
             }
-        }
-        }).await;
+        })
+        .await;
         if Instant::now() >= deadline {
             return Err(residency_acquisition_timeout());
         }
         result.map_err(|_| residency_acquisition_timeout())?
     }
 
-    fn try_reserve_pending_slot(&self, capacity: usize, deadline: Instant) -> bool {
+    fn try_reserve_pending_slot(
+        self: &Arc<Self>,
+        capacity: usize,
+        deadline: Instant,
+    ) -> Option<V2ResidencySlot> {
         let mut state = self
             .state
             .lock()
@@ -268,13 +305,16 @@ impl V2Residency {
             .saturating_add(state.evicting.len())
             >= capacity
         {
-            return false;
+            return None;
         }
         if Instant::now() >= deadline {
-            return false;
+            return None;
         }
         state.pending_slots += 1;
-        true
+        Some(V2ResidencySlot {
+            residency: Arc::clone(self),
+            active: true,
+        })
     }
 
     async fn try_unload_one_resident(
@@ -282,75 +322,57 @@ impl V2Residency {
         manager: &Arc<ThreadManagerState>,
         protected_thread_id: Option<ThreadId>,
         attempted: &mut HashSet<ThreadId>,
+        mut deferred: Option<&mut HashSet<ThreadId>>,
         deadline: Instant,
     ) -> UnloadOneResult {
-        let candidates_to_scan = self.resident_count();
-        for _ in 0..candidates_to_scan {
+        let candidates_to_scan = self.candidate_count(protected_thread_id, attempted);
+        for remaining in (1..=candidates_to_scan).rev() {
             if Instant::now() >= deadline {
                 return UnloadOneResult::Retry;
             }
-            let Some(claim) = self.claim_lru_candidate(protected_thread_id, deadline) else {
+            let Some(claim) = self.claim_lru_candidate(protected_thread_id, attempted, deadline)
+            else {
                 return UnloadOneResult::Unavailable;
             };
             let candidate_thread_id = claim.resident.thread_id;
-            if !attempted.insert(candidate_thread_id) {
-                claim.restore();
-                continue;
-            }
-            let publication = manager
-                .acquire_thread_registry_lease(candidate_thread_id)
-                .await;
-            if !self.is_current_claim(&claim) {
-                return UnloadOneResult::Retry;
-            }
-            let Some(candidate_thread) = manager
-                .get_thread(candidate_thread_id)
-                .await
-                .ok()
-                .filter(|thread| claim.resident.matches(thread) && is_resident_candidate(thread))
-            else {
-                // A generic detach is not a drain receipt. Neither evict a
-                // replacement nor release the old generation's charge here.
-                claim.restore();
-                continue;
-            };
-            if Instant::now() >= deadline {
-                return UnloadOneResult::Retry;
-            }
-            // Idleness alone is not ownership: exclude newly accepted input
-            // through materialization, irreversible shutdown and exact removal.
-            let Some(residency_pin) = candidate_thread.try_pin_for_eviction() else {
-                claim.restore();
-                continue;
-            };
-            if !is_unloadable(candidate_thread.as_ref()).await {
-                claim.restore();
-                continue;
-            }
+            attempted.insert(candidate_thread_id);
+
+            // Share the reversible preparation budget among the remaining
+            // candidates, including on the deferred pass. Leave one share for
+            // that pass when a candidate already yielded on the first pass.
             let now = Instant::now();
-            if now >= deadline {
-                return UnloadOneResult::Retry;
-            }
-            let materialize_deadline = deadline.min(now + RESIDENCY_MATERIALIZE_TIMEOUT);
-            match timeout_at(
-                materialize_deadline,
-                candidate_thread.try_ensure_rollout_materialized(),
+            let reserve_for_deferred = deferred
+                .as_ref()
+                .is_some_and(|deferred| !deferred.is_empty());
+            let shares = remaining.saturating_add(usize::from(reserve_for_deferred));
+            let shares = u32::try_from(shares).unwrap_or(u32::MAX);
+            let preparation_deadline = now + deadline.saturating_duration_since(now) / shares;
+            let preparation = timeout_at(
+                preparation_deadline,
+                self.prepare_eviction(manager, &claim, deadline),
             )
-            .await
-            {
-                Ok(Ok(())) if Instant::now() < materialize_deadline => {}
-                Ok(Err(err)) => {
-                    warn!("failed to materialize v2 resident thread {candidate_thread_id}: {err}");
+            .await;
+            let (candidate_thread, residency_pin) = match preparation {
+                Ok(EvictionPreparation::Ready(thread, pin))
+                    if Instant::now() < preparation_deadline =>
+                {
+                    (thread, pin)
+                }
+                Ok(EvictionPreparation::Stale) => return UnloadOneResult::Retry,
+                Ok(EvictionPreparation::Unavailable) => {
                     claim.restore();
                     continue;
                 }
-                Ok(Ok(())) | Err(_) => {
-                    warn!("timed out materializing v2 resident thread {candidate_thread_id}");
+                Ok(EvictionPreparation::Ready(_, _)) | Err(_) => {
+                    if preparation_deadline < deadline
+                        && let Some(deferred) = deferred.as_mut()
+                    {
+                        deferred.insert(candidate_thread_id);
+                    }
                     claim.restore();
                     continue;
                 }
-            }
-            drop(publication);
+            };
             let (completion_tx, mut completion_rx) = oneshot::channel();
             let manager = Arc::clone(manager);
             if Instant::now() >= deadline {
@@ -393,17 +415,84 @@ impl V2Residency {
         UnloadOneResult::Unavailable
     }
 
-    fn resident_count(&self) -> usize {
-        self.state
+    async fn prepare_eviction(
+        &self,
+        manager: &ThreadManagerState,
+        claim: &V2EvictionClaim,
+        deadline: Instant,
+    ) -> EvictionPreparation {
+        let candidate_thread_id = claim.resident.thread_id;
+        let publication = manager
+            .acquire_thread_registry_lease(candidate_thread_id)
+            .await;
+        if !self.is_current_claim(claim) {
+            return EvictionPreparation::Stale;
+        }
+        let Some(candidate_thread) = manager
+            .get_thread(candidate_thread_id)
+            .await
+            .ok()
+            .filter(|thread| claim.resident.matches(thread) && is_resident_candidate(thread))
+        else {
+            // Neither detach nor a replacement proves retirement.
+            return EvictionPreparation::Unavailable;
+        };
+        if Instant::now() >= deadline {
+            return EvictionPreparation::Unavailable;
+        }
+        // Idleness alone is not ownership: exclude newly accepted input
+        // through materialization, irreversible shutdown and exact removal.
+        let Some(residency_pin) = candidate_thread.try_pin_for_eviction() else {
+            return EvictionPreparation::Unavailable;
+        };
+        if !is_unloadable(candidate_thread.as_ref()).await {
+            return EvictionPreparation::Unavailable;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return EvictionPreparation::Unavailable;
+        }
+        let materialize_deadline = deadline.min(now + RESIDENCY_MATERIALIZE_TIMEOUT);
+        match timeout_at(
+            materialize_deadline,
+            candidate_thread.try_ensure_rollout_materialized(),
+        )
+        .await
+        {
+            Ok(Ok(())) if Instant::now() < materialize_deadline => {}
+            Ok(Err(err)) => {
+                warn!("failed to materialize v2 resident thread {candidate_thread_id}: {err}");
+                return EvictionPreparation::Unavailable;
+            }
+            Ok(Ok(())) | Err(_) => {
+                warn!("timed out materializing v2 resident thread {candidate_thread_id}");
+                return EvictionPreparation::Unavailable;
+            }
+        }
+        drop(publication);
+        EvictionPreparation::Ready(candidate_thread, residency_pin)
+    }
+
+    fn candidate_count(
+        &self,
+        protected_thread_id: Option<ThreadId>,
+        attempted: &HashSet<ThreadId>,
+    ) -> usize {
+        let state = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
             .residents
-            .len()
+            .iter()
+            .filter(|resident| state.can_claim(resident.thread_id, protected_thread_id, attempted))
+            .count()
     }
 
     fn claim_lru_candidate(
         self: &Arc<Self>,
         protected_thread_id: Option<ThreadId>,
+        attempted: &HashSet<ThreadId>,
         deadline: Instant,
     ) -> Option<V2EvictionClaim> {
         let mut state = self
@@ -416,9 +505,7 @@ impl V2Residency {
                 return None;
             }
             let resident = state.residents.pop_front()?;
-            if Some(resident.thread_id) == protected_thread_id
-                || state.evicting.contains_key(&resident.thread_id)
-            {
+            if !state.can_claim(resident.thread_id, protected_thread_id, attempted) {
                 state.residents.push_back(resident);
                 continue;
             }
@@ -555,6 +642,19 @@ impl V2Residency {
         }
         let _ = claim.completion.send(true);
         true
+    }
+}
+
+impl V2ResidencyState {
+    fn can_claim(
+        &self,
+        thread_id: ThreadId,
+        protected_thread_id: Option<ThreadId>,
+        attempted: &HashSet<ThreadId>,
+    ) -> bool {
+        Some(thread_id) != protected_thread_id
+            && !attempted.contains(&thread_id)
+            && !self.evicting.contains_key(&thread_id)
     }
 }
 

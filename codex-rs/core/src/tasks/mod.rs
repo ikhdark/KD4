@@ -302,7 +302,7 @@ fn bool_tag(value: bool) -> &'static str {
 /// [`Session`] and executed on a background Tokio task. The trait is
 /// intentionally small: implementers identify themselves via
 /// [`SessionTask::kind`], perform their work in [`SessionTask::run`], and may
-/// release resources in [`SessionTask::abort`].
+/// publish task-specific results in [`SessionTask::finalize`].
 pub(crate) trait SessionTask: Send + Sync + 'static {
     /// Describes the type of work the task performs so the session can
     /// surface it in telemetry and UI.
@@ -329,15 +329,16 @@ pub(crate) trait SessionTask: Send + Sync + 'static {
         cancellation_token: CancellationToken,
     ) -> BoxFuture<'static, SessionTaskResult>;
 
-    /// Gives the task a chance to perform cleanup after an abort.
-    ///
-    /// The default implementation is a no-op; override this if additional
-    /// teardown or notifications are required once
-    /// [`Session::abort_all_tasks`] cancels the task.
-    fn abort<'a>(&'a self, session: Arc<Session>, ctx: Arc<TurnContext>) -> BoxFuture<'a, ()> {
-        Box::pin(async move {
-            let _ = (session, ctx);
-        })
+    /// Publish or clean up task-specific state after the terminal owner has
+    /// quiesced the worker and before the terminal history barrier.
+    /// The abort reason, if any, is from the owner that cancelled the worker.
+    fn finalize<'a>(
+        &'a self,
+        _session: &'a Session,
+        _ctx: &'a TurnContext,
+        _abort_reason: Option<&'a TurnAbortReason>,
+    ) -> Option<BoxFuture<'a, ()>> {
+        None
     }
 }
 
@@ -903,8 +904,10 @@ impl Session {
                 let supervisor_session = Arc::clone(self);
                 let supervisor_turn_id = turn_context.sub_id.clone();
                 let usage_telemetry = turn_context.session_telemetry.clone();
-                self.services.agent_control.task_coordinator()
-                    .begin_task_usage(self.thread_id, &turn_context);
+                if !regular {
+                    self.services.agent_control.task_coordinator()
+                        .begin_task_usage(self.thread_id, &turn_context);
+                }
                 let supervisor_handle = tokio::spawn(
                     async move {
                         supervisor_session
@@ -1541,6 +1544,8 @@ impl Session {
         self.services
             .code_mode_service
             .retire_delivery_turn(&finalization.task.turn_context.sub_id);
+        self.hooks()
+            .finish_turn(self.session_id().into(), &finalization.task.turn_context.sub_id);
         drop(finalization.task._agent_execution_guard.take());
         let mut active = self.active_turn.lock().await;
         if active.as_ref().is_some_and(|active_turn| {
@@ -1557,6 +1562,11 @@ impl Session {
         if let Some(permit) = finalization.permit.as_ref() {
             permit.mark_interaction_released();
         }
+        tracing::info!(target: "codex_task_observation", schema_version = 1,
+            thread_id = %self.thread_id, turn_id = %finalization.task.turn_context.sub_id,
+            phase = "interaction_released", clock = "unix_wall_ms",
+            at_unix_ms = chrono::Utc::now().timestamp_millis(),
+            "task boundary observation");
         detached
     }
 
@@ -1738,9 +1748,15 @@ impl Session {
             if !finalization.terminal_post_dispatch_completed {
                 // Commit the result before polling cleanup or wake, which
                 // can panic. Recovery must not replay a settled dispatch.
-                finalization.terminal_post_dispatch_completed = self
-                    .finish_terminal_event_dispatch(&turn_context, &published_event)
-                    .await;
+                // The durable reconciliation and mailbox delivery are keyed
+                // to this event. Timeout leaves the same event with the retry
+                // owner, rather than re-publishing it or sampling another turn.
+                finalization.terminal_post_dispatch_completed = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    self.finish_terminal_event_dispatch(&turn_context, &published_event),
+                )
+                .await
+                .unwrap_or(false);
             }
             if flush_and_observe_idle {
                 let _ = self.flush_rollout().await;
@@ -1749,10 +1765,24 @@ impl Session {
                 }
             }
         };
-        if restart_allowed {
-            // Give the healthy path its existing order. The timer releases
-            // only the wake observer: the same dispatch and cleanup continue
-            // under the tracked terminal owner, even if wake panics.
+        let has_parent_dispatch = turn_context.multi_agent_version
+            == MultiAgentVersion::V2
+            && matches!(
+                &turn_context.session_source,
+                codex_protocol::protocol::SessionSource::SubAgent(
+                    codex_protocol::protocol::SubAgentSource::ThreadSpawn { agent_path: Some(_), .. }
+                )
+            );
+        if restart_allowed && !has_parent_dispatch {
+            // Independent ready work can use the released interaction slot
+            // without waiting for optional flush or idle bookkeeping.
+            let ((), wake_result) = tokio::join!(after_publication, AssertUnwindSafe(wake).catch_unwind());
+            if let Err(payload) = wake_result {
+                std::panic::resume_unwind(payload);
+            }
+        } else if restart_allowed {
+            // Give child handoff its healthy-path order ahead of local reuse
+            // of the child slot, without turning a stalled handoff into a fence.
             tokio::pin!(after_publication);
             tokio::select! {
                 biased;
@@ -1800,9 +1830,21 @@ impl Session {
             finalization.task.cancellation_token.cancel();
         }
 
-        // Descendant interrupt delivery may await discovery or a warning
-        // append. Poll it alongside quiescence so it cannot delay escalation.
         let interrupted = finalization.abort_reason == Some(TurnAbortReason::Interrupted);
+        let known_fatal_error = match &finalization.outcome {
+            TurnTerminalOutcome::WorkerJoinFailed(_) => true,
+            TurnTerminalOutcome::ReturnedError(error) if finalization.abort_reason.is_none() => {
+                failed_turn_stops_agents(&error.to_error_event(None), &finalization.outcome)
+            }
+            TurnTerminalOutcome::Completed { .. } if finalization.abort_reason.is_none() => {
+                turn_context.terminal_error.lock().await.as_ref().is_some_and(|error| {
+                    failed_turn_stops_agents(error, &finalization.outcome)
+                })
+            }
+            _ => false,
+        };
+        // Enqueue owned descendant stops alongside worker quiescence, before
+        // history, command cleanup, and extension callbacks can stall it.
         tokio::join!(
             quiesce_turn_tasks(&mut finalization.task, requires_abort_cleanup),
             async {
@@ -1810,6 +1852,8 @@ impl Session {
                     // Reparented/detached and earlier-turn children are
                     // outside this turn's ownership fence.
                     self.interrupt_turn_owned_agents(&turn_context, false).await;
+                } else if known_fatal_error {
+                    self.interrupt_spawned_agents_after_failed_turn(&turn_context).await;
                 }
             },
         );
@@ -1824,10 +1868,14 @@ impl Session {
         // Settle request counts before abort/lifecycle observers can close the
         // actor's metric scope. No persistence or extension callback is awaited.
         let usage_changed = self.settle_terminal_task_usage(&turn_context).await;
-        if requires_abort_cleanup {
-            Arc::clone(&finalization.task.task)
-                .abort(Arc::clone(self), Arc::clone(&turn_context))
-                .await;
+        let task_abort_reason = finalization
+            .abort_reason
+            .as_ref()
+            .filter(|_| requires_abort_cleanup);
+        if let Some(finalize) =
+            finalization.task.task.finalize(self, &turn_context, task_abort_reason)
+        {
+            finalize.await;
         }
         if usage_changed {
             self.send_token_count_event(turn_context.as_ref()).await;
@@ -2007,12 +2055,14 @@ impl Session {
                 })
         });
         if let Some(error) = error.as_ref()
+            && !known_fatal_error
             && (abort_reason.is_none()
                 || matches!(
                     finalization.outcome,
                     TurnTerminalOutcome::WorkerJoinFailed(_)
                 ))
         {
+            // Preserve the fallback for terminal errors recorded during cleanup.
             if failed_turn_stops_agents(error, &finalization.outcome) {
                 self.interrupt_spawned_agents_after_failed_turn(&turn_context)
                     .await;
@@ -2320,7 +2370,7 @@ impl Session {
             });
     }
 
-    /// Stop request for agents that a failed turn left running. With a turn
+    /// Stop request for agents a failed or interrupted turn may have left running. With a turn
     /// id it applies only to that turn. Returns whether such a turn was
     /// remembered; the agents may already have finished.
     pub(crate) async fn interrupt_agents_left_running_by_failed_turn(
@@ -2386,7 +2436,7 @@ impl Session {
                 },
             )
             .await;
-        if failed && needs_retry {
+        if needs_retry {
             self.remember_failed_turn_stop_target(turn_context);
         }
         if let Some(message) = message {

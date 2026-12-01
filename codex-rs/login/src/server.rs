@@ -11,12 +11,11 @@
 //! This module therefore keeps the user-facing error path and the structured-log path separate.
 //! Returned `io::Error` values still carry the detail needed by CLI/browser callers, while
 //! structured logs only emit explicitly reviewed fields plus redacted URL/error values.
-use std::io::Cursor;
-use std::io::Read;
-use std::io::Write;
-use std::io::{self};
-use std::net::SocketAddr;
-use std::net::TcpStream;
+use std::convert::Infallible;
+use std::io;
+use std::net::Ipv4Addr;
+use std::net::SocketAddrV4;
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -42,16 +41,25 @@ use crate::token_data::TokenData;
 use crate::token_data::parse_chatgpt_jwt_claims;
 use base64::Engine;
 use chrono::Utc;
+use http::HeaderValue;
+use http::Response;
+use http::StatusCode;
+use http::header::CONTENT_TYPE;
+use http::header::LOCATION;
+use http_body_util::Full;
+use hyper::body::Bytes;
+use hyper_util::rt::TokioIo;
+use hyper_util::rt::TokioTimer;
 use codex_config::types::AuthCredentialsStoreMode;
 use codex_protocol::auth::AuthMode;
 use codex_utils_template::Template;
 use rand::Rng;
 use serde_json::Value as JsonValue;
-use tiny_http::Header;
-use tiny_http::Request;
-use tiny_http::Response;
-use tiny_http::Server;
-use tiny_http::StatusCode;
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
+use tokio::task::JoinSet;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use tracing::error;
 use tracing::info;
 use tracing::warn;
@@ -61,6 +69,10 @@ pub(super) const DEFAULT_ISSUER: &str = "https://auth.openai.com";
 const DEFAULT_PORT: u16 = 1455;
 // Keep in sync with the Codex CLI Hydra redirect URI allow-list.
 const FALLBACK_PORT: u16 = 1457;
+const DISPLAY_GRACE: Duration = Duration::from_secs(60);
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONNECTIONS: usize = 16;
+type CallbackResponse = Response<Full<Bytes>>;
 static LOGIN_ERROR_PAGE_TEMPLATE: LazyLock<Template> = LazyLock::new(|| {
     Template::parse(include_str!("assets/error.html"))
         .unwrap_or_else(|err| panic!("login error page template must parse: {err}"))
@@ -116,36 +128,46 @@ pub struct LoginServer {
     pub actual_port: u16,
     _server_handle: tokio::task::JoinHandle<io::Result<LoginCallbackResult>>,
     completion: tokio::sync::oneshot::Receiver<io::Result<LoginCallbackResult>>,
-    shutdown_handle: ShutdownHandle,
+    cancel_on_drop: CancelUnfinishedLogin,
 }
 
 impl LoginServer {
     /// Waits for the login callback loop to finish.
-    pub async fn block_until_done(self) -> io::Result<()> {
+    pub async fn block_until_done(mut self) -> io::Result<()> {
         // The CLI owns the runtime: credential commit alone is too early to
         // exit while the browser still needs the local redirect/success page.
         // App-server callers keep the commit-only callback-metadata API below.
-        self._server_handle
+        (&mut self._server_handle)
             .await
             .map_err(|err| io::Error::other(format!("login server thread panicked: {err:?}")))?
             .map(|_| ())
     }
 
     /// Waits for login to finish and returns allowlisted callback metadata.
-    pub async fn block_until_done_with_callback_result(self) -> io::Result<LoginCallbackResult> {
-        self.completion
+    pub async fn block_until_done_with_callback_result(mut self) -> io::Result<LoginCallbackResult> {
+        (&mut self.completion)
             .await
             .map_err(|err| io::Error::other(format!("login server thread panicked: {err:?}")))?
     }
 
     /// Requests shutdown of the callback server.
     pub fn cancel(&self) {
-        self.shutdown_handle.shutdown();
+        self.cancel_on_drop.0.shutdown();
     }
 
     /// Returns a cloneable cancel handle for the running server.
     pub fn cancel_handle(&self) -> ShutdownHandle {
-        self.shutdown_handle.clone()
+        self.cancel_on_drop.0.clone()
+    }
+}
+
+struct CancelUnfinishedLogin(ShutdownHandle);
+
+impl Drop for CancelUnfinishedLogin {
+    fn drop(&mut self) {
+        // The admission gate leaves committed (or committing) logins alone,
+        // including the browser grace after a callback-result waiter returns.
+        self.0.shutdown();
     }
 }
 
@@ -183,41 +205,57 @@ impl ShutdownHandle {
 }
 
 /// Starts a local callback server and returns the browser auth URL.
-pub fn run_login_server(opts: ServerOptions) -> io::Result<LoginServer> {
-    let server = bind_server(opts.port)?;
-    start_login_server(opts, server)
+pub fn run_login_server(mut opts: ServerOptions) -> io::Result<LoginServer> {
+    normalize_login_options(&mut opts)?;
+    let (listener, prepared) = prepare_login(&opts)?;
+    start_login_server(opts, listener, prepared)
 }
 
-/// Bind outside the async worker; cancellation before binding completes starts no login workers.
-pub async fn run_login_server_async(opts: ServerOptions) -> io::Result<LoginServer> {
-    let port = opts.port;
-    let server = tokio::task::spawn_blocking(move || bind_server(port))
-        .await
-        .map_err(io::Error::other)??;
-    start_login_server(opts, server)
+/// Bind and capture credential-store authority outside the async worker.
+pub async fn run_login_server_async(mut opts: ServerOptions) -> io::Result<LoginServer> {
+    normalize_login_options(&mut opts)?;
+    let (opts, listener, prepared) = tokio::task::spawn_blocking(move || {
+        let (listener, prepared) = prepare_login(&opts)?;
+        Ok::<_, io::Error>((opts, listener, prepared))
+    })
+    .await
+    .map_err(io::Error::other)??;
+    start_login_server(opts, listener, prepared)
 }
 
-fn start_login_server(opts: ServerOptions, server: Server) -> io::Result<LoginServer> {
+pub(crate) fn normalize_login_options(opts: &mut ServerOptions) -> io::Result<()> {
+    let issuer = url::Url::parse(&opts.issuer)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid OAuth issuer"))?;
+    let context = crate::auth::OAuthContext {
+        issuer: issuer.as_str().trim_end_matches('/').to_owned(),
+        client_id: opts.client_id.clone(),
+    };
+    context.endpoint("/oauth/token")?;
+    opts.issuer = context.issuer;
+    Ok(())
+}
+
+fn prepare_login(opts: &ServerOptions) -> io::Result<(TcpListener, Arc<PreparedAuthCommit>)> {
+    let listener = bind_server(opts.port)?;
     let prepared = Arc::new(PreparedAuthCommit::new(
         &opts.codex_home,
         opts.cli_auth_credentials_store_mode,
         opts.auth_keyring_backend_kind,
     )?);
+    Ok((listener, prepared))
+}
+
+fn start_login_server(
+    opts: ServerOptions,
+    listener: TcpListener,
+    prepared: Arc<PreparedAuthCommit>,
+) -> io::Result<LoginServer> {
+    let actual_port = listener.local_addr()?.port();
+    let listener = tokio::net::TcpListener::from_std(listener)?;
     let admission = Arc::new(std::sync::atomic::AtomicU8::new(0));
-    let (completion_tx, completion) = tokio::sync::oneshot::channel();
+    let (completion_tx, completion) = oneshot::channel();
     let pkce = generate_pkce();
     let state = opts.force_state.clone().unwrap_or_else(generate_state);
-
-    let actual_port = match server.server_addr().to_ip() {
-        Some(addr) => addr.port(),
-        None => {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrInUse,
-                "Unable to determine the server port",
-            ));
-        }
-    };
-    let server = Arc::new(server);
 
     let redirect_uri = format!("http://localhost:{actual_port}/auth/callback");
     let auth_url = build_authorize_url(
@@ -228,60 +266,37 @@ fn start_login_server(opts: ServerOptions, server: Server) -> io::Result<LoginSe
         &state,
         opts.forced_chatgpt_workspace_id.as_deref(),
     );
-
-    if opts.open_browser {
-        let _ = webbrowser::open(&auth_url);
-    }
-
-    // Map blocking reads from server.recv() to an async channel.
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Request>(16);
-    let _server_handle = {
-        let server = server.clone();
-        thread::spawn(move || -> io::Result<()> {
-            while let Ok(request) = server.recv() {
-                match tx.blocking_send(request) {
-                    Ok(()) => {}
-                    Err(error) => {
-                        eprintln!("Failed to send request to channel: {error}");
-                        return Err(io::Error::other("Failed to send request to channel"));
-                    }
-                }
-            }
-            Ok(())
-        })
-    };
-
+    let open_browser = opts.open_browser;
     let shutdown_notify = Arc::new(tokio::sync::Notify::new());
     let server_handle = {
         let shutdown_notify = shutdown_notify.clone();
         let admission = admission.clone();
-        let server = server;
         tokio::spawn(async move {
+            let (requests, mut incoming) = mpsc::channel(MAX_CONNECTIONS);
+            let mut connections = JoinSet::new();
             let mut completion_tx = Some(completion_tx);
             let mut callback_result: Option<LoginCallbackResult> = None;
             let mut display_deadline = None;
             let result = loop {
                 tokio::select! {
-                    _ = async {
-                        match display_deadline {
-                            Some(deadline) => tokio::time::sleep_until(deadline).await,
-                            None => std::future::pending::<()>().await,
-                        }
-                    } => break callback_result.ok_or_else(|| io::Error::other("Login was not completed")),
+                    biased;
                     _ = shutdown_notify.notified() => {
-                        break Err(io::Error::other("Login was not completed"));
+                        break Err(io::Error::new(io::ErrorKind::Interrupted, "Login cancelled"));
                     }
-                    maybe_req = rx.recv() => {
-                        let Some(req) = maybe_req else {
-                            break Err(io::Error::other("Login was not completed"));
-                        };
-
-                        let url_raw = req.url().to_string();
+                    _ = wait_for_display_deadline(display_deadline) => {
+                        break callback_result.ok_or_else(|| io::Error::other("Login was not completed"));
+                    }
+                    Some(req) = incoming.recv() => {
                         let response = tokio::select! {
                             biased;
-                            _ = shutdown_notify.notified() => break Err(io::Error::new(io::ErrorKind::Interrupted, "Login cancelled")),
+                            _ = shutdown_notify.notified() => {
+                                break Err(io::Error::new(io::ErrorKind::Interrupted, "Login cancelled"));
+                            }
+                            _ = wait_for_display_deadline(display_deadline) => {
+                                break callback_result.ok_or_else(|| io::Error::other("Login was not completed"));
+                            }
                             response = process_request(
-                                &url_raw,
+                                &req.url,
                                 &opts,
                                 &redirect_uri,
                                 &pkce,
@@ -293,71 +308,69 @@ fn start_login_server(opts: ServerOptions, server: Server) -> io::Result<LoginSe
                             ) => response,
                         };
 
-                        let exit_result = match response {
-                            HandledRequest::Response(response) => {
-                                let _ = tokio::task::spawn_blocking(move || req.respond(response)).await;
-                                None
-                            }
-                            HandledRequest::RedirectWithHeader { header, result } => {
-                                if let Some(tx) = completion_tx.take() { let _ = tx.send(Ok(result)); }
-                                callback_result = Some(result);
-                                display_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(60));
-                                let redirect = Response::empty(302).with_header(header);
-                                let _ = tokio::task::spawn_blocking(move || req.respond(redirect)).await;
-                                None
-                            }
-                            HandledRequest::ResponseAndExit {
-                                headers,
-                                body,
-                                result,
-                            } => {
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    send_response_with_disconnect(
-                                        req,
-                                        StatusCode(200),
-                                        headers,
-                                        body,
-                                    )
-                                })
-                                .await;
-                                Some(result.and_then(|()| {
-                                    callback_result.ok_or_else(|| io::Error::other("Login was not completed"))
-                                }))
-                            }
-                            HandledRequest::RedirectAndExit { header, result } => {
-                                if let Some(tx) = completion_tx.take() { let _ = tx.send(Ok(result)); }
-                                match tokio::task::spawn_blocking(move || {
-                                    send_response_with_disconnect(
-                                        req,
-                                        StatusCode(302),
-                                        vec![header],
-                                        Vec::new(),
-                                    )
-                                })
-                                .await
-                                {
-                                    Ok(Ok(())) => {}
-                                    Ok(Err(err)) => {
-                                        warn!("failed to send hosted login redirect: {err}");
-                                    }
-                                    Err(err) => {
-                                        warn!("hosted login redirect task failed: {err}");
-                                    }
+                        let (response, exit, local_redirect) = match response {
+                            HandledRequest::Response(response) => (response, None, false),
+                            HandledRequest::Redirect { location, result, local } => {
+                                if let Some(tx) = completion_tx.take() {
+                                    let _ = tx.send(Ok(result));
                                 }
-                                Some(Ok(result))
+                                callback_result = Some(result);
+                                if local {
+                                    display_deadline = Some(Instant::now() + DISPLAY_GRACE);
+                                }
+                                let mut response = callback_response(StatusCode::FOUND, Bytes::new());
+                                response.headers_mut().insert(LOCATION, location);
+                                (response, (!local).then_some(Ok(result)), local)
+                            }
+                            HandledRequest::ResponseAndExit { response, result } => {
+                                let result = result.and_then(|()| {
+                                    callback_result.ok_or_else(|| io::Error::other("Login was not completed"))
+                                });
+                                (response, Some(result), false)
                             }
                         };
 
-                        if let Some(result) = exit_result {
+                        let delivered = tokio::select! {
+                            biased;
+                            _ = shutdown_notify.notified() => {
+                                break Err(io::Error::new(io::ErrorKind::Interrupted, "Login cancelled"));
+                            }
+                            _ = wait_for_display_deadline(display_deadline) => {
+                                break callback_result.ok_or_else(|| io::Error::other("Login was not completed"));
+                            }
+                            result = req.send(response) => result,
+                        };
+                        if let Err(err) = delivered {
+                            warn!("failed to send local login HTTP response: {err}");
+                            // A committed login does not need to wait for /success
+                            // when the local redirect could not be written.
+                            if local_redirect {
+                                break callback_result.ok_or_else(|| io::Error::other("Login was not completed"));
+                            }
+                        }
+                        if let Some(result) = exit {
                             break result;
                         }
+                    }
+                    Some(_) = connections.join_next(), if !connections.is_empty() => {}
+                    accepted = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
+                        let (stream, _) = match accepted {
+                            Ok(accepted) => accepted,
+                            Err(err) if matches!(
+                                err.kind(),
+                                io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+                            ) => continue,
+                            Err(err) => break Err(err),
+                        };
+                        connections.spawn(serve_callback_connection(stream, requests.clone()));
                     }
                 }
             };
 
-            // Ensure that the server is unblocked so the thread dedicated to
-            // running `server.recv()` in a loop exits cleanly.
-            server.unblock();
+            // Each connection owns an async socket, so aborting and draining
+            // actually closes outstanding I/O before a replacement can bind.
+            drop(listener);
+            connections.shutdown().await;
             if let Some(tx) = completion_tx.take() {
                 let terminal = result
                     .as_ref()
@@ -369,32 +382,142 @@ fn start_login_server(opts: ServerOptions, server: Server) -> io::Result<LoginSe
         })
     };
 
+    if open_browser {
+        let browser_url = auth_url.clone();
+        // Some launchers wait until the browser exits. Do not keep Tokio's
+        // runtime (including its blocking pool on shutdown) waiting for them.
+        let launch = thread::Builder::new().name("codex-login-browser".into()).spawn(move || {
+            if webbrowser::open(&browser_url).is_err() {
+                warn!("could not open the login browser; open the authorization URL manually");
+            }
+        });
+        if let Err(err) = launch {
+            warn!("could not start the login browser launcher: {err}; open the authorization URL manually");
+        }
+    }
+
     Ok(LoginServer {
         auth_url,
         actual_port,
         _server_handle: server_handle,
         completion,
-        shutdown_handle: ShutdownHandle {
+        cancel_on_drop: CancelUnfinishedLogin(ShutdownHandle {
             shutdown_notify,
             admission,
-        },
+        }),
     })
+}
+
+async fn wait_for_display_deadline(deadline: Option<Instant>) {
+    if let Some(deadline) = deadline {
+        tokio::time::sleep_until(deadline).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+struct CallbackRequest {
+    url: String,
+    response: oneshot::Sender<CallbackResponse>,
+    // Abort the socket on timeout or if the login loop abandons this request.
+    _close: tokio_util::sync::DropGuard,
+    delivered: oneshot::Receiver<io::Result<()>>,
+}
+
+impl CallbackRequest {
+    async fn send(self, response: CallbackResponse) -> io::Result<()> {
+        let Self { response: tx, _close, delivered, .. } = self;
+        tx.send(response)
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "browser disconnected"))?;
+        tokio::time::timeout(RESPONSE_TIMEOUT, delivered)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "login response timed out"))?
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "browser connection closed"))?
+    }
+}
+
+async fn serve_callback_connection(
+    stream: tokio::net::TcpStream,
+    requests: mpsc::Sender<CallbackRequest>,
+) {
+    let close = CancellationToken::new();
+    let (delivery, delivered) = oneshot::channel();
+    // HTTP keep-alive is disabled: one request owns the delivery receipt.
+    let delivered = std::sync::Mutex::new(Some(delivered));
+    let service = hyper::service::service_fn(|request: hyper::Request<hyper::body::Incoming>| {
+        let requests = requests.clone();
+        let close = close.clone();
+        let delivered = delivered.lock().ok().and_then(|mut rx| rx.take());
+        async move {
+            let Some(delivered) = delivered else {
+                return Ok::<_, Infallible>(callback_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Bytes::new(),
+                ));
+            };
+            let (response, rx) = oneshot::channel();
+            let req = CallbackRequest {
+                url: request.uri().to_string(),
+                response,
+                _close: close.drop_guard(),
+                delivered,
+            };
+            drop(request);
+            if requests.send(req).await.is_ok() && let Ok(response) = rx.await {
+                return Ok::<_, Infallible>(response);
+            }
+            Ok(callback_response(StatusCode::SERVICE_UNAVAILABLE, Bytes::new()))
+        }
+    });
+    let connection = hyper::server::conn::http1::Builder::new()
+        .keep_alive(false)
+        .timer(TokioTimer::new())
+        .header_read_timeout(RESPONSE_TIMEOUT)
+        // A browser may finish writing the callback before reading the response.
+        .half_close(true)
+        .serve_connection(TokioIo::new(stream), service);
+    tokio::select! {
+        result = connection => {
+            let _ = delivery.send(result.map_err(io::Error::other));
+        }
+        _ = close.cancelled() => {}
+    }
+}
+
+fn callback_response(status: StatusCode, body: impl Into<Bytes>) -> CallbackResponse {
+    let mut response = Response::new(Full::new(body.into()));
+    *response.status_mut() = status;
+    response
+}
+
+fn text_response(status: StatusCode, body: &'static str) -> CallbackResponse {
+    let mut response = callback_response(status, body);
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=UTF-8"),
+    );
+    response
+}
+
+fn html_response(body: Vec<u8>) -> CallbackResponse {
+    let mut response = callback_response(StatusCode::OK, body);
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    response
 }
 
 /// Internal callback handling outcome.
 enum HandledRequest {
-    Response(Response<Cursor<Vec<u8>>>),
-    RedirectWithHeader {
-        header: Header,
+    Response(CallbackResponse),
+    Redirect {
+        location: HeaderValue,
         result: LoginCallbackResult,
-    },
-    RedirectAndExit {
-        header: Header,
-        result: LoginCallbackResult,
+        local: bool,
     },
     ResponseAndExit {
-        headers: Vec<Header>,
-        body: Vec<u8>,
+        response: CallbackResponse,
         result: io::Result<()>,
     },
 }
@@ -416,7 +539,7 @@ async fn process_request(
         Err(e) => {
             eprintln!("URL parse error: {e}");
             return HandledRequest::Response(
-                Response::from_string("Bad Request").with_status_code(400),
+                text_response(StatusCode::BAD_REQUEST, "Bad Request"),
             );
         }
     };
@@ -426,7 +549,7 @@ async fn process_request(
         "/auth/callback" => {
             if callback_completed {
                 return HandledRequest::Response(
-                    Response::from_string("Login already completed").with_status_code(200),
+                    text_response(StatusCode::OK, "Login already completed"),
                 );
             }
             let params: std::collections::HashMap<String, String> =
@@ -455,7 +578,7 @@ async fn process_request(
                     "login callback state mismatch"
                 );
                 return HandledRequest::Response(
-                    Response::from_string("State mismatch").with_status_code(400),
+                    text_response(StatusCode::BAD_REQUEST, "State mismatch"),
                 );
             }
             if let Some(error_code) = params.get("error") {
@@ -550,16 +673,11 @@ async fn process_request(
                     let url = match &redirect {
                         LoginSuccessRedirect::Local(url) | LoginSuccessRedirect::Hosted(url) => url,
                     };
-                    match tiny_http::Header::from_bytes(&b"Location"[..], url.as_bytes()) {
-                        Ok(header) => match redirect {
-                            LoginSuccessRedirect::Local(_) => HandledRequest::RedirectWithHeader {
-                                header,
-                                result: callback_result,
-                            },
-                            LoginSuccessRedirect::Hosted(_) => HandledRequest::RedirectAndExit {
-                                header,
-                                result: callback_result,
-                            },
+                    match HeaderValue::from_str(url) {
+                        Ok(location) => HandledRequest::Redirect {
+                            location,
+                            result: callback_result,
+                            local: matches!(redirect, LoginSuccessRedirect::Local(_)),
                         },
                         Err(_) => login_error_response(
                             "Sign-in completed but redirecting back to Codex failed.",
@@ -586,7 +704,7 @@ async fn process_request(
             // callback, after credentials are persisted, may enable local completion.
             if !callback_completed {
                 return HandledRequest::Response(
-                    Response::from_string("Login was not completed").with_status_code(403),
+                    text_response(StatusCode::FORBIDDEN, "Login was not completed"),
                 );
             }
             let use_streamlined_success = parsed_url
@@ -598,74 +716,22 @@ async fn process_request(
                 include_str!("assets/success_legacy.html")
             };
             HandledRequest::ResponseAndExit {
-                headers: match Header::from_bytes(
-                    &b"Content-Type"[..],
-                    &b"text/html; charset=utf-8"[..],
-                ) {
-                    Ok(header) => vec![header],
-                    Err(_) => Vec::new(),
-                },
-                body: body.as_bytes().to_vec(),
+                response: html_response(body.as_bytes().to_vec()),
                 result: Ok(()),
             }
         }
         "/cancel" if callback_completed => HandledRequest::Response(
-            Response::from_string("Login already completed").with_status_code(200),
+            text_response(StatusCode::OK, "Login already completed"),
         ),
         "/cancel" => HandledRequest::ResponseAndExit {
-            headers: Vec::new(),
-            body: b"Login cancelled".to_vec(),
+            response: text_response(StatusCode::OK, "Login cancelled"),
             result: Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "Login cancelled",
             )),
         },
-        _ => HandledRequest::Response(Response::from_string("Not Found").with_status_code(404)),
+        _ => HandledRequest::Response(text_response(StatusCode::NOT_FOUND, "Not Found")),
     }
-}
-
-/// tiny_http filters `Connection` headers out of `Response` objects, so using
-/// `req.respond` never informs the client (or the library) that a keep-alive
-/// socket should be closed. That leaves the per-connection worker parked in a
-/// loop waiting for more requests, which in turn causes the next login attempt
-/// to hang on the old connection. This helper bypasses tiny_http’s response
-/// machinery: it extracts the raw writer, prints the HTTP response manually,
-/// and always appends `Connection: close`, ensuring the socket is closed from
-/// the server side. Ideally, tiny_http would provide an API to control
-/// server-side connection persistence, but it does not.
-fn send_response_with_disconnect(
-    req: Request,
-    status: StatusCode,
-    mut headers: Vec<Header>,
-    body: Vec<u8>,
-) -> io::Result<()> {
-    let mut writer = req.into_writer();
-    let reason = status.default_reason_phrase();
-    write!(writer, "HTTP/1.1 {} {}\r\n", status.0, reason)?;
-    headers.retain(|h| !h.field.equiv("Connection"));
-    if let Ok(close_header) = Header::from_bytes(&b"Connection"[..], &b"close"[..]) {
-        headers.push(close_header);
-    }
-
-    let content_length_value = format!("{}", body.len());
-    if let Ok(content_length_header) =
-        Header::from_bytes(&b"Content-Length"[..], content_length_value.as_bytes())
-    {
-        headers.push(content_length_header);
-    }
-
-    for header in headers {
-        write!(
-            writer,
-            "{}: {}\r\n",
-            header.field.as_str(),
-            header.value.as_str()
-        )?;
-    }
-
-    writer.write_all(b"\r\n")?;
-    writer.write_all(&body)?;
-    writer.flush()
 }
 
 fn build_authorize_url(
@@ -712,81 +778,47 @@ fn generate_state() -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn send_cancel_request(port: u16) -> io::Result<()> {
-    let addr: SocketAddr = format!("127.0.0.1:{port}")
-        .parse()
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-
-    stream.write_all(b"GET /cancel HTTP/1.1\r\n")?;
-    stream.write_all(format!("Host: 127.0.0.1:{port}\r\n").as_bytes())?;
-    stream.write_all(b"Connection: close\r\n\r\n")?;
-
-    let mut buf = [0u8; 64];
-    let _ = stream.read(&mut buf);
-    Ok(())
-}
-
-fn bind_server(port: u16) -> io::Result<Server> {
-    let preferred_bind_address = format!("127.0.0.1:{port}");
-    let fallback_bind_address = format!("127.0.0.1:{FALLBACK_PORT}");
-    let mut bind_address = preferred_bind_address.clone();
-    let mut cancel_attempted = false;
-    let mut attempts = 0;
-    let mut using_fallback_port = false;
+fn bind_server(port: u16) -> io::Result<TcpListener> {
     const MAX_ATTEMPTS: u32 = 10;
     const RETRY_DELAY: Duration = Duration::from_millis(200);
-
-    loop {
-        match Server::http(&bind_address) {
-            Ok(server) => return Ok(server),
-            Err(err) => {
-                attempts += 1;
-                let is_addr_in_use = err
-                    .downcast_ref::<io::Error>()
-                    .map(|io_err| io_err.kind() == io::ErrorKind::AddrInUse)
-                    .unwrap_or(false);
-
-                // If the address is in use, there may be another instance of the login server
-                // running. Attempt to cancel it and retry before falling back.
-                if is_addr_in_use {
-                    if !cancel_attempted && !using_fallback_port {
-                        cancel_attempted = true;
-                        if let Err(cancel_err) = send_cancel_request(port) {
-                            eprintln!("Failed to cancel previous login server: {cancel_err}");
-                        }
-                    }
-
-                    thread::sleep(RETRY_DELAY);
-
-                    if attempts >= MAX_ATTEMPTS {
-                        if port == DEFAULT_PORT && !using_fallback_port {
-                            warn!(
-                                %preferred_bind_address,
-                                %fallback_bind_address,
-                                "default login callback port is unavailable; falling back to the registered fallback port"
-                            );
-                            bind_address = fallback_bind_address.clone();
-                            attempts = 0;
-                            using_fallback_port = true;
-                            continue;
-                        }
-
-                        return Err(io::Error::new(
-                            io::ErrorKind::AddrInUse,
-                            format!("Port {bind_address} is already in use"),
-                        ));
-                    }
-
-                    continue;
-                }
-
-                return Err(io::Error::other(err));
+    let bind = |port| TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+    for attempt in 1..=MAX_ATTEMPTS {
+        let err = match bind(port) {
+            Ok(listener) => {
+                listener.set_nonblocking(true)?;
+                return Ok(listener);
             }
+            Err(err) if err.kind() == io::ErrorKind::AddrInUse && port == DEFAULT_PORT => {
+                // Never send cancellation to another sign-in (or unrelated
+                // service). The default and fallback are registered redirects.
+                match bind(FALLBACK_PORT) {
+                    Ok(listener) => {
+                        listener.set_nonblocking(true)?;
+                        warn!("default login callback port is unavailable; using the registered fallback port");
+                        return Ok(listener);
+                    }
+                    Err(err) => err,
+                }
+            }
+            Err(err) => err,
+        };
+        if err.kind() != io::ErrorKind::AddrInUse {
+            return Err(err);
         }
+        if attempt == MAX_ATTEMPTS {
+            let ports = if port == DEFAULT_PORT {
+                format!("{DEFAULT_PORT} and {FALLBACK_PORT}")
+            } else {
+                port.to_string()
+            };
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!("Login callback port(s) {ports} already in use"),
+            ));
+        }
+        thread::sleep(RETRY_DELAY);
     }
+    unreachable!("bind loop returns on its final attempt")
 }
 
 /// Tokens returned by the OAuth authorization-code exchange.
@@ -970,7 +1002,7 @@ async fn exchange_code_for_tokens_unbounded(
         ))
         .send()
         .await;
-    let resp = match resp {
+    let mut resp = match resp {
         Ok(resp) => resp,
         Err(error) => {
             let codex_http_client::RouteAwareRequestError::Request(error) = error else {
@@ -993,8 +1025,24 @@ async fn exchange_code_for_tokens_unbounded(
 
     let status = resp.status();
     if !status.is_success() {
-        let body = resp.text().await.map_err(io::Error::other)?;
-        let detail = parse_token_endpoint_error(&body);
+        const ERROR_BODY_LIMIT: usize = 8 * 1024;
+        let mut body = Vec::new();
+        let mut truncated = false;
+        while let Some(chunk) = resp.chunk().await.map_err(|err| {
+            let err = redact_sensitive_error_url(err);
+            io::Error::other(format!("token endpoint returned status {status}: {err}"))
+        })? {
+            let remaining = ERROR_BODY_LIMIT - body.len();
+            body.extend_from_slice(&chunk[..remaining.min(chunk.len())]);
+            if chunk.len() > remaining {
+                truncated = true;
+                break;
+            }
+        }
+        let mut detail = parse_token_endpoint_error(&String::from_utf8_lossy(&body));
+        if truncated {
+            detail.display_message.push_str(" [response truncated]");
+        }
         warn!(
             %status,
             error_code = detail.error_code.as_deref().unwrap_or("unknown"),
@@ -1123,14 +1171,9 @@ fn login_error_response(
     error_code: Option<&str>,
     error_description: Option<&str>,
 ) -> HandledRequest {
-    let mut headers = Vec::new();
-    if let Ok(header) = Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]) {
-        headers.push(header);
-    }
     let body = render_login_error_page(message, error_code, error_description);
     HandledRequest::ResponseAndExit {
-        headers,
-        body,
+        response: html_response(body),
         result: Err(io::Error::new(kind, message.to_string())),
     }
 }
@@ -1290,7 +1333,21 @@ pub(crate) async fn obtain_api_key(
     id_token: &str,
     auth_route_config: &AuthRouteConfig,
 ) -> io::Result<String> {
-    // Token exchange for an API key access token
+    const OPTIONAL_API_KEY_TIMEOUT: Duration = Duration::from_secs(5);
+    tokio::time::timeout(
+        OPTIONAL_API_KEY_TIMEOUT,
+        exchange_id_token_for_api_key(issuer, client_id, id_token, auth_route_config),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "optional API key exchange timed out"))?
+}
+
+async fn exchange_id_token_for_api_key(
+    issuer: &str,
+    client_id: &str,
+    id_token: &str,
+    auth_route_config: &AuthRouteConfig,
+) -> io::Result<String> {
     #[derive(serde::Deserialize)]
     struct ExchangeResp {
         access_token: String,

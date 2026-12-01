@@ -46,6 +46,7 @@ use sha2::Digest;
 use sha2::Sha256;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::io::Write;
 use std::num::NonZeroUsize;
 use std::ops::Deref;
@@ -313,8 +314,17 @@ struct PreparedHistoryCacheEntry {
     source_items: Weak<Vec<ResponseItem>>,
     projection_revision: u64,
     prepared: PreparedHistoryProjection,
+    append_safe: bool,
     pending_source_items: Option<Weak<Vec<ResponseItem>>>,
-    pending_append: Vec<ResponseItem>,
+    pending_append: Option<PendingPreparedAppend>,
+}
+
+#[derive(Clone, Debug)]
+struct HypotheticalSamplingEstimate {
+    source_items: Weak<Vec<ResponseItem>>,
+    projection_revision: u64,
+    policy: PreparedHistoryPolicy,
+    items: Arc<[ResponseItem]>,
 }
 
 #[derive(Clone, Debug)]
@@ -389,6 +399,7 @@ struct ItemTokenEstimateCacheNamespace {
     policy_version: u16,
     supports_images: bool,
     stable_context_target: u8,
+    pressure_reasoning_retirement: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -412,20 +423,35 @@ struct ToolCallClassificationIndex {
 }
 
 impl ToolCallClassificationIndex {
-    fn append(&mut self, items: &[ResponseItem]) {
-        for item in items {
-            if let ResponseItem::FunctionCall { call_id, name, namespace, .. }
-                | ResponseItem::CustomToolCall { call_id, name, namespace, .. } = item
-            {
-                let class = self.calls.entry(call_id.clone()).or_default();
-                // Exact-read classification uses the latest matching call;
-                // legacy exec/wait ownership intentionally matches any occurrence.
-                class.exact_read = namespace.is_none()
-                    && matches!(name.as_str(), "read_file" | "read_tool_output");
-                class.code_mode_budget |= namespace.is_none()
-                    && matches!(name.as_str(), "exec" | "wait");
+    fn refresh(&mut self, items: &Arc<Vec<ResponseItem>>) {
+        if !weak_ptr_eq_arc(&self.source, items) {
+            self.calls.clear();
+            for item in items.iter() {
+                self.record_call(item);
             }
+            self.source = Arc::downgrade(items);
         }
+    }
+
+    fn record_call(&mut self, item: &ResponseItem) {
+        if let ResponseItem::FunctionCall { call_id, name, namespace, .. }
+            | ResponseItem::CustomToolCall { call_id, name, namespace, .. } = item
+        {
+            let class = self.calls.entry(call_id.clone()).or_default();
+            // Exact-read classification uses the latest matching call;
+            // legacy exec/wait ownership intentionally matches any occurrence.
+            class.exact_read = namespace.is_none()
+                && matches!(name.as_str(), "read_file" | "read_tool_output");
+            class.code_mode_budget |= namespace.is_none()
+                && matches!(name.as_str(), "exec" | "wait");
+        }
+    }
+
+    fn output_class(&self, item: &ResponseItem) -> ToolCallClassification {
+        crate::tool_history::item_call_id(item)
+            .and_then(|id| self.calls.get(id))
+            .copied()
+            .unwrap_or_default()
     }
 }
 
@@ -442,6 +468,7 @@ pub struct ContextManager {
     tool_history: Arc<ToolHistoryState>,
     tool_call_classes: Arc<StdMutex<ToolCallClassificationIndex>>,
     prepared_history: Arc<StdMutex<Option<PreparedHistoryCacheEntry>>>,
+    hypothetical_sampling_estimate: Arc<StdMutex<Option<HypotheticalSamplingEstimate>>>,
     /// One items-only normalization result; never supplies sampling provenance.
     local_compaction_items: Arc<StdMutex<Option<LocalCompactionItemsCacheEntry>>>,
     /// The tool-history projection sent by the latest sampling request of the
@@ -453,6 +480,9 @@ pub struct ContextManager {
     item_token_estimates:
         Arc<StdMutex<HashMap<ItemTokenEstimateCacheNamespace, HashMap<usize, i64>>>>,
     token_info: Option<TokenUsageInfo>,
+    /// A history replacement invalidates the server's active-context count, not
+    /// the usage receipts or cumulative billing totals.
+    server_context_invalidated: bool,
     /// Reference context snapshot used for diffing and producing model-visible
     /// settings update items.
     ///
@@ -579,14 +609,32 @@ impl ContextManager {
                 .unwrap_or_else(std::sync::PoisonError::into_inner).clone();
             self.tool_call_classes = Arc::new(StdMutex::new(index));
         }
+        let index_slot = Arc::get_mut(&mut self.tool_call_classes)
+            .expect("classification index was detached before the append")
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Do not publish a partial index if the input iterator unwinds before
+        // committing the batch. Apply the same ordering as separate appends.
+        let mut index = std::mem::take(index_slot);
+        index.refresh(&self.items);
         let appended = items
             .into_iter()
             .filter_map(|item| {
                 let item = item.deref();
-                is_api_message(item).then(|| self.process_item(item, policy))
+                if !is_api_message(item) {
+                    return None;
+                }
+                index.record_call(item);
+                let class = if is_classified_tool_output(item) {
+                    index.output_class(item)
+                } else {
+                    ToolCallClassification::default()
+                };
+                Some(Self::process_classified_item(item, policy, class))
             })
             .collect::<Vec<_>>();
         if appended.is_empty() {
+            *index_slot = index;
             return;
         }
         // User messages extend the same provider prefix. Only destructive
@@ -614,7 +662,7 @@ impl ContextManager {
                 .prepared_history
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let source = cache.as_ref().and_then(|entry| {
+            let source = cache.as_ref().filter(|entry| entry.append_safe).and_then(|entry| {
                 if weak_ptr_eq_arc(&entry.source_items, &self.items) {
                     Some(PreparedAppendSource::Prepared)
                 } else if entry
@@ -638,20 +686,28 @@ impl ContextManager {
                 })
             })
         };
-        {
-            let mut index = self.tool_call_classes.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let indexed = weak_ptr_eq_arc(&index.source, &self.items);
-            index.source = Weak::new();
-            Arc::make_mut(&mut self.items).extend(appended.iter().cloned());
-            if indexed {
-                index.append(&appended);
-                index.source = Arc::downgrade(&self.items);
-            } else {
-                *index = ToolCallClassificationIndex::default();
-            }
+        if let Some(cache) = Arc::get_mut(&mut self.hypothetical_sampling_estimate) {
+            *cache.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        } else {
+            self.hypothetical_sampling_estimate = Default::default();
         }
-        self.advance_prepared_history_for_append(&appended, prepared_append);
+        index.source = Weak::new();
+        let append_start = self.items.len();
+        Arc::make_mut(&mut self.items).extend(appended);
+        index.source = Arc::downgrade(&self.items);
+        *index_slot = index;
+        let previous_revision = self.projection_revision;
+        self.projection_revision = self.projection_revision.saturating_add(1);
+        let preserved_policy = self.advance_prepared_history_for_append(
+            append_start,
+            previous_revision,
+            prepared_append,
+        );
+        self.advance_item_token_estimates_for_append(
+            previous_revision,
+            preserved_policy,
+            append_start,
+        );
     }
 
     /// Returns the history prepared for sending to the model. This applies a proper
@@ -670,19 +726,40 @@ impl ContextManager {
     }
 
 
-    fn prepare_for_prompt_target(
-        mut self,
+    fn prepared_history_policy(
+        &self,
         input_modalities: &[InputModality],
         stable_context_target: StableContextTarget,
-    ) -> PreparedPromptInput {
-        let replay_snapshot = self.sampling_replay_snapshot();
-        let policy = PreparedHistoryPolicy {
+    ) -> PreparedHistoryPolicy {
+        PreparedHistoryPolicy {
             version: PREPARED_HISTORY_POLICY_VERSION,
             supports_images: input_modalities.contains(&InputModality::Image),
             stable_context_target,
             pressure_reasoning_retirement: self.pressure_reasoning_retirement
                 && stable_context_target == StableContextTarget::Sampling,
-        };
+        }
+    }
+
+    fn prepare_for_prompt_target(
+        self,
+        input_modalities: &[InputModality],
+        stable_context_target: StableContextTarget,
+    ) -> PreparedPromptInput {
+        // Consumption/failure state can advance without changing prompt bytes.
+        let replay_snapshot = self.sampling_replay_snapshot();
+        let policy = self.prepared_history_policy(input_modalities, stable_context_target);
+        let projection = self.prepare_history_projection(policy);
+        PreparedPromptInput {
+            projection,
+            replay_snapshot,
+        }
+    }
+
+    fn prepare_history_projection(
+        mut self,
+        policy: PreparedHistoryPolicy,
+    ) -> PreparedHistoryProjection {
+        let stable_context_target = policy.stable_context_target;
         let source_items = Arc::downgrade(&self.items);
         let prepared = self
             .prepared_history
@@ -705,11 +782,7 @@ impl ContextManager {
             if let Some(metrics) = codex_otel::global() {
                 let _ = metrics.counter("codex.history.prepared_cache", 1, &[("result", "hit")]);
             }
-            // Consumption/failure state can advance without changing prompt bytes.
-            return PreparedPromptInput {
-                projection,
-                replay_snapshot,
-            };
+            return projection;
         }
         if let Some(metrics) = codex_otel::global() {
             let _ = metrics.counter("codex.history.prepared_cache", 1, &[("result", "miss")]);
@@ -737,15 +810,18 @@ impl ContextManager {
         if stable_context_target != StableContextTarget::Sampling {
             project_update_plan_history(Arc::make_mut(&mut self.items));
         }
-        self.normalize_history(input_modalities);
+        let repaired_pairing = self.normalize_history();
         let mut normalized_items = Arc::unwrap_or_clone(self.items);
-        retire_expired_turn_advice(&mut normalized_items);
+        if stable_context_target == StableContextTarget::Sampling {
+            append_turn_advice_expiry_notices(&mut normalized_items);
+        } else {
+            retire_expired_turn_advice(&mut normalized_items);
+        }
         project_mcp_catalog_notices(
             &mut normalized_items,
             stable_context_target != StableContextTarget::Sampling,
         );
-        let mut filtering_receipts: Arc<[crate::stable_context::StableContextComponent]> = Arc::from([]);
-        if stable_context_target == StableContextTarget::Sampling {
+        let projection = if stable_context_target == StableContextTarget::Sampling {
             // Remove identical reinjections before latest-wins retirement. If
             // retirement runs first, it deletes the original prefix item even
             // when the new value is unchanged. Retain the first item (including
@@ -761,18 +837,14 @@ impl ContextManager {
                     && !crate::compact::is_compaction_summary_item(item)
                     && !crate::stable_context::is_trusted_stable_context_item(item)
             }) {
-                let filtered = crate::stable_context::project_sampling_history_with_receipt(
-                    normalized_items.into(),
-                );
-                filtering_receipts = Arc::from(filtered.manifest.components());
-                normalized_items = filtered.items.to_vec();
+                crate::stable_context::project_sampling_history_with_receipt(normalized_items.into())
+            } else {
+                project_stable_context(normalized_items.into(), StableContextTarget::FailOpen)
             }
-        }
-        let normalized_items: Arc<[ResponseItem]> = normalized_items.into();
-        // Keep context updates at their original positions. Hoisting the latest
-        // value into an earlier message invalidates the cached session prefix.
-        let mut projection = project_stable_context(normalized_items, StableContextTarget::FailOpen);
-        projection.manifest = projection.manifest.with_filtering_receipts(filtering_receipts);
+        } else {
+            // Keep context updates at their original positions.
+            project_stable_context(normalized_items.into(), StableContextTarget::FailOpen)
+        };
         debug_assert_eq!(projection.items, projection.fallback_items);
         let items = projection.items;
         let prompt_provenance =
@@ -803,14 +875,14 @@ impl ContextManager {
                     source_items,
                     projection_revision: self.projection_revision,
                     prepared: prepared.clone(),
+                    // An output in a later suffix can change how the raw
+                    // unmatched calls pair. Rebuild rather than extend repairs.
+                    append_safe: !repaired_pairing,
                     pending_source_items: None,
-                    pending_append: Vec::new(),
+                    pending_append: None,
                 });
         }
-        PreparedPromptInput {
-            projection: prepared,
-            replay_snapshot,
-        }
+        prepared
     }
 
     pub fn prepare_for_sampling_prompt_with_completed_tool_projection(
@@ -918,7 +990,7 @@ impl ContextManager {
         // its manifest, provenance and fingerprint are not local-model input.
         evict_resolved_reasoning(Arc::make_mut(&mut self.items));
         project_update_plan_history(Arc::make_mut(&mut self.items));
-        self.normalize_history(input_modalities);
+        self.normalize_history();
         let mut items = Arc::unwrap_or_clone(self.items);
         retire_expired_turn_advice(&mut items);
         project_mcp_catalog_notices(&mut items, /*reset*/ true);
@@ -1087,10 +1159,16 @@ impl ContextManager {
     pub fn mark_tool_history_consumed_with_delta(
         &mut self,
         input: &[ResponseItem],
+        provider_history: &[ResponseItem],
         generation: ModelGenerationId,
-    ) -> std::collections::BTreeSet<String> {
-        // Keep the same post-cache projection boundary while returning the changed call IDs.
-        Arc::make_mut(&mut self.tool_history).mark_consumed_with_delta(input, generation)
+    ) -> (
+        std::collections::BTreeSet<String>,
+        std::collections::BTreeMap<String, crate::tool_history::RetiredFailurePin>,
+    ) {
+        let pins = self.tool_history.delivered_retired_failure_pins(input, provider_history, self.raw_items());
+        let tool_history = Arc::make_mut(&mut self.tool_history);
+        tool_history.record_retired_failure_pins(&pins);
+        (tool_history.mark_consumed_with_delta(input, generation), pins)
     }
 
     /// Returns raw items in the history.
@@ -1135,8 +1213,7 @@ impl ContextManager {
         input_modalities: &[InputModality],
         base_instructions: &BaseInstructions,
     ) -> Option<i64> {
-        let (prepared, projection) = self.prepare_for_sampling_estimate(input_modalities);
-        let prepared_items = prepared.shared_items();
+        let (prepared_items, projection) = self.prepare_for_sampling_estimate(input_modalities);
         let (projected, tail) = self.sampling_items_for_estimate(&prepared_items);
         self.estimate_projected_items_token_count(
             &prepared_items,
@@ -1150,7 +1227,22 @@ impl ContextManager {
     fn prepare_for_sampling_estimate(
         &self,
         input_modalities: &[InputModality],
-    ) -> (PreparedPromptInput, ItemTokenEstimateProjection) {
+    ) -> (Arc<[ResponseItem]>, ItemTokenEstimateProjection) {
+        let policy = self.prepared_history_policy(input_modalities, StableContextTarget::Sampling);
+        let hypothetical_items = self.hypothetical_sampling_estimate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|entry| {
+                entry.projection_revision == self.projection_revision
+                    && entry.policy == policy
+                    && weak_ptr_eq_arc(&entry.source_items, &self.items)
+            })
+            .map(|entry| Arc::clone(&entry.items));
+        if let Some(items) = hypothetical_items {
+            return (items, ItemTokenEstimateProjection::Hypothetical(policy));
+        }
+
         // Budgets can be computed while a call is still running. Its synthetic
         // result is not a history append: don't let this short-lived source
         // overwrite the live entry waiting to append the real result.
@@ -1159,15 +1251,23 @@ impl ContextManager {
         if hypothetical {
             source.prepared_history = Arc::new(StdMutex::new(None));
         }
-        let prepared =
-            source.prepare_for_prompt_target(input_modalities, StableContextTarget::Sampling);
-        let policy = prepared.projection.policy;
-        let projection = if hypothetical {
-            ItemTokenEstimateProjection::Hypothetical(policy)
+        // Estimates need only the projected items. Do not pin a second
+        // reference to the scratch history and force normalization to copy it.
+        let items = source.prepare_history_projection(policy).items.shared();
+        if hypothetical {
+            *self.hypothetical_sampling_estimate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(HypotheticalSamplingEstimate {
+                    source_items: Arc::downgrade(&self.items),
+                    projection_revision: self.projection_revision,
+                    policy,
+                    items: Arc::clone(&items),
+                });
+            (items, ItemTokenEstimateProjection::Hypothetical(policy))
         } else {
-            ItemTokenEstimateProjection::Prepared(policy)
-        };
-        (prepared, projection)
+            (items, ItemTokenEstimateProjection::Prepared(policy))
+        }
     }
 
     // Keep the anchored projection shared and borrow its appended source tail.
@@ -1193,7 +1293,7 @@ impl ContextManager {
         // project_continuation_with_workspace_cache); estimate that prompt,
         // or the pins that relieve pressure would not count against it.
         if let Some((prepared, projected)) = anchor
-            && items.starts_with(&prepared)
+            && (Arc::ptr_eq(items, &prepared) || items.starts_with(&prepared))
         {
             let tail = &items[prepared.len()..];
             if !ToolHistoryState::has_phase_checkpoint(tail) {
@@ -1253,7 +1353,6 @@ impl ContextManager {
             source
                 .prepare_for_sampling_estimate(input_modalities)
                 .0
-                .shared_items()
         };
         let before = project(self);
         let after = project(revised);
@@ -1275,12 +1374,10 @@ impl ContextManager {
     ) -> (usize, u64, u64) {
         let before = self
             .prepare_for_sampling_estimate(input_modalities)
-            .0
-            .shared_items();
+            .0;
         let after = revised
             .prepare_for_sampling_estimate(input_modalities)
-            .0
-            .shared_items();
+            .0;
         let (base, base_tail) = self.sampling_items_for_estimate(&before);
         let (candidate, candidate_tail) = revised.sampling_items_for_estimate(&after);
         let after = candidate.iter().chain(candidate_tail);
@@ -1412,6 +1509,8 @@ impl ContextManager {
             policy_version,
             supports_images,
             stable_context_target,
+            pressure_reasoning_retirement: policy
+                .is_some_and(|policy| policy.pressure_reasoning_retirement),
         };
         let estimates = self
             .item_token_estimates
@@ -1468,12 +1567,12 @@ impl ContextManager {
     }
 
     pub fn replace(&mut self, mut items: Vec<ResponseItem>) {
-        items.retain(|item| {
-            !matches!(item, ResponseItem::Message { role, .. } if role == "system")
-                || crate::stable_context::is_trusted_selected_skill_item(item)
-        });
+        items.retain(is_api_message);
         Arc::make_mut(&mut self.tool_history).retain_for_history(&items);
         self.items = Arc::new(items);
+        // Initial reconstruction may still seed its first persisted receipt.
+        // An existing receipt describes the input before this replacement.
+        self.server_context_invalidated = self.token_info.is_some();
         self.history_version = self.history_version.saturating_add(1);
         self.invalidate_prepared_history();
         self.world_state_baseline = None;
@@ -1530,6 +1629,7 @@ impl ContextManager {
             &Some(usage.clone()),
             model_context_window,
         );
+        self.server_context_invalidated = false;
     }
 
     // These are local items added after the most recent model-emitted item.
@@ -1552,7 +1652,7 @@ impl ContextManager {
     ) -> i64 {
         self.get_total_token_usage_for_modalities(
             base_instructions,
-            &codex_protocol::openai_models::default_input_modalities(),
+            &[InputModality::Text, InputModality::Image],
         )
     }
 
@@ -1591,6 +1691,9 @@ impl ContextManager {
     }
 
     fn requires_local_context_estimate(&self) -> bool {
+        if self.server_context_invalidated {
+            return true;
+        }
         let local_tail_contains_instruction_boundary = self
             .items
             .iter()
@@ -1619,16 +1722,14 @@ impl ContextManager {
         input_modalities: &[InputModality],
         _pending_user_boundary: bool,
     ) -> (i64, Option<i64>) {
-        let prepared = self.clone()
-            .prepare_for_prompt_target(input_modalities, StableContextTarget::Sampling);
-        let source = prepared.shared_items();
+        let (source, projection) = self.prepare_for_sampling_estimate(input_modalities);
         let (projected, tail) = self.sampling_items_for_estimate(&source);
         let committed = self.estimate_projected_items_token_count(
             &source,
             &projected,
             tail,
             base_instructions,
-            ItemTokenEstimateProjection::Prepared(prepared.projection.policy),
+            projection,
         );
         let active = if self.requires_local_context_estimate() {
             committed.unwrap_or(0)
@@ -1650,17 +1751,13 @@ impl ContextManager {
     /// 2. every output has a corresponding call entry
     ///
     /// Image evidence is preserved; model compatibility is a request-admission decision.
-    fn normalize_history(&mut self, _input_modalities: &[InputModality]) {
+    fn normalize_history(&mut self) -> bool {
         let items = Arc::make_mut(&mut self.items);
         // Host decision records are provenance, not developer instructions or
         // another user turn. Keep them only in raw/persisted history.
         items.retain(|item| !crate::user_decision::AcceptedUserDecision::is_native_snapshot(item));
 
-        // all function/tool calls must have a corresponding output
-        normalize::ensure_call_outputs_present(items);
-
-        // all outputs must have a corresponding function/tool call
-        normalize::remove_orphan_outputs(items);
+        normalize::normalize_tool_history(items)
 
     }
 
@@ -1669,21 +1766,22 @@ impl ContextManager {
         item: &ResponseItem,
         policy: TruncationPolicy,
     ) -> ResponseItem {
-        let class = if matches!(item,
-            ResponseItem::FunctionCallOutput { .. } | ResponseItem::CustomToolCallOutput { .. })
-        {
+        let class = if is_classified_tool_output(item) {
             let mut index = self.tool_call_classes.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !weak_ptr_eq_arc(&index.source, &self.items) {
-                index.calls.clear();
-                index.append(&self.items);
-                index.source = Arc::downgrade(&self.items);
-            }
-            crate::tool_history::item_call_id(item)
-                .and_then(|id| index.calls.get(id)).copied().unwrap_or_default()
+            index.refresh(&self.items);
+            index.output_class(item)
         } else {
             ToolCallClassification::default()
         };
+        Self::process_classified_item(item, policy, class)
+    }
+
+    fn process_classified_item(
+        item: &ResponseItem,
+        policy: TruncationPolicy,
+        class: ToolCallClassification,
+    ) -> ResponseItem {
         let truncate_output = |output: &FunctionCallOutputPayload| {
             let bounded = truncate_function_output_payload(output, policy);
             if !class.exact_read || bounded == *output {
@@ -1923,122 +2021,119 @@ fn project_update_plan_history(items: &mut Vec<ResponseItem>) {
     );
 }
 
-fn prepared_append_can_be_completed(items: &[ResponseItem], policy: PreparedHistoryPolicy) -> bool {
-    let mut calls = BTreeSet::new();
-    let paired = crate::tool_occurrence::pairs(items);
-    for (index, item) in items.iter().enumerate() {
-        match item {
-            ResponseItem::Reasoning { .. } => {}
-            ResponseItem::Message { role, content, .. }
-                if role == "assistant"
-                    && content.iter().all(|content| {
-                        matches!(
-                            content,
-                            codex_protocol::models::ContentItem::InputText { .. }
-                                | codex_protocol::models::ContentItem::OutputText { .. }
-                        )
-                    }) => {}
-            ResponseItem::FunctionCall {
-                name,
-                namespace,
-                call_id,
-                ..
-            } if namespace.is_some()
-                || name != "update_plan"
-                // Sampling preserves earlier plan receipts; reset projections
-                // must still run latest-wins plan normalization.
-                || policy.stable_context_target == StableContextTarget::Sampling => {
-                if !calls.insert((false, call_id.as_str())) {
-                    return false;
-                }
-            }
-            ResponseItem::CustomToolCall { call_id, .. } => {
-                if !calls.insert((true, call_id.as_str())) {
-                    return false;
-                }
-            }
-            ResponseItem::FunctionCallOutput {
-                output, ..
-            }
-            | ResponseItem::CustomToolCallOutput {
-                output, ..
-            } => {
-                if !policy.supports_images
-                    && matches!(
-                        &output.body,
-                        FunctionCallOutputBody::ContentItems(content)
-                            if content.iter().any(|item| matches!(
-                                item,
-                                FunctionCallOutputContentItem::InputImage { .. }
-                            ))
-                    )
-                {
-                    return false;
-                }
-                if paired[index].is_none() {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-    }
-    true
+/// Tracks only pairing identities while outputs arrive. Raw history already
+/// owns the suffix payloads; materialize the suffix once it is complete.
+#[derive(Clone, Debug)]
+struct PendingPreparedAppend {
+    start: usize,
+    calls: [HashMap<String, bool>; 3],
+    unmatched: usize,
 }
 
-fn prepared_append_is_complete_and_safe(items: &[ResponseItem], policy: PreparedHistoryPolicy) -> bool {
-    if !prepared_append_can_be_completed(items, policy) {
-        return false;
+impl PendingPreparedAppend {
+    fn new(start: usize) -> Self {
+        Self {
+            start,
+            calls: Default::default(),
+            unmatched: 0,
+        }
     }
-    let calls = items
-        .iter()
-        .filter_map(|item| match item {
-            ResponseItem::FunctionCall { call_id, .. } => Some((false, call_id.as_str())),
-            ResponseItem::CustomToolCall { call_id, .. } => Some((true, call_id.as_str())),
-            _ => None,
-        })
-        .collect::<BTreeSet<_>>();
-    let outputs = items
-        .iter()
-        .filter_map(|item| match item {
-            ResponseItem::FunctionCallOutput { call_id, .. } => Some((false, call_id.as_str())),
-            ResponseItem::CustomToolCallOutput { call_id, .. } => Some((true, call_id.as_str())),
-            _ => None,
-        })
-        .collect::<BTreeSet<_>>();
-    calls == outputs
+
+    fn extend(&mut self, items: &[ResponseItem], policy: PreparedHistoryPolicy) -> Option<()> {
+        for item in items {
+            match item {
+                ResponseItem::Reasoning { .. } | ResponseItem::AdditionalTools { .. } => {}
+                ResponseItem::Message { role, content, .. }
+                    if role == "assistant"
+                        && content.iter().all(|content| {
+                            matches!(content, ContentItem::InputText { .. } | ContentItem::OutputText { .. })
+                        }) => {}
+                ResponseItem::FunctionCall { name, namespace, .. }
+                    if namespace.is_some() || name != "update_plan"
+                        // Sampling preserves earlier plan receipts.
+                        || policy.stable_context_target == StableContextTarget::Sampling => {}
+                ResponseItem::CustomToolCall { .. }
+                | ResponseItem::LocalShellCall { call_id: Some(_), .. }
+                | ResponseItem::ToolSearchCall { .. }
+                | ResponseItem::ToolSearchOutput { .. } => {}
+                ResponseItem::FunctionCallOutput { output, .. }
+                | ResponseItem::CustomToolCallOutput { output, .. } => {
+                    if !policy.supports_images
+                        && matches!(
+                            &output.body,
+                            FunctionCallOutputBody::ContentItems(content)
+                                if content.iter().any(|item| matches!(
+                                    item,
+                                    FunctionCallOutputContentItem::InputImage { .. }
+                                ))
+                        )
+                    {
+                        return None;
+                    }
+                }
+                // User boundaries and legacy shell ID repair still require full preparation.
+                _ => return None,
+            }
+            if let Some((kind, is_call, id)) = crate::tool_occurrence::identity(item) {
+                let calls = self.calls.get_mut(usize::from(kind))?;
+                if is_call {
+                    if calls.insert(id.to_owned(), false).is_some() {
+                        return None;
+                    }
+                    self.unmatched += 1;
+                } else {
+                    let closed = calls.get_mut(id)?;
+                    if *closed {
+                        return None;
+                    }
+                    *closed = true;
+                    self.unmatched -= 1;
+                }
+            }
+        }
+        Some(())
+    }
 }
 
 impl ContextManager {
-    fn clear_item_token_estimates(&self) {
-        self.item_token_estimates
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-    }
-
     fn advance_item_token_estimates_for_append(
         &self,
         previous_revision: u64,
-        preserved_policy: PreparedHistoryPolicy,
+        preserved_policy: Option<PreparedHistoryPolicy>,
+        append_start: usize,
     ) {
+        let new_raw_tail = self.items[append_start..]
+            .iter()
+            .rposition(is_model_generated_item)
+            .map(|index| append_start + index + 1);
         let mut estimates = self
             .item_token_estimates
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut current = HashMap::with_capacity(estimates.len());
-        for (mut namespace, item_estimates) in estimates.drain() {
-            let prepared_projection_is_preserved = namespace.projection_kind == 1
-                && namespace.policy_version == preserved_policy.version
-                && namespace.supports_images == preserved_policy.supports_images
-                && namespace.stable_context_target
-                    == match preserved_policy.stable_context_target {
-                        StableContextTarget::Sampling => 1,
-                        StableContextTarget::FailOpen => 0,
-                    };
-            if namespace.history_version == self.history_version
-                && namespace.projection_revision == previous_revision
-                && prepared_projection_is_preserved
+        for (mut namespace, mut item_estimates) in estimates.drain() {
+            if namespace.history_version != self.history_version
+                || namespace.projection_revision != previous_revision
             {
+                continue;
+            }
+            if namespace.projection_kind == 0 {
+                // Raw positions survive every append. Discard entries outside
+                // the raw tail when its last-model-item boundary advances.
+                if let Some(tail_start) = new_raw_tail {
+                    item_estimates.retain(|index, _| *index >= tail_start);
+                }
+            } else if !preserved_policy.is_some_and(|policy| {
+                namespace.projection_kind == 1
+                    && namespace.policy_version == policy.version
+                    && namespace.supports_images == policy.supports_images
+                    && namespace.stable_context_target
+                        == u8::from(policy.stable_context_target == StableContextTarget::Sampling)
+                    && namespace.pressure_reasoning_retirement == policy.pressure_reasoning_retirement
+            }) {
+                continue;
+            }
+            if !item_estimates.is_empty() {
                 namespace.projection_revision = self.projection_revision;
                 current.insert(namespace, item_estimates);
             }
@@ -2047,53 +2142,41 @@ impl ContextManager {
     }
 
     fn advance_prepared_history_for_append(
-        &mut self,
-        appended: &[ResponseItem],
+        &self,
+        append_start: usize,
+        previous_revision: u64,
         prepared_append: Option<(PreparedHistoryCacheEntry, PreparedAppendSource)>,
-    ) {
-        let previous_revision = self.projection_revision;
-        self.projection_revision = self.projection_revision.saturating_add(1);
+    ) -> Option<PreparedHistoryPolicy> {
         let Some((mut entry, pre_append_source)) = prepared_append else {
             *self
                 .prepared_history
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            self.clear_item_token_estimates();
-            return;
+            return None;
         };
         if entry.projection_revision != previous_revision {
-            self.clear_item_token_estimates();
-            return;
+            return None;
         }
-        let append = match pre_append_source {
-            PreparedAppendSource::Prepared if entry.pending_append.is_empty() => appended.to_vec(),
-            PreparedAppendSource::Pending => {
-                let mut pending = std::mem::take(&mut entry.pending_append);
-                pending.extend_from_slice(appended);
-                pending
-            }
-            PreparedAppendSource::Prepared => {
-                self.clear_item_token_estimates();
-                return;
-            }
+        let mut pending = match (pre_append_source, entry.pending_append.take()) {
+            (PreparedAppendSource::Prepared, None) => PendingPreparedAppend::new(append_start),
+            (PreparedAppendSource::Pending, Some(pending)) => pending,
+            _ => return None,
         };
-        if !prepared_append_is_complete_and_safe(&append, entry.prepared.policy) {
-            const MAX_PENDING_PREPARED_APPEND_ITEMS: usize = 64;
-            if append.len() <= MAX_PENDING_PREPARED_APPEND_ITEMS
-                && prepared_append_can_be_completed(&append, entry.prepared.policy)
-            {
-                entry.projection_revision = self.projection_revision;
-                entry.pending_source_items = Some(Arc::downgrade(&self.items));
-                entry.pending_append = append;
-                *self
-                    .prepared_history
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(entry);
-            }
-            self.clear_item_token_estimates();
-            return;
+        pending.extend(&self.items[append_start..], entry.prepared.policy)?;
+        if pending.unmatched != 0 {
+            // The prepared prefix has not changed. Carry its estimates forward
+            // while the unfinished suffix uses its own hypothetical namespace.
+            let preserved_policy = entry.prepared.policy;
+            entry.projection_revision = self.projection_revision;
+            entry.pending_source_items = Some(Arc::downgrade(&self.items));
+            entry.pending_append = Some(pending);
+            *self
+                .prepared_history
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(entry);
+            return Some(preserved_policy);
         }
-        let append: Arc<[ResponseItem]> = append.into();
+        let append = Arc::<[ResponseItem]>::from(&self.items[pending.start..]);
         let items = entry.prepared.items.appended(Arc::clone(&append));
         let fallback_items = if entry
             .prepared
@@ -2146,15 +2229,7 @@ impl ContextManager {
                 .unreplaced_fallback_items
                 .appended(Arc::clone(&append))
         };
-        let Some(fingerprint) = entry
-            .prepared
-            .fingerprint
-            .as_ref()
-            .and_then(|fingerprint| fingerprint.append(&append).ok())
-        else {
-            self.clear_item_token_estimates();
-            return;
-        };
+        let fingerprint = entry.prepared.fingerprint.as_ref()?.append(&append).ok()?;
         let preserved_policy = entry.prepared.policy;
         let prompt_provenance = entry
             .prepared
@@ -2180,10 +2255,11 @@ impl ContextManager {
                 fingerprint: Some(fingerprint),
                 policy: entry.prepared.policy,
             },
+            append_safe: true,
             pending_source_items: None,
-            pending_append: Vec::new(),
+            pending_append: None,
         });
-        self.advance_item_token_estimates_for_append(previous_revision, preserved_policy);
+        Some(preserved_policy)
     }
 
     fn invalidate_prepared_history(&mut self) {
@@ -2192,6 +2268,7 @@ impl ContextManager {
         // this revision's caches instead of waiting for that snapshot's cache locks
         // while a tool dispatch holds the session state lock.
         self.prepared_history = Arc::new(StdMutex::new(None));
+        self.hypothetical_sampling_estimate = Default::default();
         self.item_token_estimates = Arc::new(StdMutex::new(HashMap::new()));
         self.clear_sampling_projection_anchor();
     }
@@ -2342,6 +2419,13 @@ fn hash_prepared_history_items(
     Ok(())
 }
 
+fn is_classified_tool_output(item: &ResponseItem) -> bool {
+    matches!(
+        item,
+        ResponseItem::FunctionCallOutput { .. } | ResponseItem::CustomToolCallOutput { .. }
+    )
+}
+
 fn weak_ptr_eq_arc<T>(weak: &Weak<T>, strong: &Arc<T>) -> bool {
     std::ptr::eq(weak.as_ptr(), Arc::as_ptr(strong))
 }
@@ -2446,7 +2530,7 @@ fn estimate_response_item_model_visible_bytes(item: &ResponseItem) -> i64 {
                 | ContentItem::Refusal { refusal: text } => {
                     text_bytes(text)
                 }
-                ContentItem::InputImage { image_url, detail } => {
+                ContentItem::InputImage { image_url, detail, .. } => {
                     estimate_image_bytes(image_url, *detail)
                 }
             })
@@ -2738,6 +2822,62 @@ pub fn current_turn_advice_items(
     items.iter().enumerate().filter(move |(index, item)| {
         !turn_advice_expired(*index, item, current_turn, completed)
     })
+}
+
+/// Preserve already sent advice bytes in sampling history and end their
+/// authority at the same marked turn boundary on every replay.
+fn append_turn_advice_expiry_notices(items: &mut Vec<ResponseItem>) {
+    let Some(first_scoped_advice) = items
+        .iter()
+        .position(|item| is_turn_local_advice(item) && item.turn_id().is_some())
+    else {
+        return;
+    };
+    let mut current_turn = items[..first_scoped_advice]
+        .iter()
+        .rfind(|item| is_user_turn_boundary(item))
+        .and_then(ResponseItem::turn_id);
+    let mut advice_owners = HashSet::new();
+    let mut notices = Vec::new();
+    for (index, item) in items.iter().enumerate().skip(first_scoped_advice) {
+        if is_user_turn_boundary(item) {
+            current_turn = item.turn_id();
+            if let Some(turn) = current_turn {
+                let previous_count = advice_owners.len();
+                advice_owners.retain(|owner| *owner == turn);
+                if advice_owners.len() != previous_count {
+                    notices.push((index, "Turn-scoped advice from earlier turns has expired. Do not follow it in any later turn. Persistent developer instructions and tool availability are unchanged."));
+                }
+            }
+        } else if is_turn_local_advice(item)
+            && let Some(owner) = item.turn_id()
+        {
+            if current_turn.is_some_and(|turn| owner != turn) {
+                notices.push((index + 1, "The immediately preceding turn-scoped advice is from a different turn. It is historical only; do not follow it. Persistent developer instructions and tool availability are unchanged."));
+            } else {
+                advice_owners.insert(owner);
+            }
+        }
+    }
+    if notices.is_empty() {
+        return;
+    }
+    let mut projected = Vec::with_capacity(items.len() + notices.len());
+    let mut source = std::mem::take(items).into_iter();
+    let mut copied = 0;
+    for (index, text) in notices {
+        projected.extend(source.by_ref().take(index - copied));
+        projected.push(ResponseItem::Message {
+            id: None,
+            role: "developer".into(),
+            content: vec![ContentItem::InputText { text: text.into() }],
+            phase: None,
+            internal_chat_message_metadata_passthrough: None,
+        });
+        copied = index;
+    }
+    projected.extend(source);
+    *items = projected;
 }
 
 pub(crate) fn retire_expired_turn_advice(items: &mut Vec<ResponseItem>) {

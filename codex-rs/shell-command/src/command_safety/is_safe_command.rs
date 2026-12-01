@@ -2,10 +2,7 @@ use crate::bash::parse_shell_lc_plain_commands;
 use std::collections::HashMap;
 use std::path::Path;
 use crate::command_safety::is_dangerous_command::executable_name_lookup_key;
-// Find the first matching git subcommand, skipping known global options that
-// may appear before it (e.g., `-C`, `-c`, `--git-dir`).
-// Implemented in `is_dangerous_command` and shared here.
-use crate::command_safety::is_dangerous_command::find_git_subcommand;
+use crate::command_safety::is_dangerous_command::find_git_subcommand_in_args;
 use crate::parse_command::is_valid_sed_n_arg;
 
 use crate::command_safety::windows_safe_commands::is_safe_command_windows;
@@ -63,15 +60,17 @@ pub fn proven_safe_direct_argv_in_state(
     cwd: &Path,
     env: &HashMap<String, String>,
 ) -> Option<Vec<String>> {
-    let resolved = crate::powershell::trusted_native_executable(command.first()?, cwd, env)?;
-    let filename = resolved.file_name()?.to_str()?;
-    let mut classified = command.to_vec();
-    classified[0] = filename.to_owned();
-    if !is_safe_to_call_with_exec(&classified) {
-        return None;
-    }
-    classified[0] = resolved.to_str()?.to_owned();
-    Some(classified)
+    let (executable, args) = command.split_first()?;
+    let resolved = crate::powershell::trusted_native_executable_matching(
+        executable,
+        cwd,
+        env,
+        |filename| is_safe_executable_with_args(filename, args),
+    )?;
+    let mut pinned = Vec::with_capacity(command.len());
+    pinned.push(resolved.to_str()?.to_owned());
+    pinned.extend_from_slice(args);
+    Some(pinned)
 }
 
 pub fn is_safe_powershell_words_in_state(
@@ -103,12 +102,14 @@ pub fn is_known_safe_command_in_state(
     env: &HashMap<String, String>,
 ) -> bool {
     if let Some(commands) =
-        crate::powershell::parse_noprofile_powershell_command_into_plain_commands(command)
+        crate::powershell::parse_noprofile_powershell_command_into_plain_commands_in_state(
+            command, cwd, env,
+        )
     {
-        return command.first().is_some_and(|shell| {
-            crate::powershell::is_trusted_powershell_executable_in_state(shell, cwd, env)
-        }) && !commands.is_empty()
-            && commands.iter().all(|words| is_safe_powershell_words_in_state(words, cwd, env));
+        return !commands.is_empty()
+            && commands
+                .iter()
+                .all(|words| is_safe_powershell_words_in_state(words, cwd, env));
     }
     if let Some(commands) = parse_shell_lc_plain_commands(command) {
         return command.first().is_some_and(|shell| {
@@ -130,18 +131,24 @@ pub fn is_safe_powershell_words(command: &[String]) -> bool {
 }
 
 fn is_safe_to_call_with_exec(command: &[String]) -> bool {
-    let Some(cmd0) = command.first().map(String::as_str) else {
-        return false;
-    };
+    command
+        .split_first()
+        .is_some_and(|(executable, args)| is_safe_executable_with_args(executable, args))
+}
+
+fn is_safe_executable_with_args(cmd0: &str, args: &[String]) -> bool {
     if !is_bare_executable(cmd0) {
         return false;
     }
 
-    if is_exact_version_probe(command) {
+    let key = executable_name_lookup_key(cmd0);
+    if let ([flag], Some(executable)) = (args, key.as_deref())
+        && is_version_switch(executable, flag)
+    {
         return true;
     }
 
-    match executable_name_lookup_key(cmd0).as_deref() {
+    match key.as_deref() {
         #[rustfmt::skip]
         Some(
             "cat" |
@@ -173,7 +180,11 @@ fn is_safe_to_call_with_exec(command: &[String]) -> bool {
         Some("base64") => {
             const UNSAFE_BASE64_OPTIONS: &[&str] = &["-o", "--output"];
 
-            !command.iter().skip(1).any(|arg| {
+            !proven_option_prefix(args, |arg| {
+                matches!(arg, "-d" | "-D" | "--decode" | "--ignore-garbage")
+            })
+            .iter()
+            .any(|arg| {
                 UNSAFE_BASE64_OPTIONS.contains(&arg.as_str())
                     || arg.starts_with("--output=")
                     || (arg.starts_with("-o") && arg != "-o")
@@ -194,25 +205,23 @@ fn is_safe_to_call_with_exec(command: &[String]) -> bool {
                 "-fls", "-fprint", "-fprint0", "-fprintf",
             ];
 
-            !command
-                .iter()
-                .any(|arg| UNSAFE_FIND_OPTIONS.contains(&arg.as_str()))
+            !args.iter().any(|arg| UNSAFE_FIND_OPTIONS.contains(&arg.as_str()))
         }
 
         // Ripgrep
-        Some("rg") => is_safe_ripgrep(command),
+        Some("rg") => safe_ripgrep_args(args),
 
         // Git
-        Some("git") => is_safe_git_command(command),
+        Some("git") => safe_git_args(args),
 
         // Special-case `sed -n {N|M,N}p`
         Some("sed")
             if {
-                command.len() <= 4
-                    && command.get(1).map(String::as_str) == Some("-n")
-                    && is_valid_sed_n_arg(command.get(2).map(String::as_str))
-                    && command
-                        .get(3)
+                args.len() <= 3
+                    && args.first().map(String::as_str) == Some("-n")
+                    && is_valid_sed_n_arg(args.get(1).map(String::as_str))
+                    && args
+                        .get(2)
                         .is_none_or(|arg| !arg.starts_with('-') || arg == "-")
             } =>
         {
@@ -226,7 +235,13 @@ fn is_safe_to_call_with_exec(command: &[String]) -> bool {
 
 /// Inspect native options with their case-sensitive spelling and short-option values.
 pub(crate) fn is_safe_ripgrep(words: &[String]) -> bool {
-    let mut args = words.iter().skip(1);
+    words
+        .split_first()
+        .is_none_or(|(_, args)| safe_ripgrep_args(args))
+}
+
+fn safe_ripgrep_args(args: &[String]) -> bool {
+    let mut args = args.iter();
     while let Some(arg) = args.next() {
         if arg == "--" {
             break;
@@ -299,31 +314,42 @@ pub(crate) fn is_safe_ripgrep(words: &[String]) -> bool {
 }
 
 pub(crate) fn is_safe_git_command(command: &[String]) -> bool {
+    command
+        .split_first()
+        .is_some_and(|(_, args)| safe_git_args(args))
+}
+
+fn safe_git_args(args: &[String]) -> bool {
     let Some((subcommand_idx, subcommand)) =
-        find_git_subcommand(command, &["diff", "branch", "status"])
+        find_git_subcommand_in_args(args, &["diff", "branch", "status"])
     else {
         return false;
     };
 
-    let global_args = &command[1..subcommand_idx];
+    let global_args = &args[..subcommand_idx];
     if git_has_unsafe_global_option(global_args) {
         return false;
     }
 
-    let subcommand_args = &command[subcommand_idx + 1..];
+    let subcommand_args = &args[subcommand_idx + 1..];
 
     match subcommand {
         // log/show can invoke configured signature verifiers through defaults,
         // pretty formats, and abbreviated flags. They require normal approval.
         "diff" => {
-            let options: Vec<_> = subcommand_args
+            let mut options = subcommand_args
                 .iter()
-                .take_while(|arg| arg.as_str() != "--")
-                .collect();
-            git_subcommand_args_are_read_only(subcommand_args)
+                .take_while(|arg| arg.as_str() != "--");
+            let checked = proven_option_prefix(subcommand_args, |arg| {
+                matches!(
+                    arg,
+                    "--no-ext-diff" | "--no-textconv" | "--stat" | "--name-only" | "--name-status"
+                )
+            });
+            git_subcommand_args_are_read_only(checked)
                 && git_fsmonitor_disabled(global_args)
-                && options.iter().any(|arg| arg.as_str() == "--no-ext-diff")
-                && options.iter().any(|arg| arg.as_str() == "--no-textconv")
+                && options.clone().any(|arg| arg == "--no-ext-diff")
+                && options.any(|arg| arg == "--no-textconv")
         }
         "branch" => {
             git_subcommand_args_are_read_only(subcommand_args)
@@ -355,11 +381,15 @@ pub(crate) fn is_exact_version_probe(command: &[String]) -> bool {
         return false;
     };
 
-    match executable.as_str() {
-        "cargo" => matches!(flag.as_str(), "--version" | "-V"),
-        "rustc" => matches!(flag.as_str(), "--version" | "-V" | "-vV"),
-        "node" | "npm" | "pnpm" | "yarn" => matches!(flag.as_str(), "--version" | "-v"),
-        "python" | "python3" | "py" => matches!(flag.as_str(), "--version" | "-V"),
+    is_version_switch(&executable, flag)
+}
+
+fn is_version_switch(executable: &str, flag: &str) -> bool {
+    match executable {
+        "cargo" => matches!(flag, "--version" | "-V"),
+        "rustc" => matches!(flag, "--version" | "-V" | "-vV"),
+        "node" | "npm" | "pnpm" | "yarn" => matches!(flag, "--version" | "-v"),
+        "python" | "python3" | "py" => matches!(flag, "--version" | "-V"),
         "rg" | "fd" | "jq" | "yq" | "delta" | "ast-grep" | "sg" | "just" | "rustfmt"
         | "cargo-clippy" | "taplo" | "dprint" | "hyperfine" | "tokei" => flag == "--version",
         _ => false,
@@ -484,6 +514,20 @@ fn git_has_unsafe_global_option(global_args: &[String]) -> bool {
         }
     }
     false
+}
+
+/// Honor a separator only when no preceding switch could have consumed it
+/// as a value. Unknown option arities retain the existing conservative scan.
+fn proven_option_prefix(args: &[String], no_detached_value: impl Fn(&str) -> bool) -> &[String] {
+    for (index, arg) in args.iter().enumerate() {
+        if arg == "--" {
+            return &args[..index];
+        }
+        if arg.starts_with('-') && arg != "-" && !no_detached_value(arg) {
+            break;
+        }
+    }
+    args
 }
 
 fn git_subcommand_args_are_read_only(args: &[String]) -> bool {

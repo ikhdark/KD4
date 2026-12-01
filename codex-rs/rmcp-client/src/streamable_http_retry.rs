@@ -69,14 +69,12 @@ impl RmcpClient {
                         max_attempts = STREAMABLE_HTTP_RETRY_DELAYS_MS.len() + 1,
                         delay_ms = delay.as_millis(),
                         error = %error,
-                        "streamable HTTP MCP initialize failed with a retryable error; retrying"
+                        "streamable HTTP MCP initialize failed with a retryable error"
                     );
-                    if let Some(budget) = budget {
-                        if !sleep_with_retry_deadline(delay, Some(budget.deadline)).await {
-                            return Err(budget.timeout_error());
-                        }
-                    } else {
-                        sleep_with_retry_deadline(delay, None).await;
+                    if !sleep_with_retry_deadline(delay, budget.map(|budget| budget.deadline)).await
+                    {
+                        // No retry started. Preserve the last failure and its advice.
+                        return Err(error);
                     }
                 }
                 Err(error) => return Err(error),
@@ -193,15 +191,11 @@ pub(super) async fn sleep_with_retry_deadline(delay: Duration, deadline: Option<
     let now = Instant::now();
     let wake_at = now.checked_add(delay);
     if let Some(deadline) = deadline {
-        if now >= deadline {
+        let Some(wake_at) = wake_at.filter(|&wake_at| wake_at < deadline) else {
             return false;
-        }
-        if let Some(wake_at) = wake_at.filter(|&wake_at| wake_at < deadline) {
-            time::sleep_until(wake_at).await;
-            return Instant::now() < deadline;
-        }
-        time::sleep_until(deadline).await;
-        false
+        };
+        time::sleep_until(wake_at).await;
+        Instant::now() < deadline
     } else {
         match wake_at {
             Some(wake_at) => time::sleep_until(wake_at).await,

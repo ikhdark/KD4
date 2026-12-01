@@ -1,3 +1,6 @@
+//! Executor filesystem contracts and native helpers. The current native
+//! mutation, confinement, and directory guard implementations require Windows.
+
 mod atomic_write;
 mod bound_output;
 mod conditional_mutation;
@@ -15,12 +18,14 @@ pub use conditional_mutation::FileMutationRetention;
 pub use conditional_mutation::RetainedFile;
 pub use conditional_mutation::guard_patch_read;
 pub use conditional_mutation::mutate_file_if_matches;
+pub use conditional_mutation::mutate_file_if_matches_observing_displaced_delete_denial;
 pub use conditional_mutation::mutate_file_if_matches_with_retention;
 pub use conditional_mutation::prepare_patch_capture;
 pub use conditional_mutation::prepare_patch_capture_namespace;
 pub use conditional_mutation::try_acquire_patch_capture;
 pub use confined_file::directory_case_sensitive;
 pub use confined_file::open_confined_file;
+pub use confined_file::open_regular_file_for_read;
 pub use confined_file::open_regular_file_no_follow;
 pub use confined_file::open_confined_file_with_metadata;
 pub use confined_file::resolved_file_path;
@@ -147,10 +152,10 @@ pub struct FileDigest {
 const MAX_WALK_DEPTH: usize = 64;
 const MAX_WALK_DIRECTORIES: usize = 10_000;
 const MAX_WALK_ENTRIES: usize = 50_000;
+/// Limit for compact walk outcome JSON, before RPC framing.
 pub const MAX_WALK_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
-const WALK_RESPONSE_ITEM_OVERHEAD_BYTES: usize = 64;
+const MAX_WALK_FRONTIER: usize = 64;
 const MAX_CONCURRENT_WALK_METADATA: usize = 8;
-const MAX_WALK_READ_AHEAD: usize = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CreateDirectoryOptions {
@@ -184,6 +189,45 @@ pub struct ReadDirectoryEntry {
     pub file_name: String,
     pub is_directory: bool,
     pub is_file: bool,
+}
+
+/// Default entry budget for opt-in directory pages.
+pub const DEFAULT_READ_DIRECTORY_PAGE_LIMIT: u32 = 256;
+pub const MAX_READ_DIRECTORY_PAGE_CURSOR_BYTES: usize = 6 * 1024;
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadDirectoryPageOptions {
+    pub limit: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+impl ReadDirectoryPageOptions {
+    pub fn validate(&self) -> FileSystemResult<()> {
+        if !(1..=1024).contains(&self.limit) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "directory page limit must be between 1 and 1024",
+            ));
+        }
+        if self.cursor.as_ref().is_some_and(|cursor| {
+            cursor.is_empty() || cursor.len() > MAX_READ_DIRECTORY_PAGE_CURSOR_BYTES
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid directory page cursor",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Direct children in UTF-8 name order. Pages are live reads, not a snapshot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReadDirectoryPage {
+    pub entries: Vec<ReadDirectoryEntry>,
+    pub next_cursor: Option<String>,
 }
 
 /// A producer-bounded directory read.
@@ -253,17 +297,31 @@ pub struct WalkFileMetadata {
     pub size: u64,
     pub created_at_ms: Option<i64>,
     pub modified_at_ms: Option<i64>,
-    pub readonly: bool,
+    /// Unknown when only the backend's generic metadata probe was available.
+    pub readonly: Option<bool>,
     pub is_symlink: bool,
 }
 
 impl From<FileMetadata> for WalkEntryMetadata {
     fn from(metadata: FileMetadata) -> Self {
+        Self::from_probe(metadata, true)
+    }
+}
+
+impl WalkEntryMetadata {
+    fn from_probe(metadata: FileMetadata, include_details: bool) -> Self {
         Self {
             is_directory: metadata.is_directory,
             is_file: metadata.is_file,
             is_symlink: metadata.is_symlink,
-            details: None,
+            details: include_details.then(|| Box::new(WalkFileMetadata {
+                size: metadata.size,
+                // Generic executor metadata uses zero for unavailable timestamps.
+                created_at_ms: (metadata.created_at_ms != 0).then_some(metadata.created_at_ms),
+                modified_at_ms: (metadata.modified_at_ms != 0).then_some(metadata.modified_at_ms),
+                readonly: None,
+                is_symlink: metadata.is_symlink,
+            })),
         }
     }
 }
@@ -651,6 +709,13 @@ pub type FileSystemResult<T> = io::Result<T>;
 pub type ExecutorFileSystemFuture<'a, T> =
     Pin<Box<dyn Future<Output = FileSystemResult<T>> + Send + 'a>>;
 
+/// Contents, or a read failure, from a path that was selected as a regular file.
+/// Missing paths and other metadata errors are reported by the outer result.
+pub enum RegularFileRead {
+    NotRegular,
+    Selected(FileSystemResult<Vec<u8>>),
+}
+
 /// Stream of immutable chunks read from an [`ExecutorFileSystem`].
 pub struct FileSystemReadStream {
     inner: Pin<Box<dyn Stream<Item = FileSystemResult<Bytes>> + Send + 'static>>,
@@ -713,6 +778,18 @@ async fn collect_bounded_read(
     Ok(Some(bytes))
 }
 
+/// Compatibility implementation for filesystems without a combined read operation.
+pub async fn read_regular_file_via_metadata<F: ExecutorFileSystem + ?Sized>(
+    fs: &F,
+    path: &PathUri,
+    sandbox: Option<&FileSystemSandboxContext>,
+) -> FileSystemResult<RegularFileRead> {
+    if !fs.get_metadata(path, sandbox).await?.is_file {
+        return Ok(RegularFileRead::NotRegular);
+    }
+    Ok(RegularFileRead::Selected(fs.read_file(path, sandbox).await))
+}
+
 /// Abstract filesystem access used by components that may operate locally or via
 /// a remote environment.
 pub trait ExecutorFileSystem: Send + Sync {
@@ -768,6 +845,16 @@ pub trait ExecutorFileSystem: Send + Sync {
         path: &'a PathUri,
         sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Vec<u8>>;
+
+    /// Inspects a path before reading it, following file symlinks. Non-regular
+    /// entries are never read. Keep probe and selected-file errors separate.
+    fn read_regular_file<'a>(
+        &'a self,
+        path: &'a PathUri,
+        sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, RegularFileRead> {
+        Box::pin(read_regular_file_via_metadata(self, path, sandbox))
+    }
 
     /// Reads a file as a stream of chunks no larger than [`FILE_READ_CHUNK_SIZE`].
     fn read_file_stream<'a>(
@@ -1007,6 +1094,9 @@ pub trait ExecutorFileSystem: Send + Sync {
         sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, String> {
         Box::pin(async move {
+            if max_bytes == 0 {
+                return Ok(String::new());
+            }
             let mut stream = self.read_file_stream(path, sandbox).await?;
             let mut bytes = Vec::new();
             let mut truncated = false;
@@ -1019,6 +1109,15 @@ pub trait ExecutorFileSystem: Send + Sync {
                     break;
                 }
                 bytes.extend_from_slice(&chunk);
+                if room != 0 && bytes.len() == max_bytes {
+                    match String::from_utf8(bytes) {
+                        Ok(text) => return Ok(text),
+                        Err(error) if error.utf8_error().error_len().is_none() => {
+                            bytes = error.into_bytes();
+                        }
+                        Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
+                    }
+                }
             }
             drop(stream);
             let valid_len = match std::str::from_utf8(&bytes) {
@@ -1116,6 +1215,21 @@ pub trait ExecutorFileSystem: Send + Sync {
         })
     }
 
+    /// Read one bounded page; never interpret its cursor as an operational path.
+    fn read_directory_page<'a>(
+        &'a self,
+        _path: &'a PathUri,
+        _options: ReadDirectoryPageOptions,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, ReadDirectoryPage> {
+        Box::pin(async {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "directory paging is not implemented by this filesystem",
+            ))
+        })
+    }
+
     /// Like [`Self::read_directory_bounded`], optionally retaining link-aware
     /// metadata already obtained during enumeration. Backends without that
     /// information retain the walker's bounded metadata-probe fallback.
@@ -1173,14 +1287,6 @@ pub trait ExecutorFileSystem: Send + Sync {
         self.walk_via_directory_reads(path, options, sandbox)
     }
 
-    /// No-follow directory reads that [`Self::walk_via_directory_reads`] may
-    /// keep in flight for the front of its breadth-first queue. Results are
-    /// still consumed in queue order with the exact sequential entry budget.
-    /// The default (1) issues one read at a time.
-    fn walk_read_ahead(&self) -> usize {
-        1
-    }
-
     /// Performs a bounded walk using the primitive filesystem operations.
     ///
     /// Requires producer-bounded directory reads; unsupported backends fail explicitly.
@@ -1209,20 +1315,6 @@ pub trait ExecutorFileSystem: Send + Sync {
         copy_options: CopyOptions,
         sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ()>;
-}
-
-/// One owned no-follow directory read for the walk's read-ahead window.
-async fn read_walk_directory_no_follow<F: ExecutorFileSystem + ?Sized>(
-    file_system: &F,
-    directory: PathUri,
-    limit: usize,
-    include_metadata: bool,
-    sandbox: Option<&FileSystemSandboxContext>,
-) -> (PathUri, usize, FileSystemResult<ReadDirectoryOutcome<WalkDirectoryEntry>>) {
-    let result = file_system
-        .read_directory_bounded_no_follow_for_walk(&directory, limit, include_metadata, sandbox)
-        .await;
-    (directory, limit, result)
 }
 
 async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
@@ -1283,7 +1375,7 @@ async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
     let mut visited_directories = HashSet::from([root_identity]);
     let mut directory_count = 1usize;
     let mut entry_count = 0usize;
-    let mut response_bytes = 0usize;
+    let mut response_budget = WalkResponseBudget::new(&outcome, root)?;
     let mut returned_entries = 0usize;
     // Include patterns ask for matching files only: directories are traversed
     // for coverage but not returned, and max_entries bounds returned matches
@@ -1298,22 +1390,13 @@ async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
     let filters = PreparedWalkFilters::new(&options.filters);
     let mut name_chars = Vec::new();
     let mut path_chars = Vec::new();
-    // Backends that opt in keep up to `read_ahead` no-follow reads in flight for
-    // the queue front. The queue itself is unchanged (stops still report every
-    // queued directory), results are consumed in queue order, and a read issued
-    // with a larger remaining budget is cut back to the exact sequential result.
-    let read_ahead = if options.follow_directory_symlinks {
-        1
-    } else {
-        file_system.walk_read_ahead().clamp(1, MAX_WALK_READ_AHEAD)
-    };
     let read_metadata = options.include_metadata || options.summary_only;
-    let mut in_flight = futures::stream::FuturesOrdered::new();
 
     while let Some((directory, depth, relative_directory)) = queue.pop_front() {
         if entry_count == examination_limit {
             return Ok(finish_stopped_walk(
                 outcome,
+                &mut response_budget,
                 root,
                 queue,
                 directory,
@@ -1323,53 +1406,10 @@ async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
             ));
         }
         let remaining = examination_limit - entry_count;
-        let read = if read_ahead > 1 {
-            // `in_flight` holds the popped directory followed by the next
-            // queued directories, in queue order.
-            if in_flight.is_empty() {
-                in_flight.push_back(read_walk_directory_no_follow(
-                    file_system, directory.clone(), remaining, read_metadata, sandbox,
-                ));
-            }
-            let issued = in_flight.len() - 1;
-            for (queued, _, _) in queue.iter().skip(issued).take(read_ahead - in_flight.len()) {
-                in_flight.push_back(read_walk_directory_no_follow(
-                    file_system, queued.clone(), remaining, read_metadata, sandbox,
-                ));
-            }
-            match in_flight.next().await {
-                Some((read_directory, issued_limit, result)) if read_directory == directory => {
-                    match result {
-                        // A sequential read with `remaining` stops after that many
-                        // examined entries and reports the limit, even when the
-                        // directory held exactly that many.
-                        Ok(mut batch)
-                            if issued_limit > remaining
-                                && batch.entries_examined >= remaining
-                                && batch.entries.len() == batch.entries_examined =>
-                        {
-                            batch.entries.truncate(remaining);
-                            batch.entries_examined = remaining;
-                            batch.limit_reached = true;
-                            Ok(batch)
-                        }
-                        // Anything a smaller budget might not have reached (such as a
-                        // later entry error) is read again with the exact budget.
-                        Ok(batch) if issued_limit > remaining && batch.entries_examined >= remaining => {
-                            read_walk_directory_no_follow(file_system, directory.clone(), remaining, read_metadata, sandbox).await.2
-                        }
-                        Err(_) if issued_limit > remaining => {
-                            read_walk_directory_no_follow(file_system, directory.clone(), remaining, read_metadata, sandbox).await.2
-                        }
-                        result => result,
-                    }
-                }
-                _ => {
-                    in_flight = futures::stream::FuturesOrdered::new();
-                    read_walk_directory_no_follow(file_system, directory.clone(), remaining, read_metadata, sandbox).await.2
-                }
-            }
-        } else if options.follow_directory_symlinks {
+        // Each directory gets only the budget left after earlier reads. A
+        // bounded directory batch has no resume cursor: speculative reads
+        // would either overrun this budget or need duplicate enumeration.
+        let read = if options.follow_directory_symlinks {
             file_system
                 .read_directory_bounded_for_walk(&directory, remaining, read_metadata, sandbox)
                 .await
@@ -1385,12 +1425,13 @@ async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
             Err(error) => {
                 if !push_walk_error(
                     &mut outcome,
-                    &mut response_bytes,
+                    &mut response_budget,
                     directory.clone(),
                     error.to_string(),
                 ) {
                     return Ok(finish_stopped_walk(
                         outcome,
+                        &mut response_budget,
                         root,
                         queue,
                         directory,
@@ -1406,41 +1447,86 @@ async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
         if options.apply_gitignore && gitignore.is_none() {
             gitignore = Some(walk_gitignore::WalkGitignore::new(file_system, root, sandbox).await?);
         }
+        entry_count += batch.entries_examined;
+        if let Some(summary) = &mut outcome.summary {
+            summary.entries_examined = entry_count;
+            summary.directories_read += 1;
+        }
         let ignore_rules = match &mut gitignore {
             Some(gitignore) => {
-                // A nested repository's own listing names its `.git` marker.
+                // An incomplete listing cannot prove either marker absent.
+                let incomplete_listing = batch.limit_reached
+                    || batch.entries.iter().any(|entry| matches!(entry, WalkDirectoryEntry::Error { .. }));
                 let marker = batch
                     .entries
                     .iter()
                     .find(|entry| entry.sort_name().eq_ignore_ascii_case(".git"))
                     .map(WalkDirectoryEntry::sort_name);
-                let repository_root = match marker {
-                    Some(".git") => true,
-                    Some(_) => walk_gitignore::WalkGitignore::is_repository_root(
+                let repository_root = if marker == Some(".git") {
+                    Ok(true)
+                } else if marker.is_some() || incomplete_listing {
+                    walk_gitignore::WalkGitignore::is_repository_root(
                         file_system, &directory, sandbox,
-                    ).await?,
-                    None => false,
+                    ).await
+                } else {
+                    Ok(false)
                 };
-                // A complete listing without `.gitignore` needs no read; an
-                // entry that failed enumeration may be that file.
-                let ignore_file_possible = batch.limit_reached
+                let ignore_file_possible = incomplete_listing
                     || batch.entries.iter().any(|entry| {
-                        matches!(entry, WalkDirectoryEntry::Error { .. })
-                            || entry.sort_name().eq_ignore_ascii_case(".gitignore")
+                        entry.sort_name().eq_ignore_ascii_case(".gitignore")
                     });
-                let rules = gitignore
-                    .enter_directory(
-                        file_system,
-                        &directory,
-                        repository_root,
-                        ignore_file_possible,
-                        sandbox,
-                    )
-                    .await?;
+                let rules = match repository_root {
+                    Ok(repository_root) => gitignore
+                        .enter_directory(
+                            file_system,
+                            &directory,
+                            repository_root,
+                            ignore_file_possible,
+                            sandbox,
+                        )
+                        .await,
+                    Err(error) => Err(error),
+                };
+                let rules = match rules {
+                    Ok(rules) => rules,
+                    Err(error) if &directory == root => return Err(error),
+                    Err(error) => {
+                        // Preserve observations outside this subtree, but
+                        // never expose children whose rules we could not load.
+                        if !push_walk_error(
+                            &mut outcome,
+                            &mut response_budget,
+                            directory.clone(),
+                            error.to_string(),
+                        ) {
+                            return Ok(finish_stopped_walk(
+                                outcome,
+                                &mut response_budget,
+                                root,
+                                queue,
+                                directory,
+                                false,
+                                "response_bytes",
+                                MAX_WALK_RESPONSE_BYTES,
+                            ));
+                        }
+                        record_walk_stop(
+                            &mut outcome,
+                            &mut response_budget,
+                            root,
+                            directory,
+                            false,
+                            "gitignore_unavailable",
+                            0,
+                        );
+                        continue;
+                    }
+                };
                 for (path, message) in gitignore.take_problems() {
-                    if !push_walk_diagnostic(&mut outcome, &mut response_bytes, path, message) {
+                    if !push_walk_diagnostic(&mut outcome, &mut response_budget, path, message) {
                         return Ok(finish_stopped_walk(
                             outcome,
+                            &mut response_budget,
                             root,
                             queue,
                             directory,
@@ -1454,14 +1540,10 @@ async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
             }
             None => None,
         };
-        entry_count += batch.entries_examined;
-        if let Some(summary) = &mut outcome.summary {
-            summary.entries_examined = entry_count;
-            summary.directories_read += 1;
-        }
         if batch.limit_reached {
             record_walk_stop(
                 &mut outcome,
+                &mut response_budget,
                 root,
                 directory.clone(),
                 true,
@@ -1522,7 +1604,7 @@ async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                                 None => file_system
                                     .get_metadata(&path, sandbox)
                                     .await
-                                    .map(Into::into),
+                                    .map(|metadata| WalkEntryMetadata::from_probe(metadata, read_metadata)),
                             };
                             (file_name, name_is_lossless, Ok((path, metadata)))
                         }
@@ -1537,12 +1619,13 @@ async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                 Err(error) => {
                     if !push_walk_error(
                         &mut outcome,
-                        &mut response_bytes,
+                        &mut response_budget,
                         directory.clone(),
                         error.to_string(),
                     ) {
                         return Ok(finish_stopped_walk(
                             outcome,
+                            &mut response_budget,
                             root,
                             queue,
                             directory.clone(),
@@ -1557,10 +1640,11 @@ async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
             let metadata = match metadata {
                 Ok(metadata) => metadata,
                 Err(error) => {
-                    if !push_walk_error(&mut outcome, &mut response_bytes, path, error.to_string())
+                    if !push_walk_error(&mut outcome, &mut response_budget, path, error.to_string())
                     {
                         return Ok(finish_stopped_walk(
                             outcome,
+                            &mut response_budget,
                             root,
                             queue,
                             directory.clone(),
@@ -1615,13 +1699,37 @@ async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                 }
                 WalkEntryKind::Directory => !options.filters.exclude_directory_paths.is_empty(),
             };
+            // A literal ASCII suffix in a basename include is a necessary
+            // condition even for an opaque native name. Skip proven misses
+            // without spending the response budget on errors; retain diagnostics
+            // for names that might match or still need a path/gitignore match.
+            if kind == WalkEntryKind::File
+                && !name_is_lossless
+                && !options.apply_gitignore
+                && !options.filters.include.is_empty()
+                && options.filters.include_paths.is_empty()
+                && path.to_abs_path().is_ok_and(|native| {
+                    native.as_path().file_name().is_some_and(|name| {
+                        options.filters.include.iter().all(|pattern| {
+                            let suffix = pattern.rsplit(['*', '?']).next().unwrap_or_default();
+                            !suffix.is_empty()
+                                && suffix.is_ascii()
+                                && !name.as_encoded_bytes().ends_with(suffix.as_bytes())
+                        })
+                    })
+                })
+            {
+                record_walk_skip(&mut outcome, "pattern_filter");
+                continue;
+            }
             if (!name_is_lossless && (needs_text_match || options.apply_gitignore))
                 || (needs_path_match && relative_path.is_none())
             {
                 let message = format!("cannot apply text filters to native entry {path}");
-                if !push_walk_error(&mut outcome, &mut response_bytes, path, message) {
+                if !push_walk_error(&mut outcome, &mut response_budget, path, message) {
                     return Ok(finish_stopped_walk(
                         outcome,
+                        &mut response_budget,
                         root,
                         queue,
                         directory.clone(),
@@ -1677,6 +1785,7 @@ async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                 if matching_files_only && returned_entries == options.max_entries {
                     return Ok(finish_stopped_walk(
                         outcome,
+                        &mut response_budget,
                         root,
                         queue,
                         directory.clone(),
@@ -1701,12 +1810,13 @@ async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                             })?;
                     } else if !push_walk_diagnostic(
                         &mut outcome,
-                        &mut response_bytes,
+                        &mut response_budget,
                         path.clone(),
                         "file size unavailable from enumeration; byte total is partial".into(),
                     ) {
                         return Ok(finish_stopped_walk(
                             outcome,
+                            &mut response_budget,
                             root,
                             queue,
                             directory.clone(),
@@ -1729,51 +1839,26 @@ async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                     "entry metadata unavailable from enumeration; no additional probe performed"
                         .to_string()
                 });
-                if let Some(message) = &metadata_error
-                    && !push_walk_diagnostic(
-                        &mut outcome,
-                        &mut response_bytes,
-                        path.clone(),
-                        message.clone(),
-                    )
-                {
-                    return Ok(finish_stopped_walk(
-                        outcome,
-                        root,
-                        queue,
-                        directory.clone(),
-                        true,
-                        "response_bytes",
-                        MAX_WALK_RESPONSE_BYTES,
-                    ));
-                }
-                // Fixed numeric/bool fields and bounded diagnostic text. Include
-                // their maximum serialized extent in the existing response budget.
-                let metadata_bytes = if options.include_metadata { 320 } else { 0 };
-                if !options.summary_only
-                    && !reserve_walk_response_bytes(
-                        &mut outcome,
-                        &mut response_bytes,
-                        path.as_str().len().saturating_add(metadata_bytes),
-                    )
-                {
-                    return Ok(finish_stopped_walk(
-                        outcome,
-                        root,
-                        queue,
-                        directory.clone(),
-                        true,
-                        "response_bytes",
-                        MAX_WALK_RESPONSE_BYTES,
-                    ));
-                }
                 if !options.summary_only {
-                    outcome.entries.push(WalkEntry {
+                    let entry = WalkEntry {
                         path: path.clone(),
                         kind,
                         metadata: details,
                         metadata_error,
-                    });
+                    };
+                    if !response_budget.try_push(&entry) {
+                        return Ok(finish_stopped_walk(
+                            outcome,
+                            &mut response_budget,
+                            root,
+                            queue,
+                            directory.clone(),
+                            true,
+                            "response_bytes",
+                            MAX_WALK_RESPONSE_BYTES,
+                        ));
+                    }
+                    outcome.entries.push(entry);
                 }
             }
 
@@ -1791,12 +1876,13 @@ async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                         Err(error) => {
                             if !push_walk_error(
                                 &mut outcome,
-                                &mut response_bytes,
+                                &mut response_budget,
                                 path,
                                 error.to_string(),
                             ) {
                                 return Ok(finish_stopped_walk(
                                     outcome,
+                                    &mut response_budget,
                                     root,
                                     queue,
                                     directory.clone(),
@@ -1821,7 +1907,7 @@ async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                     } else {
                         ("directory_limit", options.max_directories)
                     };
-                    record_walk_stop(&mut outcome, root, path, false, reason, limit);
+                    record_walk_stop(&mut outcome, &mut response_budget, root, path, false, reason, limit);
                 } else {
                     directory_count += 1;
                     queue.push_back((path, depth + 1, relative_path));
@@ -1846,35 +1932,44 @@ fn is_zero(value: &usize) -> bool {
 
 fn record_walk_stop(
     outcome: &mut WalkOutcome,
+    budget: &mut WalkResponseBudget,
     root: &PathUri,
     path: PathUri,
     partially_examined: bool,
     reason: &str,
     effective_limit: usize,
 ) {
-    const MAX_FRONTIER: usize = 64;
     outcome.truncated = true;
-    if outcome.unexplored.len() < MAX_FRONTIER {
-        outcome.unexplored.push(WalkStop {
-            path,
-            reason: reason.into(),
-            effective_limit,
-            partially_examined,
-        });
+    if budget.frontier_collapsed {
+        return;
+    }
+    let stop = WalkStop {
+        path,
+        reason: reason.into(),
+        effective_limit,
+        partially_examined,
+    };
+    // Keep a slot and its bytes reserved for a conservative root marker.
+    if outcome.unexplored.len() < MAX_WALK_FRONTIER - 1 && budget.try_push(&stop) {
+        outcome.unexplored.push(stop);
     } else {
-        // A bounded conservative ancestor covers every omitted frontier item.
-        // It explicitly requires a fresh walk, never a stable resume cursor.
-        outcome.unexplored[MAX_FRONTIER - 1] = WalkStop {
-            path: root.clone(),
-            reason: "frontier_limit".into(),
-            effective_limit: MAX_FRONTIER,
-            partially_examined: true,
-        };
+        outcome.unexplored.push(frontier_fallback(root));
+        budget.frontier_collapsed = true;
+    }
+}
+
+fn frontier_fallback(root: &PathUri) -> WalkStop {
+    WalkStop {
+        path: root.clone(),
+        reason: "frontier_limit".into(),
+        effective_limit: MAX_WALK_FRONTIER,
+        partially_examined: true,
     }
 }
 
 fn finish_stopped_walk(
     mut outcome: WalkOutcome,
+    budget: &mut WalkResponseBudget,
     root: &PathUri,
     queue: VecDeque<(PathUri, usize, Option<String>)>,
     directory: PathUri,
@@ -1882,16 +1977,9 @@ fn finish_stopped_walk(
     reason: &str,
     limit: usize,
 ) -> WalkOutcome {
-    record_walk_stop(
-        &mut outcome,
-        root,
-        directory,
-        partially_examined,
-        reason,
-        limit,
-    );
+    record_walk_stop(&mut outcome, budget, root, directory, partially_examined, reason, limit);
     for (path, _, _) in queue {
-        record_walk_stop(&mut outcome, root, path, false, reason, limit);
+        record_walk_stop(&mut outcome, budget, root, path, false, reason, limit);
     }
     outcome
 }
@@ -1899,47 +1987,88 @@ fn finish_stopped_walk(
 /// An entry or subtree that was skipped because it could not be inspected.
 fn push_walk_error(
     outcome: &mut WalkOutcome,
-    response_bytes: &mut usize,
+    budget: &mut WalkResponseBudget,
     path: PathUri,
     message: String,
 ) -> bool {
     record_walk_skip(outcome, "inaccessible_or_invalid");
-    push_walk_diagnostic(outcome, response_bytes, path, message)
+    push_walk_diagnostic(outcome, budget, path, message)
 }
 
-/// A per-path error that skips no entry (e.g. one still counted or returned,
-/// or an ignore file whose rules were not applied).
+/// A per-path error that skips no entry.
 fn push_walk_diagnostic(
     outcome: &mut WalkOutcome,
-    response_bytes: &mut usize,
+    budget: &mut WalkResponseBudget,
     path: PathUri,
     message: String,
 ) -> bool {
-    let item_bytes = path.as_str().len().saturating_add(message.len());
-    if !reserve_walk_response_bytes(outcome, response_bytes, item_bytes) {
+    let error = WalkError { path, message };
+    if !budget.try_push(&error) {
         return false;
     }
-    outcome.errors.push(WalkError { path, message });
+    outcome.errors.push(error);
     true
 }
 
-fn reserve_walk_response_bytes(
-    outcome: &mut WalkOutcome,
-    response_bytes: &mut usize,
-    content_bytes: usize,
-) -> bool {
-    let item_bytes = content_bytes.saturating_add(WALK_RESPONSE_ITEM_OVERHEAD_BYTES);
-    let Some(total_bytes) = response_bytes.checked_add(item_bytes) else {
-        outcome.truncated = true;
-        return false;
-    };
-    if total_bytes > MAX_WALK_RESPONSE_BYTES {
-        outcome.truncated = true;
-        return false;
-    }
-    *response_bytes = total_bytes;
-    true
+struct WalkResponseBudget {
+    bytes: usize,
+    frontier_collapsed: bool,
 }
+
+impl WalkResponseBudget {
+    fn new(outcome: &WalkOutcome, root: &PathUri) -> io::Result<Self> {
+        // The envelope includes filters. The fixed reserve covers the
+        // frontier key/brackets, gitignore count, and growth of the summary's
+        // counters and seven fixed skip keys. The root stop is reserved separately.
+        const MAX_DYNAMIC_FIELDS_BYTES: usize = 1024;
+        let bytes = compact_json_bytes(outcome)?
+            .saturating_add(compact_json_bytes(&frontier_fallback(root))?)
+            .saturating_add(1)
+            .saturating_add(MAX_DYNAMIC_FIELDS_BYTES);
+        if bytes > MAX_WALK_RESPONSE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "walk response envelope exceeds the response byte budget",
+            ));
+        }
+        Ok(Self {
+            bytes,
+            frontier_collapsed: false,
+        })
+    }
+
+    fn try_push(&mut self, item: &impl serde::Serialize) -> bool {
+        let Ok(item_bytes) = compact_json_bytes(item) else {
+            return false;
+        };
+        // Reserve a separator even for the first item in each list.
+        let bytes = self.bytes.saturating_add(item_bytes).saturating_add(1);
+        if bytes > MAX_WALK_RESPONSE_BYTES {
+            return false;
+        }
+        self.bytes = bytes;
+        true
+    }
+}
+
+fn compact_json_bytes(value: &impl serde::Serialize) -> io::Result<usize> {
+    #[derive(Default)]
+    struct Counter(usize);
+    impl io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter::default();
+    serde_json::to_writer(&mut counter, value).map_err(io::Error::other)?;
+    Ok(counter.0)
+}
+
 pub use atomic_write::AtomicWriteLock;
 pub use atomic_write::SymlinkWritePaths;
 pub use atomic_write::acquire_atomic_write_lock;

@@ -18,6 +18,7 @@ use codex_execpolicy::Policy;
 use codex_execpolicy::PolicyParser;
 use codex_execpolicy::RuleMatch;
 use codex_execpolicy::blocking_append_allow_prefix_rule;
+use codex_execpolicy::read_policy_file;
 use codex_protocol::approvals::ExecPolicyAmendment;
 use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::models::PermissionProfile;
@@ -711,16 +712,18 @@ pub async fn load_exec_policy(config_stack: &ConfigLayerStack) -> Result<Policy,
 
     let mut parser = PolicyParser::new();
     for policy_path in &policy_paths {
-        let contents =
-            fs::read_to_string(policy_path)
-                .await
-                .map_err(|source| ExecPolicyError::ReadFile {
-                    path: policy_path.clone(),
-                    source,
-                })?;
+        let path = policy_path.clone();
+        let contents = spawn_blocking(move || read_policy_file(&path))
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(|result| result)
+            .map_err(|source| ExecPolicyError::ReadFile {
+                path: policy_path.clone(),
+                source,
+            })?;
         let identifier = policy_path.to_string_lossy();
         parser
-            .parse(&identifier, &contents)
+            .parse_owned(&identifier, contents)
             .map_err(|source| ExecPolicyError::ParsePolicy {
                 path: identifier.into_owned(),
                 source,

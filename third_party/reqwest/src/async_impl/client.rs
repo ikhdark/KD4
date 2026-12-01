@@ -2641,6 +2641,10 @@ impl Client {
             _ => return Pending::new_err(error::url_invalid_uri(url)),
         };
 
+        let deadline = extensions.get::<super::request::RequestDeadline>().map(|d| d.0);
+        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            return Pending::new_err(error::Error::request_timeout().with_url(url));
+        }
         let body = body.unwrap_or_else(Body::empty);
 
         self.proxy_auth(&uri, &mut headers);
@@ -2667,13 +2671,16 @@ impl Client {
             }
         };
 
-        let total_timeout = self
-            .inner
-            .total_timeout
-            .fetch(&extensions)
-            .copied()
-            .map(tokio::time::sleep)
-            .map(Box::pin);
+        let timeout = self.inner.total_timeout.fetch(&extensions).copied();
+        let total_timeout = match deadline {
+            Some(deadline) => {
+                let cutoff = timeout
+                    .and_then(|timeout| tokio::time::Instant::now().checked_add(timeout))
+                    .map_or(deadline, |relative| deadline.min(relative));
+                Some(Box::pin(tokio::time::sleep_until(cutoff)))
+            }
+            None => timeout.map(tokio::time::sleep).map(Box::pin),
+        };
 
         let read_timeout_fut = self
             .inner

@@ -87,10 +87,10 @@ summary?: ReasoningSummary | null,
  */
 personality?: Personality | null,
 /**
- * Optional JSON Schema used to constrain the final assistant message for
- * this turn.
+ * Optional JSON Schema object used to constrain the final assistant message
+ * for this turn. Omit it or set it to null to leave the answer unconstrained.
  */
-outputSchema?: JsonValue | null,
+outputSchema?: { [key in string]: JsonValue } | null,
 /**
  * Allow an exactly empty completed final answer for this request only.
  * Defaults to false. Does not waive required work or completion hooks,

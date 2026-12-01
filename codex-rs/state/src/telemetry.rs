@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
+use std::time::Instant;
 
 use crate::DB_FALLBACK_METRIC;
 use crate::DB_INIT_DURATION_METRIC;
@@ -69,6 +70,70 @@ pub(crate) fn record_init_result<T>(
     ];
     record_counter(telemetry, DB_INIT_METRIC, &tags);
     record_duration(telemetry, DB_INIT_DURATION_METRIC, duration, &tags);
+}
+
+/// Runtime-level durations have their own dimensions and do not change the
+/// existing per-database phase counts. Dropped timers measure how long the
+/// caller waited; they do not imply that an admitted worker was stopped.
+pub(crate) struct RuntimeInitTimer<'a> {
+    telemetry: Option<&'a dyn DbTelemetry>,
+    operation: &'static str,
+    phase: &'static str,
+    started: Option<Instant>,
+}
+
+impl<'a> RuntimeInitTimer<'a> {
+    pub(crate) fn admission(telemetry: Option<&'a dyn DbTelemetry>, operation: &'static str) -> Self {
+        Self::new(telemetry, operation, "admission_wait")
+    }
+
+    pub(crate) fn total(telemetry: Option<&'a dyn DbTelemetry>, operation: &'static str) -> Self {
+        Self::new(telemetry, operation, "initialization_total")
+    }
+
+    fn new(
+        telemetry: Option<&'a dyn DbTelemetry>,
+        operation: &'static str,
+        phase: &'static str,
+    ) -> Self {
+        Self {
+            telemetry,
+            operation,
+            phase,
+            started: Some(Instant::now()),
+        }
+    }
+
+    pub(crate) fn finish<T>(mut self, result: &anyhow::Result<T>) {
+        self.record(DbOutcomeTags::from_result(result));
+    }
+
+    fn record(&mut self, outcome: DbOutcomeTags) {
+        if let Some(started) = self.started.take() {
+            let tags = [
+                ("status", outcome.status),
+                ("phase", self.phase),
+                ("db", "runtime"),
+                ("error", outcome.error),
+                ("operation", self.operation),
+            ];
+            record_duration(
+                self.telemetry,
+                DB_INIT_DURATION_METRIC,
+                started.elapsed(),
+                &tags,
+            );
+        }
+    }
+}
+
+impl Drop for RuntimeInitTimer<'_> {
+    fn drop(&mut self) {
+        self.record(DbOutcomeTags {
+            status: "cancelled",
+            error: "none",
+        });
+    }
 }
 
 pub(crate) fn record_log_phase<T>(

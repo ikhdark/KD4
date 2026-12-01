@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use std::num::NonZeroU64;
 
 const MAX_EVENTS: usize = 8192;
+const MAX_PACKET_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TEXT_EVENTS: usize = 512;
 const MAX_TEXT_BYTES_PER_BOUNDARY: usize = 4 * 1024 * 1024;
 const TEXT_CONSUMER: &str = "kd4-harness-model-stream";
@@ -17,8 +18,22 @@ struct TextDelivery {
     stop_reason: Option<&'static str>,
     produced_bytes: usize,
     received_bytes: usize,
-    events: Vec<Value>,
+    events: Vec<TextChunk>,
 }
+
+#[derive(Clone, Debug)]
+struct TextChunk {
+    row: Value,
+    digest: Arc<OnceLock<String>>,
+}
+
+impl PartialEq for TextChunk {
+    fn eq(&self, other: &Self) -> bool {
+        self.row == other.row && Arc::ptr_eq(&self.digest, &other.digest)
+    }
+}
+
+impl Eq for TextChunk {}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Capture {
@@ -31,7 +46,7 @@ pub(super) struct Capture {
     dropped: u64,
     invalid: bool,
     started: bool,
-    closed: Option<Value>,
+    closed: Option<Arc<ClosedTrace>>,
     text_delivery: TextDelivery,
 }
 
@@ -111,55 +126,55 @@ impl Capture {
         }
     }
 
-    fn text_chunk(
+    fn reserve_text_chunk(
         &mut self,
         received_tag: Option<NonZeroU64>,
-        text: &str,
+        len: usize,
         at_ns: u128,
-    ) -> Option<NonZeroU64> {
+    ) -> Option<(NonZeroU64, Arc<OnceLock<String>>)> {
         if self.closed.is_some() || self.text_delivery.stop_reason.is_some() {
             return None;
         }
-        let bytes = if received_tag.is_some() {
+        let received = received_tag.is_some();
+        let bytes = if received {
             &mut self.text_delivery.received_bytes
         } else {
             &mut self.text_delivery.produced_bytes
         };
         if self.text_delivery.events.len() >= MAX_TEXT_EVENTS
-            || bytes.saturating_add(text.len()) > MAX_TEXT_BYTES_PER_BOUNDARY
+            || bytes.saturating_add(len) > MAX_TEXT_BYTES_PER_BOUNDARY
             || self.sequence >= u64::MAX - 2
         {
             self.text_delivery.stop_reason = Some("chunk_capture_limit");
             return None;
         }
-        *bytes += text.len();
+        *bytes += len;
         self.sequence += 1;
         let tag = received_tag.or_else(|| NonZeroU64::new(self.sequence))?;
-        let kind = if received_tag.is_some() {
-            "chunk_received"
-        } else {
-            "chunk_produced"
-        };
+        let kind = if received { "chunk_received" } else { "chunk_produced" };
         let mut event = json!({
             "id": format!("{}:{}", self.capture_id, self.sequence),
             "seq": self.sequence,
             "at_ms": at_ns as f64 / 1e6,
             "kind": kind,
             "chunk_id": tag.to_string(),
-            "content_sha256": hex::encode(Sha256::digest(text.as_bytes())),
-            "content_bytes": text.len(),
+            "content_bytes": len,
         });
-        if received_tag.is_some() {
+        if received {
             event["consumer_id"] = json!(TEXT_CONSUMER);
             event["boundary"] = json!("received");
             event["client_paused"] = json!(false);
             event["intentional_batch"] = json!(false);
         }
-        self.text_delivery.events.push(event);
-        Some(tag)
+        let digest = Arc::new(OnceLock::new());
+        self.text_delivery.events.push(TextChunk {
+            row: event,
+            digest: Arc::clone(&digest),
+        });
+        Some((tag, digest))
     }
 
-    fn close(
+    fn freeze(
         &mut self,
         at_ns: u128,
         thread: &str,
@@ -168,10 +183,7 @@ impl Capture {
         accepted: usize,
         ungated: bool,
         inventory_complete: bool,
-    ) -> Option<Value> {
-        if let Some(closed) = &self.closed {
-            return Some(closed.clone());
-        }
+    ) -> Option<Arc<ClosedTrace>> {
         if !self.started
             || self.clock.is_none()
             || thread.is_empty()
@@ -188,12 +200,19 @@ impl Capture {
             text_gaps.push("stream_closure_unobserved");
         }
         text_gaps.extend(self.text_delivery.stop_reason);
-        let export_text = !self.text_delivery.events.is_empty()
-            && self.events.len() + self.text_delivery.events.len() + 2 <= MAX_EVENTS;
-        if !export_text && !self.text_delivery.events.is_empty() {
+        let mut delivery_events = std::mem::take(&mut self.text_delivery.events);
+        let reserved_events = delivery_events.len();
+        // Do not wait for a racing hasher, or certify its unpublished digest.
+        delivery_events.retain(|event| event.digest.get().is_some());
+        if delivery_events.len() != reserved_events {
+            text_gaps.push("chunk_digest_unobserved");
+        }
+        let export_text = !delivery_events.is_empty()
+            && self.events.len() + delivery_events.len() + 2 <= MAX_EVENTS;
+        if !export_text && !delivery_events.is_empty() {
             text_gaps.push("trace_event_limit");
         }
-        if self.text_delivery.started && self.text_delivery.events.is_empty() && text_gaps.is_empty() {
+        if self.text_delivery.started && delivery_events.is_empty() && text_gaps.is_empty() {
             text_gaps.push("no_nonempty_text_observed");
         }
         let complete_text = export_text && text_gaps.is_empty();
@@ -206,70 +225,190 @@ impl Capture {
             && !self.invalid
             && self.dropped == 0
             && self.requested.len() == accepted;
-        let mut events = self.events.clone();
-        for event in &mut events {
-            event["turn_id"] = json!(turn);
+        let closed = Arc::new(ClosedTrace {
+            frozen: StdMutex::new(Some(FrozenTrace {
+                thread: thread.to_owned(),
+                turn: turn.to_owned(),
+                outcome: outcome.to_owned(),
+                terminal_at_ns: at_ns,
+                terminal_seq,
+                accepted,
+                ungated,
+                inventory_complete,
+                complete,
+                clock: self.clock.clone(),
+                capture_id: self.capture_id.clone(),
+                invalid: self.invalid,
+                dropped: self.dropped,
+                requested: self.requested.len(),
+                returned: self.returned.len(),
+                events: std::mem::take(&mut self.events),
+                delivery_events,
+                export_text,
+                complete_text,
+                text_gaps,
+            })),
+            packet: OnceLock::new(),
+        });
+        self.closed = Some(Arc::clone(&closed));
+        Some(closed)
+    }
+}
+
+// Snapshots share a sealed capture. Concurrent closers reuse its projection;
+// neither projection nor a wait for it takes the central timing mutex.
+#[derive(Debug)]
+struct ClosedTrace {
+    frozen: StdMutex<Option<FrozenTrace>>,
+    packet: OnceLock<Option<Value>>,
+}
+
+impl PartialEq for ClosedTrace {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Eq for ClosedTrace {}
+
+impl ClosedTrace {
+    fn packet(&self) -> Option<Value> {
+        self.packet
+            .get_or_init(|| {
+                let frozen = self.frozen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()?;
+                frozen.into_packet()
+            })
+            .clone()
+    }
+}
+
+#[derive(Debug)]
+struct FrozenTrace {
+    thread: String,
+    turn: String,
+    outcome: String,
+    terminal_at_ns: u128,
+    terminal_seq: u64,
+    accepted: usize,
+    ungated: bool,
+    inventory_complete: bool,
+    complete: bool,
+    clock: Option<String>,
+    capture_id: String,
+    invalid: bool,
+    dropped: u64,
+    requested: usize,
+    returned: usize,
+    events: Vec<Value>,
+    delivery_events: Vec<TextChunk>,
+    export_text: bool,
+    complete_text: bool,
+    text_gaps: Vec<&'static str>,
+}
+
+impl FrozenTrace {
+    fn into_packet(mut self) -> Option<Value> {
+        for event in &mut self.events {
+            event["turn_id"] = json!(self.turn);
         }
         let mut capabilities = vec!["AS-06"];
         // A per-call pending-human-gate inventory is not currently captured.
         // Omit the orphan check whenever this turn observed interactive waits.
-        if ungated {
+        if self.ungated {
             capabilities.push("AS-05");
         }
-        let mut packet = json!({"version":1, "thread_id":thread, "complete":complete,
+        // Move the event array into the packet rather than cloning it.
+        let events = Value::Array(self.events);
+        let mut packet = json!({"version":1, "thread_id":self.thread, "complete":self.complete,
             "clock_id":self.clock, "sequence_domain":self.capture_id,
-            "turn_inventory_complete":complete, "capabilities":capabilities, "events":events,
+            "turn_inventory_complete":self.complete, "capabilities":capabilities, "events":null,
             "source":"kd4_native_accepted_tool_lifecycle",
             "call_identity_basis":"native_execution_id_not_reused_wire_call_id",
-            "source_inventory_complete":inventory_complete,
-            "accepted_native_call_count":accepted, "recorded_request_count":self.requested.len(),
-            "recorded_result_count":self.returned.len(), "capture_invalid":self.invalid,
+            "source_inventory_complete":self.inventory_complete,
+            "accepted_native_call_count":self.accepted, "recorded_request_count":self.requested,
+            "recorded_result_count":self.returned, "capture_invalid":self.invalid,
             "dropped_events":self.dropped});
-        if serde_json::to_vec(&packet).ok()?.len() > 2 * 1024 * 1024 {
-            return None;
-        }
-        if complete && export_text {
-            let mut candidate = packet.clone();
-            let mut events = events;
-            let mut delivery_events = std::mem::take(&mut self.text_delivery.events);
-            for event in &mut delivery_events {
-                event["turn_id"] = json!(turn);
+        packet["events"] = events;
+        let mut remaining = MAX_PACKET_BYTES - encoded_size(&packet, MAX_PACKET_BYTES)?;
+        if self.complete && self.export_text {
+            let mut delivery_events = Vec::with_capacity(self.delivery_events.len() + 1);
+            for chunk in self.delivery_events {
+                let mut event = chunk.row;
+                event["content_sha256"] = json!(chunk.digest.get()?);
+                event["turn_id"] = json!(self.turn);
                 if event["kind"] == "chunk_received" {
-                    event["received_thread"] = json!(thread);
+                    event["received_thread"] = json!(self.thread);
                 }
+                delivery_events.push(event);
             }
-            events.extend(delivery_events);
-            if complete_text {
-                events.push(json!({
-                    "id": format!("{}:{}", self.capture_id, terminal_seq), "seq": terminal_seq,
-                    "at_ms": at_ns as f64 / 1e6, "kind": "turn_terminal", "turn_id": turn,
-                    "outcome": outcome,
+            if self.complete_text {
+                delivery_events.push(json!({
+                    "id": format!("{}:{}", self.capture_id, self.terminal_seq), "seq": self.terminal_seq,
+                    "at_ms": self.terminal_at_ns as f64 / 1e6, "kind": "turn_terminal", "turn_id": self.turn,
+                    "outcome": self.outcome,
                 }));
             }
-            events.sort_unstable_by_key(|event| event["seq"].as_u64());
-            candidate["events"] = json!(events);
-            candidate["chunk_inventory_complete"] = json!(complete_text);
-            candidate["chunk_delivery"] = json!("at_most_once");
-            candidate["delivery_contract"] = json!({
+            let mut delivery_fields = serde_json::Map::new();
+            delivery_fields.insert("chunk_inventory_complete".into(), json!(self.complete_text));
+            delivery_fields.insert("chunk_delivery".into(), json!("at_most_once"));
+            delivery_fields.insert("delivery_contract".into(), json!({
                 "version": 1, "consumer_id": TEXT_CONSUMER, "consumer_kind": "client",
                 "boundary": "received", "representation": "kd4-mapped-assistant-text-utf8-v1",
-                "ordered": true, "inventory_complete": complete_text,
-            });
-            if serde_json::to_vec(&candidate).ok()?.len() <= 2 * 1024 * 1024 {
-                packet = candidate;
+                "ordered": true, "inventory_complete": self.complete_text,
+            }));
+            // The base array is nonempty (turn_started). Moving the extra
+            // values into it adds one comma per event; ordering is size-neutral.
+            let expanded = encoded_size(&delivery_events, remaining + 1)
+                .map(|size| size - 1)
+                .and_then(|event_bytes| {
+                    added_field_bytes(&delivery_fields, remaining - event_bytes)
+                        .map(|field_bytes| event_bytes + field_bytes)
+                });
+            if let Some(bytes) = expanded {
+                remaining -= bytes;
+                let events = packet["events"].as_array_mut()?;
+                events.append(&mut delivery_events);
+                events.sort_unstable_by_key(|event| event["seq"].as_u64());
+                packet.as_object_mut()?.append(&mut delivery_fields);
             } else {
-                text_gaps.push("trace_byte_limit");
+                self.text_gaps.push("trace_byte_limit");
             }
         }
-        if !text_gaps.is_empty() {
-            packet["text_delivery_gaps"] = json!(text_gaps);
-            if serde_json::to_vec(&packet).ok()?.len() > 2 * 1024 * 1024 {
-                packet.as_object_mut()?.remove("text_delivery_gaps");
+        if !self.text_gaps.is_empty() {
+            let mut gap_fields = serde_json::Map::new();
+            gap_fields.insert("text_delivery_gaps".into(), json!(self.text_gaps));
+            if added_field_bytes(&gap_fields, remaining).is_some() {
+                packet.as_object_mut()?.append(&mut gap_fields);
             }
         }
-        self.closed = Some(packet.clone());
         Some(packet)
     }
+}
+
+// An object fragment contributes its interior and a separator to a nonempty
+// object. Use the same compact serializer as the exported Value, so escaping
+// and floating-point representation count toward the exact budget.
+fn added_field_bytes(fields: &serde_json::Map<String, Value>, remaining: usize) -> Option<usize> {
+    encoded_size(fields, remaining + 1).map(|size| size - 1)
+}
+
+fn encoded_size(value: &impl serde::Serialize, limit: usize) -> Option<usize> {
+    struct Budget(usize);
+    impl std::io::Write for Budget {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.checked_sub(bytes.len())
+                .ok_or_else(|| std::io::Error::other("native trace byte budget exceeded"))?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut budget = Budget(limit);
+    serde_json::to_writer(&mut budget, value).ok()?;
+    Some(limit - budget.0)
 }
 
 impl TurnTimingState {
@@ -285,21 +424,32 @@ impl TurnTimingState {
     }
 
     pub fn record_text_produced(&self, text: &str) -> Option<NonZeroU64> {
-        let mut state = self.state();
-        let at_ns = self.clock.sample().time.monotonic_ns;
-        state.measurements.app_server.text_chunk(None, text, at_ns)
+        self.record_text_boundary(None, text)
     }
 
     pub fn record_text_received(&self, tag: Option<NonZeroU64>, text: &str) {
-        let mut state = self.state();
-        let at_ns = self.clock.sample().time.monotonic_ns;
-        let capture = &mut state.measurements.app_server;
         if tag.is_some() {
-            capture.text_chunk(tag, text, at_ns);
+            self.record_text_boundary(tag, text);
         } else {
             // Missing queue identity is not an attributable receipt.
-            capture.text_delivery.stop_reason.get_or_insert("unbound_chunk_receipt");
+            let mut state = self.state();
+            let capture = &mut state.measurements.app_server;
+            if capture.closed.is_none() {
+                capture.text_delivery.stop_reason.get_or_insert("unbound_chunk_receipt");
+            }
         }
+    }
+
+    fn record_text_boundary(&self, tag: Option<NonZeroU64>, text: &str) -> Option<NonZeroU64> {
+        let (tag, digest) = {
+            let mut state = self.state();
+            let at_ns = self.clock.sample().time.monotonic_ns;
+            state.measurements.app_server.reserve_text_chunk(tag, text.len(), at_ns)?
+        };
+        // Each owner hashes the representation actually observed at its own
+        // boundary; sharing the producer digest would mask receive corruption.
+        let _ = digest.set(hex::encode(Sha256::digest(text.as_bytes())));
+        Some(tag)
     }
 
     pub fn finish_text_delivery_stream(&self) {
@@ -317,6 +467,10 @@ impl TurnTimingState {
         outcome: &str,
     ) -> Option<Value> {
         let mut state = self.state();
+        if let Some(closed) = state.measurements.app_server.closed.clone() {
+            drop(state);
+            return closed.packet();
+        }
         let at_ns = self.clock.sample().time.monotonic_ns;
         let accepted = state.tool_closure.entries.len();
         let ungated = state.unions.interactive_wait_ns == 0;
@@ -344,7 +498,7 @@ impl TurnTimingState {
                 .iter()
                 .all(|request| request.model_emitted_tool_call_count != u32::MAX)
             && emitted == direct;
-        state.measurements.app_server.close(
+        let closed = state.measurements.app_server.freeze(
             at_ns,
             thread,
             turn,
@@ -352,6 +506,8 @@ impl TurnTimingState {
             accepted,
             ungated,
             inventory_complete,
-        )
+        );
+        drop(state);
+        closed?.packet()
     }
 }

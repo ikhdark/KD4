@@ -25,7 +25,9 @@ use codex_protocol::protocol::FileChange;
 use codex_protocol::protocol::PatchApplyStatus;
 use codex_protocol::protocol::TurnDiffEvent;
 use codex_shell_command::parse_command::parse_command;
+use codex_shell_command::parse_command::parse_command_with_path_rebase;
 use codex_utils_absolute_path::AbsolutePathBuf;
+use codex_utils_path_uri::PathConvention;
 use codex_utils_path_uri::PathUri;
 use codex_utils_string::truncate_middle_with_token_budget;
 use std::collections::HashMap;
@@ -222,6 +224,19 @@ pub(crate) enum ToolEmitter {
     },
 }
 
+pub(crate) fn parse_command_for_path_uri(command: &[String], cwd: &PathUri) -> Vec<ParsedCommand> {
+    if cwd.infer_path_convention() == Some(PathConvention::native()) {
+        return parse_command(command);
+    }
+    // `PathBuf::join` would insert host separators into the executor's path.
+    // Keep this display-only rebase in the executor's convention at each `cd`.
+    parse_command_with_path_rebase(command, &|base, operand| {
+        let base = cwd.join(base.to_str()?).ok()?;
+        let path = base.join(operand.to_str()?).ok()?;
+        Some(path.to_path_buf())
+    })
+}
+
 impl ToolEmitter {
     pub fn shell(command: Vec<String>, cwd: AbsolutePathBuf, source: ExecCommandSource) -> Self {
         let parsed_cmd = parse_command(&command);
@@ -275,7 +290,7 @@ impl ToolEmitter {
         source: ExecCommandSource,
         process_id: Option<String>,
     ) -> Self {
-        let parsed_cmd = parse_command(command);
+        let parsed_cmd = parse_command_for_path_uri(command, &cwd);
         Self::UnifiedExec {
             captured_environment: None,
             command: command.to_vec(),

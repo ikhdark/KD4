@@ -11,7 +11,6 @@ use sha2::Sha256;
 use crate::diff_source::DiffSourceRanges;
 use crate::diff_source::DiffSourceRequest;
 
-use crate::historical::ReadCancellation;
 use crate::historical::disabled_filter_config;
 use crate::historical::read_git;
 use crate::historical::read_git_command;
@@ -19,6 +18,8 @@ use crate::historical::read_git_command_with;
 use crate::historical::read_git_lossy;
 use crate::historical::relative_git_path;
 use crate::historical::resolve_read_revision;
+use crate::historical::spawn_git_read;
+use crate::historical::strip_git_line_ending;
 use crate::historical::valid_oid;
 use crate::operations::GitCommandControl;
 
@@ -80,9 +81,12 @@ pub struct DiffInspection {
     pub binary_files: usize,
     pub patch: String,
     pub patch_encoding: &'static str,
-    pub total_patch_bytes: usize,
+    /// Unknown when the optional metadata-only capture does not ask Git for a patch.
+    pub total_patch_bytes: Option<usize>,
     pub returned_patch_bytes: usize,
-    pub patch_truncated: bool,
+    pub patch_truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture_kind: Option<&'static str>,
     pub warnings: String,
     pub diff_sha256: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -109,6 +113,7 @@ pub struct DiffRequest {
     pub paths: Vec<String>,
     pub max_patch_bytes: usize,
     pub max_files: usize,
+    pub metadata_only: bool,
     pub source_ranges: Option<DiffSourceRequest>,
 }
 
@@ -141,6 +146,7 @@ impl DiffRequest {
             || self.base.is_some()
             || self.use_merge_base
             || self.select_after_renames
+            || self.metadata_only
             || self.source_ranges.is_some()
         {
             return Err("literal history requires one revision, not a diff comparison".into());
@@ -160,14 +166,11 @@ impl DiffRequest {
             .iter()
             .map(|path| relative_git_path(path))
             .collect::<Result<Vec<_>, _>>()?;
-        let control = GitCommandControl::new();
-        let _cancellation = ReadCancellation(control.clone());
-        tokio::task::spawn_blocking(move || {
-            let root = repository_root(&cwd, &control)?;
-            capture_literal_history(&root, &head, paths, literal, max_commits, &control)
+        spawn_git_read(move |control| {
+            let root = repository_root(&cwd, control)?;
+            capture_literal_history(&root, &head, paths, literal, max_commits, control)
         })
         .await
-        .map_err(|error| error.to_string())?
     }
 }
 
@@ -248,6 +251,8 @@ fn capture_literal_history(
         "--",
     ];
     args.extend(paths.iter().map(String::as_str));
+    #[cfg(windows)]
+    check_inspection_argv(&args)?;
     let output = read_git_command(root, &args, CAPTURE_LIMIT, control)?;
     if !output.status.success() {
         return Err(format!(
@@ -312,14 +317,11 @@ fn capture_literal_history(
 }
 
 pub async fn inspect_diff(cwd: PathBuf, request: DiffRequest) -> Result<DiffInspection, String> {
-    let control = GitCommandControl::new();
-    let _cancellation = ReadCancellation(control.clone());
-    tokio::task::spawn_blocking(move || {
-        let root = repository_root(&cwd, &control)?;
-        capture_diff(&root, request, &control)
+    spawn_git_read(move |control| {
+        let root = repository_root(&cwd, control)?;
+        capture_diff(&root, request, control)
     })
     .await
-    .map_err(|error| error.to_string())?
 }
 
 const LAYER_BYTES: usize = 4096;
@@ -345,7 +347,7 @@ struct BlobLayer {
     content: LayerBytes,
 }
 
-#[derive(Serialize, PartialEq, Eq)]
+#[derive(Clone, Serialize)]
 struct LayerBytes {
     bytes: usize,
     data_hex: String,
@@ -385,11 +387,7 @@ impl DiffInspection {
             return Err("layer view requires one exact repository-relative path, not administrative or aliased paths".into());
         }
         let path = relative_git_path(&path)?;
-        let control = GitCommandControl::new();
-        let _cancellation = ReadCancellation(control.clone());
-        tokio::task::spawn_blocking(move || capture_path_layers(&cwd, &path, expected, &control))
-            .await
-            .map_err(|error| error.to_string())?
+        spawn_git_read(move |control| capture_path_layers(&cwd, &path, expected, control)).await
     }
 }
 
@@ -409,7 +407,7 @@ fn capture_path_layers(
                 LAYER_METADATA_BYTES,
                 control,
             )?;
-            PathBuf::from(value.trim_end_matches(['\r', '\n']))
+            PathBuf::from(strip_git_line_ending(&value))
                 .canonicalize()
                 .map_err(|error| error.to_string())
         })
@@ -431,7 +429,7 @@ fn capture_path_layers(
         LAYER_METADATA_BYTES,
         control,
     )?;
-    let blob = |listing: &str, committed: bool| {
+    let blob = |listing: &str, committed: bool, previous: Option<&BlobLayer>| {
         let mut entry = None;
         for record in listing.split_terminator('\0') {
             let (header, name) = record.split_once('\t').ok_or("invalid exact layer Git entry")?;
@@ -456,19 +454,26 @@ fn capture_path_layers(
             if !matches!(*mode, "100644" | "100755") || !valid_oid(object) || entry.is_some() {
                 return Err("layer view requires one regular Git blob".into());
             }
-            let result = read_git_command(
-                &repository_root, &["cat-file", "blob", object], LAYER_BYTES + 1, control,
-            )?;
-            if !result.status.success() {
-                return Err("layer Git blob is unavailable".into());
-            }
-            if result.stdout.len() > LAYER_BYTES {
-                return Err("layer view exceeds the 4096-byte per-layer limit".into());
-            }
+            let content = if let Some(layer) = previous.filter(|layer| layer.oid == *object) {
+                // The validated Git object ID binds the same bytes; preserve
+                // each layer's independent mode and wire representation.
+                layer.content.clone()
+            } else {
+                let result = read_git_command(
+                    &repository_root, &["cat-file", "blob", object], LAYER_BYTES + 1, control,
+                )?;
+                if !result.status.success() {
+                    return Err("layer Git blob is unavailable".into());
+                }
+                if result.stdout.len() > LAYER_BYTES {
+                    return Err("layer view exceeds the 4096-byte per-layer limit".into());
+                }
+                LayerBytes::new(result.stdout)
+            };
             entry = Some(BlobLayer {
                 mode: (*mode).into(),
                 oid: (*object).into(),
-                content: LayerBytes::new(result.stdout),
+                content,
             });
         }
         Ok::<_, String>(entry)
@@ -477,8 +482,8 @@ fn capture_path_layers(
         control.check().map_err(|error| error.to_string())?;
         capture_raw_layer(&canonical_root, path, &admin_dirs)
     };
-    let committed = blob(&tree, true)?;
-    let index_blob = blob(&staged, false)?;
+    let committed = blob(&tree, true, None)?;
+    let index_blob = blob(&staged, false, committed.as_ref())?;
     let raw = worktree()?;
     if index()? != staged
         || resolve_read_revision(&repository_root, "HEAD", control)? != commit_oid
@@ -486,6 +491,8 @@ fn capture_path_layers(
     {
         return Err("HEAD, exact index entry or raw worktree changed during layer capture".into());
     }
+    // Compare both worktree observations as raw bytes before encoding once.
+    let raw = raw.map(LayerBytes::new);
     let mut digest = Sha256::new();
     let mut field = |bytes: &[u8]| {
         digest.update((bytes.len() as u64).to_le_bytes());
@@ -518,7 +525,7 @@ fn capture_raw_layer(
     root: &Path,
     path: &str,
     admin_dirs: &[PathBuf],
-) -> Result<Option<LayerBytes>, String> {
+) -> Result<Option<Vec<u8>>, String> {
     use std::io::ErrorKind;
     let mut target = root.to_path_buf();
     let mut pieces = path.split('/').peekable();
@@ -573,12 +580,12 @@ fn capture_raw_layer(
     {
         return Err("raw worktree source changed while being read".into());
     }
-    Ok(Some(LayerBytes::new(data)))
+    Ok(Some(data))
 }
 
 pub(crate) fn repository_root(cwd: &Path, control: &GitCommandControl) -> Result<PathBuf, String> {
     let root = read_git(cwd, &["rev-parse", "--show-toplevel"], 32 * 1024, control)?;
-    Ok(PathBuf::from(root.trim_end_matches(['\r', '\n'])))
+    Ok(PathBuf::from(strip_git_line_ending(&root)))
 }
 
 fn endpoint(
@@ -631,7 +638,7 @@ fn sole_merge_base(
         }
         return Err(format!(
             "merge-base ancestry unavailable: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            crate::historical::git_diagnostic(&output.stderr)
         ));
     }
     let ids = String::from_utf8(output.stdout).map_err(|_| "invalid merge-base identities")?;
@@ -669,8 +676,12 @@ fn capture_diff(
         paths,
         max_patch_bytes,
         max_files,
+        metadata_only,
         source_ranges,
     } = request;
+    if metadata_only && (max_patch_bytes != 0 || source_ranges.is_some()) {
+        return Err("metadata_only requires zero max_patch_bytes and no source_ranges".into());
+    }
     if let Some(source) = &source_ranges {
         source.validate()?;
     }
@@ -781,12 +792,12 @@ fn capture_diff(
     } else {
         Vec::new()
     };
+    args.extend(["diff", "--raw", "--numstat"].map(str::to_string));
+    if !metadata_only {
+        args.push("--patch".into());
+    }
     args.extend(
         [
-            "diff",
-            "--raw",
-            "--numstat",
-            "--patch",
             "-z",
             "--full-index",
             "--abbrev=64",
@@ -809,12 +820,15 @@ fn capture_diff(
         ]
         .map(str::to_string),
     );
-    args.push(format!(
-        "--unified={}",
-        source_ranges
-            .as_ref()
-            .map_or(3, |source| source.context_lines)
-    ));
+    // --unified by itself enables the patch output format.
+    if !metadata_only {
+        args.push(format!(
+            "--unified={}",
+            source_ranges
+                .as_ref()
+                .map_or(3, |source| source.context_lines)
+        ));
+    }
     // Dirty-submodule checks run status inside each submodule, where its own
     // clean filters would execute; unstaged reads compare submodule commits only.
     args.push(
@@ -844,6 +858,9 @@ fn capture_diff(
     if !select_after_renames {
         args.extend(paths.iter().cloned());
     }
+    let git_args = args.iter().map(String::as_str).collect::<Vec<_>>();
+    #[cfg(windows)]
+    check_inspection_argv(&git_args)?;
     // Porcelain diff writes refreshed stat data back to the index it read,
     // even with GIT_OPTIONAL_LOCKS=0, so unstaged reads use a private copy.
     let private_index = if comparison == DiffComparison::Unstaged {
@@ -853,7 +870,7 @@ fn capture_diff(
     };
     let output = read_git_command_with(
         root,
-        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        &git_args,
         private_index.as_ref().map(|(_, index)| index.as_path()),
         &filters,
         CAPTURE_LIMIT,
@@ -862,23 +879,32 @@ fn capture_diff(
     if !output.status.success() {
         return Err(format!(
             "Git diff failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            crate::historical::git_diagnostic(&output.stderr)
         ));
     }
-    let (files, patch) = parse_diff(&output.stdout)?;
+    let (mut files, mut patch) = parse_diff(&output.stdout, metadata_only)?;
     let projected_patch;
-    let (mut files, patch) = if select_after_renames {
-        let (selected, bytes) = project_after_renames(files, patch, &paths)?;
-        projected_patch = bytes;
-        (selected, projected_patch.as_slice())
-    } else {
-        (files, patch)
-    };
+    if select_after_renames {
+        if metadata_only {
+            files.retain(|file| paths.iter().any(|path| covers_file(path, file)));
+        } else {
+            let (selected, bytes) = project_after_renames(files, patch, &paths)?;
+            projected_patch = bytes;
+            files = selected;
+            patch = projected_patch.as_slice();
+        }
+    }
     // Bind coordinates to the complete captured diff, not a truncated patch,
     // mutable ref name, file length or mtime. A later guarded call must use the
     // same context/path selection. Source text is projected from this very
     // capture, so no second worktree read can attach stale hunk coordinates.
     let mut identity = Sha256::new();
+    if metadata_only {
+        // Reserve a prefix outside the normal encoding of any root length.
+        // Metadata identities cannot be used as a complete diff guard.
+        identity.update(u64::MAX.to_le_bytes());
+        identity.update(b"git-diff-metadata-v1");
+    }
     for part in [
         root.to_string_lossy().as_bytes(),
         from.commit_oid.as_deref().unwrap_or("").as_bytes(),
@@ -918,25 +944,7 @@ fn capture_diff(
     let deletions = files.iter().filter_map(|file| file.deletions).sum();
     let binary_files = files.iter().filter(|file| file.binary).count();
     files.truncate(max_files);
-    let mut returned_patch_bytes = patch.len().min(max_patch_bytes);
-    let (patch_text, patch_encoding) = match std::str::from_utf8(patch) {
-        Ok(text) => {
-            while !text.is_char_boundary(returned_patch_bytes) {
-                returned_patch_bytes -= 1;
-            }
-            (text[..returned_patch_bytes].to_string(), "utf8")
-        }
-        Err(_) => {
-            use std::fmt::Write;
-            // Two hex digits per byte: max_patch_bytes bounds the returned text.
-            returned_patch_bytes = patch.len().min(max_patch_bytes / 2);
-            let mut hex = String::with_capacity(returned_patch_bytes * 2);
-            for byte in &patch[..returned_patch_bytes] {
-                let _ = write!(hex, "{byte:02x}");
-            }
-            (hex, "hex")
-        }
-    };
+    let (patch_text, patch_encoding, returned_patch_bytes) = bounded_patch(patch, max_patch_bytes);
     Ok(DiffInspection {
         repository_root: root.to_path_buf(),
         comparison,
@@ -956,15 +964,45 @@ fn capture_diff(
         binary_files,
         patch: patch_text,
         patch_encoding,
-        total_patch_bytes: patch.len(),
+        total_patch_bytes: (!metadata_only).then_some(patch.len()),
         returned_patch_bytes,
-        patch_truncated: returned_patch_bytes < patch.len(),
+        patch_truncated: (!metadata_only).then_some(returned_patch_bytes < patch.len()),
+        capture_kind: metadata_only.then_some("metadata_only"),
         warnings: bounded_warnings(&output.stderr),
         diff_sha256,
         source_ranges,
         merge_base_selection,
         path_selection: select_after_renames.then_some("post_rename"),
     })
+}
+
+/// Keep the wire contract: a single lossless prefix. For mixed-encoding
+/// captures, use the readable prefix when it carries more exact bytes than
+/// the hex alternative. Hex still handles invalid bytes near the start.
+fn bounded_patch(patch: &[u8], max_bytes: usize) -> (String, &'static str, usize) {
+    let utf8_prefix = |text: &str| {
+        let mut end = text.len().min(max_bytes);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        (text[..end].to_string(), "utf8", end)
+    };
+    match std::str::from_utf8(patch) {
+        Ok(text) => utf8_prefix(text),
+        Err(error) => {
+            let hex_bytes = patch.len().min(max_bytes / 2);
+            let candidate = &patch[..error.valid_up_to().min(max_bytes)];
+            // This prefix has no invalid sequence; a cap may cut a character.
+            let valid_bytes = std::str::from_utf8(candidate)
+                .map_or_else(|error| error.valid_up_to(), str::len);
+            if valid_bytes > hex_bytes {
+                let text = std::str::from_utf8(&candidate[..valid_bytes])
+                    .expect("UTF-8 prefix was validated");
+                return utf8_prefix(text);
+            }
+            (crate::working_tree::hex(&patch[..hex_bytes]), "hex", hex_bytes)
+        }
+    }
 }
 
 /// Git's stderr, bounded so default limits still fit direct delivery. Both
@@ -1002,7 +1040,7 @@ pub(crate) fn private_index_copy(
         32 * 1024,
         control,
     )?;
-    let live = root.join(live.trim_end_matches(['\r', '\n']));
+    let live = root.join(strip_git_line_ending(&live));
     let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
     let copy = directory.path().join("index");
     // std opens files share-delete, so Git's lock-and-rename updates proceed.
@@ -1032,34 +1070,29 @@ fn covers(path: &str, name: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-/// Keep each exact patch block attached to its ordered raw record, just as
-/// source-range extraction does. A supported projected capture never reruns
-/// rename detection on a narrower set of candidates.
+fn covers_file(path: &str, file: &DiffFile) -> bool {
+    covers(path, &file.old_path) || covers(path, &file.new_path)
+}
+
+/// Keep the exact patch blocks attached to their ordered raw record. Never
+/// rerun rename detection on a narrower set of candidates.
 fn project_after_renames(
     files: Vec<DiffFile>,
     patch: &[u8],
     paths: &[String],
 ) -> Result<(Vec<DiffFile>, Vec<u8>), String> {
-    let mut blocks = Vec::new();
-    let mut offset = 0;
-    for line in patch.split_inclusive(|byte| *byte == b'\n') {
-        if line.starts_with(b"diff --git ") {
-            blocks.push(offset);
-        }
-        offset += line.len();
-    }
-    if blocks.len() != files.len() || blocks.first().is_some_and(|offset| *offset != 0) {
-        return Err("post-rename path selection requires one patch block per raw file record".into());
-    }
-    blocks.push(patch.len());
+    let blocks = crate::diff_source::patch_file_blocks(&files, patch)?;
     let mut selected = Vec::new();
     let mut exact_patch = Vec::new();
-    for (file, range) in files.into_iter().zip(blocks.windows(2)) {
+    for (file, (first, second)) in files.into_iter().zip(blocks) {
         if paths
             .iter()
-            .any(|path| covers(path, &file.old_path) || covers(path, &file.new_path))
+            .any(|path| covers_file(path, &file))
         {
-            exact_patch.extend_from_slice(&patch[range[0]..range[1]]);
+            exact_patch.extend_from_slice(first);
+            if let Some(second) = second {
+                exact_patch.extend_from_slice(second);
+            }
             selected.push(file);
         }
     }
@@ -1081,7 +1114,7 @@ fn unmatched_paths(
         .filter(|path| {
             !files
                 .iter()
-                .any(|file| covers(path, &file.old_path) || covers(path, &file.new_path))
+                .any(|file| covers_file(path, file))
         })
         .cloned()
         .collect::<Vec<_>>();
@@ -1097,49 +1130,118 @@ fn unmatched_paths(
             .collect(),
     };
     for tree in &trees {
-        if unmatched.is_empty() {
-            break;
-        }
-        let mut args = vec![
-            "--literal-pathspecs",
-            "ls-tree",
-            "-z",
-            "--name-only",
-            tree.as_str(),
-            "--",
-        ];
-        args.extend(unmatched.iter().map(String::as_str));
-        let output = read_git_command(root, &args, CAPTURE_LIMIT, control)?;
-        if !output.status.success() {
-            return Err(format!(
-                "Git path check failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
-        let names = String::from_utf8_lossy(&output.stdout);
-        unmatched.retain(|path| !names.split_terminator('\0').any(|name| covers(path, name)));
+        let prefix = ["--literal-pathspecs", "ls-tree", "-z", "--name-only", tree, "--"];
+        probe_unmatched_paths(root, &prefix, &mut unmatched, "Git path check failed", control)?;
     }
-    if comparison == DiffComparison::Unstaged && !unmatched.is_empty() {
-        let mut args = vec!["--literal-pathspecs", "ls-files", "-z", "--cached", "--"];
-        args.extend(unmatched.iter().map(String::as_str));
-        let names = read_git_lossy(root, &args, CAPTURE_LIMIT, control)?;
-        unmatched.retain(|path| !names.split_terminator('\0').any(|name| covers(path, name)));
+    if comparison == DiffComparison::Unstaged {
+        let prefix = ["--literal-pathspecs", "ls-files", "-z", "--cached", "--"];
+        probe_unmatched_paths(root, &prefix, &mut unmatched, "Git read failed", control)?;
     }
     Ok(unmatched)
 }
 
-/// Git emits raw records, then NUL-delimited numstat, then NUL + exact patch.
-/// Parse only metadata; never regenerate, normalize or infer patch hunks.
-fn parse_diff(bytes: &[u8]) -> Result<(Vec<DiffFile>, &[u8]), String> {
+/// Independent existence probes can be batched without changing the
+/// comparison or rerunning rename detection on a subset of candidates.
+fn probe_unmatched_paths(
+    root: &Path,
+    prefix: &[&str],
+    unmatched: &mut Vec<String>,
+    failure: &str,
+    control: &GitCommandControl,
+) -> Result<(), String> {
+    const TARGET_PATH_UNITS: usize = 12_000;
+    let mut pending = std::mem::take(unmatched).into_iter().peekable();
+    let mut batch = Vec::new();
+    while let Some(first) = pending.next() {
+        let mut units = path_argument_units(&first);
+        batch.push(first);
+        while let Some(next) = pending.peek() {
+            let next_units = path_argument_units(next);
+            if units.saturating_add(next_units) > TARGET_PATH_UNITS {
+                break;
+            }
+            units += next_units;
+            batch.extend(pending.next());
+        }
+        let args = prefix.iter().copied()
+            .chain(batch.iter().map(String::as_str))
+            .collect::<Vec<_>>();
+        #[cfg(windows)]
+        check_inspection_argv(&args)?;
+        let output = read_git_command(root, &args, CAPTURE_LIMIT, control)?;
+        if !output.status.success() {
+            return Err(format!("{failure}: {}", bounded_warnings(&output.stderr)));
+        }
+        let names = String::from_utf8_lossy(&output.stdout);
+        unmatched.extend(
+            batch.drain(..).filter(|path| !names.split_terminator('\0').any(|name| covers(path, name))),
+        );
+    }
+    Ok(())
+}
+
+fn path_argument_units(path: &str) -> usize {
+    #[cfg(windows)]
+    return windows_argument_units(path);
+    #[cfg(not(windows))]
+    return path.len() + 1 + std::mem::size_of::<&str>();
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_argument_units(arg: &str) -> usize {
+    // std::process protects literal quotes and quotes empty/space/tab args.
+    let quoted = arg.is_empty() || arg.contains([' ', '\t']);
+    let mut units = 1 + 2 * usize::from(quoted); // separator and surrounding quotes
+    let mut backslashes = 0;
+    for unit in arg.encode_utf16() {
+        units += 1;
+        match unit {
+            92 => backslashes += 1, // '\\'
+            34 => {
+                units += backslashes + 1;
+                backslashes = 0;
+            }
+            _ => backslashes = 0,
+        }
+    }
+    units + usize::from(quoted) * backslashes
+}
+
+#[cfg(windows)]
+pub(crate) fn check_inspection_argv(args: &[&str]) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let launcher_units = crate::git_executable().as_os_str().encode_wide().count() + 3;
+    // Include the hardened read owner's fixed config flags. The working
+    // directory and private-index/config values are not in the command line.
+    let hooks = format!("core.hooksPath={}", crate::DISABLED_HOOKS_PATH);
+    let fixed = ["-c", "core.fsmonitor=false", "-c", hooks.as_str()];
+    let units = fixed.iter().chain(args).fold(launcher_units, |total, arg| {
+        total.saturating_add(windows_argument_units(arg))
+    });
+    if units > 32_767 {
+        return Err("Git paths exceed Windows' command-line limit; request a smaller literal path set (splitting can change rename or history selection)".into());
+    }
+    Ok(())
+}
+
+/// Git emits raw records, then NUL-delimited numstat. Patch captures add
+/// a second NUL boundary followed by the exact patch; metadata-only stops
+/// after the last record terminator.
+fn parse_diff(bytes: &[u8], metadata_only: bool) -> Result<(Vec<DiffFile>, &[u8]), String> {
     if bytes.is_empty() {
         return Ok((Vec::new(), bytes));
     }
-    let boundary = bytes
-        .windows(2)
-        .position(|pair| pair == b"\0\0")
-        .ok_or("missing Git patch separator")?;
-    let metadata =
-        std::str::from_utf8(&bytes[..boundary]).map_err(|_| "Git paths require UTF-8")?;
+    let (metadata, patch) = if metadata_only {
+        (bytes.strip_suffix(b"\0").ok_or("missing Git metadata terminator")?, &b""[..])
+    } else {
+        let boundary = bytes
+            .windows(2)
+            .position(|pair| pair == b"\0\0")
+            .ok_or("missing Git patch separator")?;
+        (&bytes[..boundary], &bytes[boundary + 2..])
+    };
+    let metadata = std::str::from_utf8(metadata).map_err(|_| "Git paths require UTF-8")?;
     let mut fields = metadata.split('\0').peekable();
     let mut files = Vec::new();
     while fields.peek().is_some_and(|field| field.starts_with(':')) {
@@ -1208,7 +1310,7 @@ fn parse_diff(bytes: &[u8]) -> Result<(Vec<DiffFile>, &[u8]), String> {
     if fields.next().is_some() {
         return Err("unexpected Git metadata records".into());
     }
-    Ok((files, &bytes[boundary + 2..]))
+    Ok((files, patch))
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -1254,17 +1356,15 @@ pub async fn summarize_commit_range(
     {
         return Err("range summary requires two revisions and 1..1000 commits".into());
     }
-    let control = GitCommandControl::new();
-    let _cancellation = ReadCancellation(control.clone());
-    tokio::task::spawn_blocking(move || {
-        let root = repository_root(&cwd, &control)?;
-        let endpoint_diff = capture_diff(&root, request, &control)?;
+    spawn_git_read(move |control| {
+        let root = repository_root(&cwd, control)?;
+        let endpoint_diff = capture_diff(&root, request, control)?;
         let base = endpoint_diff.from.commit_oid.as_deref().ok_or("missing base")?;
         let head = endpoint_diff.to.commit_oid.as_deref().ok_or("missing head")?;
-        let history_complete = read_git(&root, &["rev-parse", "--is-shallow-repository"], 1024, &control)?.trim() == "false";
-        let merge = read_git_command(&root, &["merge-base", "--all", base, head], 128 * 1024, &control)?;
+        let history_complete = read_git(&root, &["rev-parse", "--is-shallow-repository"], 1024, control)?.trim() == "false";
+        let merge = read_git_command(&root, &["merge-base", "--all", base, head], 128 * 1024, control)?;
         if !merge.status.success() && merge.status.code() != Some(1) {
-            return Err(format!("Git ancestry unavailable: {}", String::from_utf8_lossy(&merge.stderr).trim()));
+            return Err(format!("Git ancestry unavailable: {}", crate::historical::git_diagnostic(&merge.stderr)));
         }
         let merge_bases = String::from_utf8(merge.stdout).map_err(|_| "invalid merge bases")?
             .split_whitespace().map(str::to_string).collect::<Vec<_>>();
@@ -1278,14 +1378,14 @@ pub async fn summarize_commit_range(
         let mut count_args = vec!["rev-list", "--count"];
         count_args.extend(walk.iter().copied());
         count_args.push("--");
-        let total_commits = read_git(&root, &count_args, 1024, &control)?.trim().parse::<usize>().map_err(|_| "invalid commit count")?;
+        let total_commits = read_git(&root, &count_args, 1024, control)?.trim().parse::<usize>().map_err(|_| "invalid commit count")?;
         let limit = format!("--max-count={max_commits}");
         let mut log_args = vec!["log", "-z", "--format=%H%x00%P%x00%s", "--topo-order", "--no-decorate", "--no-patch", "--no-show-signature", "--encoding=UTF-8", &limit];
         log_args.extend(walk);
         log_args.push("--");
         // Subjects without an encoding header may hold legacy bytes; decode
         // them lossily rather than fail the summary. IDs stay ASCII.
-        let log = read_git_lossy(&root, &log_args, 2 * 1024 * 1024, &control)?;
+        let log = read_git_lossy(&root, &log_args, 2 * 1024 * 1024, control)?;
         let fields = log.split_terminator('\0').collect::<Vec<_>>();
         if fields.len() % 3 != 0 { return Err("invalid Git commit records".into()); }
         let mut commits = Vec::new();
@@ -1294,7 +1394,7 @@ pub async fn summarize_commit_range(
             if !history_complete && parent_oids.is_empty() {
                 // Pretty-log parents follow shallow grafts, not the raw commit.
                 // A boundary merge must not become a purported root/non-merge.
-                let raw = read_git_lossy(&root, &["cat-file", "commit", commit_oid], 1024 * 1024, &control)?;
+                let raw = read_git_lossy(&root, &["cat-file", "commit", commit_oid], 1024 * 1024, control)?;
                 parent_oids = raw.split_once("\n\n").ok_or("invalid raw commit header")?.0
                     .lines().filter_map(|line| line.strip_prefix("parent ").map(str::to_string)).collect();
             }
@@ -1309,5 +1409,6 @@ pub async fn summarize_commit_range(
             total_commits, commits_truncated: total_commits > commits.len(), commits,
             statistics_scope: "endpoint trees only; never a sum of per-commit statistics; paths restrict only endpoint_diff",
         })
-    }).await.map_err(|error| error.to_string())?
+    })
+    .await
 }

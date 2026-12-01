@@ -27,13 +27,12 @@ fn main() -> Result<()> {
         "output directory must be new or empty: {}",
         args.out_dir.display()
     );
-    codex_app_server_protocol::generate_ts_with_options(
+    codex_app_server_protocol::generate_ts_and_json(
         &args.out_dir,
         args.prettier.as_deref(),
         codex_app_server_protocol::GenerateTsOptions {
             experimental_api: args.experimental,
             ..codex_app_server_protocol::GenerateTsOptions::default()
         },
-    )?;
-    codex_app_server_protocol::generate_json_with_experimental(&args.out_dir, args.experimental)
+    )
 }

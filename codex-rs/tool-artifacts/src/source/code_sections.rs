@@ -1,6 +1,8 @@
 //! On-demand source parsing shared by structure selectors and patch advisories.
 //! No cache, filesystem traversal, or macro expansion belongs in the parser.
+use std::collections::HashMap;
 use std::path::Path;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use codex_tools::CanonicalByteRange;
@@ -29,6 +31,10 @@ pub(crate) struct CodeItem {
     pub linked_path_candidates: Vec<String>,
     #[serde(skip)]
     module_candidate_group_size: usize,
+    #[serde(skip_serializing_if = "is_false")]
+    module_discovery_incomplete: bool,
+    #[serde(skip)]
+    in_test_cfg: bool,
     /// The item or a Rust owner header used for its qualified identity has errors.
     pub syntax_error: bool,
     /// Diagnostic-only spelling for trait methods; never an executable alias.
@@ -40,6 +46,10 @@ pub(crate) struct CodeItem {
     pub header_end: usize,
     #[serde(skip)]
     pub end: usize,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn source_language(path: &str) -> Option<(&'static str, tree_sitter::Language)> {
@@ -171,17 +181,45 @@ pub(super) fn parse_with_completeness(
     sha256: &str,
     deadline: Instant,
 ) -> Option<(Vec<CodeItem>, bool)> {
-    let rust = path.ends_with(".rs");
     let tree = parse_source(path, source, deadline)?;
-    let complete = !tree.root_node().has_error();
     let mut items = Vec::new();
-    let mut test_contexts = std::collections::HashMap::new();
+    let complete = index_tree(path, source, sha256, deadline, &tree, |item, _| {
+        items.push(item);
+    })?;
+    Some((items, complete))
+}
+
+fn index_tree<'tree>(
+    path: &str,
+    source: &str,
+    sha256: &str,
+    deadline: Instant,
+    tree: &'tree tree_sitter::Tree,
+    mut emit_item: impl FnMut(CodeItem, Option<tree_sitter::Node<'tree>>),
+) -> Option<bool> {
+    let rust = path.ends_with(".rs");
+    let complete = !tree.root_node().has_error();
+    let mut test_contexts = HashMap::new();
+    let mut inline_module_paths = HashMap::new();
+    // Tree-sitter previous siblings are found by rescanning from their parent.
+    // Consume the preceding attribute/comment run once, during the forward walk.
+    let mut prefixes = vec![RustPrefix::default()];
     let mut cursor = tree.walk();
     loop {
         if Instant::now() >= deadline {
             return None;
         }
         let node = cursor.node();
+        let prefix = if rust && node.is_named() {
+            let pending = prefixes.last_mut()?;
+            if pending.observe(node, source, deadline)? {
+                RustPrefix::default()
+            } else {
+                std::mem::take(pending)
+            }
+        } else {
+            RustPrefix::default()
+        };
         let kind = match node.kind() {
             "function_item" | "function_signature_item" => Some("fn"),
             "struct_item" => Some("struct"),
@@ -213,11 +251,18 @@ pub(super) fn parse_with_completeness(
             let mut start = node.start_byte();
             let mut qualifiers = Vec::new();
             let mut trait_alias = None;
-            let mut in_test_context = false;
+            let mut in_test_context = prefix.test_cfg;
+            let mut in_test_cfg = prefix.test_cfg;
             let mut syntax_error = node.has_error();
             let mut ancestor = node.parent();
             while let Some(parent) = ancestor {
-                in_test_context |= test_contexts.get(&parent.id()).copied().unwrap_or(false);
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                if let Some(&(parent_test_context, parent_test_cfg)) = test_contexts.get(&parent.id()) {
+                    in_test_context |= parent_test_context;
+                    in_test_cfg |= parent_test_cfg;
+                }
                 if matches!(
                     parent.kind(),
                     "impl_item"
@@ -305,70 +350,18 @@ pub(super) fn parse_with_completeness(
             });
             let qualified_name = qualifiers.join(if rust { "::" } else { "." });
             let mut start_line = node.start_position().row + 1;
-            let mut is_test = (!rust
-                && (kind == "def" && name.starts_with("test_")
-                    || kind == "class" && name.starts_with("Test")))
-                || (rust && kind == "mod" && name == "tests");
-            let mut linked_path = None;
-            let mut module_path = None;
-            let mut conditional_path = false;
+            let is_test = if rust {
+                kind == "mod" && name == "tests"
+                    || prefix.test_attribute
+                    || kind == "fn" && prefix.parameterized_test
+            } else {
+                kind == "def" && name.starts_with("test_")
+                    || kind == "class" && name.starts_with("Test")
+            };
             if rust {
-                let mut sibling = node.prev_named_sibling();
-                while let Some(previous) = sibling {
-                    // Each step rescans earlier siblings, so a long comment or
-                    // attribute run is quadratic; it must not outlive the deadline.
-                    if Instant::now() >= deadline {
-                        return None;
-                    }
-                    if !matches!(
-                        previous.kind(),
-                        "attribute_item" | "line_comment" | "block_comment"
-                    ) {
-                        break;
-                    }
-                    if previous.kind() == "attribute_item" {
-                        start = previous.start_byte();
-                        start_line = previous.start_position().row + 1;
-                        if let Some(attribute) = previous.named_child(0)
-                            && let Some(path_node) = attribute.named_child(0)
-                        {
-                            let attribute_path = &source[path_node.byte_range()];
-                            // cfg_attr can supply a path directly or through another
-                            // cfg_attr. Do not evaluate configuration in this parser.
-                            conditional_path |= attribute_path == "cfg_attr";
-                            is_test |= attribute_path.rsplit("::").next() == Some("test");
-                            // Known parameterized-test syntax, not macro expansion or
-                            // proof of active cfg, imported identity, or generated cases.
-                            is_test |= kind == "fn"
-                                && !previous.has_error()
-                                && matches!(attribute_path, "test_case" | "test_case::test_case");
-                            // Only an unconditional cfg(test) is proof of
-                            // test-only code; cfg(any(test, feature = ...)) is not.
-                            in_test_context |= attribute_path == "cfg"
-                                && source[attribute.byte_range()]
-                                    .chars()
-                                    .filter(|ch| !ch.is_whitespace())
-                                    .collect::<String>()
-                                    == "cfg(test)";
-                            if kind == "mod"
-                                && body.is_none()
-                                && attribute_path == "path"
-                                && let Some(value) = attribute.child_by_field_name("value")
-                                && let Some(value) = rust_string_value(value, source)
-                            {
-                                module_path = Some(value);
-                            }
-                        }
-                    } else {
-                        let comment = &source[previous.byte_range()];
-                        if (comment.starts_with("///") && !comment.starts_with("////"))
-                            || (comment.starts_with("/**") && !comment.starts_with("/***"))
-                        {
-                            start = previous.start_byte();
-                            start_line = previous.start_position().row + 1;
-                        }
-                    }
-                    sibling = previous.prev_named_sibling();
+                if let Some((byte, line)) = prefix.start {
+                    start = byte;
+                    start_line = line;
                 }
             } else if let Some(parent) = node
                 .parent()
@@ -377,43 +370,68 @@ pub(super) fn parse_with_completeness(
                 start = parent.start_byte();
                 start_line = parent.start_position().row + 1;
             }
+            let module_path = if prefix.conditional_path {
+                ModulePath::Unknown
+            } else {
+                prefix.path.unwrap_or(ModulePath::Conventional)
+            };
             // Bound outline metadata; the complete signature remains in the exact section.
             let mut linked_path_candidates = Vec::new();
-            let module_candidate_group_size = if module_path.is_some() { 1 } else { 2 };
-            if rust && kind == "mod" && body.is_none() && !conditional_path {
-                let bases = module_directories(path, node, source, module_path.is_none(), deadline)
-                    .unwrap_or_default();
-                if let Some(value) = module_path {
-                    for base in bases {
-                        let candidate = base.join(&value).to_string_lossy().into_owned();
-                        if !linked_path_candidates.contains(&candidate) {
-                            linked_path_candidates.push(candidate);
-                        }
-                    }
-                    if linked_path_candidates.len() == 1 {
-                        linked_path = linked_path_candidates.pop();
-                    }
+            let mut linked_path = None;
+            let mut module_candidate_group_size = 0;
+            let mut module_discovery_incomplete = false;
+            if rust && kind == "mod" {
+                if body.is_some() {
+                    inline_module_paths.insert(node.id(), module_path);
                 } else {
-                    let name = name.trim_start_matches("r#");
-                    for base in bases {
-                        linked_path_candidates.push(
-                            base.join(format!("{name}.rs"))
-                                .to_string_lossy()
-                                .into_owned(),
-                        );
-                        linked_path_candidates.push(
-                            base.join(name)
-                                .join("mod.rs")
-                                .to_string_lossy()
-                                .into_owned(),
-                        );
+                    let explicit = match &module_path {
+                        ModulePath::Conventional => Some(None),
+                        ModulePath::Explicit(value) => Some(Some(value)),
+                        ModulePath::Unknown => None,
+                    };
+                    let bases = if let Some(explicit) = explicit {
+                        module_directories(path, node, source, explicit.is_none(), &inline_module_paths, deadline)?
+                    } else {
+                        None
+                    };
+                    if let Some((bases, explicit)) = bases.zip(explicit) {
+                        if let Some(value) = explicit {
+                            module_candidate_group_size = 1;
+                            for base in bases {
+                                let candidate = base.join(value).to_string_lossy().into_owned();
+                                if !linked_path_candidates.contains(&candidate) {
+                                    linked_path_candidates.push(candidate);
+                                }
+                            }
+                            if linked_path_candidates.len() == 1 {
+                                linked_path = linked_path_candidates.pop();
+                            }
+                        } else {
+                            module_candidate_group_size = 2;
+                            let name = name.trim_start_matches("r#");
+                            for base in bases {
+                                linked_path_candidates.push(
+                                    base.join(format!("{name}.rs"))
+                                        .to_string_lossy()
+                                        .into_owned(),
+                                );
+                                linked_path_candidates.push(
+                                    base.join(name)
+                                        .join("mod.rs")
+                                        .to_string_lossy()
+                                        .into_owned(),
+                                );
+                            }
+                        }
+                    } else {
+                        module_discovery_incomplete = true;
                     }
                 }
             }
             let signature_limit = signature.floor_char_boundary(512);
             in_test_context |= is_test;
-            test_contexts.insert(node.id(), in_test_context);
-            items.push(CodeItem {
+            test_contexts.insert(node.id(), (in_test_context, in_test_cfg));
+            emit_item(CodeItem {
                 id: format!("code:{sha256}:{}", node.start_byte()),
                 kind,
                 name,
@@ -432,14 +450,17 @@ pub(super) fn parse_with_completeness(
                 linked_path,
                 linked_path_candidates,
                 module_candidate_group_size,
+                module_discovery_incomplete,
+                in_test_cfg,
                 syntax_error,
                 trait_method_alias,
                 start,
                 header_end: signature_end,
                 end: node.end_byte(),
-            });
+            }, body);
         }
         if cursor.goto_first_child() {
+            prefixes.push(RustPrefix::default());
             continue;
         }
         loop {
@@ -447,27 +468,58 @@ pub(super) fn parse_with_completeness(
                 break;
             }
             if !cursor.goto_parent() {
-                return Some((items, complete));
+                return Some(complete);
             }
+            prefixes.pop();
         }
     }
 }
 
+/// Module links derived without evaluating cfg or expanding macros. Syntax
+/// recovery and unresolved path attributes are separate knowledge gaps.
+pub struct CompilationModulePaths {
+    pub paths: Vec<PathBuf>,
+    pub syntax_complete: bool,
+    pub discovery_complete: bool,
+}
+
 /// Resolve the parser's context-dependent module candidates when a compilation
-/// owner supplies crate-root context. No directory enumeration or macro
-/// evaluation is performed; missing declared modules remain named inputs.
-pub fn compilation_module_paths(path: &Path, source: &str, crate_root: bool) -> (Vec<std::path::PathBuf>, bool) {
-    let Some((items, complete)) = parse_with_completeness(&path.to_string_lossy(), source, "compilation-input",
-        Instant::now() + std::time::Duration::from_secs(2)) else { return (Vec::new(), false); };
+/// owner supplies crate-root context and a shared deadline. No directory
+/// enumeration is performed; missing declared modules remain named inputs.
+pub fn compilation_module_paths(
+    path: &Path,
+    source: &str,
+    crate_root: bool,
+    deadline: Instant,
+) -> Option<CompilationModulePaths> {
+    let (items, syntax_complete) =
+        parse_with_completeness(&path.to_string_lossy(), source, "compilation-input", deadline)?;
     let use_first = crate_root || path.file_stem().is_some_and(|stem| stem == "mod");
-    let paths = items.into_iter().filter(|item| item.kind == "mod" && !item.in_test_context).flat_map(|item| {
-        if let Some(path) = item.linked_path { return vec![std::path::PathBuf::from(path)]; }
+    let mut paths = Vec::new();
+    let mut discovery_complete = true;
+    for item in items {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        if item.kind != "mod" || item.in_test_cfg {
+            continue;
+        }
+        discovery_complete &= !item.module_discovery_incomplete;
+        if let Some(path) = item.linked_path {
+            paths.push(PathBuf::from(path));
+            continue;
+        }
         let count = item.module_candidate_group_size.min(item.linked_path_candidates.len());
         let start = if use_first { 0 } else { item.linked_path_candidates.len() - count };
-        item.linked_path_candidates.into_iter().skip(start).take(count)
-            .map(std::path::PathBuf::from).collect::<Vec<_>>()
-    }).collect();
-    (paths, complete)
+        paths.extend(
+            item.linked_path_candidates.into_iter().skip(start).take(count).map(PathBuf::from),
+        );
+    }
+    (Instant::now() < deadline).then_some(CompilationModulePaths {
+        paths,
+        syntax_complete,
+        discovery_complete,
+    })
 }
 
 /// Why a completion-time outline could not establish existing-test changes.
@@ -507,7 +559,7 @@ pub fn existing_tests_changed(
 
     // Test fingerprint (identity, text, enclosing headers) -> occurrence count.
     type TestOccurrences<'a> =
-        std::collections::HashMap<(String, Vec<&'a str>, Vec<&'a str>), usize>;
+        HashMap<(String, Vec<&'a str>, Vec<&'a str>), usize>;
 
     fn tests<'a>(
         path: &str,
@@ -515,55 +567,140 @@ pub fn existing_tests_changed(
         whole_file_is_test: bool,
         deadline: Instant,
     ) -> Result<TestOccurrences<'a>, ExistingTestAnalysisGap> {
-        struct Scope<'a> {
+        struct Scope<'tree, 'source> {
             end: usize,
             cursor: usize,
             name: String,
-            header: &'a str,
+            header: &'source str,
             active: bool,
-            statements: Vec<&'a str>,
+            statements: Vec<&'source str>,
+            body: Option<tree_sitter::TreeCursor<'tree>>,
+            brace_delimited: bool,
+            python: bool,
         }
-        impl<'a> Scope<'a> {
-            fn collect(&mut self, source: &'a str, end: usize, deadline: Instant) -> Option<()> {
-                if self.active {
-                    for line in source[self.cursor..end].lines() {
+        impl<'tree, 'source> Scope<'tree, 'source> {
+            fn set_body(&mut self, node: tree_sitter::Node<'tree>) {
+                self.brace_delimited = node.kind() == "declaration_list";
+                self.python = matches!(node.kind(), "module" | "block");
+                let mut cursor = node.walk();
+                self.body = (self.active && cursor.goto_first_child()).then_some(cursor);
+            }
+
+            fn collect(&mut self, source: &'source str, end: usize, deadline: Instant) -> Option<()> {
+                let mut finished = false;
+                if let Some(cursor) = &mut self.body {
+                    loop {
                         if Instant::now() >= deadline {
                             return None;
                         }
-                        let line = line.trim();
-                        if !matches!(line, "" | "{" | "}") {
-                            self.statements.push(line);
+                        let node = cursor.node();
+                        if node.start_byte() >= end {
+                            break;
+                        }
+                        if node.end_byte() > self.cursor {
+                            let header_end = self.python.then(|| python_control_header_end(node))
+                                .flatten();
+                            if let Some(header_end) = header_end {
+                                if node.start_byte() >= self.cursor && header_end <= end {
+                                    self.statements.push(&source[node.start_byte()..header_end]);
+                                }
+                                if cursor.goto_first_child_for_byte(header_end.max(self.cursor)).is_some() {
+                                    continue;
+                                }
+                            } else if self.python && node.kind() == "block" && cursor.goto_first_child() {
+                                // A declaration insertion inside a suite must not
+                                // change how its existing statements are grouped.
+                                continue;
+                            } else if node.start_byte() >= self.cursor && node.end_byte() <= end {
+                                let scope_brace = self.brace_delimited && cursor.depth() == 1
+                                    && matches!(node.kind(), "{" | "}");
+                                if !scope_brace {
+                                    self.statements.push(&source[node.byte_range()]);
+                                }
+                            } else if cursor.goto_first_child() {
+                                // A non-declaration parent can straddle an indexed
+                                // declaration. Keep its syntax outside that range only.
+                                continue;
+                            }
+                        }
+                        loop {
+                            if cursor.goto_next_sibling() {
+                                break;
+                            }
+                            cursor.goto_parent();
+                            if cursor.depth() == 0 {
+                                finished = true;
+                                break;
+                            }
+                        }
+                        if finished {
+                            break;
                         }
                     }
+                }
+                if finished {
+                    self.body = None;
                 }
                 self.cursor = end;
                 Some(())
             }
         }
-        let mut tests = std::collections::HashMap::new();
-        let mut owners = vec![Scope {
+        // Control-flow statements with suites are structural ancestors, not
+        // single fixture slices. Keep each header and its statement slices in
+        // the same form even when a new declaration is inserted in a suite.
+        fn python_control_header_end(node: tree_sitter::Node<'_>) -> Option<usize> {
+            if !matches!(node.kind(),
+                "if_statement" | "elif_clause" | "else_clause" | "for_statement" | "while_statement"
+                    | "try_statement" | "except_clause" | "finally_clause" | "with_statement"
+                    | "match_statement" | "case_clause"
+            ) {
+                return None;
+            }
+            let mut cursor = node.walk();
+            let mut colon = None;
+            for child in node.children(&mut cursor) {
+                if child.kind() == "block" {
+                    break;
+                }
+                if child.kind() == ":" {
+                    colon = Some(child.end_byte());
+                }
+            }
+            colon
+        }
+        if !path.ends_with(".rs") && !path.ends_with(".py") {
+            return Err(UnsupportedOutline);
+        }
+        let unavailable = || {
+            if Instant::now() >= deadline {
+                SharedBudgetExhausted
+            } else {
+                OutlineUnavailable
+            }
+        };
+        let tree = parse_source(path, source, deadline).ok_or_else(unavailable)?;
+        let mut items = Vec::new();
+        let complete = index_tree(path, source, "", deadline, &tree, |item, body| {
+            items.push((item, body));
+        }).ok_or_else(unavailable)?;
+        if !complete {
+            return Err(SyntaxRecovery);
+        }
+        let mut tests = HashMap::new();
+        let mut root = Scope {
             end: source.len(),
             cursor: 0,
             name: String::new(),
             header: "",
             active: whole_file_is_test,
             statements: Vec::new(),
-        }];
-        if !path.ends_with(".rs") && !path.ends_with(".py") {
-            return Err(UnsupportedOutline);
-        }
-        let (items, complete) = parse_with_completeness(path, source, "", deadline)
-            .ok_or_else(|| {
-                if Instant::now() >= deadline {
-                    SharedBudgetExhausted
-                } else {
-                    OutlineUnavailable
-                }
-            })?;
-        if !complete {
-            return Err(SyntaxRecovery);
-        }
-        for item in items {
+            body: None,
+            brace_delimited: false,
+            python: false,
+        };
+        root.set_body(tree.root_node());
+        let mut owners = vec![root];
+        for (item, body) in items {
             if Instant::now() >= deadline {
                 return Err(SharedBudgetExhausted);
             }
@@ -592,15 +729,22 @@ pub fn existing_tests_changed(
             }
             owner.collect(source, item.start, deadline).ok_or(SharedBudgetExhausted)?;
             owner.cursor = item.end;
-            if matches!(item.kind, "mod" | "impl" | "trait" | "class" | "extern") {
-                owners.push(Scope {
+            if let Some(body) = body
+                && matches!(item.kind, "mod" | "impl" | "trait" | "class" | "extern")
+            {
+                let mut scope = Scope {
                     end: item.end,
                     cursor: item.header_end,
                     name: item.qualified_name,
                     header: &source[item.start..item.header_end],
                     active: whole_file_is_test || item.in_test_context,
                     statements: Vec::new(),
-                });
+                    body: None,
+                    brace_delimited: false,
+                    python: false,
+                };
+                scope.set_body(body);
+                owners.push(scope);
             } else if whole_file_is_test || item.in_test_context {
                 *tests
                     .entry((
@@ -626,16 +770,149 @@ pub fn existing_tests_changed(
         }
         Ok(tests)
     }
+    if after == Some(before) {
+        return Ok(false);
+    }
     let before = tests(path, before, whole_file_is_test, deadline)?;
+    if before.is_empty() {
+        return Ok(false);
+    }
     let after = match after {
         Some(after) => tests(path, after, whole_file_is_test, deadline)?,
-        None => std::collections::HashMap::new(),
+        None => return Ok(true),
     };
     Ok(
         before
             .iter()
             .any(|(evidence, count)| after.get(evidence).copied().unwrap_or(0) < *count),
     )
+}
+
+enum ModulePath {
+    Conventional,
+    Explicit(String),
+    Unknown,
+}
+
+#[derive(Default)]
+struct RustPrefix {
+    start: Option<(usize, usize)>,
+    test_attribute: bool,
+    parameterized_test: bool,
+    test_cfg: bool,
+    path: Option<ModulePath>,
+    conditional_path: bool,
+}
+
+impl RustPrefix {
+    /// Returns true for named siblings that do not end the prefix run.
+    fn observe(&mut self, node: tree_sitter::Node<'_>, source: &str, deadline: Instant) -> Option<bool> {
+        match node.kind() {
+            "attribute_item" => {
+                self.start.get_or_insert_with(|| (node.start_byte(), node.start_position().row + 1));
+                if let Some(attribute) = node.named_child(0)
+                    && let Some(path_node) = attribute.named_child(0)
+                {
+                    let path = &source[path_node.byte_range()];
+                    self.test_attribute |= path.rsplit("::").next() == Some("test");
+                    // Known test syntax, not expansion or proof of imported identity.
+                    self.parameterized_test |=
+                        !node.has_error() && matches!(path, "test_case" | "test_case::test_case");
+                    match path {
+                        "cfg" => {
+                            // The argument grammar handles comments and whitespace;
+                            // compound predicates are not unconditionally test-only.
+                            if let Some(arguments) = attribute.child_by_field_name("arguments") {
+                                let mut cursor = arguments.walk();
+                                let mut tokens = arguments.children(&mut cursor)
+                                    .filter(|token| !is_rust_comment(*token));
+                                self.test_cfg |= !node.has_error()
+                                    && tokens.next().is_some_and(|token| token.kind() == "(")
+                                    && tokens.next().is_some_and(|token| &source[token.byte_range()] == "test")
+                                    && tokens.next().is_some_and(|token| token.kind() == ")")
+                                    && tokens.next().is_none();
+                            }
+                        }
+                        "cfg_attr" if !self.conditional_path => {
+                            self.conditional_path = if let Some(arguments) = attribute.child_by_field_name("arguments") {
+                                cfg_attr_can_set_path(arguments, source, deadline)?
+                            } else {
+                                true
+                            };
+                        }
+                        "path" if self.path.is_none() => {
+                            self.path = Some(
+                                attribute.child_by_field_name("value")
+                                    .and_then(|value| rust_string_value(value, source, deadline))
+                                    .map_or(ModulePath::Unknown, ModulePath::Explicit),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "line_comment" | "block_comment" => {
+                let comment = &source[node.byte_range()];
+                if (comment.starts_with("///") && !comment.starts_with("////"))
+                    || (comment.starts_with("/**") && !comment.starts_with("/***"))
+                {
+                    self.start.get_or_insert_with(|| (node.start_byte(), node.start_position().row + 1));
+                }
+            }
+            _ => return Some(false),
+        }
+        Some(true)
+    }
+}
+
+fn is_rust_comment(node: tree_sitter::Node<'_>) -> bool {
+    matches!(node.kind(), "line_comment" | "block_comment")
+}
+
+/// Whether this cfg_attr could set a built-in path. Its grammar uses token
+/// trees, so commas inside the predicate, strings or nested metadata do not
+/// split this list. Only descend into the arguments of another cfg_attr.
+fn cfg_attr_can_set_path(
+    arguments: tree_sitter::Node<'_>,
+    source: &str,
+    deadline: Instant,
+) -> Option<bool> {
+    let mut pending = vec![arguments];
+    while let Some(arguments) = pending.pop() {
+        if arguments.has_error() {
+            return Some(true);
+        }
+        let mut cursor = arguments.walk();
+        let mut tokens = arguments.children(&mut cursor)
+            .skip(1).filter(|token| !is_rust_comment(*token)).peekable();
+        let mut at_entry_start = false; // Skip the first entry (the predicate).
+        while let Some(token) = tokens.next() {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            if token.kind() == "," {
+                at_entry_start = true;
+                continue;
+            }
+            if !std::mem::take(&mut at_entry_start) {
+                continue;
+            }
+            let name = source[token.byte_range()].trim_start_matches("r#");
+            if !matches!(name, "path" | "cfg_attr")
+                || tokens.peek().is_some_and(|next| source[next.byte_range()].starts_with(':'))
+            {
+                continue;
+            }
+            if name == "path" {
+                return Some(true);
+            }
+            match tokens.next() {
+                Some(nested) if nested.kind() == "token_tree" => pending.push(nested),
+                _ => return Some(true), // Malformed nested cfg_attr is not evidence of a known path.
+            }
+        }
+    }
+    Some(false)
 }
 
 // A standalone file does not establish its crate-root or parent #[path] context.
@@ -647,11 +924,12 @@ fn module_directories(
     node: tree_sitter::Node<'_>,
     source: &str,
     conventional: bool,
+    inline_paths: &HashMap<usize, ModulePath>,
     deadline: Instant,
-) -> Option<Vec<std::path::PathBuf>> {
+) -> Option<Option<Vec<PathBuf>>> {
     let path = Path::new(path);
     let base = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
-    let stem = path.file_stem()?.to_str()?;
+    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else { return Some(None) };
     let mut bases = vec![(base.clone(), None)];
     if stem != "mod" {
         bases.push((base, Some(stem)));
@@ -659,52 +937,35 @@ fn module_directories(
     let mut modules = Vec::new();
     let mut ancestor = node.parent();
     while let Some(parent) = ancestor {
+        if Instant::now() >= deadline {
+            return None;
+        }
         if parent.kind() == "mod_item" {
             modules.push(parent);
         }
         ancestor = parent.parent();
     }
     for module in modules.into_iter().rev() {
-        let mut override_path = None;
-        let mut sibling = module.prev_named_sibling();
-        while let Some(previous) = sibling {
-            if Instant::now() >= deadline {
-                return None;
-            }
-            if !matches!(
-                previous.kind(),
-                "attribute_item" | "line_comment" | "block_comment"
-            ) {
-                break;
-            }
-            if previous.kind() == "attribute_item"
-                && let Some(attribute) = previous.named_child(0)
-                && let Some(name) = attribute.named_child(0)
-            {
-                match &source[name.byte_range()] {
-                    "cfg_attr" => return Some(Vec::new()),
-                    "path" => {
-                        let value = attribute.child_by_field_name("value")?;
-                        override_path = Some(rust_string_value(value, source)?);
-                    }
-                    _ => {}
-                }
-            }
-            sibling = previous.prev_named_sibling();
+        if Instant::now() >= deadline {
+            return None;
         }
-        if let Some(value) = override_path {
-            for (base, pending_stem) in &mut bases {
-                *pending_stem = None;
-                base.push(&value);
-            }
-        } else {
-            let name = module.child_by_field_name("name")?;
-            for (base, pending_stem) in &mut bases {
-                if let Some(stem) = pending_stem.take() {
-                    base.push(stem);
+        match inline_paths.get(&module.id()) {
+            Some(ModulePath::Explicit(value)) => {
+                for (base, pending_stem) in &mut bases {
+                    *pending_stem = None;
+                    base.push(value);
                 }
-                base.push(source[name.byte_range()].trim_start_matches("r#"));
             }
+            Some(ModulePath::Conventional) => {
+                let Some(name) = module.child_by_field_name("name") else { return Some(None) };
+                for (base, pending_stem) in &mut bases {
+                    if let Some(stem) = pending_stem.take() {
+                        base.push(stem);
+                    }
+                    base.push(source[name.byte_range()].trim_start_matches("r#"));
+                }
+            }
+            Some(ModulePath::Unknown) | None => return Some(None),
         }
     }
     let mut directories = Vec::new();
@@ -716,12 +977,12 @@ fn module_directories(
             directories.push(base);
         }
     }
-    Some(directories)
+    Some(Some(directories))
 }
 
 // Decode only the string node selected by the grammar, never parse an attribute
 // a second time. Unsupported or malformed literals do not advertise a path.
-fn rust_string_value(node: tree_sitter::Node<'_>, source: &str) -> Option<String> {
+fn rust_string_value(node: tree_sitter::Node<'_>, source: &str, deadline: Instant) -> Option<String> {
     if node.has_error() {
         return None;
     }
@@ -737,6 +998,9 @@ fn rust_string_value(node: tree_sitter::Node<'_>, source: &str) -> Option<String
     let mut chars = text.chars().peekable();
     let mut value = String::new();
     while let Some(ch) = chars.next() {
+        if Instant::now() >= deadline {
+            return None;
+        }
         if ch != '\\' {
             value.push(ch);
             continue;
@@ -764,6 +1028,9 @@ fn rust_string_value(node: tree_sitter::Node<'_>, source: &str) -> Option<String
                 }
                 let mut digits = String::new();
                 loop {
+                    if Instant::now() >= deadline {
+                        return None;
+                    }
                     match chars.next()? {
                         '}' => break,
                         '_' => {}
@@ -775,6 +1042,9 @@ fn rust_string_value(node: tree_sitter::Node<'_>, source: &str) -> Option<String
             }
             '\n' | '\r' => {
                 while chars.peek().is_some_and(char::is_ascii_whitespace) {
+                    if Instant::now() >= deadline {
+                        return None;
+                    }
                     chars.next();
                 }
                 continue;
@@ -785,27 +1055,70 @@ fn rust_string_value(node: tree_sitter::Node<'_>, source: &str) -> Option<String
     Some(value)
 }
 
-pub(crate) fn sections(items: &[CodeItem]) -> Vec<ToolProjectionSection> {
-    let mut sections = items
-        .iter()
-        .map(|item| ToolProjectionSection {
+pub(super) fn item_sections(
+    items: &[CodeItem],
+    parse_complete: bool,
+    deadline: Instant,
+) -> Option<Vec<ToolProjectionSection>> {
+    let mut sections = Vec::with_capacity(items.len() + 1);
+    for item in items {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let value = (item.kind != "use").then(|| {
+            let mut identity = json!({
+                "qualified_name": item.qualified_name,
+                "kind": item.kind,
+                "start_line": item.start_line,
+                "end_line": item.end_line,
+            });
+            if item.syntax_error {
+                identity["syntax_error"] = true.into();
+            }
+            identity
+        });
+        sections.push(ToolProjectionSection {
             id: item.id.clone(),
-            value: None,
+            value: value.map(|identity| {
+                let mut object = serde_json::Map::new();
+                object.insert("_code_identity".into(), identity);
+                serde_json::Value::Object(object)
+            }),
             exact_bytes: (item.end - item.start) as u64,
             inclusion: ToolProjectionInclusion::Included,
             canonical_range: Some(CanonicalByteRange::new(item.start as u64, item.end as u64)),
             children: Vec::new(),
             recovery_chunk_bytes: None,
-        })
-        .collect::<Vec<_>>();
+        });
+    }
+    sections.push(ToolProjectionSection {
+        id: "_code_index".into(),
+        value: Some(json!({"parse_complete": parse_complete})),
+        exact_bytes: 0,
+        inclusion: ToolProjectionInclusion::Directory,
+        canonical_range: None,
+        children: Vec::new(),
+        recovery_chunk_bytes: None,
+    });
+    (Instant::now() < deadline).then_some(sections)
+}
+
+pub(super) fn code_outline_sections(
+    items: &[CodeItem],
+    deadline: Instant,
+) -> Option<Vec<ToolProjectionSection>> {
     // Imports are not definitions: one row each used to fill the first pages
-    // of a large file before any item. Their sections above stay addressable;
+    // of a large file before any item. Their exact sections stay addressable;
     // the directory only summarizes where they are.
     const MAX_IMPORT_RANGES: usize = 16;
     let mut import_ranges = Vec::<(usize, usize, usize)>::new();
     let mut import_range_count = 0;
     let mut previous_was_import = false;
+    let mut rows = Vec::new();
     for item in items {
+        if Instant::now() >= deadline {
+            return None;
+        }
         let import = item.kind == "use";
         if import {
             if !previous_was_import {
@@ -819,10 +1132,12 @@ pub(crate) fn sections(items: &[CodeItem]) -> Vec<ToolProjectionSection> {
                 run.1 = item.end_line;
                 run.2 += 1;
             }
+        } else {
+            rows.push(item);
         }
         previous_was_import = import;
     }
-    let mut outline = outline_sections(items.iter().filter(|item| item.kind != "use"));
+    let mut outline = outline_sections(rows.into_iter(), deadline)?;
     if let Some(value) = outline.first_mut().and_then(|section| section.value.as_mut())
         && !import_ranges.is_empty()
     {
@@ -833,43 +1148,109 @@ pub(crate) fn sections(items: &[CodeItem]) -> Vec<ToolProjectionSection> {
             value["omitted_import_ranges"] = (import_range_count - MAX_IMPORT_RANGES).into();
         }
     }
-    sections.extend(outline);
-    sections
+    (Instant::now() < deadline).then_some(outline)
 }
 
 /// Shared bounded directory pages; exact source ranges remain with their owner.
 pub(super) fn outline_sections<'a, T: Serialize + 'a>(
-    items: impl Iterator<Item = &'a T> + Clone,
-) -> Vec<ToolProjectionSection> {
-    let total_items = items.clone().count();
-    let mut items = items.peekable();
+    items: impl ExactSizeIterator<Item = &'a T>,
+    deadline: Instant,
+) -> Option<Vec<ToolProjectionSection>> {
+    outline_pages(items.len(), items.map(serde_json::to_value), deadline)
+}
+
+// Include brackets, commas, IDs, counts, source-completeness metadata and up to
+// 16 import summaries in the page budget. At most 20 decimal digits per integer.
+const OUTLINE_ROWS_BYTES: usize = 16 * 1024 - 2560;
+
+fn serialized_size(value: &serde_json::Value) -> Option<usize> {
+    #[derive(Default)]
+    struct CountBytes(usize);
+    impl std::io::Write for CountBytes {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = CountBytes::default();
+    serde_json::to_writer(&mut counter, value).ok()?;
+    Some(counter.0)
+}
+
+fn prepare_outline_row(mut value: serde_json::Value) -> Option<(serde_json::Value, usize)> {
+    let mut bytes = serialized_size(&value)?;
+    if bytes > OUTLINE_ROWS_BYTES {
+        // Exact IDs still address the full source item. Never abbreviate a
+        // link into a path that looks valid but points somewhere else.
+        let fields = value.as_object_mut()?;
+        for (name, flag, limit) in [
+            ("name", "name_truncated", 384),
+            ("qualified_name", "qualified_name_truncated", 768),
+        ] {
+            if let Some(serde_json::Value::String(text)) = fields.get_mut(name)
+                && text.len() > limit
+            {
+                text.truncate(text.floor_char_boundary(limit));
+                fields.insert(flag.into(), true.into());
+            }
+        }
+        bytes = serialized_size(&value)?;
+        if bytes > OUTLINE_ROWS_BYTES {
+            let fields = value.as_object_mut()?;
+            let path = fields.shift_remove("linked_path");
+            let candidates = fields.shift_remove("linked_path_candidates");
+            if path.is_some() || candidates.is_some() {
+                fields.insert("linked_paths_truncated".into(), true.into());
+            }
+            bytes = serialized_size(&value)?;
+        }
+    }
+    (bytes <= OUTLINE_ROWS_BYTES).then_some((value, bytes))
+}
+
+fn outline_pages(
+    total_items: usize,
+    items: impl Iterator<Item = serde_json::Result<serde_json::Value>>,
+    deadline: Instant,
+) -> Option<Vec<ToolProjectionSection>> {
+    let mut items = items.map(|item| prepare_outline_row(item.ok()?)).peekable();
     let mut sections = Vec::new();
-    // Fit ordinary outlines in one response instead of forcing a round trip
-    // per handful of items. Larger outlines retain bounded directory pages.
     let mut start = 0;
     loop {
-        let mut page = Vec::<&T>::new();
+        let mut page = Vec::new();
         let mut bytes = 0usize;
         while page.len() < 64 {
-            let Some(item) = items.peek() else { break };
-            let item_bytes = serde_json::to_vec(item).map_or(usize::MAX, |item| item.len());
-            if !page.is_empty() && bytes.saturating_add(item_bytes) > 16 * 1024 {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            let Some(row) = items.peek() else { break };
+            let (_, row_bytes) = row.as_ref()?;
+            let total_bytes = bytes + *row_bytes + (!page.is_empty() as usize);
+            if total_bytes > OUTLINE_ROWS_BYTES {
                 break;
             }
-            bytes = bytes.saturating_add(item_bytes);
-            page.extend(items.next());
+            bytes = total_bytes;
+            let (row, _) = items.next()??;
+            page.push(row);
         }
         let end = start + page.len();
         let next = (end < total_items).then(|| format!("outline:{end}"));
-        let mut value = json!({"items": page, "total_items": total_items, "next": next});
-        value["parse_complete"] = true.into();
+        let mut value = serde_json::Map::new();
+        value.insert("items".into(), serde_json::Value::Array(page));
+        value.insert("total_items".into(), total_items.into());
+        value.insert("next".into(), next.clone().into());
+        value.insert("parse_complete".into(), true.into());
         sections.push(ToolProjectionSection {
             id: if start == 0 {
                 "outline".into()
             } else {
                 format!("outline:{start}")
             },
-            value: Some(value),
+            value: Some(serde_json::Value::Object(value)),
             exact_bytes: 0,
             inclusion: ToolProjectionInclusion::Directory,
             canonical_range: None,
@@ -877,10 +1258,9 @@ pub(super) fn outline_sections<'a, T: Serialize + 'a>(
             recovery_chunk_bytes: None,
         });
         if end == total_items {
-            break;
+            return (Instant::now() < deadline).then_some(sections);
         }
         start = end;
     }
-    sections
 }
 

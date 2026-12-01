@@ -74,10 +74,12 @@ impl ConnectorDirectoryCacheKey {
     }
 }
 
+type SharedConnectorDirectory = Arc<Vec<AppInfo>>;
+
 #[derive(Clone)]
 struct CachedConnectorDirectory {
     expires_at: Instant,
-    connectors: Vec<AppInfo>,
+    connectors: SharedConnectorDirectory,
 }
 
 const MAX_DIRECTORY_CACHE_SCOPES: usize = 16;
@@ -89,20 +91,22 @@ fn insert_directory_cache(
     cache: &mut HashMap<ConnectorDirectoryCacheKey, CachedConnectorDirectory>,
     key: ConnectorDirectoryCacheKey,
     entry: CachedConnectorDirectory,
-) {
-    if !cache.contains_key(&key)
+) -> Option<CachedConnectorDirectory> {
+    let evicted = if !cache.contains_key(&key)
         && cache.len() >= MAX_DIRECTORY_CACHE_SCOPES
         && let Some(oldest) = cache
             .iter()
             .min_by_key(|(_, entry)| entry.expires_at)
             .map(|(key, _)| key.clone())
     {
-        cache.remove(&oldest);
-    }
-    cache.insert(key, entry);
+        cache.remove(&oldest)
+    } else {
+        None
+    };
+    cache.insert(key, entry).or(evicted)
 }
 
-type DirectoryRefresh = tokio::sync::Mutex<Option<Result<Vec<AppInfo>, String>>>;
+type DirectoryRefresh = tokio::sync::Mutex<Option<Result<SharedConnectorDirectory, String>>>;
 
 static DIRECTORY_REFRESH_LOCKS: LazyLock<
     StdMutex<HashMap<ConnectorDirectoryCacheKey, Weak<DirectoryRefresh>>>,
@@ -155,7 +159,7 @@ pub fn cached_directory_connectors(
 ) -> Option<Vec<AppInfo>> {
     if let Some(cached_connectors) = cached_directory_connectors_in_memory(&cache_context.cache_key)
     {
-        return Some(cached_connectors);
+        return Some(cached_connectors.as_ref().clone());
     }
 
     let directory_cache::CachedConnectorDirectoryDiskLoad::Hit { connectors } =
@@ -163,10 +167,8 @@ pub fn cached_directory_connectors(
     else {
         return None;
     };
-    Some(promote_disk_directory_connectors(
-        &cache_context.cache_key,
-        connectors,
-    ))
+    let connectors = promote_disk_directory_connectors(&cache_context.cache_key, connectors);
+    Some(connectors.as_ref().clone())
 }
 
 /// Looks up the directory without doing cold cache I/O on an async worker.
@@ -174,7 +176,7 @@ pub async fn cached_directory_connectors_async(
     cache_context: ConnectorDirectoryCacheContext,
 ) -> Option<Vec<AppInfo>> {
     if let Some(connectors) = cached_directory_connectors_in_memory(&cache_context.cache_key) {
-        return Some(connectors);
+        return Some(connectors.as_ref().clone());
     }
     // The blocking worker rechecks memory before reading disk; a concurrent
     // refresh may have populated it since this caller observed a miss.
@@ -190,41 +192,44 @@ pub async fn cached_directory_connectors_async(
 fn promote_disk_directory_connectors(
     cache_key: &ConnectorDirectoryCacheKey,
     connectors: Vec<AppInfo>,
-) -> Vec<AppInfo> {
+) -> SharedConnectorDirectory {
+    let connectors = Arc::new(connectors);
     let entry = CachedConnectorDirectory {
         expires_at: Instant::now(),
-        connectors: connectors.clone(),
+        connectors: Arc::clone(&connectors),
     };
     let mut cache_guard = CONNECTOR_DIRECTORY_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(cached) = cache_guard.get(cache_key) {
-        return cached.connectors.clone();
+        return Arc::clone(&cached.connectors);
     }
-    insert_directory_cache(&mut cache_guard, cache_key.clone(), entry);
+    let evicted = insert_directory_cache(&mut cache_guard, cache_key.clone(), entry);
+    drop(cache_guard);
+    drop(evicted);
     connectors
 }
 
 fn cached_directory_connectors_in_memory(
     cache_key: &ConnectorDirectoryCacheKey,
-) -> Option<Vec<AppInfo>> {
+) -> Option<SharedConnectorDirectory> {
     let cache_guard = CONNECTOR_DIRECTORY_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     cache_guard
         .get(cache_key)
-        .map(|cached| cached.connectors.clone())
+        .map(|cached| Arc::clone(&cached.connectors))
 }
 
 fn unexpired_directory_connectors_in_memory(
     cache_key: &ConnectorDirectoryCacheKey,
-) -> Option<Vec<AppInfo>> {
+) -> Option<SharedConnectorDirectory> {
     let cache_guard = CONNECTOR_DIRECTORY_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let cached = cache_guard.get(cache_key)?;
     if Instant::now() < cached.expires_at {
-        return Some(cached.connectors.clone());
+        return Some(Arc::clone(&cached.connectors));
     }
     None
 }
@@ -244,7 +249,7 @@ where
         && let Some(cached_connectors) =
             unexpired_directory_connectors_in_memory(&cache_context.cache_key)
     {
-        return Ok(cached_connectors);
+        return Ok(cached_connectors.as_ref().clone());
     }
 
     // Serialize refreshes for this identity through memory and disk publication.
@@ -255,13 +260,18 @@ where
         && let Some(cached_connectors) =
             unexpired_directory_connectors_in_memory(&cache_context.cache_key)
     {
-        return Ok(cached_connectors);
+        drop(refresh_guard);
+        return Ok(cached_connectors.as_ref().clone());
     }
 
     // Share only this active cohort's failure. Once its last waiter drops,
     // the weak registry entry cannot suppress a later independent retry.
     if !force_refetch && let Some(result) = refresh_guard.as_ref() {
-        return result.clone().map_err(anyhow::Error::msg);
+        let result = result.clone();
+        drop(refresh_guard);
+        return result
+            .map(|connectors| connectors.as_ref().clone())
+            .map_err(anyhow::Error::msg);
     }
     let apps: anyhow::Result<_> = async {
         if cache_context.cache_key.is_workspace_account {
@@ -326,9 +336,11 @@ where
     });
     tokio::task::spawn_blocking(move || {
         // A cancelled caller must not release refresh ownership while this worker writes.
+        let connectors = Arc::new(connectors);
         write_cached_directory_connectors(&cache_context, &connectors);
-        *refresh_guard = Some(Ok(connectors.clone()));
-        connectors
+        *refresh_guard = Some(Ok(Arc::clone(&connectors)));
+        drop(refresh_guard);
+        connectors.as_ref().clone()
     })
     .await
     .map_err(anyhow::Error::from)
@@ -336,11 +348,11 @@ where
 
 fn write_cached_directory_connectors(
     cache_context: &ConnectorDirectoryCacheContext,
-    connectors: &[AppInfo],
+    connectors: &SharedConnectorDirectory,
 ) {
     write_cached_directory_connectors_in_memory(
         cache_context.cache_key.clone(),
-        connectors,
+        Arc::clone(connectors),
         CONNECTORS_CACHE_TTL,
     );
     directory_cache::write_cached_directory_connectors_to_disk(cache_context, connectors);
@@ -348,17 +360,20 @@ fn write_cached_directory_connectors(
 
 fn write_cached_directory_connectors_in_memory(
     cache_key: ConnectorDirectoryCacheKey,
-    connectors: &[AppInfo],
+    connectors: SharedConnectorDirectory,
     ttl: Duration,
 ) {
     let entry = CachedConnectorDirectory {
         expires_at: Instant::now() + ttl,
-        connectors: connectors.to_vec(),
+        connectors,
     };
-    let mut cache_guard = CONNECTOR_DIRECTORY_CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    insert_directory_cache(&mut cache_guard, cache_key, entry);
+    let evicted = {
+        let mut cache_guard = CONNECTOR_DIRECTORY_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        insert_directory_cache(&mut cache_guard, cache_key, entry)
+    };
+    drop(evicted);
 }
 
 async fn list_directory_connectors<F, Fut>(fetch_page: &mut F) -> anyhow::Result<Vec<DirectoryApp>>

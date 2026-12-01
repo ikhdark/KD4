@@ -29,6 +29,7 @@ pub use payload::WireCellId;
 pub use payload::WireContentItem;
 pub use payload::WireExecuteRequest;
 pub use payload::WireImageDetail;
+pub use payload::WireNestedParentJoin;
 pub use payload::WireNestedToolCall;
 pub use payload::WireRuntimeResponse;
 pub use payload::WireToolCatalog;
@@ -57,6 +58,7 @@ pub const TOOL_CATALOG_CAPABILITY: &str = "tool-catalog-v1";
 pub const NAMED_STATE_CAPABILITY: &str = "named-state-v1";
 pub const RECEIPT_RECOVERY_CAPABILITY: &str = "terminal-receipt-recovery-v1";
 pub const CAUSAL_INPUTS_CAPABILITY: &str = "causal-tool-inputs-v1";
+pub const NESTED_PARENT_JOIN_CAPABILITY: &str = "nested-parent-join-v1";
 pub const TIMEOUT_PAUSE_CAPABILITY: &str = "human-wait-timeout-pause-v1";
 
 /// A close observation expired while storage remains owned. Unlike a terminal

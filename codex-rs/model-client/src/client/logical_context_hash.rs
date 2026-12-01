@@ -8,6 +8,8 @@ use codex_protocol::models::ResponseItem;
 use codex_turn_timing::TurnTimingState;
 use sha2::Digest;
 use sha2::Sha256;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 
 /// Only the preceding logical request in this turn. This is measurement state,
 /// not proof of a dispatch or authority to reuse a provider response ID.
@@ -27,6 +29,7 @@ struct Prefix {
 struct HashWriter {
     hash: Sha256,
     bytes: u64,
+    cancellation: CancellationToken,
 }
 
 impl HashWriter {
@@ -38,7 +41,12 @@ impl HashWriter {
 
 impl Write for HashWriter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.feed(bytes);
+        for chunk in bytes.chunks(64 * 1024) {
+            if self.cancellation.is_cancelled() {
+                return Err(std::io::Error::other("logical context hashing cancelled"));
+            }
+            self.feed(chunk);
+        }
         Ok(bytes.len())
     }
 
@@ -47,25 +55,56 @@ impl Write for HashWriter {
     }
 }
 
+pub(super) struct PendingLogicalContextHash {
+    task: AbortOnDropHandle<(LogicalContextHash, Option<String>)>,
+    _cancel_on_drop: tokio_util::sync::DropGuard,
+}
+
 impl LogicalContextHash {
-    pub(super) fn record(&mut self, request: &ResponsesApiRequest, timing: &TurnTimingState) {
-        let measured = tracing::enabled!(target: "codex.prompt_measurement", tracing::Level::DEBUG);
-        let started = measured.then(Instant::now);
-        if let Ok((hash, bytes, reused_bytes)) = self.measure(request) {
-            if let Some(started) = started {
-                tracing::debug!(target: "codex.prompt_measurement",
-                    measurement_phase = "logical_context_hash",
-                    elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                    serialized_bytes = bytes,
-                    reused_prefix_bytes = reused_bytes,
-                    logical_sha256 = hash.as_str(),
-                    "logical prompt measurement");
+    pub(super) fn start(&mut self, request: ResponsesApiRequest) -> PendingLogicalContextHash {
+        let mut context = std::mem::take(self);
+        let cancellation = CancellationToken::new();
+        let cancel_on_drop = cancellation.clone().drop_guard();
+        let span = tracing::Span::current();
+        let task = AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
+            let _span = span.enter();
+            let started = tracing::enabled!(target: "codex.prompt_measurement", tracing::Level::DEBUG)
+                .then(Instant::now);
+            let hash = context.measure(&request, cancellation).ok().map(|(hash, bytes, reused_bytes)| {
+                if let Some(started) = started {
+                    tracing::debug!(target: "codex.prompt_measurement",
+                        measurement_phase = "logical_context_hash",
+                        elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                        serialized_bytes = bytes,
+                        reused_prefix_bytes = reused_bytes,
+                        logical_sha256 = hash.as_str(),
+                        "logical prompt measurement");
+                }
+                hash
+            });
+            (context, hash)
+        }));
+        PendingLogicalContextHash { task, _cancel_on_drop: cancel_on_drop }
+    }
+
+    pub(super) async fn collect(
+        &mut self,
+        mut pending: PendingLogicalContextHash,
+        timing: &TurnTimingState,
+    ) {
+        if let Ok((context, hash)) = (&mut pending.task).await {
+            *self = context;
+            if let Some(hash) = hash {
+                timing.record_model_context_sha256(hash);
             }
-            timing.record_model_context_sha256(hash);
         }
     }
 
-    fn measure(&mut self, request: &ResponsesApiRequest) -> serde_json::Result<(String, u64, u64)> {
+    fn measure(
+        &mut self,
+        request: &ResponsesApiRequest,
+        cancellation: CancellationToken,
+    ) -> serde_json::Result<(String, u64, u64)> {
         let previous = self.previous.as_ref().filter(|previous| {
             (Arc::ptr_eq(&previous.instructions, &request.instructions)
                 || previous.instructions == request.instructions)
@@ -74,21 +113,22 @@ impl LogicalContextHash {
                     .input
                     .iter()
                     .zip(request.input.iter())
-                    .all(|(before, after)| same_serialized_item(before, after))
+                    .all(|(before, after)| !cancellation.is_cancelled() && same_serialized_item(before, after))
         });
-        // Keep the exact compact JSON of (instructions, input, tools), just
+        // Hash the compact JSON of (instructions, input, tools, text controls),
         // checkpointed inside the inner array. Drain neither input segment
         // into a contiguous copy. Do not reuse the old closing bytes or tools.
         let (mut writer, skip) = match previous {
             Some(previous) => (previous.writer.clone(), previous.input.len()),
             None => {
-                let mut writer = HashWriter::default();
+                let mut writer = HashWriter { cancellation: cancellation.clone(), ..HashWriter::default() };
                 writer.feed(b"[");
                 serde_json::to_writer(&mut writer, &request.instructions)?;
                 writer.feed(b",[");
                 (writer, 0)
             }
         };
+        writer.cancellation = cancellation;
         let reused_bytes = previous.map_or(0, |previous| previous.writer.bytes);
         for (index, item) in request.input.iter().enumerate().skip(skip) {
             if index != 0 {
@@ -99,6 +139,8 @@ impl LogicalContextHash {
         let mut complete = writer.clone();
         complete.feed(b"],");
         serde_json::to_writer(&mut complete, &request.tools)?;
+        complete.feed(b",");
+        serde_json::to_writer(&mut complete, &request.text)?;
         complete.feed(b"]");
         let hash = hex::encode(complete.hash.finalize());
 

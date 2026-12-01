@@ -781,7 +781,6 @@ async fn exec(
     .await;
     if result.is_ok() {
         observation.cleanup_observed("root_reaped; descendants_unknown");
-        crate::tools::tool_dispatch_trace::mark_exec_process_exited();
     }
     result
 }
@@ -839,6 +838,7 @@ async fn consume_output(
     let (exit_status, timed_out, cancelled) = tokio::select! {
         status_result = child.wait() => {
             let exit_status = status_result?;
+            crate::tools::tool_dispatch_trace::mark_exec_process_exited();
             if let Err(err) = managed_root.preserve_descendants() {
                 tracing::warn!(
                     "Windows direct exec failed to preserve descendants after root exit: {err}"
@@ -847,9 +847,16 @@ async fn consume_output(
             (exit_status, false, false)
         }
         outcome = &mut expiration_wait => {
+            let timing = crate::tools::tool_dispatch_trace::active_tool_dispatch_timing();
+            managed_root
+                .terminate_and_reap_with_exit_observer(child, move |_| {
+                    if let Some(timing) = timing {
+                        timing.mark_exec_process_exited();
+                    }
+                })
+                .await?;
             match outcome {
                 ExecExpirationOutcome::TimedOut => {
-                    managed_root.terminate_and_reap(child).await?;
                     (
                         synthetic_exit_status(EXIT_CODE_SIGNAL_BASE + TIMEOUT_CODE),
                         true,
@@ -857,7 +864,6 @@ async fn consume_output(
                     )
                 }
                 ExecExpirationOutcome::Cancelled => {
-                    managed_root.terminate_and_reap(child).await?;
                     (synthetic_exit_status(/*code*/ 130), false, true)
                 }
             }

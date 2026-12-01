@@ -1055,6 +1055,7 @@
     "ImageGenerationUsage": {
       "properties": {
         "inputTokens": {
+          "description": "Total image-model input tokens, not an uncached count. The cached/uncached split is unknown.",
           "format": "uint64",
           "minimum": 0.0,
           "type": [
@@ -1846,6 +1847,15 @@
             }
           ],
           "description": "Optional Git metadata captured when the thread was created."
+        },
+        "historyMode": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ThreadHistoryMode"
+            }
+          ],
+          "default": "legacy",
+          "description": "Persisted thread history contract selected when this thread was created. Older servers may omit this field; the compatibility default is `legacy`."
         },
         "id": {
           "description": "Identifier for this thread. Codex-generated thread IDs are UUIDv7.",
@@ -2726,6 +2736,7 @@
               "description": "Separate image-model receipt; never add these tokens to text inference."
             },
             "result": {
+              "description": "Inline image data as base64, including when the consumer cannot open the saved path.",
               "type": [
                 "string",
                 "null"
@@ -2745,7 +2756,8 @@
                 {
                   "type": "null"
                 }
-              ]
+              ],
+              "description": "Path on the Codex host, which remote consumers may not be able to open."
             },
             "status": {
               "type": "string"
@@ -3758,6 +3770,14 @@
           "type": "integer"
         },
         "measurementEvidence": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TurnTimingMeasurementEvidenceSchema"
+            },
+            {
+              "type": "null"
+            }
+          ],
           "description": "Versioned identity-backed output/context evidence and explicit request classifications. Absence is legacy unknown, never a measured zero."
         },
         "milestones": {
@@ -3811,6 +3831,14 @@
           "description": "Provider usage observed on generations with no recorded progress kinds and unchanged relevant state. A changed next action alone is not progress under this predicate; useful inference or diagnosis may still occur. Final-answer publication is excluded. This observational diagnostic is neither measured avoidable savings nor authority to stop a turn."
         },
         "performanceObservations": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TurnTimingPerformanceObservationsSchema"
+            },
+            {
+              "type": "null"
+            }
+          ],
           "description": "Same-clock native transport/connection observations and current-process resource accounting. Missing endpoints remain unknown. Explicit runner cohort labels do not independently certify matched workloads."
         },
         "preFirstModelOutput": {
@@ -3827,6 +3855,14 @@
           "type": "boolean"
         },
         "recoveryTelemetry": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TurnTimingRecoveryTelemetrySchema"
+            },
+            {
+              "type": "null"
+            }
+          ],
           "description": "Versioned physical-attempt capture and referenced recovery attribution."
         },
         "schemaVersion": {
@@ -4932,6 +4968,84 @@
       ],
       "type": "object"
     },
+    "TurnTimingEvidenceIdentitySchema": {
+      "properties": {
+        "session": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "turn": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "session",
+        "turn"
+      ],
+      "type": "object"
+    },
+    "TurnTimingEvidenceInventorySchema_for_Map_of_AnyValue": {
+      "properties": {
+        "actualCount": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "complete": {
+          "type": "boolean"
+        },
+        "rows": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "actualCount",
+        "complete",
+        "rows"
+      ],
+      "type": "object"
+    },
+    "TurnTimingEvidenceInventorySchema_for_TurnTimingEvidenceRequestSchema": {
+      "properties": {
+        "actualCount": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "complete": {
+          "type": "boolean"
+        },
+        "rows": {
+          "items": {
+            "$ref": "#/definitions/TurnTimingEvidenceRequestSchema"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "actualCount",
+        "complete",
+        "rows"
+      ],
+      "type": "object"
+    },
+    "TurnTimingEvidenceRequestSchema": {
+      "properties": {
+        "samplingRequestId": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "samplingRequestId"
+      ],
+      "type": "object"
+    },
     "TurnTimingExclusive": {
       "properties": {
         "finalizationNs": {
@@ -5282,6 +5396,36 @@
       ],
       "type": "object"
     },
+    "TurnTimingLegacyArchiveEvidenceSchema": {
+      "properties": {
+        "schemaVersion": {
+          "type": "null"
+        },
+        "toolTimingOverflow": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "required": [
+        "toolTimingOverflow"
+      ],
+      "type": "object"
+    },
+    "TurnTimingLegacyProcessWaitEvidenceSchema": {
+      "properties": {
+        "processWaitAttribution": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "schemaVersion": {
+          "type": "null"
+        }
+      },
+      "required": [
+        "processWaitAttribution"
+      ],
+      "type": "object"
+    },
     "TurnTimingLocal": {
       "properties": {
         "compactionUnionNs": {
@@ -5349,6 +5493,77 @@
         "routerBuildUnionNs",
         "serializationUnionNs",
         "startupPrewarmWaitUnionNs"
+      ],
+      "type": "object"
+    },
+    "TurnTimingMeasurementEvidenceSchema": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/TurnTimingMeasurementEvidenceV1Schema"
+        },
+        {
+          "$ref": "#/definitions/TurnTimingLegacyArchiveEvidenceSchema"
+        },
+        {
+          "$ref": "#/definitions/TurnTimingLegacyProcessWaitEvidenceSchema"
+        }
+      ]
+    },
+    "TurnTimingMeasurementEvidenceV1Schema": {
+      "properties": {
+        "causalIdentity": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TurnTimingEvidenceIdentitySchema"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "outputs": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TurnTimingEvidenceInventorySchema_for_Map_of_AnyValue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "processWaitAttribution": {
+          "additionalProperties": true,
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "requests": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TurnTimingEvidenceInventorySchema_for_TurnTimingEvidenceRequestSchema"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "schemaVersion": {
+          "format": "uint16",
+          "maximum": 1.0,
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "toolTimingOverflow": {
+          "additionalProperties": true,
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "schemaVersion"
       ],
       "type": "object"
     },
@@ -5701,9 +5916,11 @@
           "type": "integer"
         },
         "nextStructuredActionChanged": {
-          "default": false,
-          "description": "False only after the next completed continuation is observed choosing the same complete ordered tool actions (names and arguments). True also covers an unknown or unobserved next action; this is not a completion test.",
-          "type": "boolean"
+          "description": "False only after the next completed continuation is observed choosing the same complete ordered tool actions (names and arguments). True may cover an unknown or unobserved next action; absence is also unknown. This is not a completion test.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "outputTokens": {
           "default": 0,
@@ -5831,7 +6048,21 @@
               "type": "null"
             }
           ],
-          "description": "Provider-reported usage for this physical attempt. Missing usage stays null, including failed attempts for which the provider reported none."
+          "description": "Compatibility view of one receipt, never a logical-request total. For attributed usage, this is the last retained attempt in dispatch order with a receipt and duplicates its entry in `tokenUsageByAttempt`."
+        },
+        "tokenUsageByAttempt": {
+          "additionalProperties": {
+            "$ref": "#/definitions/TurnTimingProviderTokenUsage"
+          },
+          "description": "Provider-reported receipts keyed by retained physical attempt ID. A missing key is unknown, not zero. Sum this map only with appropriate receipt and attempt-retention coverage; never add the compatibility receipt below.",
+          "type": "object"
+        },
+        "tokenUsagePhysicalAttemptId": {
+          "description": "Owner of the compatibility `tokenUsage` receipt when observed. Absent for legacy or unattributed usage.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "toolActiveUnionNs": {
           "default": 0,
@@ -5854,6 +6085,88 @@
       },
       "required": [
         "isContinuation"
+      ],
+      "type": "object"
+    },
+    "TurnTimingPerformanceCaptureSchema": {
+      "properties": {
+        "complete": {
+          "type": "boolean"
+        },
+        "droppedConnections": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "droppedTransportPhases": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "resourceSampleAvailable": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "complete",
+        "droppedConnections",
+        "droppedTransportPhases",
+        "resourceSampleAvailable"
+      ],
+      "type": "object"
+    },
+    "TurnTimingPerformanceObservationsSchema": {
+      "properties": {
+        "capture": {
+          "$ref": "#/definitions/TurnTimingPerformanceCaptureSchema"
+        },
+        "clockDomainId": {
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "connections": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "observedThroughMs": {
+          "format": "double",
+          "minimum": 0.0,
+          "type": "number"
+        },
+        "resources": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "schemaVersion": {
+          "format": "uint16",
+          "maximum": 1.0,
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "transportPhases": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "capture",
+        "connections",
+        "observedThroughMs",
+        "resources",
+        "schemaVersion",
+        "transportPhases"
       ],
       "type": "object"
     },
@@ -5993,6 +6306,120 @@
         "reasoningTokens",
         "totalTokens",
         "visibleOutputTokens"
+      ],
+      "type": "object"
+    },
+    "TurnTimingRecoveryAttemptSchema": {
+      "properties": {
+        "attempt_id": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "cached_tokens": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "input_tokens": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "output_tokens": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "reasoning_tokens": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "request_id": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "start_time": {
+          "format": "double",
+          "minimum": 0.0,
+          "type": "number"
+        }
+      },
+      "required": [
+        "attempt_id",
+        "request_id",
+        "start_time"
+      ],
+      "type": "object"
+    },
+    "TurnTimingRecoveryTelemetrySchema": {
+      "properties": {
+        "actual_request_count": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "attempts": {
+          "items": {
+            "$ref": "#/definitions/TurnTimingRecoveryAttemptSchema"
+          },
+          "type": "array"
+        },
+        "clock_id": {
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "counter_saturated": {
+          "type": "boolean"
+        },
+        "events": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "events_complete": {
+          "type": "boolean"
+        },
+        "schema_version": {
+          "format": "uint16",
+          "maximum": 1.0,
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "scope_complete": {
+          "type": "boolean"
+        },
+        "scope_id": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "actual_request_count",
+        "attempts",
+        "counter_saturated",
+        "events",
+        "events_complete",
+        "schema_version",
+        "scope_complete",
+        "scope_id"
       ],
       "type": "object"
     },

@@ -4,7 +4,6 @@ use super::GeneratedSchema;
 use super::JSON_V1_ALLOWLIST;
 use super::ensure_dir;
 use super::generate_json_schema;
-use super::remove_generated_type_files;
 use anyhow::Context;
 use anyhow::Result;
 use codex_app_server_protocol_types as types;
@@ -18,6 +17,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use types::schema_support::RawSchemaEntry;
 use types::schema_support::SERVER_NOTIFICATION_METADATA;
+use types::schema_support::rpc_envelope_exclusion;
 
 pub(super) const IGNORED_DEFINITIONS: &[&str] = &["Option<()>"];
 const SCHEMA_MAP_KEYWORDS: &[&str] = &[
@@ -247,35 +247,6 @@ fn is_experimental_method_variant(value: &Value, experimental_methods: &HashSet<
     false
 }
 
-pub(super) fn filter_experimental_json_files(
-    out_dir: &Path,
-    generated_paths: &HashSet<PathBuf>,
-    registered_fields: &[&'static types::ExperimentalField],
-    methods: &HashSet<&str>,
-    method_types: &HashSet<String>,
-) -> Result<()> {
-    for path in json_files_in_recursive(out_dir)? {
-        if path
-            .strip_prefix(out_dir)
-            .is_ok_and(|relative| generated_paths.contains(relative))
-            || path == out_dir.join("codex_app_server_protocol.schemas.json")
-            || path == out_dir.join("codex_app_server_protocol.v2.schemas.json")
-        {
-            continue;
-        }
-        let mut value = read_json_value(&path)?;
-        filter_experimental_schema_with_metadata(
-            &mut value,
-            registered_fields,
-            methods,
-            method_types,
-        );
-        write_pretty_json(path, &value)?;
-    }
-    remove_generated_type_files(out_dir, method_types, "json")?;
-    Ok(())
-}
-
 fn remove_experimental_method_type_definitions_map(
     definitions: &mut Map<String, Value>,
     experimental_type_names: &HashSet<String>,
@@ -306,33 +277,6 @@ fn remove_experimental_method_type_definitions_map(
     }
 }
 
-fn json_files_in_recursive(dir: &Path) -> Result<Vec<PathBuf>> {
-    let mut out = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(current) = stack.pop() {
-        for entry in fs::read_dir(&current)? {
-            let entry = entry?;
-            let path = entry.path();
-            let kind = entry.file_type()?;
-            anyhow::ensure!(!kind.is_symlink(), "linked JSON schema output is not supported: {}", path.display());
-            if kind.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            if matches!(path.extension().and_then(|ext| ext.to_str()), Some("json")) {
-                out.push(path);
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn read_json_value(path: &Path) -> Result<Value> {
-    let content =
-        fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
-    serde_json::from_str(&content).with_context(|| format!("Failed to parse {}", path.display()))
-}
-
 pub(super) fn normalize_raw_schemas(schemas: Vec<RawSchemaEntry>) -> Result<Vec<GeneratedSchema>> {
     schemas
         .into_iter()
@@ -340,9 +284,83 @@ pub(super) fn normalize_raw_schemas(schemas: Vec<RawSchemaEntry>) -> Result<Vec<
         .collect()
 }
 
+fn add_rpc_envelope_exclusion(name: &str, schema: &mut Value) {
+    if let Some(exclusion) = rpc_envelope_exclusion(name)
+        && let Some(object) = schema.as_object_mut()
+    {
+        object.insert("not".into(), exclusion);
+    }
+}
+
+/// Add relationships between fields that Schemars cannot infer from Rust field types.
+fn constrain_app_server_object(name: &str, schema: &mut Value) {
+    let Some(object) = schema.as_object_mut() else {
+        return;
+    };
+    let conflicts: &[(&str, &str)] = match name {
+        "ThreadStartParams" | "ThreadResumeParams" | "ThreadForkParams" => &[
+            ("permissions", "sandbox"),
+            ("permissions", "permissionProfile"),
+        ],
+        "TurnStartParams" | "ThreadSettingsUpdateParams" => &[
+            ("permissions", "sandboxPolicy"),
+            ("permissions", "permissionProfile"),
+        ],
+        "ThreadListParams" => &[("parentThreadId", "ancestorThreadId")],
+        "WindowsSandboxSetupStartParams" => &[("permissionProfileId", "permissionProfile")],
+        "FileSystemSandboxEntry_for_AbsolutePathBuf"
+        | "FileSystemSandboxEntry_for_PathUri"
+        | "WindowsSandboxSetupFileSystemEntry" => {
+            object.insert("if".into(), serde_json::json!({
+                "required": ["path"],
+                "properties": { "path": {
+                    "type": "object",
+                    "required": ["type"],
+                    "properties": { "type": { "const": "glob_pattern" } }
+                } }
+            }));
+            let deny = if name == "WindowsSandboxSetupFileSystemEntry" {
+                serde_json::json!({ "enum": ["deny", "none"] })
+            } else {
+                serde_json::json!({ "const": "deny" })
+            };
+            object.insert("then".into(), serde_json::json!({
+                "properties": { "access": deny }
+            }));
+            return;
+        }
+        _ => return,
+    };
+    let conflicting_options = conflicts
+        .iter()
+        .map(|&(left, right)| {
+            serde_json::json!({
+                "required": [left, right],
+                "properties": {
+                    (left): { "not": { "type": "null" } },
+                    (right): { "not": { "type": "null" } }
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    object.insert("not".into(), serde_json::json!({ "anyOf": conflicting_options }));
+}
+
 pub(super) fn normalize_json_schema(name: &str, mut schema_value: Value) -> Result<GeneratedSchema> {
     let file_stem = name.trim();
     let (raw_namespace, logical_name) = split_namespace(file_stem);
+    // Keep the named roots and the union's copies identical before bundle
+    // assembly deduplicates their definitions. Non-reserved extensions stay open.
+    if raw_namespace.is_none() {
+        add_rpc_envelope_exclusion(logical_name, &mut schema_value);
+        if logical_name == "JSONRPCMessage"
+            && let Some(definitions) = schema_value.get_mut("definitions").and_then(Value::as_object_mut)
+        {
+            for (name, definition) in definitions {
+                add_rpc_envelope_exclusion(name, definition);
+            }
+        }
+    }
     let include_in_json_codegen =
         raw_namespace != Some("v1") || JSON_V1_ALLOWLIST.contains(&logical_name);
     if include_in_json_codegen {
@@ -378,6 +396,18 @@ pub(super) fn normalize_json_schema(name: &str, mut schema_value: Value) -> Resu
                 "propertyNames": { "not": { "enum": known_tags } }
             }));
             error_schema.insert("anyOf".to_string(), Value::Array(variants));
+        }
+        // Apply the same assertions to standalone roots and envelope definitions.
+        if logical_name != "RolloutLine" {
+            constrain_app_server_object(logical_name, &mut schema_value);
+            if let Some(definitions) = schema_value
+                .get_mut("definitions")
+                .and_then(Value::as_object_mut)
+            {
+                for (name, definition) in definitions {
+                    constrain_app_server_object(name, definition);
+                }
+            }
         }
         enforce_numbered_definition_collision_overrides(file_stem, &mut schema_value);
         annotate_schema(&mut schema_value, Some(file_stem));
@@ -420,6 +450,62 @@ pub(super) fn write_json_schema<T: JsonSchema>(out_dir: &Path, name: &str) -> Re
     Ok(())
 }
 
+/// Schemars' machine-width formats are annotations, not Draft-07 range checks.
+pub(super) fn constrain_fixed_width_integers(schema: &mut Value) {
+    if let Some(object) = schema.as_object_mut()
+        && object.get("type").is_some_and(|kind| {
+            kind.as_str() == Some("integer")
+                || kind.as_array().is_some_and(|kinds| {
+                    kinds.iter().any(|kind| kind.as_str() == Some("integer"))
+                })
+        })
+    {
+        let bounds = match object.get("format").and_then(Value::as_str) {
+            Some("int8") => Some((i64::from(i8::MIN), i8::MAX as u64)),
+            Some("int16") => Some((i64::from(i16::MIN), i16::MAX as u64)),
+            Some("int32") => Some((i64::from(i32::MIN), i32::MAX as u64)),
+            Some("int64") => Some((i64::MIN, i64::MAX as u64)),
+            Some("uint8") => Some((0, u64::from(u8::MAX))),
+            Some("uint16") => Some((0, u64::from(u16::MAX))),
+            Some("uint32") => Some((0, u64::from(u32::MAX))),
+            Some("uint64") => Some((0, u64::MAX)),
+            Some("uint") => Some((0, usize::MAX as u64)),
+            _ => None,
+        };
+        if let Some((min, max)) = bounds {
+            enforce_integer_bound(object, "minimum", Value::from(min), |order| order.is_gt());
+            enforce_integer_bound(object, "maximum", Value::from(max), |order| order.is_lt());
+        }
+    }
+    for_each_schema_child_mut(schema, true, &mut constrain_fixed_width_integers);
+}
+
+fn enforce_integer_bound(
+    object: &mut Map<String, Value>,
+    keyword: &str,
+    bound: Value,
+    is_stricter: impl FnOnce(std::cmp::Ordering) -> bool,
+) {
+    fn exact_integer(value: &Value) -> Option<i128> {
+        value
+            .as_i64()
+            .map(i128::from)
+            .or_else(|| value.as_u64().map(i128::from))
+    }
+
+    let order = object.get(keyword).and_then(|existing| {
+        match (exact_integer(existing), exact_integer(&bound)) {
+            (Some(existing), Some(bound)) => Some(existing.cmp(&bound)),
+            // Schemars' explicit range attributes may use floating-point values.
+            _ => existing.as_f64()?.partial_cmp(&bound.as_f64()?),
+        }
+    });
+    if !order.is_some_and(is_stricter) {
+        // Keep the integer representation exact, particularly at the 64-bit limits.
+        object.insert(keyword.into(), bound);
+    }
+}
+
 fn enforce_numbered_definition_collision_overrides(schema_name: &str, schema: &mut Value) {
     for defs_key in ["definitions", "$defs"] {
         let Some(defs) = schema.get(defs_key).and_then(Value::as_object) else {
@@ -454,6 +540,10 @@ fn strip_method_variants_from_json_schema(schema: &mut Value, methods_to_remove:
         variants.retain(|variant| !is_method_variant_in_set(variant, methods_to_remove));
     }
 
+    prune_unreachable_local_definitions(schema);
+}
+
+pub(super) fn prune_unreachable_local_definitions(schema: &mut Value) {
     let reachable = reachable_local_definitions(schema, "definitions");
     let Some(root) = schema.as_object_mut() else {
         return;

@@ -4,13 +4,16 @@ use codex_protocol::auth::PlanType as InternalPlanType;
 use serde::Deserialize;
 use std::env;
 use std::fmt;
+use std::time::Duration;
 
+use crate::default_client::AuthRequestDeadline;
 use crate::default_client::create_default_auth_client;
 use crate::outbound_proxy::AuthRouteConfig;
 
 const PROD_AUTHAPI_BASE_URL: &str = "https://auth.openai.com/api/accounts";
 const CODEX_AUTHAPI_BASE_URL_ENV_VAR: &str = "CODEX_AUTHAPI_BASE_URL";
 const WHOAMI_PATH: &str = "/v1/user-auth-credential/whoami";
+const PAT_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 struct PersonalAccessTokenMetadata {
@@ -41,14 +44,17 @@ impl PersonalAccessTokenAuth {
         access_token: &str,
         auth_route_config: &AuthRouteConfig,
     ) -> std::io::Result<Self> {
+        let deadline = AuthRequestDeadline::new(PAT_HTTP_TIMEOUT);
         let authapi_base_url = env::var(CODEX_AUTHAPI_BASE_URL_ENV_VAR)
             .ok()
             .map(|base_url| base_url.trim().trim_end_matches('/').to_string())
             .filter(|base_url| !base_url.is_empty())
             .unwrap_or_else(|| PROD_AUTHAPI_BASE_URL.to_string());
         let endpoint = whoami_endpoint(&authapi_base_url);
-        let client = create_default_auth_client(&endpoint, auth_route_config).await?;
-        hydrate_personal_access_token(&client, &endpoint, access_token).await
+        let client = deadline
+            .run(create_default_auth_client(&endpoint, auth_route_config))
+            .await??;
+        hydrate_personal_access_token(&client, &endpoint, access_token, &deadline).await
     }
 
     pub fn access_token(&self) -> &str {
@@ -80,13 +86,15 @@ async fn hydrate_personal_access_token(
     client: &HttpClient,
     endpoint: &str,
     access_token: &str,
+    deadline: &AuthRequestDeadline,
 ) -> std::io::Result<PersonalAccessTokenAuth> {
-    let response = client
+    let request = client
         .get(endpoint)
         .bearer_auth(access_token)
-        .timeout(std::time::Duration::from_secs(15))
-        .send()
-        .await
+        .timeout(deadline.remaining()?);
+    let response = deadline
+        .run(request.send())
+        .await?
         .map_err(|err| {
             std::io::Error::other(format!(
                 "failed to request personal access token metadata: {err}"
@@ -99,9 +107,9 @@ async fn hydrate_personal_access_token(
         )));
     }
 
-    let metadata = response
-        .json::<PersonalAccessTokenMetadata>()
-        .await
+    let metadata = deadline
+        .run(response.json::<PersonalAccessTokenMetadata>())
+        .await?
         .map_err(|err| {
             std::io::Error::other(format!(
                 "failed to decode personal access token metadata: {err}"

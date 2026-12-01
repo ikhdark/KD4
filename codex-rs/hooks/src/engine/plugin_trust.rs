@@ -9,6 +9,8 @@
 use std::fs;
 use std::io;
 use std::io::Write;
+use std::sync::Arc;
+use std::sync::Mutex;
 
 use codex_config::ConfigLayerSource;
 use codex_config::ConfigLayerStack;
@@ -23,7 +25,7 @@ pub(crate) struct PluginHookTrust {
     pub(super) declaration_hash: String,
     pub(super) trusted_hash: String,
     pub(super) trusted_content_hash: Option<String>,
-    pub(super) legacy_path: Option<AbsolutePathBuf>,
+    pub(super) legacy_baseline: Option<Arc<LegacyTrustBaseline>>,
 }
 
 impl PluginHookTrust {
@@ -36,21 +38,39 @@ impl PluginHookTrust {
                 super::plugin_fingerprint::plugin_content_hash(&trust.root, &|| {
                     cancelled.is_closed()
                 })?;
-            if cancelled.is_closed() {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-            if !trust.matches_hash(&content_hash)? {
+            let cancelled = || cancelled.is_closed();
+            ensure_active(&cancelled)?;
+            if !trust.matches_for_execution(&content_hash, &cancelled)? {
                 return Err(io::Error::other(
                     "plugin contents changed; hook approval required",
                 ));
             }
-            Ok(())
+            ensure_active(&cancelled)
         })
         .await
         .map_err(io::Error::other)?
     }
 
-    pub(super) fn matches_hash(&self, content_hash: &str) -> io::Result<bool> {
+    pub(super) fn matches_for_listing(&self, content_hash: &str) -> io::Result<bool> {
+        if self.trusted_hash != self.declaration_hash {
+            return Ok(false);
+        }
+        if let Some(expected) = &self.trusted_content_hash {
+            return Ok(expected == content_hash);
+        }
+        let Some(baseline) = &self.legacy_baseline else {
+            return Ok(false);
+        };
+        // A declaration-only approval with no baseline is eligible for first-use
+        // migration. Listing reports that state without pinning any contents.
+        Ok(baseline.read()?.is_none_or(|expected| expected == content_hash))
+    }
+
+    fn matches_for_execution(
+        &self,
+        content_hash: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> io::Result<bool> {
         if self.trusted_hash != self.declaration_hash {
             return Ok(false);
         }
@@ -58,16 +78,107 @@ impl PluginHookTrust {
             if expected != content_hash {
                 return Ok(false);
             }
-            if let Some(path) = &self.legacy_path {
-                // A modern approval also pins the baseline for legacy siblings.
-                migrate_legacy_trust(path, content_hash)?;
+            if let Some(baseline) = &self.legacy_baseline {
+                // Keep the immutable pin for future legacy siblings/profiles, but
+                // a migration failure does not invalidate explicit content consent.
+                baseline.pin_from_modern_approval(content_hash, cancelled);
             }
             return Ok(true);
         }
-        if let Some(path) = &self.legacy_path {
-            return Ok(migrate_legacy_trust(path, content_hash)? == content_hash);
+        let Some(baseline) = &self.legacy_baseline else {
+            return Ok(false);
+        };
+        baseline.matches_or_migrate(content_hash, cancelled)
+    }
+}
+
+/// Coordinates first-use migration among the hooks of a plugin in one runtime.
+/// This remembers migration work, never the result of fingerprinting.
+#[derive(Debug)]
+pub(super) struct LegacyTrustBaseline {
+    path: AbsolutePathBuf,
+    migration: Mutex<LegacyTrustMigration>,
+}
+
+#[derive(Debug, Default)]
+struct LegacyTrustMigration {
+    /// If persistence fails, legacy siblings must retry with the known pin,
+    /// not claim a different bundle later in the same runtime.
+    candidate: Option<String>,
+    attempted_from_modern: bool,
+}
+
+impl PartialEq for LegacyTrustBaseline {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+    }
+}
+
+impl Eq for LegacyTrustBaseline {}
+
+impl LegacyTrustBaseline {
+    pub(super) fn new(path: AbsolutePathBuf) -> Self {
+        Self {
+            path,
+            migration: Mutex::new(LegacyTrustMigration::default()),
         }
-        Ok(false)
+    }
+
+    fn read(&self) -> io::Result<Option<String>> {
+        read_legacy_trust(&self.path)
+    }
+
+    fn pin_from_modern_approval(&self, current_hash: &str, cancelled: &dyn Fn() -> bool) {
+        let Ok(mut migration) = self.migration.lock() else {
+            return;
+        };
+        if migration.attempted_from_modern || cancelled() {
+            return;
+        }
+        match self.pin(&mut migration, current_hash, cancelled) {
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => return,
+            Err(err) => tracing::warn!(
+                path = %self.path.display(),
+                %err,
+                "failed to initialize legacy hook trust"
+            ),
+        }
+        migration.attempted_from_modern = true;
+    }
+
+    fn matches_or_migrate(&self, current_hash: &str, cancelled: &dyn Fn() -> bool) -> io::Result<bool> {
+        if let Some(expected) = self.read()? {
+            return Ok(expected == current_hash);
+        }
+        let mut migration = self
+            .migration
+            .lock()
+            .map_err(|_| io::Error::other("legacy hook trust migration lock was poisoned"))?;
+        let pinned = self.pin(&mut migration, current_hash, cancelled)?;
+        migration.attempted_from_modern = true;
+        Ok(pinned == current_hash)
+    }
+
+    fn pin(
+        &self,
+        migration: &mut LegacyTrustMigration,
+        current_hash: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> io::Result<String> {
+        ensure_active(cancelled)?;
+        let candidate = migration.candidate.get_or_insert_with(|| current_hash.to_owned());
+        let pinned = migrate_legacy_trust(&self.path, candidate, cancelled)?;
+        migration.candidate = Some(pinned.clone());
+        Ok(pinned)
+    }
+}
+
+fn ensure_active(cancelled: &dyn Fn() -> bool) -> io::Result<()> {
+    if cancelled() {
+        Err(io::ErrorKind::Interrupted.into())
+    } else {
+        Ok(())
     }
 }
 
@@ -101,12 +212,23 @@ pub(super) fn legacy_trust_path(
     Some(directory.join(super::plugin_fingerprint::lower_hex(&identity)))
 }
 
-fn migrate_legacy_trust(path: &AbsolutePathBuf, current_hash: &str) -> io::Result<String> {
+fn read_legacy_trust(path: &AbsolutePathBuf) -> io::Result<Option<String>> {
     match fs::read_to_string(path.as_path()) {
-        Ok(baseline) => return Ok(baseline),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
+        Ok(baseline) => Ok(Some(baseline)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
     }
+}
+
+fn migrate_legacy_trust(
+    path: &AbsolutePathBuf,
+    current_hash: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> io::Result<String> {
+    if let Some(baseline) = read_legacy_trust(path)? {
+        return Ok(baseline);
+    }
+    ensure_active(cancelled)?;
     let directory = path
         .parent()
         .ok_or_else(|| io::Error::other("hook trust baseline has no parent"))?;
@@ -114,6 +236,7 @@ fn migrate_legacy_trust(path: &AbsolutePathBuf, current_hash: &str) -> io::Resul
     let mut temporary = tempfile::NamedTempFile::new_in(directory.as_path())?;
     temporary.write_all(current_hash.as_bytes())?;
     temporary.as_file().sync_all()?;
+    ensure_active(cancelled)?;
     match temporary.persist_noclobber(path.as_path()) {
         Ok(_) => Ok(current_hash.to_owned()),
         Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => {

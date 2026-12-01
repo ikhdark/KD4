@@ -4,6 +4,8 @@ use std::future::Future;
 use std::future::poll_fn;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::task::Poll;
 
 /// Orders the first poll of a network operation against an authority transition.
@@ -16,6 +18,16 @@ pub trait RequestDispatchGuard: Send + Sync {
 
 tokio::task_local! {
     static DISPATCH_GUARD: Arc<Mutex<Option<Arc<dyn RequestDispatchGuard>>>>;
+}
+
+tokio::task_local! {
+    pub(crate) static DISPATCH_ATTEMPT: Arc<AtomicBool>;
+}
+
+/// Record the first actual transport poll, after route preparation and admission.
+pub(crate) async fn observe_network_poll<F: Future>(future: F) -> F::Output {
+    let _ = DISPATCH_ATTEMPT.try_with(|observed| observed.store(true, Ordering::Relaxed));
+    future.await
 }
 
 /// Start one logical request, retaining its first authority across retries and

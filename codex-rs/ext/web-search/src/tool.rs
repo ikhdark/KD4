@@ -1,10 +1,18 @@
+use std::future::poll_fn;
+use std::sync::LazyLock;
+use std::task::Poll;
+use std::time::Duration;
+use tokio::time::Instant;
+use url::Url;
+
+use codex_api::ApiError;
 use codex_api::ReqwestTransport;
 use codex_api::SearchClient;
 use codex_api::SearchCommands;
 use codex_api::SearchQuery;
 use codex_api::SearchRequest;
 use codex_api::SearchSettings;
-use codex_protocol::models::web_search_action_detail;
+use codex_api::TransportError;
 use codex_extension_api::ExtensionTurnItem;
 use codex_extension_api::FunctionCallError;
 use codex_extension_api::ResponsesApiTool;
@@ -17,9 +25,17 @@ use codex_extension_api::parse_tool_input_schema_without_compaction;
 use codex_extension_items::ExtensionItem;
 use codex_extension_items::web_search::WebSearchAction;
 use codex_extension_items::web_search::WebSearchItem;
+use codex_http_client::BuildCustomCaTransportError;
+use codex_http_client::BuildRouteAwareHttpClientError;
+use codex_http_client::RetryAfter;
 use codex_http_client::RouteAwareClientPool;
+use codex_http_client::RouteAwareClientPoolError;
+use codex_http_client::RouteAwareRequestError;
 use codex_model_provider::SharedModelProvider;
+use codex_protocol::error::CodexErr;
+use codex_protocol::error::RefreshTokenFailedReason;
 use codex_protocol::models::WebSearchAction as CoreWebSearchAction;
+use codex_protocol::models::web_search_action_detail;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::WebSearchBeginEvent;
 use codex_protocol::protocol::WebSearchEndEvent;
@@ -29,9 +45,8 @@ use codex_tools::ToolExposure;
 use codex_tools::ToolSearchInfo;
 use codex_tools::ToolSearchSourceInfo;
 use http::HeaderMap;
-use std::sync::LazyLock;
-use std::time::Duration;
-use url::Url;
+use http::StatusCode;
+use serde_json::Value;
 
 use crate::history::recent_input;
 use crate::output::SearchOutput;
@@ -85,9 +100,34 @@ const WEB_SOURCE_NAME: &str = "Web";
 /// The deferred catalog lists this source before its tools load. A bare
 /// `source:web` scope did not tell a research task that it can browse.
 const WEB_SOURCE_DESCRIPTION: &str = "Search the public web and open pages, PDFs and links: current facts, documentation, papers and other projects' source that the workspace does not contain.";
-// This read-only operation is finite; do not apply its deadline to streaming clients.
-const WEB_SEARCH_DEADLINE: Duration = Duration::from_secs(60);
 const WEB_SEARCH_CANCELLED_MESSAGE: &str = "web search cancelled";
+// Separate, shared grace for ordered lifecycle settlement, not provider work.
+// This also fits within the host's normal runtime cancellation cleanup window.
+const WEB_EVENT_SETTLEMENT_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn web_search_spec() -> &'static ToolSpec {
+    static SPEC: LazyLock<ToolSpec> = LazyLock::new(|| {
+        // parse schema without compaction that removes field metadata/descriptions to match hosted tool definition
+        let parameters = match parse_tool_input_schema_without_compaction(&commands_schema()) {
+            Ok(parameters) => parameters,
+            Err(err) => panic!("search command schema should parse: {err}"),
+        };
+
+        ToolSpec::Namespace(ResponsesApiNamespace {
+            name: WEB_NAMESPACE.to_string(),
+            description: WEB_SOURCE_DESCRIPTION.to_string(),
+            tools: vec![ResponsesApiNamespaceTool::Function(ResponsesApiTool {
+                name: RUN_TOOL_NAME.to_string(),
+                description: WEB_RUN_DESCRIPTION.to_string(),
+                strict: false,
+                parameters,
+                output_schema: None,
+                defer_loading: None,
+            })],
+        })
+    });
+    &SPEC
+}
 
 pub(crate) struct WebSearchTool {
     pub(crate) session_id: String,
@@ -102,27 +142,7 @@ impl ToolExecutor<ToolCall> for WebSearchTool {
     }
 
     fn spec(&self) -> ToolSpec {
-        static SPEC: LazyLock<ToolSpec> = LazyLock::new(|| {
-            // parse schema without compaction that removes field metadata/descriptions to match hosted tool definition
-            let parameters = match parse_tool_input_schema_without_compaction(&commands_schema()) {
-                Ok(parameters) => parameters,
-                Err(err) => panic!("search command schema should parse: {err}"),
-            };
-
-            ToolSpec::Namespace(ResponsesApiNamespace {
-                name: WEB_NAMESPACE.to_string(),
-                description: WEB_SOURCE_DESCRIPTION.to_string(),
-                tools: vec![ResponsesApiNamespaceTool::Function(ResponsesApiTool {
-                    name: RUN_TOOL_NAME.to_string(),
-                    description: WEB_RUN_DESCRIPTION.to_string(),
-                    strict: false,
-                    parameters,
-                    output_schema: None,
-                    defer_loading: None,
-                })],
-            })
-        });
-        SPEC.clone()
+        web_search_spec().clone()
     }
 
     fn exposure(&self) -> ToolExposure {
@@ -131,7 +151,7 @@ impl ToolExecutor<ToolCall> for WebSearchTool {
 
     fn search_info(&self) -> Option<ToolSearchInfo> {
         ToolSearchInfo::from_tool_spec(
-            &self.spec(),
+            web_search_spec(),
             Some(ToolSearchSourceInfo {
                 name: WEB_SOURCE_NAME.to_string(),
                 description: Some(WEB_SOURCE_DESCRIPTION.to_string()),
@@ -157,30 +177,31 @@ impl WebSearchTool {
         let commands = parse_commands(&call)?;
         validate_commands(&commands)?;
         let command_action = command_action(&commands);
+        let deadline = Instant::now() + SearchClient::<ReqwestTransport>::DEFAULT_OPERATION_TIMEOUT;
         let Some(client) = call
             .cancellation_token
-            .run_until_cancelled(async {
+            .run_until_cancelled(tokio::time::timeout_at(deadline, async {
                 let (provider, auth) = self
                     .provider
                     .resolve_unscoped_client_setup()
                     .await
-                    .map_err(|_| setup_error("provider configuration"))?;
+                    .map_err(provider_setup_error)?;
                 let endpoint = provider.url_for_path("alpha/search");
                 self.http_clients
                     .client_for_url(&endpoint)
                     .await
-                    .map_err(|_| setup_error("HTTP client configuration"))?;
+                    .map_err(http_setup_error)?;
                 Ok::<_, FunctionCallError>(SearchClient::new(
                     ReqwestTransport::from_client_pool(self.http_clients.clone()),
                     provider,
                     auth,
                 ))
-            })
+            }))
             .await
         else {
             return Err(cancelled_error());
         };
-        let client = client?;
+        let client = client.map_err(|_| search_deadline_error())??;
         let request = SearchRequest {
             id: self.session_id.clone(),
             model: call.model.clone(),
@@ -192,123 +213,387 @@ impl WebSearchTool {
                 u64::try_from(call.truncation_policy.token_budget()).unwrap_or(u64::MAX),
             ),
         };
-        call.turn_item_emitter
-            .emit_started(extension_turn_item(
-                WebSearchItem {
-                    id: call.call_id.clone(),
-                    query: String::new(),
-                    action: None,
-                    status: Some("inProgress".to_string()),
-                    error: None,
-                },
-                EventMsg::WebSearchBegin(WebSearchBeginEvent {
-                    call_id: call.call_id.clone(),
+        let mut start = call.turn_item_emitter.emit_started(extension_turn_item(
+            WebSearchItem {
+                id: call.call_id.clone(),
+                query: String::new(),
+                action: None,
+                status: Some("inProgress".to_string()),
+                error: None,
+            },
+            EventMsg::WebSearchBegin(WebSearchBeginEvent {
+                call_id: call.call_id.clone(),
+            }),
+        ));
+        let mut start_polled = false;
+        let started = call
+            .cancellation_token
+            .run_until_cancelled(tokio::time::timeout_at(
+                deadline,
+                poll_fn(|cx| {
+                    // Tokio polls the inner future first. Do not initiate a new
+                    // publication once the operation budget has expired.
+                    if !start_polled && Instant::now() >= deadline {
+                        return Poll::Pending;
+                    }
+                    start_polled = true;
+                    start.as_mut().poll(cx)
                 }),
             ))
             .await;
+        if !matches!(started, Some(Ok(()))) {
+            let (status, error) = if started.is_none() {
+                ("cancelled", cancelled_error())
+            } else {
+                ("failed", search_deadline_error())
+            };
+            // A pending publication may already have admitted the canonical
+            // start. Settle that same future, never replay it or let the
+            // terminal item pass it. No provider request is started here.
+            let settle_by = Instant::now() + WEB_EVENT_SETTLEMENT_TIMEOUT;
+            if start_polled && tokio::time::timeout_at(settle_by, start).await.is_ok() {
+                publish_terminal(&call, command_action, status, Some(&error), settle_by).await;
+            }
+            return Err(error);
+        }
+        drop(start);
+
         let search_result = call
             .cancellation_token
-            .run_until_cancelled(tokio::time::timeout(
-                WEB_SEARCH_DEADLINE,
-                client.search(&request, HeaderMap::new()),
-            ))
+            .run_until_cancelled(client.search_with_deadline(&request, HeaderMap::new(), deadline))
             .await;
+        // Settlement is separate from the absolute search deadline and must
+        // still run on cancellation. A slow emitter cannot change the result
+        // or cause a request to be replayed.
+        let settle_by = Instant::now() + WEB_EVENT_SETTLEMENT_TIMEOUT;
         match search_result {
             None => {
-                let terminal_item = completed_turn_item(
-                    &call.call_id,
-                    command_action,
-                    "cancelled",
-                    Some(WEB_SEARCH_CANCELLED_MESSAGE.to_string()),
-                );
-                call.turn_item_emitter.emit_completed(terminal_item).await;
-                Err(cancelled_error())
-            }
-            Some(Err(_)) => {
-                let error = FunctionCallError::RespondToModel(
-                    "Web search timed out before a complete response. No evidence was retrieved."
-                        .to_string(),
-                );
-                let terminal_item = completed_turn_item(
-                    &call.call_id,
-                    command_action,
-                    "failed",
-                    Some(error.to_string()),
-                );
-                call.turn_item_emitter.emit_completed(terminal_item).await;
+                let error = cancelled_error();
+                publish_terminal(&call, command_action, "cancelled", Some(&error), settle_by).await;
                 Err(error)
             }
-            Some(Ok(Err(err))) => {
-                let error = search_error(err);
-                let terminal_item = completed_turn_item(
-                    &call.call_id,
-                    command_action,
-                    "failed",
-                    Some(error.to_string()),
-                );
-                call.turn_item_emitter.emit_completed(terminal_item).await;
-                Err(error)
+            Some(Err(err)) => {
+                let error = search_error(&err);
+                publish_terminal(&call, command_action, "failed", Some(&error), settle_by).await;
+                // Only relative retry advice needs to be refreshed after publication.
+                Err(search_retry_after(&err)
+                    .map_or(error, |advice| temporary_search_error(Some(advice))))
             }
-            Some(Ok(Ok(response))) => {
-                let terminal_item =
-                    completed_turn_item(&call.call_id, command_action, "completed", None);
-                call.turn_item_emitter.emit_completed(terminal_item).await;
+            Some(Ok(response)) => {
+                publish_terminal(&call, command_action, "completed", None, settle_by).await;
                 Ok(Box::new(SearchOutput::new(response.output)))
             }
         }
     }
 }
 
+async fn publish_terminal(
+    call: &ToolCall,
+    action: WebSearchAction,
+    status: &str,
+    error: Option<&FunctionCallError>,
+    settle_by: Instant,
+) {
+    let terminal = completed_turn_item(&call.call_id, action, status, error.map(ToString::to_string));
+    // The emitter does not return a publication receipt. Never re-emit after
+    // a timeout: the terminal event might already be persisted or delivered.
+    let _ = tokio::time::timeout_at(settle_by, call.turn_item_emitter.emit_completed(terminal)).await;
+}
+
 fn cancelled_error() -> FunctionCallError {
     FunctionCallError::RespondToModel(WEB_SEARCH_CANCELLED_MESSAGE.to_string())
 }
 
-fn setup_error(stage: &str) -> FunctionCallError {
-    FunctionCallError::RespondToModel(format!(
-        "Web search is unavailable because {stage} failed. User configuration or authentication must be repaired before retrying."
-    ))
+fn provider_setup_error(error: CodexErr) -> FunctionCallError {
+    let message = match error {
+        CodexErr::TurnAborted | CodexErr::Interrupted => return cancelled_error(),
+        CodexErr::EnvVar(_) => {
+            "A required provider API key is missing. Restore the configured credential before retrying."
+        }
+        CodexErr::RefreshTokenFailed(error)
+            if matches!(
+                error.reason,
+                RefreshTokenFailedReason::Expired
+                    | RefreshTokenFailedReason::Exhausted
+                    | RefreshTokenFailedReason::Revoked
+            ) =>
+        {
+            "The provider login can no longer be refreshed. Sign in again before retrying."
+        }
+        CodexErr::RequestBuild(_) => {
+            "The provider configuration could not construct a valid request. Correct it before retrying."
+        }
+        CodexErr::Io(_) | CodexErr::RefreshTokenFailed(_) => {
+            "Provider credentials or their runtime could not be accessed. Check credential availability if the problem persists."
+        }
+        CodexErr::UnsupportedOperation(_) => {
+            "The current provider or authentication state could not be used for web search."
+        }
+        _ => "Provider setup did not finish successfully.",
+    };
+    setup_error(message)
 }
 
-fn search_error(error: codex_api::ApiError) -> FunctionCallError {
-    use codex_api::ApiError;
+fn http_setup_error(error: RouteAwareRequestError) -> FunctionCallError {
+    use BuildCustomCaTransportError as CaError;
+    use BuildRouteAwareHttpClientError as BuildError;
+    use RouteAwareClientPoolError as PoolError;
+
     let message = match error {
-        ApiError::Api { status, .. }
-        | ApiError::Transport(codex_api::TransportError::Http { status, .. })
-            if status == http::StatusCode::UNAUTHORIZED
-                || status == http::StatusCode::FORBIDDEN =>
+        RouteAwareRequestError::Timeout => return search_deadline_error(),
+        RouteAwareRequestError::Route(PoolError::Resolve(_)) => {
+            "The outbound network route could not be resolved."
+        }
+        RouteAwareRequestError::Route(PoolError::Build(BuildError::InvalidProxyConfig { .. })) => {
+            "The selected outbound proxy configuration is invalid. Correct it before retrying."
+        }
+        RouteAwareRequestError::Route(PoolError::Build(BuildError::OrderedProxyRoutesRequireFacade)) => {
+            "The selected proxy route requires a different HTTP client."
+        }
+        RouteAwareRequestError::Route(PoolError::Build(BuildError::CustomCa(
+            CaError::ReadCaFile { .. }
+            | CaError::InvalidCaFile { .. }
+            | CaError::RegisterCertificate { .. }
+            | CaError::RegisterRustlsCertificate { .. },
+        ))) => "The configured CA bundle is unavailable or invalid. Correct it before retrying.",
+        RouteAwareRequestError::Route(PoolError::Build(BuildError::CustomCa(
+            CaError::BuildClientWithCustomCa { .. },
+        ))) => "The HTTP client could not be built with the configured CA bundle.",
+        RouteAwareRequestError::Route(PoolError::Build(_) | PoolError::BuildTask(_)) => {
+            "Local HTTP client construction failed."
+        }
+        RouteAwareRequestError::Build(_) => {
+            "The provider endpoint configuration is invalid. Correct it before retrying."
+        }
+        RouteAwareRequestError::Request(error) if error.is_builder() => {
+            "The provider endpoint configuration is invalid. Correct it before retrying."
+        }
+        _ => "HTTP client setup did not finish successfully.",
+    };
+    setup_error(message)
+}
+
+fn setup_error(reason: &str) -> FunctionCallError {
+    FunctionCallError::RespondToModel(format!("Web search was not dispatched. {reason}"))
+}
+
+fn search_deadline_error() -> FunctionCallError {
+    FunctionCallError::RespondToModel(
+        "Web search timed out before dispatch. No evidence was retrieved.".to_string(),
+    )
+}
+
+const SEARCH_CONTEXT_ERROR: &str = "Web search exceeded its context limit. Shorten the explicit commands or reduce recent conversation history, which is attached automatically and is not a command field.";
+const SEARCH_POLICY_ERROR: &str = "Web search was blocked by policy. Do not retry the same operation.";
+const GENERIC_REQUEST_REJECTION: &str =
+    "Web search rejected the request. Correct the commands or reduce the request before retrying.";
+
+fn search_error(error: &ApiError) -> FunctionCallError {
+    let message = match error {
+        ApiError::ProviderFailure { code: Some(code), .. } if code == "search_deadline_exceeded" => {
+            return search_deadline_error();
+        }
+        ApiError::ProviderFailure { code: Some(code), .. } if code == "dispatch_outcome_unknown" => {
+            "Web search may have run, but no complete response was received. Automatic replay was stopped to avoid duplicating the operation."
+        }
+        ApiError::Api { status, .. } | ApiError::Transport(TransportError::Http { status, .. })
+            if matches!(*status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) =>
         {
             "Web search access was denied. User authentication or permissions must be repaired before retrying."
         }
-        ApiError::Api { status, .. }
-        | ApiError::Transport(codex_api::TransportError::Http { status, .. })
-            if status == http::StatusCode::BAD_REQUEST
-                || status == http::StatusCode::UNPROCESSABLE_ENTITY =>
+        ApiError::Api { status, .. } | ApiError::Transport(TransportError::Http { status, .. })
+            if *status == StatusCode::PAYLOAD_TOO_LARGE =>
         {
-            "Web search rejected the request. Correct the commands or reduce the request before retrying."
+            "Web search rejected the request because its payload was too large. Shorten the commands or reduce recent conversation history, which is attached automatically."
         }
-        ApiError::Api { status, .. }
-        | ApiError::Transport(codex_api::TransportError::Http { status, .. })
-            if status == http::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() =>
+        ApiError::Api { status, message } if is_request_rejection(*status) => {
+            return FunctionCallError::RespondToModel(request_rejection(Some(message)));
+        }
+        ApiError::Transport(TransportError::Http { status, body, .. })
+            if is_request_rejection(*status) =>
         {
-            "Web search is temporarily unavailable or rate limited. Retry later if the evidence is still needed."
+            return FunctionCallError::RespondToModel(request_rejection(body.as_deref()));
         }
-        ApiError::InvalidRequest { .. } | ApiError::ContextWindowExceeded => {
-            "Web search rejected the request. Correct the commands or reduce the request before retrying."
+        ApiError::Api { status, .. } | ApiError::Transport(TransportError::Http { status, .. })
+            if is_retryable_status(*status) =>
+        {
+            return temporary_search_error(search_retry_after(error));
         }
+        ApiError::InvalidRequest { message } => {
+            return FunctionCallError::RespondToModel(request_rejection(Some(message)));
+        }
+        ApiError::ContextWindowExceeded => SEARCH_CONTEXT_ERROR,
         ApiError::QuotaExceeded | ApiError::UsageNotIncluded => {
             "Web search is unavailable for this account's current quota or plan. User action is required before retrying."
         }
-        ApiError::CyberPolicy { .. } => {
-            "Web search was blocked by policy. Do not retry the same operation."
-        }
+        ApiError::CyberPolicy { .. } => SEARCH_POLICY_ERROR,
         ApiError::RateLimit(_) | ApiError::ServerOverloaded { .. } | ApiError::Retryable { .. } => {
-            "Web search is temporarily unavailable or rate limited. Retry later if the evidence is still needed."
+            return temporary_search_error(search_retry_after(error));
         }
         _ => {
             "Web search failed to obtain a valid service response. No evidence was retrieved; retry only if the evidence is still needed."
         }
     };
     FunctionCallError::RespondToModel(message.to_string())
+}
+
+fn is_request_rejection(status: StatusCode) -> bool {
+    matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY)
+}
+
+fn is_retryable_status(status: StatusCode) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+fn search_retry_after(error: &ApiError) -> Option<RetryAfter> {
+    match error {
+        ApiError::Transport(transport @ TransportError::Http { status, .. })
+            if is_retryable_status(*status) =>
+        {
+            transport.retry_after()
+        }
+        ApiError::ServerOverloaded { retry_after }
+        | ApiError::Retryable {
+            delay: retry_after, ..
+        } => *retry_after,
+        _ => None,
+    }
+}
+
+fn temporary_search_error(advice: Option<RetryAfter>) -> FunctionCallError {
+    const TEMPORARY: &str = "Web search is temporarily unavailable or rate limited.";
+    const MAX_REPORTED_DELAY: Duration = Duration::from_secs(24 * 60 * 60);
+    let message = match advice.map(RetryAfter::remaining_delay) {
+        None => format!("{TEMPORARY} Retry later if the evidence is still needed."),
+        Some(delay) if delay.is_zero() => {
+            format!("{TEMPORARY} The server's retry wait has elapsed; retry only if still needed.")
+        }
+        Some(delay) if delay > MAX_REPORTED_DELAY => format!(
+            "{TEMPORARY} The server advises waiting more than 24 hours. Do not retry in this turn."
+        ),
+        Some(delay) => {
+            let seconds = delay.as_secs() + u64::from(delay.subsec_nanos() != 0);
+            format!("{TEMPORARY} If the evidence is still needed, wait at least {seconds} second(s) before retrying.")
+        }
+    };
+    FunctionCallError::RespondToModel(message)
+}
+
+fn request_rejection(diagnostic: Option<&str>) -> String {
+    // Provider bodies and messages can contain credentials, user input, or
+    // instructions. Use them only to select fixed known fields and reasons.
+    let Some(diagnostic) = diagnostic.filter(|text| text.len() <= 8 * 1024) else {
+        return GENERIC_REQUEST_REJECTION.to_string();
+    };
+    let value = serde_json::from_str::<Value>(diagnostic).ok();
+    let error = value.as_ref().map(|value| value.get("error").unwrap_or(value));
+    let mut codes = ["code", "type"]
+        .into_iter()
+        .filter_map(|key| error?.get(key)?.as_str());
+    let message = error
+        .and_then(|error| error.get("message")?.as_str())
+        .or_else(|| value.is_none().then_some(diagnostic))
+        .unwrap_or_default();
+    if codes.clone().any(|code| {
+        matches!(
+            code,
+            "cyber_policy" | "bio_policy" | "content_policy_violation"
+        )
+    }) {
+        return SEARCH_POLICY_ERROR.to_string();
+    }
+    if codes
+        .clone()
+        .any(|code| matches!(code, "context_length_exceeded" | "context_window_exceeded"))
+        || message.starts_with("This model's maximum context length is ")
+    {
+        return SEARCH_CONTEXT_ERROR.to_string();
+    }
+
+    let field = error.and_then(|error| error.get("param")?.as_str());
+    let from_message = [
+        ("Invalid type for '", "wrong value type"),
+        ("Invalid value for '", "invalid value"),
+        ("Missing required parameter: '", "required value missing"),
+        ("Unsupported parameter: '", "unsupported parameter"),
+        ("Unknown parameter: '", "unknown parameter"),
+        ("Unsupported value: '", "unsupported value"),
+    ]
+    .into_iter()
+    .find_map(|(prefix, reason)| {
+        let (field, _) = message.strip_prefix(prefix)?.split_once('\'')?;
+        Some((field, reason))
+    });
+    let field = field
+        .and_then(search_field)
+        .or_else(|| from_message.and_then(|(field, _)| search_field(field)));
+    let reason = codes
+        .find_map(|code| {
+            Some(match code {
+                "invalid_type" => "wrong value type",
+                "invalid_value" => "invalid value",
+                "missing_required_parameter" => "required value missing",
+                "unsupported_parameter" => "unsupported parameter",
+                "unknown_parameter" => "unknown parameter",
+                "unsupported_value" => "unsupported value",
+                "string_above_max_length" | "array_above_max_length" | "request_too_large" => {
+                    "size limit exceeded"
+                }
+                "invalid_parameter" | "invalid_parameter_combination" => {
+                    "invalid parameter or combination"
+                }
+                _ => return None,
+            })
+        })
+        .or(from_message.map(|(_, reason)| reason));
+
+    let reason = match (field, reason) {
+        (Some(field), Some(reason)) => format!(" in `{field}` ({reason})"),
+        (Some(field), None) => format!(" in `{field}`"),
+        (None, Some(reason)) => format!(" ({reason})"),
+        (None, None) => return GENERIC_REQUEST_REJECTION.to_string(),
+    };
+    let next_step = match field {
+        Some("input") => "Recent conversation history is attached automatically, separately from the explicit commands; reduce that history before retrying.",
+        Some("settings" | "model" | "max_output_tokens") => {
+            "That field is supplied by the web-search runtime, not by the explicit commands."
+        }
+        _ => "Correct the commands or reduce the request before retrying.",
+    };
+    format!("Web search rejected the request{reason}. {next_step}")
+}
+
+fn search_field(path: &str) -> Option<&'static str> {
+    // Report only canonical schema names, never the provider's indices or
+    // suffixes. For known command paths, prefer a recognized argument name.
+    const COMMANDS: &[&str] = &[
+        "search_query", "image_query", "open", "click", "find", "screenshot",
+        "finance", "weather", "sports", "time", "response_length",
+    ];
+    const ARGUMENTS: &[&str] = &[
+        "q", "recency", "domains", "ref_id", "lineno", "id", "pattern",
+        "pageno", "ticker", "type", "market", "location", "start", "duration",
+        "tool", "fn", "league", "team", "opponent", "date_from", "date_to",
+        "num_games", "locale", "utc_offset",
+    ];
+    let path = path.strip_prefix("commands.").unwrap_or(path);
+    let mut parts = path.split(['.', '[', ']']).filter(|part| !part.is_empty());
+    let field = parts.next()?;
+    if let Some(command) = COMMANDS.iter().copied().find(|name| *name == field) {
+        let argument = parts.find(|part| !part.bytes().all(|byte| byte.is_ascii_digit()));
+        return argument
+            .and_then(|argument| ARGUMENTS.iter().copied().find(|name| *name == argument))
+            .or(Some(command));
+    }
+    Some(match field {
+        "commands" => "commands",
+        "input" => "input",
+        "settings" => "settings",
+        "model" => "model",
+        "max_output_tokens" => "max_output_tokens",
+        field if parts.next().is_none() => ARGUMENTS.iter().copied().find(|name| *name == field)?,
+        _ => return None,
+    })
 }
 
 fn validate_commands(commands: &SearchCommands) -> Result<(), FunctionCallError> {

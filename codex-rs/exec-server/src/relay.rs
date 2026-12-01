@@ -544,24 +544,20 @@ where
         let now = tokio::time::Instant::now();
         let expired = streams
             .iter()
-            .filter(|(_, stream)| {
-                stream
-                    .gap_deadline()
-                    .is_some_and(|deadline| deadline <= now)
+            .filter_map(|(id, stream)| {
+                let (deadline, reason) = stream.inbound_deadline()?;
+                (deadline <= now).then(|| (id.clone(), reason))
             })
-            .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
-        for id in expired {
+        for (id, reason) in expired {
             if let Some(stream) = streams.remove(&id) {
-                stream.disconnect(Some(
-                    crate::noise_relay::ordered_ciphertext::CIPHERTEXT_GAP_TIMEOUT_REASON.into(),
-                ));
+                stream.disconnect(Some(reason.into()));
                 send_reset(&physical_outgoing_tx, id);
             }
         }
-        let gap_deadline = streams
+        let inbound_deadline = streams
             .values()
-            .filter_map(NoiseVirtualStream::gap_deadline)
+            .filter_map(|stream| stream.inbound_deadline().map(|(at, _)| at))
             .min();
         // Registry calls run separately so a slow check does not block the relay.
         let frame = tokio::select! {
@@ -570,7 +566,7 @@ where
                 break;
             }
             _ = async {
-                match gap_deadline {
+                match inbound_deadline {
                     Some(deadline) => tokio::time::sleep_until(deadline).await,
                     None => std::future::pending().await,
                 }

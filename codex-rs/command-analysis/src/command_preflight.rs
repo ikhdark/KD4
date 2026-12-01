@@ -109,12 +109,6 @@ impl CommandPreflightIssue {
                 }
             }
         }
-        let metadata = serde_json::json!({
-            "kind": self.code.tool_error_kind(),
-            "summary": self.detail,
-        });
-        rendered.push_str("\nTool error metadata: ");
-        rendered.push_str(&metadata.to_string());
         rendered
     }
 
@@ -175,7 +169,7 @@ fn preflight_command_issue(
     command: &[String],
     shell_type: Option<ShellType>,
 ) -> Result<(), CommandPreflightIssue> {
-    preflight_command_issues(command, shell_type, /*literal_glob_advisories*/ None)
+    preflight_command_issues(command, shell_type, /*literal_glob_advisories*/ None).map(drop)
 }
 
 /// With `literal_glob_advisories`, a literal `rg` glob path is collected
@@ -185,7 +179,7 @@ fn preflight_command_issues(
     command: &[String],
     shell_type: Option<ShellType>,
     mut literal_glob_advisories: Option<&mut Vec<CommandPreflightIssue>>,
-) -> Result<(), CommandPreflightIssue> {
+) -> Result<Vec<Vec<String>>, CommandPreflightIssue> {
     let preflight_shell_type = shell_type.or_else(|| infer_direct_shell_type(command));
     if preflight_shell_type == Some(ShellType::PowerShell)
         && let Some(diagnostic) = codex_shell_command::powershell_command_syntax_error(command)
@@ -223,7 +217,7 @@ fn preflight_command_issues(
         }
     }
 
-    Ok(())
+    Ok(argv_commands)
 }
 
 
@@ -268,14 +262,28 @@ pub async fn preflight_invocation_with_equivalent_repair_async(
     command: &[String],
     shell_type: Option<ShellType>,
 ) -> Result<CommandPreflightOutcome, CommandPreflightError> {
+    analyze_preflight(invocation, command, shell_type, /*advise_source_paging*/ false).await
+}
+
+async fn analyze_preflight(
+    invocation: &CommandInvocation,
+    command: &[String],
+    shell_type: Option<ShellType>,
+    advise_source_paging: bool,
+) -> Result<CommandPreflightOutcome, CommandPreflightError> {
     let invocation = invocation.clone();
     let command = command.to_vec();
     crate::run_blocking_command_analysis(move || {
-        preflight_invocation_with_equivalent_repair_detailed(&invocation, &command, shell_type)
-            .map_err(|issue| CommandPreflightError {
-                issue: Some(issue.code),
-                message: issue.render_for_model(),
-            })
+        preflight_invocation_with_equivalent_repair_detailed(
+            &invocation,
+            &command,
+            shell_type,
+            advise_source_paging,
+        )
+        .map_err(|issue| CommandPreflightError {
+            issue: Some(issue.code),
+            message: issue.render_for_model(),
+        })
     })
     .await
     .map_err(|error| CommandPreflightError {
@@ -300,15 +308,14 @@ pub async fn preflight_invocation_for_kd4_runtime(
         });
     }
     let mut outcome =
-        match preflight_invocation_with_equivalent_repair_async(invocation, command, shell_type)
-            .await
-        {
+        match analyze_preflight(invocation, command, shell_type, local_cwd.is_some()).await {
             Ok(outcome) => outcome,
             Err(error) => {
                 // Windows cannot name a literal '*' file. Expand only a bounded,
                 // single-directory, read-only argv search; scripts retain their
                 // advisory so pipelines, expansion and side effects are untouched.
-                let repaired = if cfg!(windows)
+                let repaired = if error.issue == Some(CommandPreflightIssueCode::RgLiteralGlobPath)
+                    && cfg!(windows)
                     && let Some(cwd) = local_cwd
                     && invocation.is_argv()
                 {
@@ -348,24 +355,6 @@ pub async fn preflight_invocation_for_kd4_runtime(
                 outcome = repaired;
             }
         }
-        // The parser's cached literal stages are advice only. Validation keeps
-        // the complete invocation; neither path adds filesystem probes. Without
-        // an active syntax scope the lowering is a blocking parser round trip,
-        // so it runs on the analysis worker like every other parse here.
-        let advisory_shell = shell_type.or_else(|| infer_direct_shell_type(command));
-        let advisory_command = command.to_vec();
-        if advisory_shell == Some(ShellType::PowerShell)
-            && let Ok(Some(notice)) = crate::run_blocking_command_analysis(move || {
-                source_paging_advisory(&advisory_command, advisory_shell)
-            })
-            .await
-        {
-            outcome.advisory = Some(match outcome.advisory {
-                Some(existing) => format!("{existing}\n{notice}"),
-                None => notice.to_string(),
-            });
-        }
-
     }
     Ok(outcome)
 }
@@ -479,19 +468,18 @@ fn repair_rg_leaf_glob(
         let entry = entry.ok()?;
         let name = entry.file_name();
         let name = name.to_str()?;
-        if pattern.matches(name) {
-            // A matched directory is searched like any other rg directory
-            // operand, as POSIX expansion would pass it. Never dereference
-            // links, and keep POSIX `*` from selecting dot-directories such as
-            // `.git` unless the pattern itself starts with a dot.
-            let file_type = entry.file_type().ok()?;
-            let searchable = file_type.is_file()
-                || (file_type.is_dir() && (leaf.starts_with('.') || !name.starts_with('.')));
-            if !searchable || matches.len() >= 256 {
-                return None;
-            }
-            matches.push(parent.join(name).to_str()?.to_string());
+        // Apply shell-style leading-dot rules to files and directories alike.
+        // An excluded entry is not a match and must not veto other operands.
+        if (name.starts_with('.') && !leaf.starts_with('.')) || !pattern.matches(name) {
+            continue;
         }
+        // Matched directories are normal rg operands. Never dereference links
+        // or silently drop a matched but unsupported filesystem entry.
+        let file_type = entry.file_type().ok()?;
+        if !(file_type.is_file() || file_type.is_dir()) || matches.len() >= 256 {
+            return None;
+        }
+        matches.push(parent.join(name).to_str()?.to_string());
     }
     if matches.is_empty() {
         return None;
@@ -525,16 +513,10 @@ fn repair_rg_leaf_glob(
     })
 }
 
-fn source_paging_advisory(
-    command: &[String],
-    shell_type: Option<ShellType>,
-) -> Option<&'static str> {
-    if shell_type != Some(ShellType::PowerShell) {
-        return None;
-    }
+fn source_paging_advisory(argv_commands: &[Vec<String>]) -> Option<&'static str> {
     let mut reads = 0;
     let mut paged = false;
-    for argv in argv_commands(command, shell_type)? {
+    for argv in argv_commands {
         let (program, args) = argv.split_first()?;
         if program.eq_ignore_ascii_case("Get-Content") {
             // Encoding conversions, byte streams and live tails are not native
@@ -569,7 +551,7 @@ fn source_paging_advisory(
         }
     }
     (reads > 0 && paged).then_some(
-        "Source-read advisory: this paged shell read runs unchanged. For subsequent UTF-8 source inspection, prefer read_file with batched line selectors (1-based, inclusive); PowerShell -Skip N starts at line N+1. Check every result and file_complete; recover omitted bytes from the returned snapshot instead of rereading pages. Keep shell reads when their encoding, streaming, or transformation semantics are required. Do not reread already delivered evidence solely to change tools.",
+        "Source-read advisory: this shell read runs unchanged. For later UTF-8 reads, batch 1-based inclusive read_file line selectors (-Skip N starts at N+1); check each result and file_complete, and recover omissions from the snapshot. Keep shell-specific semantics and don't reread delivered data.",
     )
 }
 
@@ -577,6 +559,7 @@ fn preflight_invocation_with_equivalent_repair_detailed(
     invocation: &CommandInvocation,
     command: &[String],
     shell_type: Option<ShellType>,
+    advise_source_paging: bool,
 ) -> Result<CommandPreflightOutcome, CommandPreflightIssue> {
     // Direct argv is a single command, so rejecting it costs nothing. A script
     // runs its other commands too; discarding all of them for one literal glob
@@ -587,7 +570,7 @@ fn preflight_invocation_with_equivalent_repair_detailed(
         shell_type,
         (!invocation.is_argv()).then_some(&mut literal_glob_advisories),
     ) {
-        Ok(()) => {
+        Ok(argv_commands) => {
             if let Some(repaired) = git_status_read_only_equivalent(invocation) {
                 let Some(repaired_command) = repaired.to_direct_argv() else {
                     return Ok(CommandPreflightOutcome {
@@ -607,13 +590,20 @@ fn preflight_invocation_with_equivalent_repair_detailed(
                     invocation: repaired,
                 });
             }
-            let advisory = (!literal_glob_advisories.is_empty()).then(|| {
-                literal_glob_advisories
-                    .iter()
-                    .map(CommandPreflightIssue::render_advisory_for_model)
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            });
+            let mut advisories = literal_glob_advisories
+                .iter()
+                .map(CommandPreflightIssue::render_advisory_for_model)
+                .collect::<Vec<_>>();
+            // These stages are for advice only; validation and execution still
+            // receive the complete original invocation.
+            if advise_source_paging
+                && shell_type.or_else(|| infer_direct_shell_type(command))
+                    == Some(ShellType::PowerShell)
+                && let Some(notice) = source_paging_advisory(&argv_commands)
+            {
+                advisories.push(notice.to_string());
+            }
+            let advisory = (!advisories.is_empty()).then(|| advisories.join("\n"));
             return Ok(CommandPreflightOutcome {
                 invocation: invocation.clone(),
                 validation_invocations: vec![invocation.clone()],
@@ -695,13 +685,7 @@ fn git_status_read_only_equivalent(invocation: &CommandInvocation) -> Option<Com
     let (subcommand_index, _) =
         codex_shell_command::is_dangerous_command::find_git_subcommand(&command, &["status"])?;
     let global_args = &command[1..subcommand_index];
-    let locks_disabled = global_args
-        .iter()
-        .any(|arg| arg == "--no-optional-locks");
-    let fsmonitor_disabled = global_args.iter().any(|arg| arg == "-ccore.fsmonitor=false")
-        || global_args
-            .windows(2)
-            .any(|args| args[0] == "-c" && args[1] == "core.fsmonitor=false");
+    let (locks_disabled, fsmonitor_disabled) = git_status_read_only_options(global_args);
     if locks_disabled && fsmonitor_disabled {
         return None;
     }
@@ -710,14 +694,49 @@ fn git_status_read_only_equivalent(invocation: &CommandInvocation) -> Option<Com
     if !locks_disabled {
         repaired_args.push("--no-optional-locks".to_string());
     }
+    // Command-line Git config values apply in order. Place the normalization
+    // after the user's globals so an earlier hook setting cannot override it.
+    let (global_args, subcommand_and_args) = args.split_at(subcommand_index - 1);
+    repaired_args.extend_from_slice(global_args);
     if !fsmonitor_disabled {
         repaired_args.extend(["-c".to_string(), "core.fsmonitor=false".to_string()]);
     }
-    repaired_args.extend(args.iter().cloned());
+    repaired_args.extend_from_slice(subcommand_and_args);
     Some(CommandInvocation::Argv {
         program: program.clone(),
         args: repaired_args,
     })
+}
+
+fn git_status_read_only_options(global_args: &[String]) -> (bool, bool) {
+    let mut locks_disabled = false;
+    let mut fsmonitor_disabled = false;
+    let mut args = global_args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        let (config, from_env) = match arg {
+            "--no-optional-locks" => {
+                locks_disabled = true;
+                continue;
+            }
+            "-c" => (args.next(), false),
+            "--config-env" => (args.next(), true),
+            "-C" | "--exec-path" | "--git-dir" | "--namespace" | "--super-prefix" | "--work-tree" => {
+                args.next();
+                continue;
+            }
+            _ => arg.strip_prefix("--config-env=").map_or_else(
+                || (arg.strip_prefix("-c"), false),
+                |config| (Some(config), true),
+            ),
+        };
+        if let Some(config) = config {
+            let (key, value) = config.split_once('=').unwrap_or((config, ""));
+            if key.eq_ignore_ascii_case("core.fsmonitor") {
+                fsmonitor_disabled = !from_env && value == "false";
+            }
+        }
+    }
+    (locks_disabled, fsmonitor_disabled)
 }
 
 fn read_only_repair_notice(
@@ -728,8 +747,8 @@ fn read_only_repair_notice(
     format!(
         "Command preflight applied one read-only equivalent repair ({}) before execution.\nOriginal: {}\nExecuted: {}",
         code.tool_error_kind(),
-        original.display_command(),
-        repaired.display_command()
+        truncate(&original.display_command()),
+        truncate(&repaired.display_command())
     )
 }
 
@@ -1406,6 +1425,7 @@ pub(super) fn rg_option_consumes_next(arg: &str) -> bool {
             | "--colors"
             | "-d"
             | "--max-depth"
+            | "--maxdepth"
             | "--dfa-size-limit"
             | "-e"
             | "--regexp"

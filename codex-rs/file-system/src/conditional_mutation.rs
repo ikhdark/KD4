@@ -1,3 +1,5 @@
+use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io::Read;
@@ -10,38 +12,51 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::path::PathBuf;
-use tempfile::NamedTempFile;
 use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
 use windows_sys::Win32::Foundation::ERROR_INVALID_OWNER;
 use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 use windows_sys::Win32::Foundation::GENERIC_READ;
 use windows_sys::Win32::Foundation::GENERIC_WRITE;
 use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Foundation::NTSTATUS;
+use windows_sys::Win32::Foundation::RtlNtStatusToDosError;
 use windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;
 use windows_sys::Win32::Storage::FileSystem::DELETE;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use windows_sys::Win32::Storage::FileSystem::FILE_DISPOSITION_INFO;
-use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 use windows_sys::Win32::Storage::FileSystem::FILE_RENAME_INFO;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::Storage::FileSystem::FileDispositionInfo;
-use windows_sys::Win32::Storage::FileSystem::FileRenameInfo;
 use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
-use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
 use windows_sys::Win32::Storage::FileSystem::SetFileInformationByHandle;
 
-/// An error after capture retains the actual displaced object, never just a
-/// copy of an earlier observation. Callers must not retry/rollback it as exact.
+use crate::directory_guard::create_pinned_new;
+use crate::directory_guard::lock_normalized_directory_chain;
+use crate::directory_guard::missing_guarded_root;
+use crate::directory_guard::normalize_guarded_path;
+use crate::directory_guard::open_pinned_existing;
+
+/// Outcome of enforcing a preimage and applying a conditional file mutation.
 #[derive(Debug)]
 pub enum FileMutationOutcome {
+    /// The operation succeeded. For an unretained Windows deletion, existing
+    /// handles can keep the name delete-pending after the disposition is set.
     Committed,
     CommittedRetained {
         file: RetainedFile,
     },
     Unchanged,
     Conflict,
+    /// Publication or rollback did not complete. Do not retry or restore over
+    /// a competing writer. The retained path is the actual displaced object.
     RecoveryRequired {
-        retained_path: std::path::PathBuf,
+        retained_path: PathBuf,
+        message: String,
+    },
+    /// Publication completed, but disposal of the displaced object failed.
+    /// The requested change must not be replayed to settle this cleanup.
+    CommittedCleanupRequired {
+        retained_path: PathBuf,
         message: String,
     },
 }
@@ -115,8 +130,6 @@ fn canonical_parent(parent: &Path) -> io::Result<PathBuf> {
 // for stable absence. Keep this advisory namespace outside the workspace and
 // never unlink a lock file while another process can still own its inode.
 fn patch_capture_lock_path(path: &Path) -> io::Result<PathBuf> {
-    use std::hash::Hash;
-    use std::hash::Hasher;
     let parent = canonical_parent(
         path.parent()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing parent"))?,
@@ -124,14 +137,18 @@ fn patch_capture_lock_path(path: &Path) -> io::Result<PathBuf> {
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing file name"))?;
+    Ok(patch_capture_lock_path_for(&parent, name))
+}
+
+fn patch_capture_lock_path_for(parent: &Path, name: &OsStr) -> PathBuf {
+    use std::hash::Hash;
+    use std::hash::Hasher;
     let identity = parent.join(name).to_string_lossy().to_lowercase();
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     identity.hash(&mut hash);
     // Bound the shared namespace without ever unlinking a live lock.
     // Collisions conservatively return transient contention, not absence.
-    Ok(patch_capture_directory().join(patch_capture_bucket(
-        hash.finish() & (PATCH_CAPTURE_BUCKETS - 1),
-    )))
+    patch_capture_directory().join(patch_capture_bucket(hash.finish() & (PATCH_CAPTURE_BUCKETS - 1)))
 }
 
 const PATCH_CAPTURE_BUCKETS: u64 = 0x1000;
@@ -229,7 +246,10 @@ pub fn prepare_patch_capture_namespace() -> io::Result<PathBuf> {
 /// Nonblocking capture admission for cooperating native writers. This is not
 /// exclusion against arbitrary editors, nor permission to overwrite a name.
 pub fn try_acquire_patch_capture(path: &Path) -> io::Result<File> {
-    let file = open_patch_capture_file(path)?;
+    acquire_patch_capture(open_patch_capture_file(path)?)
+}
+
+fn acquire_patch_capture(file: File) -> io::Result<File> {
     fs2::FileExt::try_lock_exclusive(&file).map_err(|error| {
         if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
             io::Error::new(
@@ -277,7 +297,8 @@ pub fn guard_patch_read(path: &Path) -> io::Result<Option<File>> {
 /// flag. There is a brief absent-name interval, never a torn file or overwrite
 /// of a competing creator. Failures in that interval retain a recovery object.
 /// A token that cannot install the old object's owner and DACL on a new file
-/// rewrites a single-link old object instead, see `rewrite_captured_original`.
+/// can rewrite a single-link old object instead, but not when exact retention
+/// was requested; see `rewrite_captured_original`.
 pub fn mutate_file_if_matches(
     path: &Path,
     expected: Option<&[u8]>,
@@ -292,11 +313,151 @@ pub fn mutate_file_if_matches_with_retention(
     replacement: Option<&[u8]>,
     retention: FileMutationRetention,
 ) -> io::Result<FileMutationOutcome> {
-    let _capture = try_acquire_patch_capture(path)?;
+    mutate_file_if_matches_impl(path, expected, replacement, retention, None)
+}
+
+/// Observe an access-denied delete disposition on the displaced file after
+/// publishing its replacement. The observer runs with the mutation's guards
+/// held and must not reenter operations that acquire them.
+#[doc(hidden)]
+pub fn mutate_file_if_matches_observing_displaced_delete_denial(
+    path: &Path,
+    expected: Option<&[u8]>,
+    replacement: Option<&[u8]>,
+    mut on_access_denied: impl FnMut(),
+) -> io::Result<FileMutationOutcome> {
+    mutate_file_if_matches_impl(
+        path,
+        expected,
+        replacement,
+        FileMutationRetention::None,
+        Some(&mut on_access_denied),
+    )
+}
+
+struct PinnedStage {
+    file: File,
+    path: PathBuf,
+    published: bool,
+}
+
+impl Drop for PinnedStage {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = delete_handle(&self.file);
+        }
+    }
+}
+
+struct PinnedMutationTarget {
+    directory: File,
+    _ancestors: Vec<File>,
+    name: OsString,
+}
+
+fn mutation_file_name(path: &Path) -> io::Result<&OsStr> {
+    // Path::file_name elides trailing separators and dot components. Do not
+    // reinterpret an explicit directory spelling as an ordinary file name.
+    let terminal = path
+        .as_os_str()
+        .as_encoded_bytes()
+        .rsplit(|byte| matches!(*byte, b'/' | b'\\'))
+        .next();
+    if matches!(terminal, Some(b"" | b"." | b"..")) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "mutation target must end in a file name",
+        ));
+    }
+    path.file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing file name"))
+}
+
+impl PinnedMutationTarget {
+    fn new(path: &Path) -> io::Result<Self> {
+        mutation_file_name(path)?;
+        let normalized = normalize_guarded_path(path)?;
+        let name = mutation_file_name(&normalized)?.to_os_string();
+        let parent = normalized
+            .parent()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing parent"))?;
+        let mut ancestors = lock_normalized_directory_chain(parent)?;
+        let directory = ancestors.pop().ok_or_else(missing_guarded_root)?;
+        Ok(Self {
+            directory,
+            _ancestors: ancestors,
+            name,
+        })
+    }
+
+    fn open(&self, access: u32, share: u32) -> io::Result<File> {
+        open_pinned_existing(&self.directory, &self.name, access, share, false)
+    }
+
+    fn stage(&self, parent: &Path) -> io::Result<PinnedStage> {
+        let stage = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .make_in(parent, |path| {
+                create_pinned_new(
+                    &self.directory,
+                    mutation_file_name(path)?,
+                    GENERIC_READ | GENERIC_WRITE | DELETE,
+                    FILE_SHARE_READ,
+                )
+            })?;
+        let (file, path) = stage.into_parts();
+        Ok(PinnedStage {
+            file,
+            path: path.to_path_buf(),
+            published: false,
+        })
+    }
+
+    fn publish(&self, file: &File) -> io::Result<()> {
+        rename_handle(file, &self.directory, &self.name)
+    }
+
+    fn capture(&self, file: &File, parent: &Path) -> io::Result<PathBuf> {
+        // Use tempfile only for random names and collision retries. The
+        // no-replace rename itself reserves the name in the pinned directory.
+        let captured = tempfile::Builder::new()
+            .prefix(".codex-patch-recovery-")
+            .disable_cleanup(true)
+            .make_in(parent, |path| {
+                rename_handle(file, &self.directory, mutation_file_name(path)?)
+            })?;
+        Ok(captured.into_temp_path().to_path_buf())
+    }
+
+    fn capture_retained(&self, file: &File, parent: &Path) -> io::Result<RetainedFile> {
+        // Read identity before modifying the name, so an identity query
+        // failure cannot leave an unreported displaced file.
+        let mut retained = retained_identity(file, PathBuf::new())?;
+        retained.path = self.capture(file, parent)?;
+        Ok(retained)
+    }
+
+    fn acquire_capture(&self, path: &Path) -> io::Result<File> {
+        // Match the advisory reader's canonical-parent bucket using the
+        // parent object we will actually mutate, not another traversal of it.
+        let parent = crate::confined_file::resolved_file_path(&self.directory)?;
+        let lock_path = patch_capture_lock_path_for(&parent, mutation_file_name(path)?);
+        acquire_patch_capture(open_patch_capture_lock(&lock_path)?)
+    }
+}
+
+fn mutate_file_if_matches_impl(
+    path: &Path,
+    expected: Option<&[u8]>,
+    replacement: Option<&[u8]>,
+    retention: FileMutationRetention,
+    mut on_access_denied: Option<&mut dyn FnMut()>,
+) -> io::Result<FileMutationOutcome> {
+    let target = PinnedMutationTarget::new(path)?;
+    let _capture = target.acquire_capture(path)?;
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing parent"))?;
-    let _parents = crate::lock_directory_chain(parent)?;
     match &retention {
         FileMutationRetention::RestoreDeleted(file) => {
             if replacement.is_none() {
@@ -305,7 +466,14 @@ pub fn mutate_file_if_matches_with_retention(
                     "restore requires original bytes",
                 ));
             }
-            return settle_retained(path, file, replacement.unwrap_or_default(), true, expected);
+            return settle_retained(
+                path,
+                &target,
+                file,
+                replacement.unwrap_or_default(),
+                true,
+                expected,
+            );
         }
         FileMutationRetention::DiscardDeleted(file) => {
             if expected.is_none() || replacement.is_some() {
@@ -314,7 +482,14 @@ pub fn mutate_file_if_matches_with_retention(
                     "discard requires original bytes and no replacement",
                 ));
             }
-            return settle_retained(path, file, expected.unwrap_or_default(), false, None);
+            return settle_retained(
+                path,
+                &target,
+                file,
+                expected.unwrap_or_default(),
+                false,
+                None,
+            );
         }
         FileMutationRetention::RetainDeleted if expected.is_none() || replacement.is_some() => {
             return Err(io::Error::new(
@@ -345,31 +520,16 @@ pub fn mutate_file_if_matches_with_retention(
             ));
         }
         let source = source.to_abs_path()?;
-        let parents = crate::lock_directory_chain(
-            source
-                .as_path()
-                .parent()
-                .ok_or_else(|| io::Error::other("missing source parent"))?,
-        )?;
-        let file = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(source.as_path())?;
+        let pinned_source = PinnedMutationTarget::new(source.as_path())?;
+        let file = pinned_source.open(GENERIC_READ, FILE_SHARE_READ)?;
         if !preimage_matches(&file, source_bytes)? {
             return Ok(FileMutationOutcome::Conflict);
         }
-        Some((source, file, parents))
+        Some((source, file, pinned_source))
     } else {
         None
     };
-    let mut old = match OpenOptions::new()
-        .read(true)
-        .access_mode(0x8000_0000 | DELETE)
-        .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-    {
+    let mut old = match target.open(GENERIC_READ | DELETE, FILE_SHARE_READ) {
         Ok(file) => Some(file),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
@@ -392,58 +552,46 @@ pub fn mutate_file_if_matches_with_retention(
     let Some(replacement) = replacement else {
         if let Some(file) = &old {
             if retention == FileMutationRetention::RetainDeleted {
-                let retained = retained_identity(file, recovery_path(parent)?)?;
-                rename_handle(file, &retained.path)?;
+                let retained = target.capture_retained(file, parent)?;
                 return Ok(FileMutationOutcome::CommittedRetained { file: retained });
             }
             delete_handle(file)?;
         }
         return Ok(FileMutationOutcome::Committed);
     };
-    let mut staged = NamedTempFile::new_in(parent)?;
+    // Create relative to the pinned parent before any further pathname
+    // operations. The held, no-delete-sharing child keeps the parent nonempty
+    // while preserving security and while staging fallback recovery bytes.
+    let mut staged = target.stage(parent)?;
     if let Some((source, _, _)) = &security_source {
-        crate::atomic_write::copy_file_security(source.as_path(), staged.path())?;
+        crate::atomic_write::copy_file_security(source.as_path(), &staged.path)?;
     }
     // Preserve Windows security before the replacement bytes exist.
     if let Some(expected) = preimage
-        && let Err(denied) = crate::atomic_write::copy_file_security(path, staged.path())
+        && let Err(denied) = crate::atomic_write::copy_file_security(path, &staged.path)
     {
-        if !security_install_denied(&denied) {
+        // The in-place rewrite republishes the original object with new
+        // bytes. It cannot return that same object as an exact preimage.
+        if retention == FileMutationRetention::RetainReplaced || !security_install_denied(&denied) {
             return Err(denied);
         }
-        drop(staged);
-        // The rewrite opens the object exclusively, so this pin must close first.
+        // Retain the stage while the fallback creates and settles its preimage.
+        // The original's pin must close before the exclusive rewrite open.
         drop(old.take());
-        return rewrite_captured_original(path, parent, expected, replacement, denied);
+        return rewrite_captured_original(parent, &target, expected, replacement, denied);
     }
-    staged.write_all(replacement)?;
-    staged.flush()?;
+    staged.file.write_all(replacement)?;
+    staged.file.flush()?;
     if let Some(file) = &old {
-        staged
-            .as_file()
-            .set_permissions(file.metadata()?.permissions())?;
+        staged.file.set_permissions(file.metadata()?.permissions())?;
     }
-    // Clear temporary attributes, retaining cleanup if publication fails.
-    let (_, staged_path) = staged.keep().map_err(|error| error.error)?;
-    let staged_path = tempfile::TempPath::try_from_path(staged_path)?;
     let retained = if let Some(file) = &old {
-        let retained = retained_identity(file, recovery_path(parent)?)?;
-        rename_handle(file, &retained.path)?;
-        Some(retained)
+        Some(target.capture_retained(file, parent)?)
     } else {
         None
     };
-    let source: Vec<u16> = staged_path.as_os_str().encode_wide().chain([0]).collect();
-    let destination: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    let published = retry_transient_denial(|| {
-        // SAFETY: both paths are live terminated UTF-16. Flags zero explicitly
-        // refuses replacement; a creator in the capture/publication gap wins.
-        if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), 0) } != 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
-    });
+    let published = retry_transient_denial(|| target.publish(&staged.file));
+    staged.published = published.is_ok();
     if let Err(error) = published {
         return match retained {
             Some(retained_path) => Ok(FileMutationOutcome::RecoveryRequired {
@@ -453,15 +601,27 @@ pub fn mutate_file_if_matches_with_retention(
             None => Err(error),
         };
     }
+    // Do not hold write/delete access on the published name during cleanup.
+    drop(staged);
     if retention == FileMutationRetention::RetainReplaced
         && let Some(file) = retained.clone()
     {
         return Ok(FileMutationOutcome::CommittedRetained { file });
     }
     if let (Some(file), Some(retained_path)) = (&old, retained)
-        && let Err(error) = retry_transient_denial(|| delete_handle(file))
+        && let Err(error) = retry_transient_denial(|| {
+            let result = delete_handle(file);
+            if let Some(observer) = on_access_denied.as_deref_mut()
+                && result.as_ref().is_err_and(|error| {
+                    error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+                })
+            {
+                observer();
+            }
+            result
+        })
     {
-        return Ok(FileMutationOutcome::RecoveryRequired {
+        return Ok(FileMutationOutcome::CommittedCleanupRequired {
             retained_path: retained_path.path,
             message: error.to_string(),
         });
@@ -485,6 +645,7 @@ fn retained_identity(file: &File, path: PathBuf) -> io::Result<RetainedFile> {
 
 fn settle_retained(
     path: &Path,
+    target: &PinnedMutationTarget,
     retained: &RetainedFile,
     bytes: &[u8],
     restore: bool,
@@ -506,12 +667,14 @@ fn settle_retained(
                 "retained object is outside its original recovery namespace",
             ));
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .access_mode(GENERIC_READ | DELETE)
-            .share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&retained.path)?;
+        let retained_name = normalize_guarded_path(&retained.path)?;
+        let file = open_pinned_existing(
+            &target.directory,
+            mutation_file_name(&retained_name)?,
+            GENERIC_READ | DELETE,
+            FILE_SHARE_READ,
+            false,
+        )?;
         if retained_identity(&file, retained.path.clone())? != *retained
             || !preimage_matches(&file, bytes)?
         {
@@ -521,24 +684,18 @@ fn settle_retained(
         }
         if restore {
             let displaced = if let Some(expected) = expected {
-                let current = OpenOptions::new()
-                    .read(true)
-                    .access_mode(GENERIC_READ | DELETE)
-                    .share_mode(FILE_SHARE_READ)
-                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                    .open(path)?;
+                let current = target.open(GENERIC_READ | DELETE, FILE_SHARE_READ)?;
                 if !preimage_matches(&current, expected)? {
                     return Ok(FileMutationOutcome::Conflict);
                 }
-                let captured = recovery_path(parent)?;
-                rename_handle(&current, &captured)?;
+                let captured = target.capture(&current, parent)?;
                 displaced_effect = true;
                 Some((current, captured))
             } else {
                 None
             };
             // NO replace-existing, including a nonparticipating creator after deletion.
-            if let Err(error) = retry_transient_denial(|| rename_handle(&file, path)) {
+            if let Err(error) = retry_transient_denial(|| target.publish(&file)) {
                 return Err(io::Error::other(format!(
                     "{error}; displaced replacement retained at {:?}",
                     displaced.as_ref().map(|(_, path)| path)
@@ -547,7 +704,7 @@ fn settle_retained(
             if let Some((current, captured)) = displaced
                 && let Err(error) = retry_transient_denial(|| delete_handle(&current))
             {
-                return Ok(FileMutationOutcome::RecoveryRequired {
+                return Ok(FileMutationOutcome::CommittedCleanupRequired {
                     retained_path: captured,
                     message: format!("original restored but replacement cleanup failed: {error}"),
                 });
@@ -627,19 +784,13 @@ fn security_install_denied(error: &io::Error) -> bool {
 /// writer cannot lose the original bytes. Linked objects keep the fail-closed
 /// error: an in-place rewrite would also change their other names.
 fn rewrite_captured_original(
-    path: &Path,
     parent: &Path,
+    target: &PinnedMutationTarget,
     expected: &[u8],
     replacement: &[u8],
     denied: io::Error,
 ) -> io::Result<FileMutationOutcome> {
-    let file = match OpenOptions::new()
-        .read(true)
-        .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
-        .share_mode(0)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-    {
+    let file = match target.open(GENERIC_READ | GENERIC_WRITE | DELETE, 0) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(FileMutationOutcome::Conflict);
@@ -678,17 +829,16 @@ fn rewrite_captured_original(
             format!("writing source-DACL preimage: {error}"),
         )
     })?;
-    let retained = recovery_path(parent)?;
     // Capture: the name stays absent until this same object is published back.
-    rename_handle(&file, &retained)?;
+    let retained = target.capture(&file, parent)?;
     let failure = match overwrite(&file, replacement) {
-        Ok(()) => match rename_handle(&file, path) {
+        Ok(()) => match target.publish(&file) {
             Ok(()) => return Ok(FileMutationOutcome::Committed),
             Err(error) => error,
         },
         Err(error) => error,
     };
-    restore_captured_original(&file, path, retained, expected, preimage, failure)
+    restore_captured_original(&file, target, retained, expected, preimage, failure)
 }
 
 /// After a failure inside the capture interval, puts the original bytes back
@@ -697,7 +847,7 @@ fn rewrite_captured_original(
 /// beside it only when the object itself could not be restored.
 fn restore_captured_original(
     file: &File,
-    path: &Path,
+    target: &PinnedMutationTarget,
     retained: PathBuf,
     expected: &[u8],
     preimage: crate::atomic_write::SourceDaclPreimage,
@@ -713,7 +863,7 @@ fn restore_captured_original(
             ),
         });
     }
-    match rename_handle(file, path) {
+    match target.publish(file) {
         // Fully rolled back: the same object holds the same bytes at its name.
         Ok(()) => Err(failure),
         Err(publish) => Ok(FileMutationOutcome::RecoveryRequired {
@@ -764,16 +914,6 @@ fn link_count(file: &File) -> io::Result<u32> {
     Ok(information.nNumberOfLinks)
 }
 
-/// Reserves an unused same-directory name; publication never replaces it.
-fn recovery_path(parent: &Path) -> io::Result<PathBuf> {
-    let reservation = tempfile::Builder::new()
-        .prefix(".codex-patch-recovery-")
-        .tempfile_in(parent)?;
-    let retained = reservation.path().to_path_buf();
-    reservation.close()?;
-    Ok(retained)
-}
-
 /// Scanners and other short-lived holders of a mapped section or handle deny
 /// publication and cleanup briefly after a write. Retry only those denials,
 /// within a bound, before reporting the retained recovery object.
@@ -810,27 +950,66 @@ fn delete_handle(file: &File) -> io::Result<()> {
     Ok(())
 }
 
-fn rename_handle(file: &File, destination: &Path) -> io::Result<()> {
-    let name: Vec<u16> = destination.as_os_str().encode_wide().collect();
-    // FileName is documented as NUL-terminated; FileNameLength excludes the
-    // terminator. Reserve it explicitly instead of relying on rounding slack.
+// ABI of the WDK IO_STATUS_BLOCK: a status/pointer union followed by ULONG_PTR.
+#[repr(C)]
+struct RenameIoStatusBlock {
+    status_or_pointer: usize,
+    information: usize,
+}
+
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn NtSetInformationFile(
+        file_handle: HANDLE,
+        io_status_block: *mut RenameIoStatusBlock,
+        file_information: *const std::ffi::c_void,
+        length: u32,
+        information_class: i32,
+    ) -> NTSTATUS;
+}
+
+const NATIVE_FILE_RENAME_INFORMATION: i32 = 10;
+
+fn rename_handle(file: &File, directory: &File, destination: &OsStr) -> io::Result<()> {
+    let name: Vec<u16> = destination.encode_wide().collect();
+    if name.is_empty()
+        || matches!(name.as_slice(), [0x2e] | [0x2e, 0x2e])
+        || name.iter().any(|unit| matches!(*unit, 0 | 0x2f | 0x5c))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "guarded rename requires one native child name",
+        ));
+    }
+    // The native FILE_RENAME_INFORMATION has the same layout as
+    // FILE_RENAME_INFO, but accepts an open root handle with a counted name.
     let bytes = std::mem::offset_of!(FILE_RENAME_INFO, FileName) + (name.len() + 1) * 2;
     let mut buffer = vec![0usize; bytes.div_ceil(size_of::<usize>())];
     let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-    // SAFETY: pointer-aligned storage includes the variable-length filename;
-    // zero initialization sets ReplaceIfExists=false and RootDirectory=null.
-    unsafe {
+    let mut status_block = RenameIoStatusBlock {
+        status_or_pointer: 0,
+        information: 0,
+    };
+    // SAFETY: pointer-aligned storage includes the counted filename. Zero
+    // initialization sets ReplaceIfExists=false. Both synchronous handles and
+    // the writable status block remain live throughout the call.
+    let status = unsafe {
+        (*info).RootDirectory = directory.as_raw_handle();
         (*info).FileNameLength = (name.len() * 2) as u32;
         std::ptr::copy_nonoverlapping(name.as_ptr(), (*info).FileName.as_mut_ptr(), name.len());
-        if SetFileInformationByHandle(
-            file.as_raw_handle() as HANDLE,
-            FileRenameInfo,
+        NtSetInformationFile(
+            file.as_raw_handle(),
+            &mut status_block,
             info.cast(),
             bytes as u32,
-        ) == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
+            NATIVE_FILE_RENAME_INFORMATION,
+        )
+    };
+    if status < 0 {
+        // SAFETY: the conversion accepts any NTSTATUS and uses no pointers.
+        return Err(io::Error::from_raw_os_error(unsafe {
+            RtlNtStatusToDosError(status) as i32
+        }));
     }
     Ok(())
 }

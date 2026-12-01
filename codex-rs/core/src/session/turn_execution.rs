@@ -282,7 +282,11 @@ impl SamplingToolOutcome {
                 .is_some_and(crate::validation_task::is_compilation_evidence_reuse),
             plan,
             plan_status_revision: signal
-                .filter(|signal| signal["kind"] == "plan_update" && signal["effect"] == "status_only")
+                .filter(|signal| {
+                    signal["kind"] == "plan_update"
+                        && signal["effect"] == "status_only"
+                        && signal["no_progress"] != true
+                })
                 .and_then(|signal| signal["revision"].as_str())
                 .map(str::to_owned),
             quiet_code_mode_result: signal.is_some_and(|signal| signal["quiet_code_mode_result"] == true),

@@ -19,10 +19,12 @@ use crate::metrics::RESPONSES_API_OVERHEAD_DURATION_METRIC;
 use crate::metrics::Result as MetricsResult;
 use crate::metrics::SSE_EVENT_COUNT_METRIC;
 use crate::metrics::SSE_EVENT_DURATION_METRIC;
+use crate::metrics::SSE_PHASE_DURATION_METRIC;
 use crate::metrics::STARTUP_PHASE_DURATION_METRIC;
 use crate::metrics::SessionMetricTagValues;
 use crate::metrics::TOOL_CALL_COUNT_METRIC;
 use crate::metrics::TOOL_CALL_DURATION_METRIC;
+use crate::metrics::TRANSPORT_PHASE_DURATION_METRIC;
 use crate::metrics::TURN_TTFT_DURATION_METRIC;
 use crate::metrics::WEBSOCKET_EVENT_COUNT_METRIC;
 use crate::metrics::WEBSOCKET_EVENT_DURATION_METRIC;
@@ -529,6 +531,22 @@ fn normalized_model_attempt_label(value: &str) -> Option<&str> {
     .then_some(value)
 }
 
+/// Model identifiers may have a bounded namespace or variant separated by a colon.
+fn normalized_model_attempt_model(value: &str) -> Option<&str> {
+    if let Some((model, variant)) = value.split_once(':') {
+        (value.len() <= 96
+            && normalized_model_attempt_label(model).is_some()
+            && normalized_model_attempt_label(variant).is_some())
+        .then_some(value)
+    } else {
+        normalized_model_attempt_label(value)
+    }
+}
+
+fn phase_duration_us(duration: Duration) -> u64 {
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
+}
+
 /// Metric tags must stay low-cardinality: a spawned agent's display form embeds its parent
 /// thread id, so tag it by kind and depth only.
 fn session_source_metric_tag(session_source: &SessionSource) -> String {
@@ -797,13 +815,8 @@ impl SessionTelemetry {
         metrics.start_timer(name, &tags)
     }
 
-    pub fn shutdown_metrics(&self) -> MetricsResult<()> {
-        let Some(metrics) = &self.metrics else {
-            return Ok(());
-        };
-        metrics.shutdown()
-    }
-
+    /// Drain this client's delta reader. With global metrics this is process-wide,
+    /// not a per-session snapshot; only the interval owner should collect it.
     pub fn snapshot_metrics(&self) -> MetricsResult<ResourceMetrics> {
         let Some(metrics) = &self.metrics else {
             return Err(MetricsError::ExporterDisabled);
@@ -811,7 +824,8 @@ impl SessionTelemetry {
         metrics.snapshot()
     }
 
-    /// Collect and discard a runtime metrics snapshot to reset delta accumulators.
+    /// Collect and discard the shared interval. Calling this on a global client
+    /// also discards observations recorded by other sessions during that interval.
     pub fn reset_runtime_metrics(&self) {
         if self.metrics.is_none() {
             return;
@@ -1148,7 +1162,7 @@ impl SessionTelemetry {
         if let Some(duration) = duration {
             self.record_count_and_duration(
                 "codex.transport_phase.count",
-                "codex.transport_phase.duration",
+                TRANSPORT_PHASE_DURATION_METRIC,
                 1,
                 duration,
                 &tags,
@@ -1177,6 +1191,7 @@ impl SessionTelemetry {
                 attempt = attempt,
                 phase = phase,
                 duration_ms = duration.map(|value| value.as_millis()),
+                duration_us = duration.map(phase_duration_us),
                 wire_bytes = wire_bytes,
                 provenance = provenance,
                 unavailable_reason = unavailable_reason,
@@ -1212,7 +1227,7 @@ impl SessionTelemetry {
         let tags = [("phase", phase)];
         self.record_count_and_duration(
             "codex.sse_phase.count",
-            "codex.sse_phase.duration",
+            SSE_PHASE_DURATION_METRIC,
             1,
             duration,
             &tags,
@@ -1230,6 +1245,7 @@ impl SessionTelemetry {
                 phase = phase,
                 ordinal = ordinal,
                 duration_ms = %duration.as_millis(),
+                duration_us = phase_duration_us(duration),
             },
             log: {},
             trace: {},
@@ -1375,6 +1391,8 @@ impl SessionTelemetry {
 
     /// Connection-correlated provider observations do not establish the
     /// generating attempt of a timing frame without provider identity.
+    /// The Responses request observes only up to completion; idle cleanup and
+    /// the handshake probe are not response polls.
     pub fn record_websocket_event_with_transport(
         &self,
         result: &Result<
@@ -1395,6 +1413,22 @@ impl SessionTelemetry {
         {
             return;
         }
+        let record = |tags: &[(&str, &str)]| {
+            self.record_count_and_duration(
+                WEBSOCKET_EVENT_COUNT_METRIC,
+                WEBSOCKET_EVENT_DURATION_METRIC,
+                /*inc*/ 1,
+                duration,
+                tags,
+            );
+        };
+        let record_termination = |termination| {
+            record(&[
+                ("kind", WEBSOCKET_UNKNOWN_KIND),
+                ("success", "false"),
+                ("premature_termination", termination),
+            ]);
+        };
         let mut kind = None;
         let mut success = true;
 
@@ -1428,27 +1462,35 @@ impl SessionTelemetry {
                 | tokio_tungstenite::tungstenite::Message::Pong(_) => {
                     return;
                 }
+                tokio_tungstenite::tungstenite::Message::Close(frame) => {
+                    // A normal wire close still terminates an unfinished response.
+                    // Keep the failure sample without recording raw reasons or codes.
+                    let termination = match frame.as_ref().map(|frame| u16::from(frame.code)) {
+                        Some(1000) => "normal_close",
+                        Some(1001) => "going_away",
+                        Some(_) => "other_close",
+                        None => "close_without_code",
+                    };
+                    record_termination(termination);
+                    return;
+                }
                 tokio_tungstenite::tungstenite::Message::Binary(_)
-                | tokio_tungstenite::tungstenite::Message::Close(_)
                 | tokio_tungstenite::tungstenite::Message::Frame(_) => {
                     success = false;
                 }
             },
-            Ok(Some(Err(_))) | Ok(None) | Err(_) => {
+            Ok(None) => {
+                record_termination("eof");
+                return;
+            }
+            Ok(Some(Err(_))) | Err(_) => {
                 success = false;
             }
         }
 
         let kind_str = kind.as_deref().unwrap_or(WEBSOCKET_UNKNOWN_KIND);
         let success_str = if success { "true" } else { "false" };
-        let tags = [("kind", kind_str), ("success", success_str)];
-        self.record_count_and_duration(
-            WEBSOCKET_EVENT_COUNT_METRIC,
-            WEBSOCKET_EVENT_DURATION_METRIC,
-            /*inc*/ 1,
-            duration,
-            &tags,
-        );
+        record(&[("kind", kind_str), ("success", success_str)]);
     }
 
     pub fn log_sse_event<E>(
@@ -1621,6 +1663,17 @@ impl SessionTelemetry {
             outcome = record.outcome.as_str(),
             request_kind = record.request_kind.as_str(),
             transport = record.transport.as_str(),
+            diagnostics_available = record.diagnostics_available,
+            connection_reused = record.connection_reused,
+            baseline_generation = record.baseline_generation,
+            provider_baseline = record.provider_baseline.as_str(),
+            previous_response_id_present = record.previous_response_id_present,
+            local_projection_policy_active = record.local_projection_policy_active,
+            fresh_response_id_established = record.fresh_response_id_established,
+            // Provider-supplied ID strings and detailed component attribution remain log-only.
+            response_id_present = record.response_id.is_some(),
+            wire_request_bytes = record.diagnostics_available.then_some(record.wire_request_bytes),
+            logical_request_bytes = record.diagnostics_available.then_some(record.logical_request_bytes),
             input_token_count = record.input_tokens,
             cached_input_token_count = record.cached_input_tokens,
             output_token_count = record.output_tokens,
@@ -1665,7 +1718,7 @@ impl SessionTelemetry {
             .service_name
             .as_deref()
             .and_then(normalized_model_attempt_label);
-        let model = normalized_model_attempt_label(&self.metadata.model);
+        let model = normalized_model_attempt_model(&self.metadata.model);
         tracing::event!(
                 target: crate::targets::OTEL_LOG_ONLY_TARGET,
                 tracing::Level::INFO,
@@ -1884,7 +1937,10 @@ impl SessionTelemetry {
         E: std::fmt::Display,
     {
         let observation = PendingObservation::new(|duration| {
-            let mut tags = extra_tags.to_vec();
+            let mut tags = Vec::with_capacity(3 + extra_tags.len());
+            tags.extend(extra_tags.iter().copied().filter(|(key, _)| {
+                !matches!(*key, "tool" | "outcome" | "success")
+            }));
             tags.extend([
                 ("tool", tool_name),
                 ("outcome", "abandoned"),
@@ -2046,9 +2102,13 @@ impl SessionTelemetry {
     ) {
         let success_str = if success { "true" } else { "false" };
         let mut tags = Vec::with_capacity(2 + extra_tags.len());
-        tags.push(("tool", tool_name));
-        tags.push(("success", success_str));
-        tags.extend_from_slice(extra_tags);
+        tags.extend(
+            extra_tags
+                .iter()
+                .copied()
+                .filter(|(key, _)| !matches!(*key, "tool" | "success")),
+        );
+        tags.extend([("tool", tool_name), ("success", success_str)]);
         self.record_count_and_duration(
             TOOL_CALL_COUNT_METRIC,
             TOOL_CALL_DURATION_METRIC,

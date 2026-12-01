@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -22,9 +23,10 @@ use codex_core::exec::ExecExpiration;
 use codex_core::exec::ExecExpirationOutcome;
 use codex_core::exec::IO_DRAIN_TIMEOUT_MS;
 use codex_core::sandboxing::ExecRequest;
-use codex_protocol::exec_output::bytes_to_string_smart;
+use codex_protocol::exec_output::bytes_to_string_smart_with_truncation;
 use codex_utils_pty::ProcessHandle;
 use codex_utils_pty::SpawnedProcess;
+use codex_utils_pty::StdinSendError;
 use codex_utils_pty::TerminalSize;
 use tokio::sync::Mutex;
 use tokio::sync::OwnedSemaphorePermit;
@@ -45,6 +47,11 @@ use codex_app_server_rpc::outgoing_message::RESOURCE_DELIVERY_TIMEOUT;
 
 const EXEC_TIMEOUT_EXIT_CODE: i32 = 124;
 const MAX_PENDING_STDIN_WRITES: usize = 32;
+// Decoded application-RPC input that has not yet reached PTY custody. The
+// command and process RPCs share this independently bounded staging budget.
+const MAX_PENDING_DECODED_STDIN_BYTES: usize = 32 * 1024 * 1024;
+static PENDING_DECODED_STDIN: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_PENDING_DECODED_STDIN_BYTES)));
 const OUTPUT_CHUNK_SIZE_HINT: usize = 64 * 1024;
 const OUTPUT_DELIVERY_MAX_QUEUED_BYTES: usize = 256 * 1024;
 const OUTPUT_DELIVERY_QUEUE_ITEMS: usize = 256;
@@ -98,12 +105,20 @@ pub(crate) async fn request_terminate_off_runtime(session: &Arc<ProcessHandle>) 
         })
 }
 
-pub(crate) async fn observe_process_exit(session: Arc<ProcessHandle>, exit_rx: oneshot::Receiver<i32>) -> i32 {
-    if let Some(code) = session.exit_code() { return code; }
-    if let Ok(code) = exit_rx.await { return code; }
-    tracing::error!(cleanup_pending = true, "native exit observer failed; retaining process ownership until confirmed exit");
+pub(crate) async fn observe_process_exit(
+    session: Arc<ProcessHandle>,
+    exit_rx: oneshot::Receiver<i32>,
+) -> Result<i32, &'static str> {
+    if let Some(code) = session.exit_code() { return Ok(code); }
+    if let Ok(code) = exit_rx.await { return Ok(code); }
+    if !session.exit_observation_lost() {
+        tracing::error!(cleanup_pending = true, "native exit observer failed; retaining process ownership until confirmed exit");
+    }
     loop {
-        if let Some(code) = session.exit_code() { return code; }
+        if let Some(code) = session.exit_code() { return Ok(code); }
+        if session.exit_observation_lost() {
+            return Err("native process exit status is unavailable; descendant shutdown is unconfirmed");
+        }
         if let Err(error) = request_terminate_off_runtime(&session).await {
             tracing::warn!(%error, "native exit recovery termination failed");
         }
@@ -220,6 +235,7 @@ enum CommandExecSession {
         control_tx: mpsc::Sender<CommandControlRequest>,
         write_tx: mpsc::Sender<StdinWriteRequest>,
         write_slots: Arc<Semaphore>,
+        tty: bool,
     },
 }
 
@@ -233,8 +249,14 @@ struct CommandControlRequest {
     response_tx: Option<oneshot::Sender<Result<(), JSONRPCErrorError>>>,
 }
 
+#[derive(Default)]
+pub(crate) struct PendingStdinDelta {
+    bytes: Vec<u8>,
+    pending: Option<OwnedSemaphorePermit>,
+}
+
 pub(crate) struct StdinWriteRequest {
-    pub(crate) delta: Vec<u8>,
+    pub(crate) delta: PendingStdinDelta,
     pub(crate) close_stdin: bool,
     pub(crate) response_tx: Option<oneshot::Sender<Result<(), JSONRPCErrorError>>>,
 }
@@ -432,6 +454,7 @@ impl CommandExecManager {
                             control_tx,
                             write_tx,
                             write_slots,
+                            tty,
                         }),
                     );
                     Ok(())
@@ -545,8 +568,15 @@ impl CommandExecManager {
         let CommandExecSession::Active {
             write_tx,
             write_slots,
+            tty,
             ..
         } = session;
+        // Unsupported PTY close must not admit the payload from the same RPC.
+        if tty && params.close_stdin {
+            return Err(invalid_request(
+                "terminal input cannot be half-closed; pipe EOF is not Ctrl-D",
+            ));
+        }
         let busy = || invalid_request("command/exec stdin write queue is full; retry after a pending write completes");
         let slot = write_slots.try_acquire_owned().map_err(|_| busy())?;
         let write_permit = write_tx.try_reserve_owned().map_err(|error| match error {
@@ -758,16 +788,16 @@ async fn run_command(params: RunCommandParams) {
         tokio::select! {
             biased;
             exit = &mut native_exit => {
-                break if matches!(expiration_outcome, Some(ExecExpirationOutcome::TimedOut)) {
+                break exit.map(|code| if matches!(expiration_outcome, Some(ExecExpirationOutcome::TimedOut)) {
                     EXEC_TIMEOUT_EXIT_CODE
-                } else { exit };
+                } else { code });
             }
             _ = async { if let Some(delivery) = termination_delivery.as_mut() { delivery.await; } },
                 if termination_delivery.is_some() => {
                 termination_delivery = None;
             }
             outcome = &mut expiration, if expiration_outcome.is_none() => {
-                if let Some(code) = session.exit_code() { break code; }
+                if let Some(code) = session.exit_code() { break Ok(code); }
                 expiration_outcome = Some(outcome);
                 termination_error = request_terminate_off_runtime(&session).await.err().map(|error| error.to_string());
                 termination_deadline = Some(tokio::time::Instant::now() + codex_app_server_rpc::outgoing_message::RESOURCE_DELIVERY_TIMEOUT);
@@ -817,7 +847,7 @@ async fn run_command(params: RunCommandParams) {
                     Some(CommandControlRequest { control, response_tx }) => {
                         let result = match control {
                             CommandControl::Resize { size } => {
-                                handle_process_resize(&session, size)
+                                handle_process_resize(&session, size).await
                             }
                             CommandControl::Terminate => request_terminate_off_runtime(&session)
                                 .await
@@ -905,6 +935,19 @@ async fn run_command(params: RunCommandParams) {
         if let Some(delivery) = termination_delivery { delivery.await; }
         return;
     }
+    let exit_code = match exit_code {
+        Ok(code) => code,
+        Err(message) => {
+            outgoing.send_error(request_id, internal_error(message)).await;
+            return;
+        }
+    };
+    let stdout_truncated = stdout_capture
+        .as_ref()
+        .is_some_and(|capture| capture.cap_reached || !capture.reached_eof);
+    let stderr_truncated = stderr_capture
+        .as_ref()
+        .is_some_and(|capture| capture.cap_reached || !capture.reached_eof);
     outgoing
         .send_response(
             request_id,
@@ -916,8 +959,8 @@ async fn run_command(params: RunCommandParams) {
                     .then(|| STANDARD.encode(&undelivered.stderr)),
                 stdout_capture,
                 stderr_capture,
-                stdout: bytes_to_string_smart(&undelivered.stdout),
-                stderr: bytes_to_string_smart(&undelivered.stderr),
+                stdout: bytes_to_string_smart_with_truncation(&undelivered.stdout, stdout_truncated),
+                stderr: bytes_to_string_smart_with_truncation(&undelivered.stderr, stderr_truncated),
             },
         )
         .await;
@@ -1247,16 +1290,36 @@ pub(crate) fn validate_stdin_delta_length(delta_base64: &str) -> Result<(), JSON
     Ok(())
 }
 
-pub(crate) fn decode_stdin_delta(delta_base64: &str) -> Result<Vec<u8>, JSONRPCErrorError> {
-    let max_bytes = codex_utils_pty::MAX_STDIN_CHUNK_BYTES;
+pub(crate) fn decode_stdin_delta(delta_base64: &str) -> Result<PendingStdinDelta, JSONRPCErrorError> {
     validate_stdin_delta_length(delta_base64)?;
-    let delta = STANDARD
-        .decode(delta_base64)
-        .map_err(|err| invalid_params(format!("invalid deltaBase64: {err}")))?;
-    if delta.len() > max_bytes {
-        return Err(invalid_params("stdin chunk exceeds the 4 MiB limit"));
+    if delta_base64.is_empty() {
+        return Ok(PendingStdinDelta::default());
     }
-    Ok(delta)
+    // Reserve the allocation's upper bound before decoding. Do not suspend in
+    // the per-process RPC lane; callers already handle a full write queue.
+    let allocation = delta_base64.len().div_ceil(4) * 3;
+    let pending = Arc::clone(&*PENDING_DECODED_STDIN)
+        .try_acquire_many_owned(allocation as u32)
+        .map_err(|_| {
+            invalid_request("stdin write queue is full; retry after a pending write completes")
+        })?;
+    let mut bytes = vec![0; allocation];
+    let actual = STANDARD
+        .decode_slice(delta_base64, &mut bytes)
+        .map_err(|err| invalid_params(format!("invalid deltaBase64: {err}")))?;
+    let limit = codex_utils_pty::MAX_STDIN_CHUNK_BYTES;
+    if actual > limit {
+        return Err(invalid_params(stdin_chunk_too_large(actual, limit)));
+    }
+    bytes.truncate(actual);
+    Ok(PendingStdinDelta {
+        bytes,
+        pending: Some(pending),
+    })
+}
+
+fn stdin_chunk_too_large(actual: usize, limit: usize) -> String {
+    format!("stdin chunk contains {actual} bytes; limit is {limit} bytes; input was not accepted")
 }
 
 pub(crate) fn spawn_stdin_writer(
@@ -1290,19 +1353,32 @@ pub(crate) fn spawn_stdin_writer(
 async fn handle_process_write(
     session: &ProcessHandle,
     stream_stdin: bool,
-    delta: Vec<u8>,
+    delta: PendingStdinDelta,
     close_stdin: bool,
     streaming_disabled_message: &'static str,
 ) -> Result<(), JSONRPCErrorError> {
     if !stream_stdin {
         return Err(invalid_request(streaming_disabled_message));
     }
-    if !delta.is_empty() {
-        session
-            .writer_sender()
-            .send(delta)
-            .await
-            .map_err(|_| invalid_request("stdin is already closed"))?;
+    {
+        let PendingStdinDelta {
+            bytes,
+            pending: _pending,
+        } = delta;
+        // Keep the staging charge until PTY custody takes over (or the write
+        // fails), but not while waiting to confirm EOF or send the RPC response.
+        if !bytes.is_empty() {
+            session
+                .writer_sender()
+                .send(bytes)
+                .await
+                .map_err(|error| match error {
+                    StdinSendError::Closed(_) => invalid_request("stdin is already closed"),
+                    StdinSendError::TooLarge { actual, limit, .. } => {
+                        invalid_params(stdin_chunk_too_large(actual, limit))
+                    }
+                })?;
+        }
     }
     if close_stdin {
         session
@@ -1313,12 +1389,13 @@ async fn handle_process_write(
     Ok(())
 }
 
-fn handle_process_resize(
-    session: &ProcessHandle,
+async fn handle_process_resize(
+    session: &Arc<ProcessHandle>,
     size: TerminalSize,
 ) -> Result<(), JSONRPCErrorError> {
     session
-        .resize(size)
+        .resize_async(size)
+        .await
         .map_err(|err| invalid_request(format!("failed to resize PTY: {err}")))
 }
 

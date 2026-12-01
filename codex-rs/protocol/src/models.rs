@@ -285,7 +285,10 @@ pub struct AdditionalPermissionProfile {
 
 impl AdditionalPermissionProfile {
     pub fn is_empty(&self) -> bool {
-        self.network.is_none() && self.file_system.is_none()
+        self.network.as_ref().is_none_or(NetworkPermissions::is_empty)
+            && self.file_system.as_ref().is_none_or(|file_system| {
+                file_system.is_empty() && file_system.glob_scan_max_depth.is_none()
+            })
     }
 }
 
@@ -848,7 +851,6 @@ pub enum ResponseInputItem {
         call_id: String,
         status: String,
         execution: String,
-        #[ts(type = "unknown[]")]
         tools: Vec<serde_json::Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -867,6 +869,11 @@ pub enum ContentItem {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         detail: Option<ImageDetail>,
+        /// Live admission requires this attachment; restored history is optional.
+        #[serde(skip)]
+        #[schemars(skip)]
+        #[ts(skip)]
+        required: bool,
     },
     OutputText {
         text: String,
@@ -1056,7 +1063,6 @@ pub enum ResponseItem {
         #[ts(optional)]
         status: Option<String>,
         execution: String,
-        #[ts(type = "unknown")]
         arguments: serde_json::Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -1122,7 +1128,6 @@ pub enum ResponseItem {
         call_id: Option<String>,
         status: String,
         execution: String,
-        #[ts(type = "unknown[]")]
         tools: Vec<serde_json::Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -1580,54 +1585,84 @@ const MAX_ALLOW_PREFIX_TEXT_BYTES: usize = 5000;
 const TRUNCATED_MARKER: &str = "...\n[Some commands were truncated]";
 
 pub fn format_allow_prefixes(prefixes: Vec<Vec<String>>) -> Option<String> {
-    let mut truncated = false;
-    if prefixes.len() > MAX_RENDERED_PREFIXES {
-        truncated = true;
-    }
-
-    let mut prefixes = prefixes;
-    prefixes.sort_by(|a, b| {
-        a.len()
-            .cmp(&b.len())
-            .then_with(|| prefix_combined_str_len(a).cmp(&prefix_combined_str_len(b)))
-            .then_with(|| a.cmp(b))
-    });
-
-    let full_text = prefixes
+    let mut prefixes: Vec<_> = prefixes
         .into_iter()
-        .take(MAX_RENDERED_PREFIXES)
-        .map(|prefix| format!("- {}", render_command_prefix(&prefix)))
-        .collect::<Vec<_>>()
-        .join("\n");
+        .map(|prefix| {
+            let bytes = prefix.iter().map(String::len).sum::<usize>();
+            (prefix.len(), bytes, prefix)
+        })
+        .collect();
+    prefixes.sort_unstable();
+    prefixes.dedup();
 
-    let mut output = full_text;
-    if output.len() > MAX_ALLOW_PREFIX_TEXT_BYTES {
-        let mut end = MAX_ALLOW_PREFIX_TEXT_BYTES;
-        while !output.is_char_boundary(end) {
-            end -= 1;
+    let mut output = Vec::new();
+    let mut entry_ends = Vec::new();
+    let mut truncated = prefixes.len() > MAX_RENDERED_PREFIXES;
+    for (_, raw_bytes, prefix) in prefixes.into_iter().take(MAX_RENDERED_PREFIXES) {
+        let start = output.len();
+        // Include quotes, separators, brackets and list prefix before touching
+        // any argument. Escaping can expand this lower bound.
+        let separator = usize::from(!output.is_empty());
+        let minimum = raw_bytes
+            .saturating_add(prefix.len().saturating_mul(2))
+            .saturating_add(prefix.len().saturating_sub(1).saturating_mul(2))
+            .saturating_add(4 + separator);
+        if minimum > MAX_ALLOW_PREFIX_TEXT_BYTES - start {
+            truncated = true;
+            break;
         }
-        output.truncate(end);
-        truncated = true;
+        if separator != 0 {
+            output.push(b'\n');
+        }
+        if write_command_prefix(&mut PrefixDisplayWriter(&mut output), &prefix).is_err() {
+            output.truncate(start);
+            truncated = true;
+            break;
+        }
+        entry_ends.push(output.len());
     }
 
+    let mut output = String::from_utf8(output).expect("JSON strings are UTF-8");
     if truncated {
-        Some(format!("{output}{TRUNCATED_MARKER}"))
-    } else {
-        Some(output)
+        while output.len() + usize::from(!output.is_empty()) + TRUNCATED_MARKER.len()
+            > MAX_ALLOW_PREFIX_TEXT_BYTES
+        {
+            entry_ends.pop();
+            output.truncate(entry_ends.last().copied().unwrap_or_default());
+        }
+        if !output.is_empty() {
+            output.push('\n');
+        }
+        output.push_str(TRUNCATED_MARKER);
+    }
+    Some(output)
+}
+
+struct PrefixDisplayWriter<'a>(&'a mut Vec<u8>);
+
+impl io::Write for PrefixDisplayWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > MAX_ALLOW_PREFIX_TEXT_BYTES - self.0.len() {
+            return Err(io::Error::other("approved prefix display limit exceeded"));
+        }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
-fn prefix_combined_str_len(prefix: &[String]) -> usize {
-    prefix.iter().map(String::len).sum()
-}
-
-fn render_command_prefix(prefix: &[String]) -> String {
-    let tokens = prefix
-        .iter()
-        .map(|token| serde_json::to_string(token).unwrap_or_else(|_| format!("{token:?}")))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("[{tokens}]")
+fn write_command_prefix(mut out: impl io::Write, prefix: &[String]) -> io::Result<()> {
+    out.write_all(b"- [")?;
+    for (index, token) in prefix.iter().enumerate() {
+        if index != 0 {
+            out.write_all(b", ")?;
+        }
+        serde_json::to_writer(&mut out, token).map_err(io::Error::other)?;
+    }
+    out.write_all(b"]")
 }
 
 fn should_serialize_reasoning_content(content: &Option<Vec<ReasoningItemContent>>) -> bool {
@@ -1802,6 +1837,7 @@ fn local_image_content_items(
     items.push(ContentItem::InputImage {
         image_url,
         detail: Some(detail),
+        required: false,
     });
     if label_number.is_some() {
         items.push(ContentItem::InputText {
@@ -1942,7 +1978,7 @@ fn web_search_query_detail(query: &Option<String>, queries: &Option<Vec<String>>
         .unwrap_or_else(|| {
             let items = queries.as_ref();
             let first = items
-                .and_then(|queries| queries.first())
+                .and_then(|queries| queries.iter().find(|query| !query.is_empty()))
                 .cloned()
                 .unwrap_or_default();
             if items.is_some_and(|queries| queries.len() > 1) && !first.is_empty() {
@@ -2000,51 +2036,128 @@ const LOCAL_PATH_CONTEXT_TOKEN_BUDGET: usize = 10_000;
 const LOCAL_PATH_CONTEXT_RETRY_AVOIDANCE_TOKEN_MARGIN: usize = 128;
 const LOCAL_PATH_CONTEXT_METADATA_OMISSION: &str = "<local_path_context_omission recovery=\"Select fewer paths or shorter path names; do not infer missing content\" />";
 
-fn render_local_path_context(
-    path: &Path,
-    content: &str,
-    token_budget: usize,
-    retry_margin: usize,
-) -> String {
-    // Escape the attribute delimiter, not native path separators as Rust Debug does.
-    let path = path.to_string_lossy();
-    let path = codex_utils_string::xml_attribute(&path);
-    let prefix = format!("<local_path_context path=\"{path}\">\n");
-    let suffix = "\n</local_path_context>";
-    let envelope_tokens = approx_token_count(&prefix) + approx_token_count(suffix);
-    let encoded = codex_utils_string::xml_text(content).to_string();
-    let content_tokens = approx_token_count(&encoded);
-    if envelope_tokens.saturating_add(content_tokens) <= token_budget.saturating_add(retry_margin) {
-        return format!("{prefix}{encoded}{suffix}");
-    }
+const LOCAL_PATH_CONTEXT_SUFFIX: &str = "\n</local_path_context>";
 
-    let omission = format!(
-        "\n<local_path_context_omission estimated_original_content_tokens={content_tokens} \
-         recovery=\"read the original local path above; do not infer missing content\" />"
-    );
-    let metadata_tokens = envelope_tokens + approx_token_count(&omission);
-    if metadata_tokens > token_budget {
-        return LOCAL_PATH_CONTEXT_METADATA_OMISSION.to_string();
-    }
-    // These pieces are separated by whitespace, so the sum of their estimates
-    // bounds the joined estimate. The truncator already includes its own marker.
-    // Clip source, then encode. Cutting an encoded entity would lose the exact
-    // meaning of the delivered prefix/tail, and pre-escape budgets can overrun.
-    let mut low = 0;
-    let mut high = token_budget - metadata_tokens;
-    let mut bounded_content = String::new();
-    while low < high {
-        let budget = low + (high - low).div_ceil(2);
-        let candidate = truncate_middle_with_token_budget(content, budget).0;
-        let candidate = codex_utils_string::xml_text(&candidate).to_string();
-        if approx_token_count(&candidate) + metadata_tokens <= token_budget {
-            low = budget;
-            bounded_content = candidate;
-        } else {
-            high = budget - 1;
+struct LocalPathDemand {
+    prefix: String,
+    omission: String,
+    full_tokens: usize,
+    metadata_tokens: usize,
+}
+
+impl LocalPathDemand {
+    fn new(path: &Path, content: &str) -> Self {
+        // Escape the attribute delimiter, not native path separators as Rust Debug does.
+        let path = path.to_string_lossy();
+        let path = codex_utils_string::xml_attribute(&path);
+        let prefix = format!("<local_path_context path=\"{path}\">\n");
+        let content_tokens = codex_utils_string::TokenCountEstimate::from_byte_count(
+            codex_utils_string::xml_text_len(content),
+        )
+        .tokens();
+        let omission = format!(
+            "\n<local_path_context_omission estimated_original_content_tokens={content_tokens} \
+             recovery=\"read the original local path above; do not infer missing content\" />"
+        );
+        let envelope_tokens =
+            approx_token_count(&prefix) + approx_token_count(LOCAL_PATH_CONTEXT_SUFFIX);
+        Self {
+            prefix,
+            full_tokens: envelope_tokens.saturating_add(content_tokens),
+            metadata_tokens: envelope_tokens + approx_token_count(&omission),
+            omission,
         }
     }
-    format!("{prefix}{bounded_content}{omission}{suffix}")
+
+    fn minimum(&self) -> usize {
+        self.full_tokens.min(self.metadata_tokens)
+    }
+
+    fn render(self, content: &str, token_budget: usize) -> String {
+        let Self {
+            prefix,
+            omission,
+            full_tokens,
+            metadata_tokens,
+        } = self;
+        let suffix = LOCAL_PATH_CONTEXT_SUFFIX;
+        if full_tokens <= token_budget {
+            let encoded = codex_utils_string::xml_text(content);
+            return format!("{prefix}{encoded}{suffix}");
+        }
+
+        // Clip source, then encode. Cutting an encoded entity would change
+        // the meaning of the delivered prefix/tail.
+        let mut low = 0;
+        let mut high = token_budget - metadata_tokens;
+        let mut bounded_content = String::new();
+        while low < high {
+            let budget = low + (high - low).div_ceil(2);
+            let candidate = truncate_middle_with_token_budget(content, budget).0;
+            let candidate_tokens = codex_utils_string::TokenCountEstimate::from_byte_count(
+                codex_utils_string::xml_text_len(&candidate),
+            )
+            .tokens();
+            if candidate_tokens + metadata_tokens <= token_budget {
+                low = budget;
+                bounded_content = candidate;
+            } else {
+                high = budget - 1;
+            }
+        }
+        let bounded_content = codex_utils_string::xml_text(&bounded_content);
+        format!("{prefix}{bounded_content}{omission}{suffix}")
+    }
+}
+
+fn local_path_budgets(demands: &[LocalPathDemand]) -> Vec<Option<usize>> {
+    let budget = LOCAL_PATH_CONTEXT_TOKEN_BUDGET;
+    if let [demand] = demands
+        && demand.full_tokens <= budget + LOCAL_PATH_CONTEXT_RETRY_AVOIDANCE_TOKEN_MARGIN
+    {
+        return vec![Some(demand.full_tokens)];
+    }
+    let sum = |cost: fn(&LocalPathDemand) -> usize| {
+        demands.iter().map(cost).fold(0usize, usize::saturating_add)
+    };
+    if sum(|demand| demand.full_tokens) <= budget {
+        return demands.iter().map(|demand| Some(demand.full_tokens)).collect();
+    }
+
+    let mut remaining = budget;
+    let mut order: Vec<_> = (0..demands.len()).collect();
+    let mut budgets = vec![None; demands.len()];
+    if sum(LocalPathDemand::minimum) > budget {
+        // When even the path-specific notices cannot all fit, keep as many
+        // identified entries as possible and reserve one shared omission notice.
+        remaining -= approx_token_count(LOCAL_PATH_CONTEXT_METADATA_OMISSION);
+        order.sort_unstable_by_key(|&index| (demands[index].minimum(), index));
+        order.retain(|&index| {
+            let cost = demands[index].minimum();
+            if cost > remaining {
+                return false;
+            }
+            budgets[index] = Some(cost);
+            remaining -= cost;
+            true
+        });
+    } else {
+        for (slot, demand) in budgets.iter_mut().zip(demands) {
+            *slot = Some(demand.minimum());
+            remaining -= demand.minimum();
+        }
+    }
+
+    // Distribute the remaining content budget fairly after reserving the path
+    // envelopes. Small entries finish first and leave their share to others.
+    order.sort_unstable_by_key(|&index| demands[index].full_tokens - demands[index].minimum());
+    for (position, &index) in order.iter().enumerate() {
+        let share = remaining / (order.len() - position);
+        let extra = (demands[index].full_tokens - demands[index].minimum()).min(share);
+        budgets[index] = Some(demands[index].minimum() + extra);
+        remaining -= extra;
+    }
+    budgets
 }
 
 impl ResponseInputItem {
@@ -2082,52 +2195,16 @@ impl ResponseInputItem {
         mut local_image: impl FnMut(&Path, usize, ImageDetail) -> Vec<ContentItem>,
     ) -> Self {
         let mut image_index = 0;
-        let path_demands: Vec<usize> = items
+        let path_demands: Vec<_> = items
             .iter()
             .filter_map(|item| match item {
-                UserInput::LocalPath { path, content } => {
-                    let path = path.to_string_lossy();
-                    let path = codex_utils_string::xml_attribute(&path);
-                    Some(
-                        approx_token_count(&format!("<local_path_context path=\"{path}\">\n"))
-                            .saturating_add(approx_token_count(
-                                &codex_utils_string::xml_text(content).to_string(),
-                            ))
-                            .saturating_add(approx_token_count("\n</local_path_context>")),
-                    )
-                }
+                UserInput::LocalPath { path, content } => Some(LocalPathDemand::new(path, content)),
                 _ => None,
             })
             .collect();
-        let path_count = path_demands.len();
-        let mut remaining_path_tokens = LOCAL_PATH_CONTEXT_TOKEN_BUDGET;
-        // Preserve the existing marginal-overage behavior for one selected path;
-        // multiple paths must not multiply that allowance.
-        let retry_margin = if path_count == 1 {
-            LOCAL_PATH_CONTEXT_RETRY_AVOIDANCE_TOKEN_MARGIN
-        } else {
-            0
-        };
-        let omit_path_group = path_count
-            > LOCAL_PATH_CONTEXT_TOKEN_BUDGET
-                / approx_token_count(LOCAL_PATH_CONTEXT_METADATA_OMISSION);
+        let path_budgets = local_path_budgets(&path_demands);
+        let mut paths = path_demands.into_iter().zip(path_budgets);
         let mut path_group_omission_emitted = false;
-        // Allocate before rendering so presentation order loses no evidence.
-        let mut demand_order: Vec<usize> = (0..path_count).collect();
-        demand_order.sort_unstable_by_key(|&index| path_demands[index]);
-        let mut path_budgets = vec![0; path_count];
-        for (position, &index) in demand_order.iter().enumerate() {
-            let share = remaining_path_tokens / (path_count - position);
-            if path_demands[index] > share {
-                for &remaining_index in &demand_order[position..] {
-                    path_budgets[remaining_index] = share;
-                }
-                break;
-            }
-            path_budgets[index] = path_demands[index];
-            remaining_path_tokens -= path_demands[index];
-        }
-        let mut path_budgets = path_budgets.into_iter();
         Self::Message {
             role: "user".to_string(),
             content: items
@@ -2142,6 +2219,7 @@ impl ResponseInputItem {
                         vec![ContentItem::InputImage {
                             image_url,
                             detail: Some(detail),
+                            required: false,
                         }]
                     }
                     UserInput::LocalImage { path, detail, .. } => {
@@ -2149,22 +2227,16 @@ impl ResponseInputItem {
                         let detail = detail.unwrap_or(DEFAULT_IMAGE_DETAIL);
                         local_image(&path, image_index, detail)
                     }
-                    UserInput::LocalPath { path, content } => {
-                        if omit_path_group {
-                            if path_group_omission_emitted {
-                                return Vec::new();
+                    UserInput::LocalPath { content, .. } => {
+                        let (demand, budget) = paths.next().expect("one demand per local path");
+                        let text = match budget {
+                            Some(budget) => demand.render(&content, budget),
+                            None if path_group_omission_emitted => return Vec::new(),
+                            None => {
+                                path_group_omission_emitted = true;
+                                LOCAL_PATH_CONTEXT_METADATA_OMISSION.to_string()
                             }
-                            path_group_omission_emitted = true;
-                            return vec![ContentItem::InputText {
-                                text: LOCAL_PATH_CONTEXT_METADATA_OMISSION.to_string(),
-                            }];
-                        }
-                        let text = render_local_path_context(
-                            &path,
-                            &content,
-                            path_budgets.next().unwrap_or_default(),
-                            retry_margin,
-                        );
+                        };
                         vec![ContentItem::InputText { text }]
                     }
                     UserInput::Skill { .. } | UserInput::Mention { .. } => Vec::new(), // Tool bodies are injected later in core
@@ -2470,6 +2542,11 @@ impl CallToolResult {
         self.is_error != Some(true)
     }
 
+    /// Whether provider projection leaves original binary content in the raw result.
+    pub fn has_omitted_binary_content(&self) -> bool {
+        self.content.iter().any(|item| omitted_mcp_binary(item).is_some())
+    }
+
     pub fn as_function_call_output_payload(&self) -> FunctionCallOutputPayload {
         mcp_items_to_function_call_output_payload(
             convert_mcp_content_to_items(&self.content),
@@ -2567,6 +2644,32 @@ enum McpContent {
     Unknown,
 }
 
+// Keep this check shared between the diagnostic projection and raw-result
+// retention. Do not treat arbitrary JSON (e.g. resource links) as binary.
+fn omitted_mcp_binary(content: &serde_json::Value) -> Option<&'static str> {
+    let object = content.as_object()?;
+    match object.get("type")?.as_str()? {
+        "audio" => Some("MCP audio omitted: the model interface does not accept audio tool output."),
+        "resource" if object.get("resource").is_some_and(|resource| {
+            resource.get("blob").is_some_and(|blob| !blob.is_null())
+        }) => Some("MCP binary resource omitted: the model interface does not accept resource bytes."),
+        "image" if !has_mcp_image_fields(object) => {
+            Some("Malformed MCP image omitted: expected string image data and at most one MIME type.")
+        }
+        _ => None,
+    }
+}
+
+fn has_mcp_image_fields(object: &serde_json::Map<String, serde_json::Value>) -> bool {
+    object.get("data").is_some_and(serde_json::Value::is_string)
+        // Serde rejects duplicate aliases even when one value is null.
+        && !(object.contains_key("mimeType") && object.contains_key("mime_type"))
+        && object
+            .get("mimeType")
+            .or_else(|| object.get("mime_type"))
+            .is_none_or(|value| value.is_null() || value.is_string())
+}
+
 /// Validate before moving fields so malformed content remains intact for the
 /// same public-JSON fallback used by the borrowed conversion.
 fn take_mcp_content(content: &mut serde_json::Value) -> Option<McpContent> {
@@ -2589,14 +2692,7 @@ fn take_mcp_content(content: &mut serde_json::Value) -> Option<McpContent> {
             meta: object.remove("_meta"),
         });
     }
-    // Serde rejects duplicate aliases even when one value is null.
-    if !object.get("data").is_some_and(serde_json::Value::is_string)
-        || (object.contains_key("mimeType") && object.contains_key("mime_type"))
-        || object
-            .get("mimeType")
-            .or_else(|| object.get("mime_type"))
-            .is_some_and(|value| !value.is_null() && !value.is_string())
-    {
+    if !has_mcp_image_fields(object) {
         return None;
     }
     let data = match object.remove("data")? {
@@ -2682,6 +2778,17 @@ fn convert_mcp_content_item(
             }
         }
         Some(McpContent::Unknown) | None => {
+            if let Some(notice) = omitted_mcp_binary(&content) {
+                let resource_text = content
+                    .get("resource")
+                    .and_then(|resource| resource.get("text"))
+                    .and_then(serde_json::Value::as_str);
+                let text = match resource_text {
+                    Some(text) => format!("{text}\n{notice}"),
+                    None => notice.to_string(),
+                };
+                return FunctionCallOutputContentItem::InputText { text };
+            }
             if let Some(object) = content.to_mut().as_object_mut() {
                 object.remove("_meta");
             }

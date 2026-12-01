@@ -17,10 +17,15 @@ use codex_terminal_detection::user_agent;
 use http::HeaderMap;
 use http::HeaderValue;
 use http::header::USER_AGENT;
+use std::future::Future;
+use std::future::poll_fn;
 use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::RwLock;
+use std::task::Poll;
+use std::time::Duration;
+use tokio::time::Instant;
 
 use crate::outbound_proxy::AuthRouteConfig;
 
@@ -448,46 +453,85 @@ pub(crate) async fn create_raw_auth_client(
     .map_err(std::io::Error::other)?
 }
 
-/// Builds the default Codex HTTP client wrapper for an auth endpoint.
+/// Builds a fixed, no-redirect Codex client for an auth endpoint.
 pub(crate) async fn create_default_auth_client(
     endpoint: &str,
     auth_route_config: &AuthRouteConfig,
 ) -> std::io::Result<HttpClient> {
-    let factory = auth_route_config.http_client_factory().clone();
+    let factory = auth_route_config.http_client_factory();
+    let resolve_system_proxy = factory.outbound_proxy_policy()
+        == OutboundProxyPolicy::RespectSystemProxy
+        && !is_sandboxed();
+    if resolve_system_proxy
+        && url::Url::parse(endpoint).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none()
+        })
+    {
+        // Use the shared resolver and its warm cache without occupying the process-wide
+        // client-build permit. Keep this pool local so new auth operations still see changed
+        // process CA files and a detached TLS build cannot block another client build.
+        return create_default_auth_client_pool(auth_route_config)
+            .client_for_url(endpoint)
+            .await
+            .map_err(std::io::Error::other);
+    }
+
+    let factory = factory.clone();
     let endpoint = endpoint.to_owned();
-    let serialize_build = matches!(
-        factory.outbound_proxy_policy(),
-        OutboundProxyPolicy::RespectSystemProxy
-    ) && !is_sandboxed();
-    let permit = if serialize_build {
-        Some(
-            ROUTE_AWARE_CLIENT_BUILD_PERMIT
-                .acquire()
-                .await
-                .map_err(std::io::Error::other)?,
-        )
-    } else {
-        None
-    };
     tokio::task::spawn_blocking(move || {
-        let _permit = permit;
         let builder = default_http_client_builder()
             .without_request_logging()
             .without_redirects();
-        if matches!(
-            factory.outbound_proxy_policy(),
-            OutboundProxyPolicy::ReqwestDefault
-        ) || is_sandboxed()
-        {
-            build_default_client(builder).map_err(std::io::Error::other)
-        } else {
+        if resolve_system_proxy {
+            // Retain the concrete builder's URL handling for endpoint overrides rejected
+            // by the pool's URL validator.
             builder
                 .build_respecting_outbound_proxy_policy(&factory, &endpoint, ClientRouteClass::Auth)
                 .map_err(std::io::Error::from)
+        } else {
+            build_default_client(builder).map_err(std::io::Error::other)
         }
     })
     .await
     .map_err(std::io::Error::other)?
+}
+
+/// One budget for a fixed auth call, including client preparation and response body I/O.
+pub(crate) struct AuthRequestDeadline(Instant);
+
+impl AuthRequestDeadline {
+    pub(crate) fn new(timeout: Duration) -> Self {
+        Self(Instant::now() + timeout)
+    }
+
+    pub(crate) fn remaining(&self) -> std::io::Result<Duration> {
+        self.0
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(Self::timed_out)
+    }
+
+    pub(crate) async fn run<T>(&self, operation: impl Future<Output = T>) -> std::io::Result<T> {
+        let mut operation = std::pin::pin!(operation);
+        let enforce_deadline = poll_fn(|cx| {
+            // The timer can poll a ready inner future first. Do not start or resume I/O
+            // once the budget is spent.
+            if Instant::now() >= self.0 {
+                return Poll::Ready(Err(Self::timed_out()));
+            }
+            operation.as_mut().poll(cx).map(Ok)
+        });
+        tokio::time::timeout_at(self.0, enforce_deadline)
+            .await
+            .map_err(|_| Self::timed_out())?
+    }
+
+    fn timed_out() -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "auth HTTP request timed out")
+    }
 }
 
 pub fn default_headers() -> HeaderMap {

@@ -184,7 +184,7 @@ struct CapturedRolloutItem {
 
 #[derive(Clone, Debug)]
 enum CapturedRolloutPayload {
-    Canonical(RolloutItem),
+    Canonical(Arc<RolloutItem>),
     Artifact(Arc<CapturedRolloutArtifact>),
 }
 
@@ -200,7 +200,7 @@ impl CapturedRolloutItem {
     fn new(item: RolloutItem, captured_at: OffsetDateTime) -> Self {
         Self {
             captured_at,
-            item: CapturedRolloutPayload::Canonical(item),
+            item: CapturedRolloutPayload::Canonical(Arc::new(item)),
             diagnostic_origin: None,
             admission: None,
         }
@@ -208,7 +208,7 @@ impl CapturedRolloutItem {
 
     fn canonical_item(&self) -> Option<&RolloutItem> {
         match &self.item {
-            CapturedRolloutPayload::Canonical(item) => Some(item),
+            CapturedRolloutPayload::Canonical(item) => Some(item.as_ref()),
             CapturedRolloutPayload::Artifact(_) => None,
         }
     }
@@ -218,7 +218,7 @@ impl CapturedRolloutItem {
     fn with_item(&self, item: RolloutItem) -> Self {
         Self {
             captured_at: self.captured_at,
-            item: CapturedRolloutPayload::Canonical(item),
+            item: CapturedRolloutPayload::Canonical(Arc::new(item)),
             diagnostic_origin: self.diagnostic_origin.clone(),
             admission: self.admission.clone(),
         }
@@ -293,10 +293,33 @@ impl Drop for RolloutLeaseCustody {
     }
 }
 
+/// Some records were handed to the writer before an ordered batch failed.
+/// This is a queue-ownership boundary, not a durability acknowledgement.
+#[derive(Debug, thiserror::Error)]
+#[error("rollout batch failed after accepting {accepted} of {total} records; do not replay the accepted prefix: {source}")]
+pub struct RolloutBatchAdmissionError {
+    pub accepted: usize,
+    pub total: usize,
+    #[source]
+    source: IoError,
+}
+
 const MAX_PENDING_ROLLOUT_BYTES: usize = 64 * 1024 * 1024;
 
 fn rollout_admission_bytes(items: &[RolloutItem]) -> std::io::Result<u32> {
     serialized_admission_bytes(items, items.len())
+}
+
+// Zero selects direct artifact spooling instead of retaining a full item.
+fn ordered_item_admission_bytes(item: &RolloutItem) -> std::io::Result<u32> {
+    match rollout_admission_bytes(std::slice::from_ref(item)) {
+        Ok(charge) => Ok(charge),
+        Err(_) if crate::payload_artifact::is_spooled_before_admission(item) => {
+            crate::payload_artifact::validate_replay_size(item)?;
+            Ok(0)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn serialized_admission_bytes(
@@ -321,7 +344,9 @@ fn serialized_admission_bytes(
     // Account for decoded structure as well as payload bytes. Count before
     // cloning, without allocating a second serialized copy of the batch.
     let mut counter =
-        Counter(count.saturating_mul(std::mem::size_of::<CapturedRolloutItem>() + 256));
+        Counter(count.saturating_mul(
+            std::mem::size_of::<CapturedRolloutItem>() + std::mem::size_of::<RolloutItem>() + 256,
+        ));
     serde_json::to_writer(&mut counter, items).map_err(IoError::other)?;
     Ok(counter.0 as u32)
 }
@@ -845,7 +870,7 @@ impl RolloutRecorder {
             config,
             RolloutRecorderParams::resume(path),
             None,
-            Some((writer, manifests)),
+            Some((writer, manifests, expected_thread)),
             lease,
         )
         .await?;
@@ -856,14 +881,14 @@ impl RolloutRecorder {
         config: &impl RolloutConfigView,
         params: RolloutRecorderParams,
         known_repository_context: Option<Option<RepositoryContext>>,
-        resumed: Option<(JsonlWriter, crate::ToolManifestDictionary)>,
+        resumed: Option<(JsonlWriter, crate::ToolManifestDictionary, ThreadId)>,
         writer_lease: Option<Arc<std::fs::File>>,
     ) -> std::io::Result<Self> {
         // Session metadata and turn identity both record the executable hash;
         // start it now rather than on the first turn.
         codex_utils_build_info::prehash_executable();
         let _ = codex_protocol::timing::observations::prepare_terminal_lane();
-        let (writer, deferred_log_file_info, rollout_path, meta, tool_manifests) = match params {
+        let (writer, deferred_log_file_info, rollout_path, meta, tool_manifests, thread_id) = match params {
             RolloutRecorderParams::Create {
                 session_id,
                 conversation_id,
@@ -928,14 +953,15 @@ impl RolloutRecorder {
                     path,
                     Some(session_meta),
                     crate::ToolManifestDictionary::default(),
+                    Some(thread_id),
                 )
             }
             RolloutRecorderParams::Resume { path } => {
-                let (path, writer, tool_manifests) = if let Some((writer, manifests)) = resumed {
-                    (path, writer, manifests)
+                let (path, writer, tool_manifests, thread_id) = if let Some((writer, manifests, thread_id)) = resumed {
+                    (path, writer, manifests, Some(thread_id))
                 } else {
                     let mut tool_manifests = crate::ToolManifestDictionary::default();
-                    let (path, writer, _) = open_rollout_for_append_with_replay(
+                    let (path, writer, integrity) = open_rollout_for_append_with_replay(
                         path.as_path(), |item, _| {
                             if let RolloutItem::ToolManifest(manifest) = item
                                 && let Err(err) = tool_manifests.apply(&manifest)
@@ -944,9 +970,9 @@ impl RolloutRecorder {
                             }
                         },
                     ).await?;
-                    (path, writer, tool_manifests)
+                    (path, writer, tool_manifests, integrity.and_then(|(id, ..)| id))
                 };
-                (Some(writer), None, path, None, tool_manifests)
+                (Some(writer), None, path, None, tool_manifests, thread_id)
             }
         };
 
@@ -981,6 +1007,7 @@ impl RolloutRecorder {
                 cwd,
                 known_repository_context,
                 rollout_path_for_spawn.clone(),
+                thread_id,
                 tool_manifests,
                 Arc::clone(&writer_task_for_spawn),
             )
@@ -1029,57 +1056,76 @@ impl RolloutRecorder {
             .await
     }
 
+    /// A bulk failure can carry a `RolloutBatchAdmissionError` as the inner
+    /// I/O error. Do not resubmit records already handed to the writer.
     pub async fn record_canonical_items_ordered_with_origins(
         &self,
         items: &[RolloutItem],
         origins: &DiagnosticOriginSource,
     ) -> std::io::Result<()> {
-        let admission_bytes = rollout_admission_bytes(items);
-        if let Err(batch_error) = admission_bytes {
-            // Validate every individual item before accepting any prefix. Bulk
-            // inheritance may exceed admission even though each record fits.
-            let individual_charge = |item, admission| match admission {
-                Ok(charge) => Ok(charge),
-                Err(_) if crate::payload_artifact::is_spooled_before_admission(item) => {
-                    crate::payload_artifact::validate_replay_size(item)?;
-                    Ok(0) // Spool this record instead of cloning its body into the queue.
-                }
-                Err(error) => Err(error),
-            };
-            let charges = if let [item] = items {
-                // The failed batch check already measured this exact singleton.
-                vec![individual_charge(item, Err(batch_error))?]
+        let mut accepted = 0;
+        self.submit_ordered_batch(items, origins, &mut accepted).await.map_err(|source| {
+            if accepted == 0 {
+                source
             } else {
-                items
-                    .iter()
-                    .map(|item| {
-                        individual_charge(item, rollout_admission_bytes(std::slice::from_ref(item)))
-                    })
-                    .collect::<std::io::Result<Vec<_>>>()?
+                IoError::new(source.kind(), RolloutBatchAdmissionError {
+                    accepted,
+                    total: items.len(),
+                    source,
+                })
+            }
+        })
+    }
+
+    async fn submit_ordered_batch(
+        &self,
+        items: &[RolloutItem],
+        origins: &DiagnosticOriginSource,
+        accepted: &mut usize,
+    ) -> std::io::Result<()> {
+        // Size each body only once even when the total exceeds admission.
+        // Complete preflight before handing off any part of a bulk batch.
+        let mut charges = Vec::new();
+        let mut batch_bytes = if items.is_empty() { 8usize } else { 4usize };
+        let mut since_yield = 0usize;
+        let mut needs_spool = false;
+        for (index, item) in items.iter().enumerate() {
+            let charge = if matches!(item, RolloutItem::ContextReplay { .. }) {
+                // The capture tree is immutable and Arc-backed; offload its
+                // sizing without copying an unadmitted body.
+                let item = item.clone();
+                tokio::task::spawn_blocking(move || ordered_item_admission_bytes(&item))
+                    .await
+                    .map_err(IoError::other)??
+            } else {
+                ordered_item_admission_bytes(item)?
             };
-            let mut start = 0;
-            let mut charge = 0usize;
-            for (index, next) in charges.into_iter().enumerate() {
-                if next == 0 {
-                    if index > start {
-                        self.record_canonical_items_with_admission(
-                            &items[start..index],
-                            Some(charge as u32),
-                            origins,
-                            start,
-                        )
-                        .await?;
-                    }
-                    // Release preceding lazy/failed-write admission before staging.
-                    self.persist().await?;
-                    self.record_replay_artifact(&items[index]).await?;
-                    self.persist().await?;
-                    start = index + 1;
-                    charge = 0;
-                    continue;
-                }
-                let next = next as usize;
-                if index > start && charge.saturating_add(next) > MAX_PENDING_ROLLOUT_BYTES / 2 {
+            needs_spool |= charge == 0;
+            if items.len() > 1 || charge == 0 {
+                charges.push(charge);
+            }
+            // Each singleton contains two brackets; a batch contains two
+            // brackets total and one comma between items. Bytes charge 4x.
+            batch_bytes = batch_bytes.saturating_add((charge as usize).saturating_sub(4));
+            since_yield = since_yield.saturating_add(charge as usize);
+            if index + 1 < items.len()
+                && (charge == 0 || since_yield >= 1024 * 1024 || index % 256 == 255)
+            {
+                tokio::task::yield_now().await;
+                since_yield = 0;
+            }
+        }
+        if !needs_spool && batch_bytes <= MAX_PENDING_ROLLOUT_BYTES {
+            return self
+                .record_canonical_items_with_admission(items, Some(batch_bytes as u32), origins, 0)
+                .await;
+        }
+
+        let mut start = 0;
+        let mut charge = 0usize;
+        for (index, next) in charges.into_iter().enumerate() {
+            if next == 0 {
+                if index > start {
                     self.record_canonical_items_with_admission(
                         &items[start..index],
                         Some(charge as u32),
@@ -1087,25 +1133,41 @@ impl RolloutRecorder {
                         start,
                     )
                     .await?;
-                    // Lazy pending items release admission only after materialization.
-                    // No enqueue gate is held across this barrier.
-                    self.persist().await?;
-                    start = index;
-                    charge = 0;
+                    *accepted = index;
                 }
-                charge = charge.saturating_add(next);
+                // Release preceding lazy/failed-write admission before staging.
+                self.persist().await?;
+                self.record_replay_artifact(&items[index]).await?;
+                *accepted = index + 1;
+                self.persist().await?;
+                start = index + 1;
+                charge = 0;
+                continue;
             }
-            if start < items.len() {
-                self.record_canonical_items_with_admission(&items[start..], Some(charge as u32), origins, start)
-                    .await?;
+            let next = next as usize;
+            if index > start && charge.saturating_add(next) > MAX_PENDING_ROLLOUT_BYTES / 2 {
+                self.record_canonical_items_with_admission(
+                    &items[start..index],
+                    Some(charge as u32),
+                    origins,
+                    start,
+                )
+                .await?;
+                *accepted = index;
+                // Lazy pending items release admission only after materialization.
+                // No enqueue gate is held across this barrier.
+                self.persist().await?;
+                start = index;
+                charge = 0;
             }
-            return self.persist().await;
+            charge = charge.saturating_add(next);
         }
-        // Queue admission transfers ownership and preserves ordering with
-        // barriers/shutdown under the enqueue gate. Do not wait for preceding
-        // disk writes here; durability still requires an explicit barrier.
-        self.record_canonical_items_with_admission(items, Some(admission_bytes?), origins, 0)
-            .await
+        if start < items.len() {
+            self.record_canonical_items_with_admission(&items[start..], Some(charge as u32), origins, start)
+                .await?;
+            *accepted = items.len();
+        }
+        self.persist().await
     }
 
     async fn record_replay_artifact(&self, item: &RolloutItem) -> std::io::Result<()> {
@@ -1356,6 +1418,21 @@ impl RolloutRecorder {
         Vec<crate::PayloadDependencyVersion>,
         DiagnosticOrigins,
     )> {
+        Self::load_rollout_items_observed(path, capture_payload_versions, capture_origins, |_, _| {}).await
+    }
+
+    pub(crate) async fn load_rollout_items_observed(
+        path: &Path,
+        capture_payload_versions: bool,
+        capture_origins: bool,
+        mut observe: impl FnMut(&RolloutItem, usize),
+    ) -> std::io::Result<(
+        Vec<RolloutItem>,
+        Option<ThreadId>,
+        usize,
+        Vec<crate::PayloadDependencyVersion>,
+        DiagnosticOrigins,
+    )> {
         let mut items = Vec::new();
         let mut origins = DiagnosticOrigins::new();
         let (thread_id, parse_errors, trailing_partial_records, unresolved_payloads, versions) =
@@ -1366,7 +1443,8 @@ impl RolloutRecorder {
                 true,
                 capture_origins,
                 None,
-                |item, _, origin| {
+                |item, record_number, origin| {
+                    observe(&item, record_number);
                     if !matches!(item, RolloutItem::ContextReplay { .. }) {
                         if let Some(origin) = origin {
                             origins.insert(items.len(), origin);
@@ -2220,6 +2298,8 @@ struct RolloutWriterState {
     deferred_log_file_info: Option<LogFileInfo>,
     pending_items: Vec<CapturedRolloutItem>,
     meta: Option<SessionMeta>,
+    prepared_meta: Option<CapturedRolloutItem>,
+    thread_id: Option<ThreadId>,
     cwd: PathBuf,
     known_repository_context: Option<Option<RepositoryContext>>,
     rollout_path: PathBuf,
@@ -2234,6 +2314,7 @@ struct RolloutWriterState {
 }
 
 impl RolloutWriterState {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         writer: Option<JsonlWriter>,
         deferred_log_file_info: Option<LogFileInfo>,
@@ -2241,6 +2322,7 @@ impl RolloutWriterState {
         cwd: PathBuf,
         known_repository_context: Option<Option<RepositoryContext>>,
         rollout_path: PathBuf,
+        thread_id: Option<ThreadId>,
         tool_manifests: crate::ToolManifestDictionary,
     ) -> Self {
         let residency = writer.as_ref().map(|writer| {
@@ -2259,6 +2341,8 @@ impl RolloutWriterState {
             deferred_log_file_info,
             pending_items: Vec::new(),
             meta,
+            prepared_meta: None,
+            thread_id,
             cwd,
             known_repository_context,
             rollout_path,
@@ -2359,7 +2443,7 @@ impl RolloutWriterState {
 
         let observation = if observations::terminal_enabled() {
             observations::TerminalSpan::start_durable_rollout(
-                &self.meta.as_ref().map(|meta| meta.id.to_string()).unwrap_or_default(),
+                &self.thread_id.map(|id| id.to_string()).unwrap_or_default(),
             )
         } else {
             None
@@ -2530,20 +2614,20 @@ impl RolloutWriterState {
             // dictionary; each record keeps the capture time it arrived with.
             let mut rebased_items = self.pending_items.clone();
             for captured in &mut rebased_items {
-                let CapturedRolloutPayload::Canonical(RolloutItem::ToolManifest(manifest)) =
-                    &mut captured.item
-                else {
+                let Some(RolloutItem::ToolManifest(manifest)) = captured.canonical_item() else {
                     continue;
                 };
                 let Some(full) = known_manifests.manifest(&manifest.hash).cloned() else {
                     continue;
                 };
-                *manifest = persisted_tool_manifests
+                let rebased = persisted_tool_manifests
                     .encode(manifest.hash.clone(), full)
                     .map_err(IoError::other)?;
+                *captured = captured.with_item(RolloutItem::ToolManifest(rebased));
             }
             if has_session_meta {
                 self.meta = None;
+                self.prepared_meta = None;
             }
             self.pending_items = rebased_items;
             self.tool_manifests = persisted_tool_manifests;
@@ -2595,6 +2679,11 @@ impl RolloutWriterState {
             return Ok(());
         }
         self.ensure_writer_open().await?;
+        // Enrich once outside the byte-write lock. Reconciliation can still
+        // discard this candidate if another append already published metadata.
+        if self.meta.is_some() && self.prepared_meta.is_none() {
+            self.prepared_meta = self.session_meta_item_if_needed().await?;
+        }
         let path = self.rollout_path.clone();
         let write_lock = tokio::task::spawn_blocking(move || {
             compression::lock_rollout_for_write_blocking(&path)
@@ -2602,7 +2691,7 @@ impl RolloutWriterState {
         .await
         .map_err(IoError::other)??;
         self.reconcile_initial_state().await?;
-        let session_meta_item = self.session_meta_item_if_needed().await?;
+        let writing_meta = self.prepared_meta.is_some();
         let Some(writer) = self.writer.as_mut() else {
             return Err(IoError::other("rollout writer is not open"));
         };
@@ -2639,7 +2728,7 @@ impl RolloutWriterState {
                 compacted.push(Cow::Borrowed(captured));
             }
         }
-        let items = session_meta_item
+        let items = self.prepared_meta
             .iter()
             .chain(compacted.iter().map(AsRef::as_ref))
             .collect::<Vec<_>>();
@@ -2657,8 +2746,9 @@ impl RolloutWriterState {
         drop(compacted);
         self.last_settings = last_settings;
         self.settings_prefix_len = Some(committed_end);
-        if session_meta_item.is_some() {
+        if writing_meta {
             self.meta = None;
+            self.prepared_meta = None;
         }
         self.pending_items.clear();
         Ok(())
@@ -2674,6 +2764,7 @@ async fn rollout_writer(
     cwd: PathBuf,
     known_repository_context: Option<Option<RepositoryContext>>,
     rollout_path: PathBuf,
+    thread_id: Option<ThreadId>,
     tool_manifests: crate::ToolManifestDictionary,
     writer_task: Arc<RolloutWriterTask>,
 ) -> Result<(), Arc<IoError>> {
@@ -2684,6 +2775,7 @@ async fn rollout_writer(
         cwd,
         known_repository_context,
         rollout_path,
+        thread_id,
         tool_manifests,
     );
 
@@ -3555,13 +3647,37 @@ impl JsonlWriter {
                     continue;
                 }
             };
+            let mut line = RolloutLineRef::new(item, captured.captured_at)?;
+            line.diagnostic_origin = captured.diagnostic_origin.as_deref();
+            let has_large_command_stdout = matches!(
+                item.as_ref(),
+                RolloutItem::EventMsg(codex_protocol::protocol::EventMsg::ItemCompleted(event))
+                    if matches!(
+                        &event.item,
+                        codex_protocol::items::TurnItem::CommandExecution(command)
+                            if command.stdout.as_ref().is_some_and(|stdout| stdout.len() >= crate::payload_artifact::INLINE_BYTES)
+                    )
+            );
+            if has_large_command_stdout {
+                // The equality check and the JSON projection can both visit
+                // large buffers. Transfer the existing admitted item by Arc.
+                let item = Arc::clone(item);
+                let origin = captured.diagnostic_origin.clone();
+                let captured_at = captured.captured_at;
+                bytes = tokio::task::spawn_blocking(move || {
+                    let mut line = RolloutLineRef::new(&item, captured_at)?;
+                    line.diagnostic_origin = origin.as_deref();
+                    line.write_jsonl(&mut bytes)?;
+                    Ok::<_, IoError>(bytes)
+                })
+                .await
+                .map_err(IoError::other)??;
+                continue;
+            }
             if !crate::payload_artifact::is_artifact_candidate(item) {
-                let mut line = RolloutLineRef::new(item, captured.captured_at)?;
-                line.diagnostic_origin = captured.diagnostic_origin.as_deref();
                 line.write_jsonl(&mut bytes)?;
                 continue;
             }
-            let line = RolloutLineRef::new(item, captured.captured_at)?;
             let mut inline = InlineRolloutLine::default();
             let serialized = line.write_jsonl(&mut inline);
             if !inline.limit_reached {
@@ -3569,35 +3685,36 @@ impl JsonlWriter {
                 bytes.extend_from_slice(&inline.bytes);
                 continue;
             }
-            // Preserve the line's field insertion order and the artifact owner's
-            // metadata removals, but avoid encoding then parsing its full body.
-            let value = match serde_json::to_value(&line) {
-                Ok(value) => value,
-                Err(error) => {
-                    tracing::warn!(%error, "retaining rollout payload inline because artifact storage failed");
-                    line.write_jsonl(&mut bytes)?;
-                    continue;
-                }
-            };
             let path = self.path.clone();
-            let payload_sync_owner = Arc::clone(&self._payload_sync_owner);
-            let append_lock = Arc::clone(&self._append_lock);
-            let stored = tokio::task::spawn_blocking(move || {
-                let result = crate::payload_artifact::store_value(&path, value);
-                drop(payload_sync_owner);
-                drop(append_lock);
-                result
+            let item = Arc::clone(item);
+            let origin = captured.diagnostic_origin.clone();
+            let captured_at = captured.captured_at;
+            let custody = (
+                Arc::clone(&self._payload_sync_owner),
+                Arc::clone(&self._append_lock),
+                Arc::clone(&self._payload_retention),
+            );
+            bytes = tokio::task::spawn_blocking(move || {
+                let _custody = custody;
+                let mut line = RolloutLineRef::new(&item, captured_at)?;
+                line.diagnostic_origin = origin.as_deref();
+                // Build the large JSON tree on the same blocking worker that
+                // publishes it. Preserve the inline fallback on either failure.
+                match serde_json::to_value(&line)
+                    .map_err(IoError::other)
+                    .and_then(|value| crate::payload_artifact::store_value(&path, value))
+                {
+                    Ok(Some(stored)) => bytes.extend_from_slice(&stored),
+                    Ok(None) => line.write_jsonl(&mut bytes)?,
+                    Err(error) => {
+                        tracing::warn!(%error, "retaining rollout payload inline because artifact storage failed");
+                        line.write_jsonl(&mut bytes)?;
+                    }
+                }
+                Ok::<_, IoError>(bytes)
             })
             .await
-            .map_err(IoError::other)?;
-            match stored {
-                Ok(Some(stored)) => bytes.extend_from_slice(&stored),
-                Ok(None) => line.write_jsonl(&mut bytes)?,
-                Err(error) => {
-                    tracing::warn!(%error, "retaining rollout payload inline because artifact storage failed");
-                    line.write_jsonl(&mut bytes)?;
-                }
-            }
+            .map_err(IoError::other)??;
         }
         Ok(bytes)
     }

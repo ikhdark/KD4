@@ -73,14 +73,18 @@ struct StartupLifecycleEvent {
 
 impl StartupLifecycleEvent {
     fn trace(&self) {
-        // Serialize/log after releasing the timing mutex; no I/O under its lock.
-        if let Ok(json) = serde_json::to_string(self) {
-            tracing::trace!(
-                target: "codex_core::session::turn",
-                startup_lifecycle_json = %json,
-                "startup transport lifecycle observation"
-            );
-        }
+        // The event evaluates the JSON field only after its filter admits it.
+        // This runs after releasing the timing mutex.
+        tracing::trace!(
+            target: "codex_core::session::turn",
+            startup_lifecycle_json = %{
+                let Ok(json) = serde_json::to_string(self) else {
+                    return;
+                };
+                json
+            },
+            "startup transport lifecycle observation"
+        );
     }
 }
 

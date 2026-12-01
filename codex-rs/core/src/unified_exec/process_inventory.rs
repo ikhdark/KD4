@@ -1,6 +1,8 @@
 //! Read-only observations of the existing process owner.
 use super::ManagedBuildWaitKey;
 use super::UnifiedExecProcessManager;
+use crate::tools::command_output_artifact::RawOutputArtifact;
+use crate::tools::context::ExecCommandToolOutput;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::tool_failure::ToolFailure;
@@ -28,6 +30,28 @@ pub(crate) fn recorded_inventory(item: &ResponseItem) -> Option<Value> {
         return None;
     };
     serde_json::from_str(text.split_once('\n')?.1).ok()
+}
+
+/// Acknowledging bytes inside the process owner does not prove that the caller
+/// received them. Keep finished rows with output, failure or recovery evidence;
+/// exclude only clean completions with affirmatively empty, closed capture.
+fn finished_has_compaction_recovery(output: &ExecCommandToolOutput) -> bool {
+    let clean_empty = output.process_exited
+        && output.exit_code == Some(0)
+        && output.error.is_none()
+        && output.validation.is_none()
+        && output.repair_notice.is_none()
+        && output.session_capabilities.is_none_or(|caps| caps.shutdown.is_none())
+        && matches!(
+            output.raw_output_artifact.as_ref(),
+            None | Some(RawOutputArtifact::Empty)
+        )
+        && output.process_output.as_ref().is_some_and(|snapshot| {
+            snapshot.output_closed
+                && snapshot.aggregated_output_is_exact
+                && snapshot.aggregated_output.is_empty()
+        });
+    !clean_empty
 }
 
 impl UnifiedExecProcessManager {
@@ -154,7 +178,7 @@ impl UnifiedExecProcessManager {
         incarnation: uuid::Uuid,
     ) -> Result<Value, String> {
         let store = self.process_store.lock().await;
-        let (status, exit_code, error) = if let Some(entry) = store.processes.get(&process_id) {
+        let (status, exit_code, error, output_drained) = if let Some(entry) = store.processes.get(&process_id) {
             if entry.process.incarnation() != incarnation {
                 return Err("stale process incarnation; no status observed".into());
             }
@@ -164,6 +188,7 @@ impl UnifiedExecProcessManager {
                 if entry.process.shutdown_is_pending() { "uncertain" } else if exited { "exited" } else if error.is_some() { "uncertain" } else { "running" },
                 exited.then(|| entry.process.exit_code()).flatten(),
                 error,
+                Some(entry.process.output_is_closed()),
             )
         } else {
             if store.issued_process_incarnation(process_id) != Some(incarnation) {
@@ -174,9 +199,10 @@ impl UnifiedExecProcessManager {
                     if output.process_exited { "exited" } else { "uncertain" },
                     output.process_exited.then_some(output.exit_code).flatten(),
                     output.error.clone(),
+                    output.output_drained(),
                 ),
                 // An issued ID alone is not evidence that a process exited.
-                None => ("unavailable", None, None),
+                None => ("unavailable", None, None, None),
             }
         };
         Ok(serde_json::json!({
@@ -185,6 +211,7 @@ impl UnifiedExecProcessManager {
             "incarnation": incarnation,
             "status": status,
             "exit_code": exit_code,
+            "output_drained": output_drained,
             "error": error.map(|message| message.chars().take(1024).collect::<String>()),
             "shutdown": store.processes.get(&process_id).and_then(|entry| entry.process.shutdown_status())
                 .or_else(|| store.finished.iter().find(|(id, _, _)| *id == process_id)
@@ -196,6 +223,10 @@ impl UnifiedExecProcessManager {
     /// Observe, but never poll, drain, terminate, reserve, or transfer a process.
     /// No asynchronous owner lock or I/O is acquired while the store is locked.
     pub(crate) async fn process_inventory_entries(&self) -> Vec<Value> {
+        self.process_inventory_entries_for(false).await
+    }
+
+    async fn process_inventory_entries_for(&self, compaction: bool) -> Vec<Value> {
         let store = self.process_store.lock().await;
         let mut entries = Vec::new();
         for entry in store.processes.values() {
@@ -226,6 +257,9 @@ impl UnifiedExecProcessManager {
             }));
         }
         for (id, output, _) in &store.finished {
+            if compaction && !finished_has_compaction_recovery(output) {
+                continue;
+            }
             let artifact_id = output
                 .raw_output_artifact
                 .as_ref()
@@ -261,7 +295,7 @@ impl UnifiedExecProcessManager {
     }
 
     pub(crate) async fn compaction_process_inventory(&self) -> Option<ResponseItem> {
-        let entries = self.process_inventory_entries().await;
+        let entries = self.process_inventory_entries_for(true).await;
         if entries.is_empty() {
             return None;
         }

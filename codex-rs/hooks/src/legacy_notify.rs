@@ -87,16 +87,9 @@ fn windows_notify_command_line_len(argv: &[String], payload: &str) -> usize {
         .saturating_add(1 + windows_argument_len(payload))
 }
 
-/// Serialize the notification, shrinking the unbounded free-text fields until
-/// the assembled command line fits the platform limit.
-///
-/// The notifier contract is documented in `Config::notify`: Codex appends
-/// exactly one extra argv argument holding the JSON payload. Long turns can push
-/// `last_assistant_message` past the Windows command-line cap, and `spawn()`
-/// then fails with os error 206 — the hook silently never fires on precisely the
-/// longest, most interesting turns. Truncating the free-text field keeps every
-/// documented key present and parseable for existing notifiers, which a
-/// different wire shape (a temp-file path, or stdin delivery) would not.
+/// `Config::notify` appends one JSON argument, not a path or stdin payload.
+/// Preserve its exact bytes on Unix; Windows keeps its existing bounded
+/// serialization, which preserves the payload shape when shortening messages.
 fn legacy_notify_argument(payload: &HookPayload, argv: &[String]) -> anyhow::Result<String> {
     #[cfg(windows)]
     {
@@ -105,8 +98,107 @@ fn legacy_notify_argument(payload: &HookPayload, argv: &[String]) -> anyhow::Res
     #[cfg(not(windows))]
     {
         let _ = argv;
+        #[cfg(unix)]
+        if let Some(limit) = unix_notify_argument_limit() {
+            return bounded_unix_notify_json(payload, limit);
+        }
         Ok(legacy_notify_json(payload)?)
     }
+}
+
+/// Upper bound for one JSON argument in bytes, excluding its terminating NUL.
+/// Inherited environment, argv overhead and interpreter arguments can still
+/// cause native exec to reject a payload below this bound.
+#[cfg(unix)]
+fn unix_notify_argument_limit() -> Option<usize> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        unsafe extern "C" {
+            fn getpagesize() -> std::ffi::c_int;
+        }
+        // Linux MAX_ARG_STRLEN is 32 kernel pages, including the terminating NUL.
+        // SAFETY: getpagesize takes no arguments and returns the system page size.
+        let page_size = usize::try_from(unsafe { getpagesize() }).ok()?;
+        page_size.checked_mul(32)?.checked_sub(1)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::c_char;
+        use std::ffi::c_int;
+        use std::ffi::c_void;
+
+        unsafe extern "C" {
+            fn sysctlbyname(
+                name: *const c_char,
+                oldp: *mut c_void,
+                oldlenp: *mut usize,
+                newp: *mut c_void,
+                newlen: usize,
+            ) -> c_int;
+        }
+        let mut arg_max: c_int = 0;
+        let mut size = std::mem::size_of_val(&arg_max);
+        // SAFETY: the output buffer has the indicated length and the null
+        // input pointer makes this a read-only query for a NUL-terminated name.
+        let result = unsafe {
+            sysctlbyname(
+                c"kern.argmax".as_ptr(),
+                (&raw mut arg_max).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if result != 0 || size != std::mem::size_of_val(&arg_max) {
+            return None;
+        }
+        // The aggregate native limit is also an upper bound for a single arg.
+        usize::try_from(arg_max).ok()?.checked_sub(1)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn bounded_unix_notify_json(payload: &HookPayload, limit: usize) -> anyhow::Result<String> {
+    use std::io;
+
+    struct ArgumentWriter {
+        bytes: Vec<u8>,
+        limit: usize,
+    }
+
+    impl io::Write for ArgumentWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() > self.limit - self.bytes.len() {
+                return Err(io::Error::from(io::ErrorKind::ArgumentListTooLong));
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let HookEvent::AfterAgent { event } = &payload.hook_event;
+    let notification = legacy_notification(payload, event.last_assistant_message.as_deref());
+    let mut writer = ArgumentWriter {
+        bytes: Vec::new(),
+        limit,
+    };
+    if let Err(err) = serde_json::to_writer(&mut writer, &notification) {
+        if err.io_error_kind() == Some(io::ErrorKind::ArgumentListTooLong) {
+            anyhow::bail!(
+                "legacy AfterAgent JSON argument exceeds the Unix argv size ceiling of {limit} bytes; the hook was not launched"
+            );
+        }
+        return Err(err.into());
+    }
+    Ok(String::from_utf8(writer.bytes)?)
 }
 
 /// Count std's Windows argument escaping while serde emits JSON. UTF-8 lead
@@ -267,6 +359,16 @@ pub fn notify_hook(argv: Vec<String>) -> Hook {
 
                 match command.spawn() {
                     Ok(_) => HookResult::Success,
+                    #[cfg(unix)]
+                    Err(err) if err.kind() == std::io::ErrorKind::ArgumentListTooLong => {
+                        HookResult::FailedContinue(
+                            std::io::Error::new(
+                                err.kind(),
+                                format!("legacy notify exceeded native argv or environment limits: {err}"),
+                            )
+                            .into(),
+                        )
+                    }
                     Err(err) => HookResult::FailedContinue(err.into()),
                 }
             })

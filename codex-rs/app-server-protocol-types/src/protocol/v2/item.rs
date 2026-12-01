@@ -44,6 +44,7 @@ use serde::Serialize;
 use serde_json::Value as JsonValue;
 use serde_with::serde_as;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use ts_rs::TS;
 
@@ -98,7 +99,8 @@ impl From<CoreReviewDecision> for CommandExecutionApprovalDecision {
 pub enum FileChangeApprovalDecision {
     /// User approved the file changes.
     Accept,
-    /// User approved the file changes and future changes to the same files should run without prompting.
+    /// User approved these file changes and allows reuse for the same files in the
+    /// same session and approval scope. This does not grant access to a directory.
     AcceptForSession,
     /// User denied the file changes. The agent will continue the turn.
     Decline,
@@ -253,6 +255,7 @@ pub enum ThreadItem {
         /// The command's exit code.
         exit_code: Option<i32>,
         /// The duration of the command execution in milliseconds.
+        #[schemars(range(min = 0))]
         #[ts(type = "number | null")]
         duration_ms: Option<i64>,
     },
@@ -287,6 +290,7 @@ pub enum ThreadItem {
         result: Option<Box<McpToolCallResult>>,
         error: Option<McpToolCallError>,
         /// The duration of the MCP tool call in milliseconds.
+        #[schemars(range(min = 0))]
         #[ts(type = "number | null")]
         duration_ms: Option<i64>,
     },
@@ -302,6 +306,7 @@ pub enum ThreadItem {
         success: Option<bool>,
         error: Option<String>,
         /// The duration of the dynamic tool call in milliseconds.
+        #[schemars(range(min = 0))]
         #[ts(type = "number | null")]
         duration_ms: Option<i64>,
     },
@@ -372,10 +377,12 @@ pub enum ThreadItem {
         id: String,
         /// Active context tokens before the replacement.
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(range(min = 0))]
         #[ts(optional, type = "number")]
         tokens_before: Option<i64>,
         /// Active context tokens after the replacement.
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(range(min = 0))]
         #[ts(optional, type = "number")]
         tokens_after: Option<i64>,
         /// Images dropped from the retained task input.
@@ -581,7 +588,7 @@ impl From<CoreTurnItem> for ThreadItem {
                 id: search.id,
                 query: search.query,
                 action: Some(web_search_action_from_core(search.action)),
-                status: None,
+                status: search.status,
                 error: None,
             }),
             CoreTurnItem::ImageView(image) => ThreadItem::ImageView {
@@ -602,7 +609,7 @@ impl From<CoreTurnItem> for ThreadItem {
                     id: image.id,
                     status: image.status,
                     revised_prompt: image.revised_prompt,
-                    result: image.result,
+                    result: image.result.map(std::sync::Arc::new),
                     error: image.error,
                     saved_path: image.saved_path,
                     provider_usage: image.provider_usage,
@@ -754,7 +761,14 @@ pub struct FileUpdateChange {
 pub enum PatchChangeKind {
     Add,
     Delete,
-    Update { move_path: Option<PathBuf> },
+    Update {
+        /// Legacy display spelling of the rename destination, or null for an in-place update.
+        move_path: Option<PathBuf>,
+        /// Lossless destination identity when `move_path` does not round-trip.
+        #[serde(default, rename = "movePathUri", skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        move_path_uri: Option<codex_utils_path_uri::PathUri>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -1067,12 +1081,23 @@ pub struct ItemStartedNotification {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ItemCompletedNotification {
+    /// MCP calls in this event have reached a terminal status.
+    #[schemars(schema_with = "completed_item_schema")]
     pub item: ThreadItem,
     pub thread_id: String,
     pub turn_id: String,
     /// Unix timestamp (in milliseconds) when this item lifecycle completed.
     #[ts(type = "number")]
     pub completed_at_ms: i64,
+}
+
+fn completed_item_schema(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    crate::protocol::serde_helpers::schema_excluding_fields::<ThreadItem>(
+        generator,
+        &[("type", "mcpToolCall"), ("status", "inProgress")],
+    )
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -1114,6 +1139,27 @@ pub struct PlanDeltaNotification {
     pub delta: String,
 }
 
+// The v2 wire contract exposes indexes as JavaScript numbers. Keep the
+// largest accepted index exactly distinguishable from adjacent integers.
+const MAX_REASONING_PART_INDEX: i64 = 9_007_199_254_740_991;
+
+pub fn is_valid_reasoning_part_index(index: i64) -> bool {
+    (0..=MAX_REASONING_PART_INDEX).contains(&index)
+}
+
+fn deserialize_reasoning_part_index<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let index = i64::deserialize(deserializer)?;
+    if !is_valid_reasoning_part_index(index) {
+        return Err(serde::de::Error::custom(
+            "reasoning part index must be a nonnegative JavaScript-safe integer",
+        ));
+    }
+    Ok(index)
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
@@ -1122,6 +1168,8 @@ pub struct ReasoningSummaryTextDeltaNotification {
     pub turn_id: String,
     pub item_id: String,
     pub delta: String,
+    #[serde(deserialize_with = "deserialize_reasoning_part_index")]
+    #[schemars(range(min = 0, max = "MAX_REASONING_PART_INDEX"))]
     #[ts(type = "number")]
     pub summary_index: i64,
 }
@@ -1133,6 +1181,8 @@ pub struct ReasoningSummaryPartAddedNotification {
     pub thread_id: String,
     pub turn_id: String,
     pub item_id: String,
+    #[serde(deserialize_with = "deserialize_reasoning_part_index")]
+    #[schemars(range(min = 0, max = "MAX_REASONING_PART_INDEX"))]
     #[ts(type = "number")]
     pub summary_index: i64,
 }
@@ -1145,6 +1195,8 @@ pub struct ReasoningTextDeltaNotification {
     pub turn_id: String,
     pub item_id: String,
     pub delta: String,
+    #[serde(deserialize_with = "deserialize_reasoning_part_index")]
+    #[schemars(range(min = 0, max = "MAX_REASONING_PART_INDEX"))]
     #[ts(type = "number")]
     pub content_index: i64,
 }
@@ -1185,6 +1237,9 @@ pub struct FileChangePatchUpdatedNotification {
     pub thread_id: String,
     pub turn_id: String,
     pub item_id: String,
+    /// In-progress snapshot for this item, not a delta. Replace the previous
+    /// preview for the same thread, turn and item rather than appending it.
+    /// Final file changes arrive with the file-change item lifecycle.
     pub changes: Vec<FileUpdateChange>,
 }
 
@@ -1245,9 +1300,31 @@ pub struct CommandExecutionRequestApprovalParams {
     #[ts(optional = nullable)]
     pub proposed_network_policy_amendments: Option<Vec<NetworkPolicyAmendment>>,
     /// Ordered list of decisions the client may present for this prompt.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// If supplied, it must contain at least one decision. Omission or null
+    /// retains legacy defaults; an empty list must never imply approval.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_available_decisions"
+    )]
+    #[schemars(length(min = 1))]
     #[ts(optional = nullable)]
     pub available_decisions: Option<Vec<CommandExecutionApprovalDecision>>,
+}
+
+fn deserialize_available_decisions<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<CommandExecutionApprovalDecision>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let decisions = Option::<Vec<CommandExecutionApprovalDecision>>::deserialize(deserializer)?;
+    if decisions.as_ref().is_some_and(Vec::is_empty) {
+        return Err(serde::de::Error::custom(
+            "availableDecisions must not be empty",
+        ));
+    }
+    Ok(decisions)
 }
 
 impl CommandExecutionRequestApprovalParams {
@@ -1279,8 +1356,8 @@ pub struct FileChangeRequestApprovalParams {
     /// Optional explanatory reason (e.g. request for extra write access).
     #[ts(optional = nullable)]
     pub reason: Option<String>,
-    /// [UNSTABLE] When set, the agent is asking the user to allow writes under this root
-    /// for the remainder of the session (unclear if this is honored today).
+    /// Legacy root hint. Current patch approvals do not grant directory-wide
+    /// writes; `acceptForSession` applies only to the approved files.
     #[ts(optional = nullable)]
     pub grant_root: Option<PathBuf>,
 }
@@ -1382,6 +1459,9 @@ pub struct ToolRequestUserInputParams {
     pub thread_id: String,
     pub turn_id: String,
     pub item_id: String,
+    /// Question IDs must be unique within this request: each ID has one entry
+    /// in the response's `answers` map.
+    #[serde(deserialize_with = "deserialize_user_input_questions")]
     pub questions: Vec<ToolRequestUserInputQuestion>,
     /// Keep the prompt open without auto-resolution until the user responds or cancels.
     #[serde(default)]
@@ -1389,6 +1469,23 @@ pub struct ToolRequestUserInputParams {
     #[serde(default)]
     #[ts(type = "number | null")]
     pub auto_resolution_ms: Option<u64>,
+}
+
+fn deserialize_user_input_questions<'de, D>(
+    deserializer: D,
+) -> Result<Vec<ToolRequestUserInputQuestion>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let questions = Vec::<ToolRequestUserInputQuestion>::deserialize(deserializer)?;
+    let mut ids = HashSet::with_capacity(questions.len());
+    if questions
+        .iter()
+        .any(|question| !ids.insert(question.id.as_str()))
+    {
+        return Err(serde::de::Error::custom("question IDs must be unique"));
+    }
+    Ok(questions)
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -1409,9 +1506,13 @@ pub struct ToolRequestUserInputAnswer {
 /// Response payload mapping question ids to answers.
 pub struct ToolRequestUserInputResponse {
     pub answers: HashMap<String, ToolRequestUserInputAnswer>,
+    /// Legacy interruption flag, also a veto on accepting a modern answer.
     #[serde(default)]
     pub interrupted: bool,
-    /// Absent for legacy clients. Timeout, skip and transport failure never imply approval.
+    /// Absent or null for legacy clients. An interrupted or transport-error
+    /// disposition is treated as an interruption even if the flag is false.
+    /// An answered disposition with the flag set is treated as interrupted,
+    /// not accepted. Timeout, skip and transport failure never imply approval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub disposition: Option<codex_protocol::request_user_input::RequestUserInputDisposition>,

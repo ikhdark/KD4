@@ -602,10 +602,10 @@ pub(crate) async fn handle_output_item_done(
                     if previously_active_item.is_none() {
                         // A done-only image still needs a start, but its result and
                         // terminal status belong only to the completion.
-                        let image_start;
+                        let synthetic_start;
                         let started_item = match &finalized_turn_item.turn_item {
                             TurnItem::ImageGeneration(image) => {
-                                image_start = TurnItem::ImageGeneration(ImageGenerationItem {
+                                synthetic_start = TurnItem::ImageGeneration(ImageGenerationItem {
                                     id: image.id.clone(),
                                     status: "in_progress".to_string(),
                                     revised_prompt: None,
@@ -614,7 +614,15 @@ pub(crate) async fn handle_output_item_done(
                                     saved_path: None,
                                     provider_usage: None,
                                 });
-                                &image_start
+                                &synthetic_start
+                            }
+                            TurnItem::WebSearch(search) if search.status.is_some() => {
+                                // This start was synthesized from a done event, not
+                                // a provider observation of the search in progress.
+                                let mut search = search.clone();
+                                search.status = None;
+                                synthetic_start = TurnItem::WebSearch(search);
+                                &synthetic_start
                             }
                             item => item,
                         };

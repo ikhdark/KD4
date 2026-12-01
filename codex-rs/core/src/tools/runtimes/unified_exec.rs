@@ -51,7 +51,7 @@ pub struct UnifiedExecRequest {
 
     pub approved_powershell_direct_argv: Option<Vec<String>>,
     pub raw_output_artifact: RawOutputArtifact,
-    pub shell_type: ShellType,
+    pub shell_type: Option<ShellType>,
     pub hook_command: String,
     pub process_id: u32,
     pub cwd: PathUri,
@@ -261,38 +261,42 @@ impl<'a> ToolRuntime<UnifiedExecRequest, Arc<UnifiedExecProcess>> for UnifiedExe
         let setup_phase = crate::tools::tool_dispatch_trace::begin_tool_phase("command_setup");
         let native_cwd = req.cwd.to_abs_path().ok();
 
-        let base_command = &req.command;
-        let session_shell = ctx
-            .session
-            .shell_for_environment(&req.turn_environment)
-            .await
-            .map_err(|error| ToolError::Rejected(error.to_string()))?;
-        let selected_shell = req.shell_wrapper_is_owned.then(|| crate::shell::Shell {
-            shell_type: req.shell_type,
-            shell_path: std::path::PathBuf::from(&req.command[0]),
-        });
-        let shell = selected_shell.as_ref().unwrap_or(session_shell.as_ref());
-        let shell_snapshot_location = if shell == session_shell.as_ref() {
-            req.turn_environment
-                .shell_snapshot_for_config(&req.cwd, &ctx.turn.config)
+        let mut env = req.env.clone();
+        let command = if req.shell_wrapper_is_owned {
+            let session_shell = ctx
+                .session
+                .shell_for_environment(&req.turn_environment)
                 .await
+                .map_err(|error| ToolError::Rejected(error.to_string()))?;
+            let shell_type = req.shell_type.ok_or_else(|| {
+                ToolError::Rejected("owned shell wrapper is missing its shell type".into())
+            })?;
+            let shell = crate::shell::Shell {
+                shell_type,
+                shell_path: std::path::PathBuf::from(&req.command[0]),
+            };
+            let shell_snapshot_location = if &shell == session_shell.as_ref() {
+                req.turn_environment
+                    .shell_snapshot_for_config(&req.cwd, &ctx.turn.config)
+                    .await
+            } else {
+                None
+            };
+            prepare_shell_command(ShellCommandPreparation {
+                command: &req.command,
+                command_for_approval: &req.command_for_approval,
+                shell: &shell,
+                shell_snapshot: shell_snapshot_location.as_deref(),
+                explicit_env_overrides: &req.explicit_env_overrides,
+                env: &mut env,
+                shell_type: &shell_type,
+                approved_powershell_direct_argv: req.approved_powershell_direct_argv.as_ref(),
+                proof_cwd: req.normalization_cwd.as_deref(),
+            })
+            .await
         } else {
-            None
+            req.command.clone()
         };
-        let env = req.env.clone();
-        let mut env = env;
-        let command = prepare_shell_command(ShellCommandPreparation {
-            command: base_command,
-            command_for_approval: &req.command_for_approval,
-            shell,
-            shell_snapshot: shell_snapshot_location.as_deref(),
-            explicit_env_overrides: &req.explicit_env_overrides,
-            env: &mut env,
-            shell_type: &req.shell_type,
-            approved_powershell_direct_argv: req.approved_powershell_direct_argv.as_ref(),
-            proof_cwd: req.normalization_cwd.as_deref(),
-        })
-        .await;
 
         let command = super::recheck_readonly_command_before_launch(
             &req.command_for_approval,
@@ -371,8 +375,8 @@ impl<'a> ToolRuntime<UnifiedExecRequest, Arc<UnifiedExecProcess>> for UnifiedExe
                 else { "prepared_launch_environment" }.into(),
             req.explicit_env_overrides.iter().map(|(name, requested)| {
                 let value = if remote { Some(requested.clone()) } else {
-                    env.iter().find(|(key, _)| key.eq_ignore_ascii_case(name))
-                        .map(|(_, value)| value.clone())
+                    codex_utils_pty::environment_receipt::prepared_environment_value(&env, name)
+                        .map(str::to_owned)
                 };
                 (name.clone(), value)
             }),

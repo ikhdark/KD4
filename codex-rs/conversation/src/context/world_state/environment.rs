@@ -46,7 +46,7 @@ impl EnvironmentsState {
             legacy_single: is_legacy_single(&self.environments),
             replace_all: false,
             filesystem: self.filesystem.as_ref().map(FileSystemContext::render),
-            subagents: None,
+            clears_legacy_subagents: false,
         }
     }
 }
@@ -65,6 +65,16 @@ impl WorldStateSection for EnvironmentsState {
 
     fn records_delivery() -> bool {
         true
+    }
+
+    fn accepts_recorded_delivery(text: &str) -> bool {
+        // A resumed history may still project a replacement that incorrectly
+        // declared an unchanged standalone subagent list empty. Supersede it
+        // once even if the environment facts themselves have not changed.
+        !text.lines().nth(1).is_some_and(|line| {
+            line.starts_with("  This environment context replaces ")
+                && line.ends_with("omitted subagents means none.")
+        })
     }
 
     fn snapshot(&self) -> Self::Snapshot {
@@ -96,6 +106,17 @@ impl WorldStateSection for EnvironmentsState {
         &self,
         previous: PreviousSectionState<'_, Self::Snapshot>,
     ) -> Option<Box<dyn ContextualUserFragment>> {
+        self.render_with_snapshot(previous, &super::RetainedSectionContext::default())
+            .1
+            .into_iter()
+            .next()
+    }
+
+    fn render_with_snapshot(
+        &self,
+        previous: PreviousSectionState<'_, Self::Snapshot>,
+        _retained: &super::RetainedSectionContext,
+    ) -> (Self::Snapshot, Vec<Box<dyn ContextualUserFragment>>) {
         let current = self.snapshot();
         let empty = EnvironmentsSnapshot::default();
         let replace_all = matches!(previous, PreviousSectionState::Unknown);
@@ -105,7 +126,7 @@ impl WorldStateSection for EnvironmentsState {
             PreviousSectionState::Absent | PreviousSectionState::Unknown => &empty,
         };
         let filesystem_changed = current.filesystem != previous.filesystem;
-        let subagents_changed = current.subagents != previous.subagents;
+        let clears_legacy_subagents = replace_all || previous.subagents.is_some();
         let mut updates =
             self.environments
                 .iter()
@@ -155,10 +176,9 @@ impl WorldStateSection for EnvironmentsState {
             && updates
                 .values()
                 .all(|update| matches!(update, EnvironmentUpdate::Current(..)));
-        (replace_all
-            || !updates.is_empty()
+        let fragment = (!updates.is_empty()
             || filesystem_changed
-            || subagents_changed
+            || clears_legacy_subagents
             || current.primary_environment_id != previous.primary_environment_id)
             .then(|| {
                 // Stable-context projection replaces the previous environment
@@ -180,9 +200,10 @@ impl WorldStateSection for EnvironmentsState {
                         &previous.filesystem,
                         "<filesystem status=\"unspecified\" />",
                     ),
-                    subagents: changed_value(&current.subagents, &previous.subagents, "none"),
+                    clears_legacy_subagents,
                 }) as Box<dyn ContextualUserFragment>
-            })
+            });
+        (current, fragment.into_iter().collect())
     }
 }
 
@@ -210,7 +231,7 @@ struct RenderedEnvironments {
     legacy_single: bool,
     replace_all: bool,
     filesystem: Option<String>,
-    subagents: Option<String>,
+    clears_legacy_subagents: bool,
 }
 
 enum EnvironmentUpdate {
@@ -235,7 +256,7 @@ impl ContextualUserFragment for RenderedEnvironments {
         std::borrow::Cow::Owned({
             let mut rendered = "\n".to_string();
             if self.replace_all {
-                rendered.push_str("  This environment context replaces previously provided environment facts other than date and timezone. Unlisted environments are unavailable; omitted fields are unspecified; omitted subagents means none.\n");
+                rendered.push_str("  This environment context replaces previously provided execution-environment facts, not the date, timezone, or standalone subagent list. Unlisted environments are unavailable; omitted environment fields are unspecified.\n");
             }
             if !self.legacy_single {
                 push_optional_element(
@@ -281,14 +302,10 @@ impl ContextualUserFragment for RenderedEnvironments {
                 rendered.push_str(filesystem);
                 rendered.push('\n');
             }
-            if let Some(subagents) = &self.subagents {
-                rendered.push_str("  <subagents>\n");
-                for line in subagents.lines() {
-                    rendered.push_str("    ");
-                    push_xml_escaped_text(&mut rendered, line);
-                    rendered.push('\n');
-                }
-                rendered.push_str("  </subagents>\n");
+            if self.clears_legacy_subagents {
+                rendered.push_str(
+                    "  This clears only subagent lists formerly embedded in environment context.\n  <subagents>\n    none\n  </subagents>\n",
+                );
             }
             rendered
         })
@@ -458,6 +475,7 @@ pub struct EnvironmentsSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     primary_environment_id: Option<String>,
     filesystem: Option<String>,
+    // Read older rollouts to explicitly clear embedded lists. New snapshots never set this.
     subagents: Option<String>,
 }
 

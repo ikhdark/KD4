@@ -1,9 +1,13 @@
 use std::borrow::Cow;
+use std::fmt::Write as _;
+
+use codex_utils_string::xml_text_len;
 
 use crate::catalog::SkillCatalog;
 use crate::catalog::SkillCatalogEntry;
 use crate::catalog::SkillSourceKind;
 use crate::fragments::AvailableSkillsInstructions;
+use crate::fragments::SkillInstructions;
 
 const MAX_AVAILABLE_SKILLS_BYTES: usize = 8_000;
 pub(crate) const MAX_SELECTED_PROMPT_BYTES: usize = 32_000;
@@ -77,7 +81,7 @@ pub(crate) fn available_skills_fragment(
                 && entry.authority.kind == SkillSourceKind::Orchestrator
         })
     {
-        skill_lines.push("- Recover orchestrator skills with skills.list({\"authority\":{\"kind\":\"orchestrator\"}}); follow next_cursor as cursor, then pass the returned authority, package, and main_resource as resource to skills.read.".to_string());
+        skill_lines.push("- Read a listed orchestrator skill directly with skills.read: use authority {\"kind\":\"orchestrator\"} and the listed locator as package; omit resource for the main instructions. For unlisted skills, use skills.list with the same authority and follow next_cursor as cursor.".to_string());
     }
     if omitted > 0
         && catalog.entries.iter().any(|entry| {
@@ -148,54 +152,159 @@ pub(crate) fn selected_prompt_budgets(costs: &[usize], cap: usize) -> Vec<usize>
     budgets
 }
 
+/// Reserve enough space for the source-specific recovery envelope, including
+/// any offset the selected-prompt cap can produce. A small complete body can
+/// fit below this amount because it needs no recovery notice.
+pub(crate) fn minimum_selected_prompt_bytes(entry: &SkillCatalogEntry) -> usize {
+    prompt_envelope_len(entry).saturating_add(
+        PromptRecovery::new(entry, 0).rendered_len(MAX_SELECTED_PROMPT_BYTES),
+    )
+}
+
 pub(crate) fn main_prompt_fragment(
     contents: &str,
     entry: &SkillCatalogEntry,
     budget: usize,
-) -> Option<(crate::fragments::SkillInstructions, bool)> {
-    let fragment = |contents| crate::fragments::SkillInstructions {
+) -> Option<(SkillInstructions, bool)> {
+    let fragment = |contents| SkillInstructions {
         name: entry.name.clone(),
         path: entry.main_prompt.as_str().to_string(),
         contents,
         source_scope: entry.source_scope,
     };
-    let rendered_len = |parts: &[&str]| crate::fragments::SkillInstructions::rendered_len_parts(
-        &entry.name, entry.main_prompt.as_str(), parts, entry.source_scope,
-    );
-    if contents.len() <= budget && rendered_len(&[contents]) <= budget {
+    let body_room = budget.checked_sub(prompt_envelope_len(entry))?;
+    if contents.len() <= body_room && xml_text_len(contents) <= body_room {
         return Some((fragment(contents.to_string()), false));
     }
-    let fingerprint = crate::tools::read::value_fingerprint(contents);
-    let suffix = |end: usize| {
-        let recovery = match &entry.authority.kind {
-            SkillSourceKind::Orchestrator => format!(
-                "Read the remaining instructions with skills.read({}); follow next_cursor as cursor until absent.",
-                serde_json::json!({"authority":{"kind":"orchestrator"}, "package":entry.id.0,
-                    "resource":entry.main_prompt.as_str(), "cursor":format!("{fingerprint:016x}:{end}")})
-            ),
-            SkillSourceKind::Host => format!("Read the full instructions from the host file {} using filesystem tools.", serde_json::json!(entry.main_prompt.as_str())),
-            SkillSourceKind::Executor => match entry.main_prompt.environment_path() {
-                Some((environment_id, path)) => format!("Read the full instructions with read_file({}); follow its artifact continuation.", serde_json::json!({"environment_id":environment_id,"path":path.inferred_native_path_string()})),
-                None => "Report that the resource has no environment binding and its instructions are unavailable.".to_string(),
-            },
-            SkillSourceKind::Custom(_) => "Report missing instructions; this provider exposes no model-callable recovery route.".to_string(),
-        };
-        format!("\n\n[This skill's instructions are incomplete. The omitted portion has not been loaded. {recovery}]")
+    let fingerprint = if entry.authority.kind == SkillSourceKind::Orchestrator {
+        crate::tools::read::value_fingerprint(contents)
+    } else {
+        0
     };
-    if rendered_len(&[&suffix(0)]) > budget {
+    let recovery = PromptRecovery::new(entry, fingerprint);
+    let remaining = body_room.checked_sub(recovery.rendered_base_len)?;
+    if recovery.offset_digits(0) > remaining {
         return None;
     }
-    let mut low = 0;
-    let mut high = contents.floor_char_boundary(contents.len().min(budget));
-    while low < high {
-        let end = contents.ceil_char_boundary(low.midpoint(high) + 1);
-        if rendered_len(&[&contents[..end], &suffix(end)]) <= budget {
-            low = end;
-        } else {
-            high = contents.floor_char_boundary(end - 1);
+    let mut escaped_len = 0usize;
+    let mut end = 0usize;
+    let mut utf8 = [0u8; 4];
+    for ch in contents.chars() {
+        escaped_len += xml_text_len(ch.encode_utf8(&mut utf8));
+        let next = end + ch.len_utf8();
+        if escaped_len + recovery.offset_digits(next) > remaining {
+            break;
+        }
+        end = next;
+    }
+    let mut recovered_contents = contents[..end].to_string();
+    recovery.append_to(&mut recovered_contents, end);
+    Some((fragment(recovered_contents), true))
+}
+
+fn prompt_envelope_len(entry: &SkillCatalogEntry) -> usize {
+    SkillInstructions::rendered_len_parts(
+        &entry.name,
+        entry.main_prompt.as_str(),
+        &[],
+        entry.source_scope,
+    )
+}
+
+const RECOVERY_INTRO: &str =
+    "\n\n[This skill's instructions are incomplete. The omitted portion has not been loaded. ";
+// read_file's byte selectors clamp end at EOF. Use the largest exact Code Mode
+// integer so snapshot and live-range reads can both continue to actual EOF.
+const FILE_RECOVERY_EOF: u64 = (1 << 53) - 1;
+
+struct PromptRecovery {
+    before_offset: String,
+    after_offset: Option<String>,
+    rendered_base_len: usize,
+}
+
+impl PromptRecovery {
+    fn new(entry: &SkillCatalogEntry, fingerprint: u64) -> Self {
+        let (before_offset, after_offset) = match &entry.authority.kind {
+            SkillSourceKind::Orchestrator => (
+                format!(
+                    "Read the remaining instructions with skills.read({{\"authority\":{{\"kind\":\"orchestrator\"}},\"package\":{},\"cursor\":\"{fingerprint:016x}:",
+                    serde_json::json!(entry.id.0),
+                ),
+                Some("\"}); follow next_cursor as cursor until absent.".to_string()),
+            ),
+            SkillSourceKind::Host => match entry.main_prompt.host_catalog_locator() {
+                Some(locator) => Self::file(locator, None),
+                None => (
+                    format!(
+                        "Read the full instructions from the host file {} using filesystem tools.",
+                        serde_json::json!(entry.main_prompt.as_str()),
+                    ),
+                    None,
+                ),
+            },
+            SkillSourceKind::Executor => match entry.main_prompt.environment_path() {
+                Some((environment_id, path)) => {
+                    Self::file(&path.inferred_native_path_string(), Some(environment_id))
+                }
+                None => (
+                    "Report that the resource has no environment binding and its instructions are unavailable.".to_string(),
+                    None,
+                ),
+            },
+            SkillSourceKind::Custom(_) => (
+                "Report missing instructions; this provider exposes no model-callable recovery route.".to_string(),
+                None,
+            ),
+        };
+        let rendered_base_len = xml_text_len(RECOVERY_INTRO)
+            .saturating_add(xml_text_len(&before_offset))
+            .saturating_add(after_offset.as_deref().map_or(0, xml_text_len))
+            .saturating_add(1); // closing bracket
+        Self {
+            before_offset,
+            after_offset,
+            rendered_base_len,
         }
     }
-    Some((fragment(format!("{}{}", &contents[..low], suffix(low))), true))
+
+    fn file(path: &str, environment_id: Option<&str>) -> (String, Option<String>) {
+        let mut before_offset = format!(
+            "Read the remaining instructions with read_file({{\"path\":{}",
+            serde_json::json!(path),
+        );
+        if let Some(environment_id) = environment_id {
+            let _ = write!(
+                before_offset,
+                ",\"environment_id\":{}",
+                serde_json::json!(environment_id),
+            );
+        }
+        before_offset.push_str(",\"selectors\":[{\"kind\":\"bytes\",\"start\":");
+        let after_offset = format!(
+            ",\"end\":{FILE_RECOVERY_EOF}}}]}}); follow its recovery or range_recovery until the selection is complete."
+        );
+        (before_offset, Some(after_offset))
+    }
+
+    fn offset_digits(&self, offset: usize) -> usize {
+        self.after_offset
+            .as_ref()
+            .map_or(0, |_| offset.max(1).ilog10() as usize + 1)
+    }
+
+    fn rendered_len(&self, offset: usize) -> usize {
+        self.rendered_base_len.saturating_add(self.offset_digits(offset))
+    }
+
+    fn append_to(&self, output: &mut String, offset: usize) {
+        output.push_str(RECOVERY_INTRO);
+        output.push_str(&self.before_offset);
+        if let Some(after_offset) = &self.after_offset {
+            let _ = write!(output, "{offset}{after_offset}");
+        }
+        output.push(']');
+    }
 }
 
 pub(crate) fn truncate_utf8_to_bytes(contents: &str, max_bytes: usize) -> (String, bool) {

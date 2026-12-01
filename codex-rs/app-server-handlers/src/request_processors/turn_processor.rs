@@ -63,6 +63,7 @@ use super::invalid_request;
 use super::resolve_request_cwd;
 use super::resolve_runtime_workspace_roots;
 use super::resolve_turn_environment_selections;
+use codex_app_server_protocol_types::BugCreateStatus;
 use codex_core::CodexResponsesMetadata;
 use codex_core::ModelClient;
 use codex_core::Prompt;
@@ -363,6 +364,26 @@ where
     Ok(TurnStartAdmission::Claimed(preparation))
 }
 
+pub(super) enum QueuedTurnStartError {
+    Refused(JSONRPCErrorError),
+    OutcomeUnknown(JSONRPCErrorError),
+}
+
+impl QueuedTurnStartError {
+    fn into_rpc_error(self) -> JSONRPCErrorError {
+        match self {
+            Self::Refused(error) | Self::OutcomeUnknown(error) => error,
+        }
+    }
+}
+
+// Fallible preparation steps before calling core can only refuse this start.
+impl From<JSONRPCErrorError> for QueuedTurnStartError {
+    fn from(error: JSONRPCErrorError) -> Self {
+        Self::Refused(error)
+    }
+}
+
 async fn release_turn_start_after_submission_error(
     thread_state_manager: &ThreadStateManager,
     thread_id: ThreadId,
@@ -436,6 +457,7 @@ pub(crate) struct TurnRequestProcessor {
     config_manager: ConfigManager,
     thread_state_manager: ThreadStateManager,
     bug_worker_shutdown: CancellationToken,
+    bug_classifier_slots: Arc<tokio::sync::Semaphore>,
     background_tasks: TaskTracker,
 }
 
@@ -678,6 +700,9 @@ impl TurnRequestProcessor {
             config_manager,
             thread_state_manager,
             bug_worker_shutdown,
+            bug_classifier_slots: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_BUG_CLASSIFIERS,
+            )),
             background_tasks,
         }
     }
@@ -691,6 +716,13 @@ impl TurnRequestProcessor {
         supports_openai_form_elicitation: bool,
         cancellation: Option<CancellationToken>,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        if params
+            .output_schema
+            .as_ref()
+            .is_some_and(|schema| !schema.is_object())
+        {
+            return Err(invalid_request("outputSchema must be a JSON Schema object"));
+        }
         validate_user_input_image_urls(&params.input)?;
         let additional_context = map_additional_context(params.additional_context.take())?;
         self.turn_start_inner(
@@ -704,6 +736,7 @@ impl TurnRequestProcessor {
         )
         .await
         .map(|response| Some(response.into()))
+        .map_err(QueuedTurnStartError::into_rpc_error)
     }
 
     pub(super) fn validate_queue_input(input: &[V2UserInput]) -> Result<(), JSONRPCErrorError> {
@@ -723,7 +756,7 @@ impl TurnRequestProcessor {
         supports_openai_form_elicitation: bool,
         turn_id: String,
         cancellation: Option<CancellationToken>,
-    ) -> Result<TurnStartResponse, JSONRPCErrorError> {
+    ) -> Result<TurnStartResponse, QueuedTurnStartError> {
         Self::validate_queue_input(&params.input)?;
         let additional_context = map_additional_context(params.additional_context.take())?;
         self.turn_start_inner(
@@ -785,28 +818,64 @@ impl TurnRequestProcessor {
         }).await.map_err(|_| internal_error("failed to persist bug report"))?;
         let response = BugCreateResponse {
             id: created.id, display_id: created.display_id,
-            status: "pending".to_string(), durable_save_result: true,
+            status: BugCreateStatus::Pending, durable_save_result: true,
         };
+        let bug_id = created.id;
+        if let Some(cwd) = local_cwd {
+            let store = store.clone();
+            let shutdown = self.bug_worker_shutdown.clone();
+            self.background_tasks.spawn(async move {
+                if shutdown.is_cancelled() {
+                    return;
+                }
+                // Optional filesystem discovery neither blocks the runtime nor holds a classifier slot.
+                let root_cwd = cwd.clone();
+                let root = tokio::task::spawn_blocking(move || {
+                    codex_git_utils::get_git_repo_root(root_cwd.as_path())
+                        .map(|path| path.to_string_lossy().into_owned())
+                });
+                let (repository_root, git_commit) =
+                    tokio::join!(root, codex_git_utils::get_head_commit_hash(cwd.as_path()));
+                let repository_root = match repository_root {
+                    Ok(root) => root,
+                    Err(error) => {
+                        tracing::warn!(bug_id, %error, "could not discover bug report Git root");
+                        None
+                    }
+                };
+                if let Err(error) = store
+                    .enrich_git_context(
+                        bug_id,
+                        repository_root.as_deref(),
+                        git_commit.as_ref().map(|sha| sha.0.as_str()),
+                    )
+                    .await
+                {
+                    tracing::warn!(bug_id, %error, "could not enrich durable bug report");
+                }
+            });
+        }
         let processor = self.clone();
         self.background_tasks.spawn(async move {
-            if processor.bug_worker_shutdown.is_cancelled() { return; }
-            if let Some(cwd) = local_cwd {
-                let repository_root = codex_git_utils::get_git_repo_root(cwd.as_path())
-                    .map(|path| path.to_string_lossy().into_owned());
-                let git_commit = codex_git_utils::get_head_commit_hash(cwd.as_path()).await.map(|sha| sha.0);
-                if let Err(error) = store.enrich_git_context(created.id, repository_root.as_deref(), git_commit.as_deref()).await {
-                    tracing::warn!(bug_id = created.id, %error, "could not enrich durable bug report");
-                }
-            }
-            let Some(classifier) = processor.bug_classifier_context(thread.as_ref()).await else {
-                return; // Keep the raw report pending when its provider is unavailable.
+            // Wait before claiming either report so queued work does not consume a lease
+            // or an attempt. Cloned processors share this bound and drain on shutdown.
+            let _permit = tokio::select! {
+                biased;
+                _ = processor.bug_worker_shutdown.cancelled() => return,
+                Ok(permit) = processor.bug_classifier_slots.acquire() => permit,
             };
-            let Ok(Some(new_claim)) = store.claim_by_id(created.id).await else { return; };
+            let classifier = processor.bug_classifier_context(thread.as_ref()).await;
+            if processor.bug_worker_shutdown.is_cancelled() {
+                return;
+            }
+            let Ok(Some(new_claim)) = store.claim_by_id(bug_id).await else { return; };
             classify_bug_claim(&store, &classifier, new_claim).await;
-            if let Ok(Some(older_claim)) = store.claim_next_older(created.id).await {
+            if !processor.bug_worker_shutdown.is_cancelled()
+                && let Ok(Some(older_claim)) = store.claim_next_older(bug_id).await
+            {
                 // The retry queue is global. Never reuse another thread's routing.
                 let context = match processor.load_thread(&older_claim.thread_id).await {
-                    Ok((_, thread)) => processor.bug_classifier_context(thread.as_ref()).await,
+                    Ok((_, thread)) => Some(processor.bug_classifier_context(thread.as_ref()).await),
                     Err(_) => None,
                 };
                 if let Some(context) = context {
@@ -816,28 +885,46 @@ impl TurnRequestProcessor {
                         dispatched: Some(false), outcome: "provider_context_unavailable".into(),
                         ..Default::default()
                     };
-                    if store.record_attempt_receipt(&older_claim, &receipt).await.is_ok() {
-                        let _ = store.release_failure(older_claim.id, &older_claim.claim_token, BugFailureCategory::Provider).await;
-                    }
+                    settle_bug_attempt(
+                        &store,
+                        &older_claim,
+                        &receipt,
+                        &processor.bug_worker_shutdown,
+                        Err(BugFailureCategory::Provider),
+                    )
+                    .await;
                 }
             }
         });
         Ok(Some(response.into()))
     }
 
-    async fn bug_classifier_context(&self, thread: &CodexThread) -> Option<BugClassifierContext> {
+    async fn bug_classifier_context(&self, thread: &CodexThread) -> BugClassifierContext {
         let snapshot = thread.config_snapshot().await;
-        let provider = self.config.model_providers.get(&snapshot.model_provider_id)?.clone();
-        let model_info = self.thread_manager.get_models_manager().get_model_info(
-            snapshot.model.as_str(), &self.config.to_models_manager_config(),
-        ).await;
-        Some(BugClassifierContext {
-            auth_manager: Arc::clone(&self.auth_manager), config: Arc::clone(&self.config),
-            provider, provider_id: snapshot.model_provider_id.clone(),
-            requested_model: snapshot.model.clone(), model_info,
-            session_source: snapshot.session_source.clone(), originator: snapshot.originator.clone(),
+        let config = thread.config().await;
+        let provider = config.model_provider.clone();
+        let provider_id = config.model_provider_id.clone();
+        let manager = if provider_id == self.config.model_provider_id
+            && provider == self.config.model_provider
+        {
+            self.thread_manager.get_models_manager()
+        } else {
+            codex_core::build_models_manager(&config, Arc::clone(&self.auth_manager))
+        };
+        let model_info = manager
+            .get_model_info(snapshot.model.as_str(), &config.to_models_manager_config())
+            .await;
+        BugClassifierContext {
+            auth_manager: Arc::clone(&self.auth_manager),
+            config,
+            provider,
+            provider_id,
+            requested_model: snapshot.model,
+            model_info,
+            session_source: snapshot.session_source,
+            originator: snapshot.originator,
             shutdown: self.bug_worker_shutdown.clone(),
-        })
+        }
     }
 
     fn track_error_response(
@@ -975,7 +1062,7 @@ impl TurnRequestProcessor {
         normalized_task_fingerprint(params, &workspace_identity, &settings_identity)
     }
 
-    async fn replay_turn_start(
+    pub(super) async fn replay_turn_start(
         &self,
         request_id: &ConnectionRequestId,
         thread_id: ThreadId,
@@ -1050,13 +1137,13 @@ impl TurnRequestProcessor {
         supports_openai_form_elicitation: bool,
         reserved_turn_id: Option<String>,
         cancellation: Option<CancellationToken>,
-    ) -> Result<TurnStartResponse, JSONRPCErrorError> {
+    ) -> Result<TurnStartResponse, QueuedTurnStartError> {
         let cancellation = match cancellation {
             Some(token) => token,
             None => self.turn_start_cancellation(&params.thread_id).await?,
         };
         if cancellation.is_cancelled() {
-            return Err(invalid_request("turn start was cancelled by startup interrupt"));
+            return Err(invalid_request("turn start was cancelled by startup interrupt").into());
         }
         let (app_server_client_name, app_server_client_version) = app_server_client_info;
         let received_at = std::time::Instant::now();
@@ -1070,7 +1157,7 @@ impl TurnRequestProcessor {
                 &request_id,
                 Some(AnalyticsJsonRpcError::Input(InputError::TooLarge)),
             );
-            return Err(error);
+            return Err(error.into());
         }
         let submission_fingerprint = if params.client_user_message_id.is_some() {
             let mut value = serde_json::to_value((&params, &additional_context))
@@ -1084,13 +1171,17 @@ impl TurnRequestProcessor {
             && let Some(original) = thread.find_start_input_receipt(client_id, fingerprint).await
                 .map_err(|error| match error { CodexErr::InvalidRequest(message) => invalid_request(message), error => internal_error(error.to_string()) })?
         {
-            return self.replay_turn_start(&request_id, thread_id, thread.as_ref(), original).await;
+            return self.replay_turn_start(&request_id, thread_id, thread.as_ref(), original)
+                .await
+                .map_err(QueuedTurnStartError::OutcomeUnknown);
         }
         if let (Some(client_id), Some(fingerprint)) = (&params.client_user_message_id, &submission_fingerprint)
             && let Some(original) = self.thread_state_manager.pending_client_submission(thread_id, client_id, fingerprint).await
                 .map_err(|()| invalid_request("clientUserMessageId was already used with different turn/start contents"))?
         {
-            return self.replay_turn_start(&request_id, thread_id, thread.as_ref(), original).await;
+            return self.replay_turn_start(&request_id, thread_id, thread.as_ref(), original)
+                .await
+                .map_err(QueuedTurnStartError::OutcomeUnknown);
         }
         // A finalizing turn is no longer steerable, but still fences its writes.
         // Wait for that owner rather than bouncing the client between a rejected
@@ -1098,7 +1189,7 @@ impl TurnRequestProcessor {
         let finalized_turn_id = tokio::select! {
             biased;
             _ = cancellation.cancelled() => {
-                return Err(invalid_request("turn start was cancelled by startup interrupt"));
+                return Err(invalid_request("turn start was cancelled by startup interrupt").into());
             }
             result = thread.wait_for_turn_finalization(TURN_START_FINALIZATION_WAIT_TIMEOUT) => result,
         }
@@ -1220,7 +1311,7 @@ impl TurnRequestProcessor {
                     let turn_id = submission_turn_id;
                     let request_id = submission_request_id;
                     if cancellation.is_cancelled() {
-                        return Err(invalid_request("turn start was cancelled by startup interrupt"));
+                        return Err(invalid_request("turn start was cancelled by startup interrupt").into());
                     }
                     // Admission must precede connection capability mutations. Duplicate or overloaded turns
                     // are rejected without changing shared thread or MCP state, and a failed capability update
@@ -1267,7 +1358,7 @@ impl TurnRequestProcessor {
                                 preparation.disarm();
                                 return Err(release_turn_start_after_submission_error(
                                     &processor.thread_state_manager, thread_id, &turn_id, error,
-                                ).await);
+                                ).await.into());
                             }
                         };
                         if original != turn_id {
@@ -1319,7 +1410,7 @@ impl TurnRequestProcessor {
                         )
                         .await;
                         processor.track_error_response(&request_id, /*error_type*/ None);
-                        return Err(error);
+                        return Err(QueuedTurnStartError::OutcomeUnknown(error));
                     }
                     origin_reservation.commit();
                     observe_task_boundary(
@@ -1336,7 +1427,7 @@ impl TurnRequestProcessor {
                                 .unwrap_or(u64::MAX),
                         ),
                     );
-                    Ok::<String, JSONRPCErrorError>(turn_id)
+                    Ok::<String, QueuedTurnStartError>(turn_id)
                 }
                 .instrument(tracing::Span::current()),
             )
@@ -1349,11 +1440,13 @@ impl TurnRequestProcessor {
                 rpc.data = Some(serde_json::json!({
                     "reason": "submissionOutcomeUnknown", "turnId": requested_turn_id,
                 }));
-                rpc
+                QueuedTurnStartError::OutcomeUnknown(rpc)
             })??;
 
         if turn_id != requested_turn_id {
-            return self.replay_turn_start(&request_id, thread_id, thread.as_ref(), turn_id).await;
+            return self.replay_turn_start(&request_id, thread_id, thread.as_ref(), turn_id)
+                .await
+                .map_err(QueuedTurnStartError::OutcomeUnknown);
         }
 
         self.outgoing
@@ -1691,8 +1784,22 @@ impl TurnRequestProcessor {
             .into_iter()
             .enumerate()
             .map(|(index, value)| {
-                serde_json::from_value::<ResponseItem>(value)
-                    .map_err(|err| format!("items[{index}] is not a valid response item: {err}"))
+                let Some(item_type) = value.get("type").and_then(serde_json::Value::as_str) else {
+                    return Err(format!(
+                        "items[{index}] must be an object with a string type"
+                    ));
+                };
+                let explicit_other = item_type == "other";
+                let item = serde_json::from_value::<ResponseItem>(value)
+                    .map_err(|err| format!("items[{index}] is not a valid response item: {err}"))?;
+                // ResponseItem's forward-compatible fallback is useful on read,
+                // but appending it would silently discard an unknown item's data.
+                if matches!(item, ResponseItem::Other) && !explicit_other {
+                    return Err(format!(
+                        "items[{index}] has an unsupported response item type"
+                    ));
+                }
+                Ok(item)
             })
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(invalid_request)?;
@@ -1921,9 +2028,12 @@ impl TurnRequestProcessor {
     }
 }
 
-const BUG_CLASSIFIER_SCHEMA_VERSION: &str = "bug-classification-v1";
-const BUG_CLASSIFIER_PROMPT_VERSION: &str = "bug-classifier-prompt-v2";
-const BUG_CLASSIFIER_INSTRUCTIONS: &str = "Classify the supplied bug report. Return only the requested JSON object. The summary may be abstractive. Every other populated field must quote exact source text through its evidence range. Evidence ranges use zero-based UTF-8 byte offsets with an exclusive end. Copy cited text exactly. Normalize only severity to critical, high, medium, or low; use null when no supported severity is stated. Do not infer facts that are not stated in the report.";
+// Limit auxiliary provider work independently of regular turns. The durable store
+// separately enforces one writer and a bounded attempt budget per report.
+const MAX_CONCURRENT_BUG_CLASSIFIERS: usize = 4;
+const BUG_CLASSIFIER_SCHEMA_VERSION: &str = "bug-classification-v2";
+const BUG_CLASSIFIER_PROMPT_VERSION: &str = "bug-classifier-prompt-v3";
+const BUG_CLASSIFIER_INSTRUCTIONS: &str = "Classify the supplied bug report. Return only the requested JSON object. The summary may be abstractive. For every other populated field, copy the fact exactly as a quote from the report. If the quote occurs once, set occurrence to null. If it occurs more than once, specify the 1-based occurrence from left to right, including overlapping occurrences. For severity, quote only a stated critical, high, medium, or low label in its original case, or use null if no supported severity is stated. Do not infer facts that are not stated in the report.";
 
 #[derive(Clone)]
 struct BugClassifierContext {
@@ -1952,16 +2062,9 @@ struct BugClassifierResult {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CitedFact {
-    value: String,
-    evidence: ByteEvidence,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ByteEvidence {
-    start_byte: usize,
-    end_byte: usize,
-    text: String,
+    quote: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    occurrence: Option<usize>,
 }
 
 struct ValidatedBugClassification {
@@ -2024,39 +2127,93 @@ async fn classify_bug_claim(store: &BugStore, context: &BugClassifierContext, cl
         Err(BugClassificationFailure::Grounding) => "grounding_error",
     }
     .into();
-    // Preserve the observed receipt before clearing the writer lease, even
-    // when semantic validation failed. Storage failure retains the lease.
-    if let Err(error) = store.record_attempt_receipt(&claim, &receipt).await {
-        tracing::warn!(bug_id = claim.id, attempt_id = %claim.attempt_id, %error,
-            "could not persist bug classifier receipt");
+    let normalized = result
+        .as_ref()
+        .map(|classification| BugClassification {
+            summary: &classification.summary,
+            severity: classification.severity.as_deref(),
+            failure_mechanism: classification.failure_mechanism.as_deref(),
+            affected_components_json: &classification.affected_components_json,
+            stated_cause: classification.stated_cause.as_deref(),
+            required_repair: classification.required_repair.as_deref(),
+            classifier_provider_id: &context.provider_id,
+            classifier_requested_model: &context.requested_model,
+            classifier_resolved_model: Some(context.model_info.slug.as_str()),
+            classifier_reasoning_effort: "low",
+            classifier_schema_version: BUG_CLASSIFIER_SCHEMA_VERSION,
+            classifier_prompt_version: BUG_CLASSIFIER_PROMPT_VERSION,
+        })
+        .map_err(|failure| failure.category());
+    settle_bug_attempt(store, &claim, &receipt, &context.shutdown, normalized).await;
+}
+
+async fn settle_bug_attempt(
+    store: &BugStore,
+    claim: &BugClaim,
+    receipt: &BugAttemptReceipt,
+    shutdown: &CancellationToken,
+    result: Result<BugClassification<'_>, BugFailureCategory>,
+) {
+    // Keep the paid result in this worker while retrying its local writes, never
+    // dispatching another provider attempt. Receipt accounting must be durable
+    // before any write clears the claim, including after semantic failure.
+    if !retry_bug_store_write(claim, shutdown, "attempt receipt", || {
+        store.record_attempt_receipt(claim, receipt)
+    })
+    .await
+    {
         return;
     }
     match result {
         Ok(classification) => {
-            let normalized = BugClassification {
-                summary: &classification.summary,
-                severity: classification.severity.as_deref(),
-                failure_mechanism: classification.failure_mechanism.as_deref(),
-                affected_components_json: &classification.affected_components_json,
-                stated_cause: classification.stated_cause.as_deref(),
-                required_repair: classification.required_repair.as_deref(),
-                classifier_provider_id: &context.provider_id,
-                classifier_requested_model: &context.requested_model,
-                classifier_resolved_model: Some(context.model_info.slug.as_str()),
-                classifier_reasoning_effort: "low",
-                classifier_schema_version: BUG_CLASSIFIER_SCHEMA_VERSION,
-                classifier_prompt_version: BUG_CLASSIFIER_PROMPT_VERSION,
-            };
-            // A failed result commit deliberately leaves the claim in place until its lease
-            // expires; the consumed attempt must not be replayed immediately.
-            let _ = store
-                .commit_classification(claim.id, &claim.claim_token, normalized)
-                .await;
+            retry_bug_store_write(claim, shutdown, "classification", || {
+                store.commit_classification(claim.id, &claim.claim_token, classification.clone())
+            })
+            .await;
         }
-        Err(failure) => {
-            let _ = store
-                .release_failure(claim.id, &claim.claim_token, failure.category())
-                .await;
+        Err(category) => {
+            retry_bug_store_write(claim, shutdown, "failure release", || {
+                store.release_failure(claim.id, &claim.claim_token, category)
+            })
+            .await;
+        }
+    }
+}
+
+async fn retry_bug_store_write<Fut>(
+    claim: &BugClaim,
+    shutdown: &CancellationToken,
+    phase: &str,
+    mut write: impl FnMut() -> Fut,
+) -> bool
+where
+    Fut: std::future::Future<Output = anyhow::Result<bool>>,
+{
+    let mut delays = [100, 500, 2_000].into_iter().map(std::time::Duration::from_millis);
+    loop {
+        match write().await {
+            Ok(true) => return true,
+            Ok(false) => {
+                tracing::warn!(bug_id = claim.id, attempt_id = %claim.attempt_id, phase,
+                    "bug classifier write found no matching receipt or writer");
+                return false;
+            }
+            Err(error) => {
+                // Always try the initial write, even at shutdown or after a
+                // provider deadline. Only retries consume the bounded backoff.
+                if let Some(delay) = delays.next()
+                    && claim.work_deadline.saturating_duration_since(std::time::Instant::now()) > delay
+                {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => {}
+                        _ = tokio::time::sleep(delay) => continue,
+                    }
+                }
+                tracing::warn!(bug_id = claim.id, attempt_id = %claim.attempt_id, phase, %error,
+                    "could not persist bug classifier outcome");
+                return false;
+            }
         }
     }
 }
@@ -2115,7 +2272,7 @@ async fn classify_bug_report(
     }]
     .into();
     prompt.base_instructions = Arc::from(BUG_CLASSIFIER_INSTRUCTIONS);
-    prompt.output_schema = Some(bug_classifier_schema());
+    prompt.set_output_schema(Some(bug_classifier_schema()));
 
     let telemetry = SessionTelemetry::new(
         classifier_thread_id,
@@ -2295,40 +2452,72 @@ fn validate_free_text_fact(
     fact: &CitedFact,
     raw_text: &str,
 ) -> Result<String, BugClassificationFailure> {
-    validate_evidence(&fact.evidence, raw_text)?;
-    if fact.value != fact.evidence.text {
-        return Err(BugClassificationFailure::Grounding);
-    }
-    Ok(fact.value.clone())
+    Ok(grounded_quote(fact, raw_text)?.to_owned())
 }
 
 fn normalize_severity(
     fact: &CitedFact,
     raw_text: &str,
 ) -> Result<String, BugClassificationFailure> {
-    validate_evidence(&fact.evidence, raw_text)?;
-    let normalized = fact.evidence.text.trim().to_ascii_lowercase();
-    if !matches!(normalized.as_str(), "critical" | "high" | "medium" | "low")
-        || fact.value != normalized
-    {
+    let normalized = grounded_quote(fact, raw_text)?.trim().to_ascii_lowercase();
+    if !matches!(normalized.as_str(), "critical" | "high" | "medium" | "low") {
         return Err(BugClassificationFailure::Grounding);
     }
     Ok(normalized)
 }
 
-fn validate_evidence(
-    evidence: &ByteEvidence,
-    raw_text: &str,
-) -> Result<(), BugClassificationFailure> {
-    if evidence.start_byte >= evidence.end_byte
-        || evidence.end_byte > raw_text.len()
-        || !raw_text.is_char_boundary(evidence.start_byte)
-        || !raw_text.is_char_boundary(evidence.end_byte)
-        || raw_text.get(evidence.start_byte..evidence.end_byte) != Some(evidence.text.as_str())
-    {
+fn grounded_quote<'a>(
+    fact: &CitedFact,
+    raw_text: &'a str,
+) -> Result<&'a str, BugClassificationFailure> {
+    let quote = fact.quote.as_str();
+    let Some(first) = quote.chars().next() else {
         return Err(BugClassificationFailure::Grounding);
+    };
+    let step = first.len_utf8();
+    let first_start = raw_text
+        .find(quote)
+        .ok_or(BugClassificationFailure::Grounding)?;
+    let start = match fact.occurrence {
+        Some(0) => return Err(BugClassificationFailure::Grounding),
+        Some(1) => first_start,
+        Some(occurrence) => overlapping_quote_start(quote, raw_text, occurrence)
+            .ok_or(BugClassificationFailure::Grounding)?,
+        None if raw_text[first_start + step..].contains(quote) => {
+            return Err(BugClassificationFailure::Grounding);
+        }
+        None => first_start,
+    };
+    // An exact byte match of a nonempty UTF-8 string starts and ends on scalar boundaries.
+    Ok(&raw_text[start..start + quote.len()])
+}
+
+// Prefix fallback (KMP) counts overlapping occurrences in linear time even
+// when a long quote repeats at nearly every byte of the source.
+fn overlapping_quote_start(quote: &str, raw_text: &str, mut occurrence: usize) -> Option<usize> {
+    let needle = quote.as_bytes();
+    let mut prefix = vec![0; needle.len()];
+    let advance = |mut matched: usize, byte: u8, prefix: &[usize]| {
+        while matched != 0 && byte != needle[matched] {
+            matched = prefix[matched - 1];
+        }
+        matched + usize::from(byte == needle[matched])
+    };
+    for index in 1..needle.len() {
+        prefix[index] = advance(prefix[index - 1], needle[index], &prefix);
     }
-    Ok(())
+    let mut matched = 0;
+    for (index, byte) in raw_text.bytes().enumerate() {
+        matched = advance(matched, byte, &prefix);
+        if matched == needle.len() {
+            occurrence -= 1;
+            if occurrence == 0 {
+                return Some(index + 1 - needle.len());
+            }
+            matched = prefix[matched - 1];
+        }
+    }
+    None
 }
 
 fn bug_classifier_schema() -> Value {
@@ -2351,19 +2540,10 @@ fn cited_fact_schema() -> Value {
     serde_json::json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["value", "evidence"],
+        "required": ["quote", "occurrence"],
         "properties": {
-            "value": { "type": "string" },
-            "evidence": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["startByte", "endByte", "text"],
-                "properties": {
-                    "startByte": { "type": "integer", "minimum": 0 },
-                    "endByte": { "type": "integer", "minimum": 0 },
-                    "text": { "type": "string" }
-                }
-            }
+            "quote": { "type": "string" },
+            "occurrence": { "anyOf": [{ "type": "null" }, { "type": "integer", "minimum": 1 }] }
         }
     })
 }

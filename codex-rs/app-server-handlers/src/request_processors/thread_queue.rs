@@ -29,6 +29,7 @@ use super::V2UserInput;
 use super::internal_error;
 use super::invalid_params;
 use super::invalid_request;
+use super::turn_processor::QueuedTurnStartError;
 
 fn parse_thread_id_for_request(thread_id: &str) -> Result<ThreadId, JSONRPCErrorError> {
     ThreadId::from_string(thread_id)
@@ -55,16 +56,23 @@ use codex_app_server_protocol_types::ThreadQueueStartParams;
 use codex_app_server_protocol_types::ThreadQueueStartResponse;
 use codex_app_server_protocol_types::ThreadQueueUpdateParams;
 use codex_app_server_protocol_types::ThreadQueueUpdateResponse;
+use codex_app_server_protocol_types::Turn;
+use codex_app_server_protocol_types::TurnItemsView;
+use codex_app_server_protocol_types::TurnStatus;
 use indexmap::IndexMap;
 use indexmap::IndexSet;
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::Digest as _;
 use sha2::Sha256;
+use std::borrow::Cow;
 use std::fs::File;
 use std::fs::TryLockError;
 use std::sync::Mutex as StdMutex;
+use tokio_util::sync::CancellationToken;
 
+const LEGACY_QUEUE_VERSION: u32 = 1;
+const QUEUE_VERSION: u32 = 2;
 const MAX_QUEUE_ENTRIES: usize = 100;
 const MAX_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 // Retry identities survive consumption for the latest 100 accepted submissions,
@@ -127,11 +135,99 @@ struct PendingSteer {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct AcceptedSubmission {
-    submission: QueuedSubmission,
+struct AcceptedSubmissionIdentity {
+    queued_submission_id: String,
+    client_user_message_id: Option<String>,
+    input_sha256: Option<String>,
+    // PathBuf equality ignores some spelling differences. Preserve the old
+    // equality and reply spelling without retaining any prompt or image bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    original_paths: Vec<(usize, PathBuf)>,
     turn_id: String,
     #[serde(default)]
     steered: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PersistedAcceptedSubmission {
+    Compact(AcceptedSubmissionIdentity),
+    #[serde(rename_all = "camelCase")]
+    Legacy {
+        submission: QueuedSubmission,
+        turn_id: String,
+        #[serde(default)]
+        steered: bool,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(transparent)]
+struct AcceptedSubmission(AcceptedSubmissionIdentity);
+
+impl AcceptedSubmission {
+    fn from_submission(
+        submission: QueuedSubmission,
+        turn_id: String,
+        steered: bool,
+    ) -> Result<Self, serde_json::Error> {
+        let input_sha256 = submission
+            .client_user_message_id
+            .as_ref()
+            .map(|_| queue_input_sha256(&submission.input))
+            .transpose()?;
+        let original_paths = if input_sha256.is_some() {
+            submission.input.iter().enumerate().filter_map(|(index, input)| match input {
+                V2UserInput::LocalImage { path, .. }
+                | V2UserInput::LocalPath { path, .. }
+                | V2UserInput::Skill { path, .. } => Some((index, path.clone())),
+                _ => None,
+            }).collect()
+        } else {
+            Vec::new()
+        };
+        Ok(Self(AcceptedSubmissionIdentity {
+            queued_submission_id: submission.id,
+            client_user_message_id: submission.client_user_message_id,
+            input_sha256,
+            original_paths,
+            turn_id,
+            steered,
+        }))
+    }
+}
+
+impl<'de> Deserialize<'de> for AcceptedSubmission {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match PersistedAcceptedSubmission::deserialize(deserializer)? {
+            PersistedAcceptedSubmission::Compact(identity) => Ok(Self(identity)),
+            PersistedAcceptedSubmission::Legacy {
+                submission,
+                turn_id,
+                steered,
+            } => Self::from_submission(submission, turn_id, steered)
+                .map_err(serde::de::Error::custom),
+        }
+    }
+}
+
+fn queue_input_sha256(input: &[V2UserInput]) -> Result<String, serde_json::Error> {
+    struct DigestWriter(Sha256);
+
+    impl std::io::Write for DigestWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.update(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut writer = DigestWriter(Sha256::new());
+    serde_json::to_writer(&mut writer, input)?;
+    Ok(hex::encode(writer.0.finalize()))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -154,7 +250,26 @@ struct ReplacementOperation {
 #[serde(rename_all = "camelCase")]
 struct ReplacementReceipt {
     operation: ReplacementOperation,
-    disposition: ThreadQueueReplaceReceipt,
+    disposition: ReplacementDisposition,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplacementDisposition {
+    queued_submission_id: String,
+    // Since version 1 this value has measured only superseded queue input.
+    #[serde(alias = "obsoleteModelRequestsPrevented")]
+    pending_submissions_superseded: u8,
+}
+
+impl ReplacementDisposition {
+    fn response(&self) -> ThreadQueueReplaceReceipt {
+        ThreadQueueReplaceReceipt {
+            queued_submission_id: self.queued_submission_id.clone(),
+            pending_submissions_superseded: Some(self.pending_submissions_superseded),
+            obsolete_model_requests_prevented: 0,
+        }
+    }
 }
 
 fn replacement_operation_revision(operation_id: &str) -> Result<u64, JSONRPCErrorError> {
@@ -194,7 +309,7 @@ enum PendingInputOutcome {
 impl Default for Queue {
     fn default() -> Self {
         Self {
-            version: 1,
+            version: QUEUE_VERSION,
             revision: 0,
             submissions: Vec::new(),
             paused: false,
@@ -264,8 +379,8 @@ impl Queue {
             bytes -= serde_json::to_vec(accepted).map_err(queue_error)?.len()
                 + usize::from(self.accepted.len() - evicted > 1);
             let observation_count = self.task_observations.len();
-            if let Some(observation) = self.task_observations.remove(&accepted.submission.id) {
-                bytes -= serde_json::to_vec(&accepted.submission.id)
+            if let Some(observation) = self.task_observations.remove(&accepted.0.queued_submission_id) {
+                bytes -= serde_json::to_vec(&accepted.0.queued_submission_id)
                     .map_err(queue_error)?
                     .len()
                     + 1
@@ -342,7 +457,7 @@ impl Queue {
                 client_user_message_id: None,
                 input: params.input.clone(),
             },
-            receipt.disposition.obsolete_model_requests_prevented != 0,
+            receipt.disposition.pending_submissions_superseded != 0,
         )))
     }
 
@@ -364,9 +479,9 @@ impl Queue {
         }
         self.replacement_receipts.push(ReplacementReceipt {
             operation,
-            disposition: ThreadQueueReplaceReceipt {
+            disposition: ReplacementDisposition {
                 queued_submission_id: submission.id.clone(),
-                obsolete_model_requests_prevented: u8::from(changed),
+                pending_submissions_superseded: u8::from(changed),
             },
         });
         Ok(())
@@ -401,19 +516,44 @@ impl Queue {
         {
             return Err(outcome.retry_error());
         }
-        if let Some(client_id) = &params.client_user_message_id
-            && let Some(existing) = self
+        if let Some(client_id) = &params.client_user_message_id {
+            let conflict = || invalid_params("clientUserMessageId already has different queued input");
+            if let Some(existing) = self
                 .submissions
                 .iter()
-                .chain(self.accepted.iter().map(|accepted| &accepted.submission))
                 .find(|item| item.client_user_message_id.as_ref() == Some(client_id))
-        {
-            if existing.input != params.input {
-                return Err(invalid_params(
-                    "clientUserMessageId already has different queued input",
-                ));
+            {
+                if existing.input != params.input {
+                    return Err(conflict());
+                }
+                return Ok(Some(existing.clone()));
             }
-            return Ok(Some(existing.clone()));
+            if let Some(receipt) = self.accepted.iter().map(|receipt| &receipt.0).find(|receipt| {
+                receipt.client_user_message_id.as_ref() == Some(client_id)
+            }) {
+                let mut input = Cow::Borrowed(params.input.as_slice());
+                for (index, original) in &receipt.original_paths {
+                    let path = match input.to_mut().get_mut(*index) {
+                        Some(V2UserInput::LocalImage { path, .. }
+                            | V2UserInput::LocalPath { path, .. }
+                            | V2UserInput::Skill { path, .. }) => path,
+                        _ => return Err(conflict()),
+                    };
+                    if path.as_path() != original.as_path() {
+                        return Err(conflict());
+                    }
+                    path.clone_from(original);
+                }
+                let input_sha256 = queue_input_sha256(&input).map_err(queue_error)?;
+                if receipt.input_sha256.as_ref() != Some(&input_sha256) {
+                    return Err(conflict());
+                }
+                return Ok(Some(QueuedSubmission {
+                    id: receipt.queued_submission_id.clone(),
+                    client_user_message_id: Some(client_id.clone()),
+                    input: input.into_owned(),
+                }));
+            }
         }
         Ok(None)
     }
@@ -425,6 +565,7 @@ impl Queue {
         if let Some(existing) = self.existing_submission(&params)? {
             return Ok((existing, false));
         }
+        validate_queue_submission_content(&params.input)?;
         if self.submissions.len() >= MAX_QUEUE_ENTRIES {
             return Err(invalid_params("thread queue is full"));
         }
@@ -446,9 +587,8 @@ impl Queue {
     }
 
     fn reorder(&mut self, ids: &[String]) -> Result<bool, JSONRPCErrorError> {
-        let mut seen = HashSet::new();
         for id in ids {
-            if !seen.insert(id) || !self.submissions.iter().any(|item| &item.id == id) {
+            if !self.submissions.iter().any(|item| &item.id == id) {
                 return Err(invalid_params(
                     "queuedSubmissionIds contains duplicate or unknown ids",
                 ));
@@ -500,11 +640,17 @@ impl Queue {
             next_cursor: (end < self.submissions.len()).then(|| format!("{}:{end}", self.revision)),
             snapshot: Some(codex_app_server_protocol_types::ThreadQueueSnapshot {
                 revision: self.revision,
+                supports_expected_revision: Some(true),
                 paused: self.paused,
                 pending_start: self.pending_start.as_ref().map(|pending| {
                     codex_app_server_protocol_types::ThreadQueuePendingStart {
                         queued_submission_id: pending.submission_id.clone(),
                         turn_id: pending.turn_id.clone(),
+                        client_user_message_id: self
+                            .submissions
+                            .iter()
+                            .find(|item| item.id == pending.submission_id)
+                            .and_then(|item| item.client_user_message_id.clone()),
                     }
                 }),
                 accepted_submissions: self
@@ -512,8 +658,9 @@ impl Queue {
                     .iter()
                     .map(
                         |accepted| codex_app_server_protocol_types::ThreadQueueAcceptedSubmission {
-                            queued_submission_id: accepted.submission.id.clone(),
-                            turn_id: accepted.turn_id.clone(),
+                            queued_submission_id: accepted.0.queued_submission_id.clone(),
+                            turn_id: accepted.0.turn_id.clone(),
+                            client_user_message_id: accepted.0.client_user_message_id.clone(),
                         },
                     )
                     .collect(),
@@ -532,6 +679,9 @@ pub(crate) struct QueueOrigin {
 
 #[derive(Default)]
 struct QueueOrigins {
+    kick_waiters: HashMap<ThreadId, Arc<CancellationToken>>,
+    pause_fences: HashMap<ThreadId, PauseFence>,
+    refused_starts: HashMap<ThreadId, RefusedQueueStart>,
     submissions: HashMap<ThreadId, HashMap<String, QueueOrigin>>,
     // Only keys live here; the capabilities themselves are owned by submissions.
     // Dense buckets make disconnect visit only live keys for that connection.
@@ -541,7 +691,45 @@ struct QueueOrigins {
     retiring: HashSet<ThreadId>,
 }
 
+#[derive(Clone)]
+struct PauseFence {
+    generation: Arc<()>,
+    failed: bool,
+}
+
+#[derive(Clone)]
+struct RefusedQueueStart {
+    submission_id: String,
+    turn_id: String,
+    paused_before_claim: bool,
+    execution_started_before_claim: Option<u64>,
+}
+
 impl QueueOrigins {
+    fn begin_kick_wait(&mut self, id: ThreadId) -> Option<Arc<CancellationToken>> {
+        if !self.submissions.contains_key(&id)
+            || self.pause_fences.contains_key(&id)
+            || self.kick_waiters.contains_key(&id)
+        {
+            return None;
+        }
+        let cancel = Arc::new(CancellationToken::new());
+        self.kick_waiters.insert(id, Arc::clone(&cancel));
+        Some(cancel)
+    }
+
+    fn end_kick_wait(&mut self, id: ThreadId, cancel: &Arc<CancellationToken>) {
+        if self.kick_waiters.get(&id).is_some_and(|current| Arc::ptr_eq(current, cancel)) {
+            self.kick_waiters.remove(&id);
+        }
+    }
+
+    fn cancel_kick_wait(&mut self, id: ThreadId) {
+        if let Some(cancel) = self.kick_waiters.remove(&id) {
+            cancel.cancel();
+        }
+    }
+
     fn insert(&mut self, id: ThreadId, submission_id: String, origin: QueueOrigin) -> bool {
         if self.retiring.contains(&id) {
             return false;
@@ -593,11 +781,13 @@ impl QueueOrigins {
         };
         if submissions.is_empty() {
             self.submissions.remove(&id);
+            self.cancel_kick_wait(id);
         }
         self.unindex(origin.request_id.connection_id, id, submission_id);
     }
 
     fn clear_thread(&mut self, id: ThreadId) {
+        self.cancel_kick_wait(id);
         if let Some(submissions) = self.submissions.remove(&id) {
             for (submission_id, origin) in submissions {
                 self.unindex(origin.request_id.connection_id, id, &submission_id);
@@ -634,6 +824,7 @@ impl QueueOrigins {
             }
             if submissions.is_empty() {
                 self.submissions.remove(&id);
+                self.cancel_kick_wait(id);
             }
         }
     }
@@ -649,6 +840,7 @@ pub(crate) struct ThreadQueueRequestProcessor {
     outgoing: Arc<OutgoingMessageSender>,
     turn_processor: TurnRequestProcessor,
     background_tasks: TaskTracker,
+    kick_shutdown: CancellationToken,
     // Connection capabilities are never persisted or reused across restarts.
     origins: Arc<StdMutex<QueueOrigins>>,
     notification_revisions: Arc<StdMutex<HashMap<ThreadId, std::sync::Weak<Mutex<u64>>>>>,
@@ -669,6 +861,7 @@ impl ThreadQueueRequestProcessor {
             outgoing: thread_processor.outgoing.clone(),
             turn_processor,
             background_tasks: thread_processor.background_tasks.clone(),
+            kick_shutdown: CancellationToken::new(),
             origins: Arc::default(),
             notification_revisions: Arc::default(),
         }
@@ -716,6 +909,7 @@ impl ThreadQueueRequestProcessor {
         {
             let mut origins = self.origins.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             origins.retiring.insert(id);
+            origins.pause_fences.remove(&id);
             origins.clear_thread(id);
         }
         if let Err(error) = self.lock(id).await {
@@ -738,48 +932,74 @@ impl ThreadQueueRequestProcessor {
             .retire_connection(connection_id);
     }
 
+    /// Wait for index coverage before taking the per-thread file lock.
+    async fn wait_for_queue_thread_index(&self, id: ThreadId) -> Result<(), JSONRPCErrorError> {
+        let db = self.db()?;
+        if self.thread_manager.get_thread(id).await.is_ok()
+            || db.get_thread(id).await.map_err(queue_error)?.is_some()
+        {
+            return Ok(());
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Self::thread_index_still_building());
+            }
+            let (certified, row) = tokio::time::timeout_at(deadline, Self::read_thread_index(db, id))
+                .await
+                .map_err(|_| Self::thread_index_still_building())??;
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Self::thread_index_still_building());
+            }
+            if row.is_some() || certified || self.thread_manager.get_thread(id).await.is_ok() {
+                return Ok(());
+            }
+            let next_poll = deadline.min(tokio::time::Instant::now() + Duration::from_millis(250));
+            tokio::time::sleep_until(next_poll).await;
+        }
+    }
+
+    fn thread_index_still_building() -> JSONRPCErrorError {
+        internal_error("thread index is still being built; retry shortly")
+    }
+
+    async fn read_thread_index(
+        db: &StateDbHandle,
+        id: ThreadId,
+    ) -> Result<(bool, Option<codex_state::ThreadMetadata>), JSONRPCErrorError> {
+        // Read coverage before the row: a row indexed just before
+        // certification is then visible, so certified absence is real.
+        let certified = db
+            .get_backfill_state()
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "failed to read thread index coverage");
+                Self::thread_index_still_building()
+            })?
+            .coverage_certified();
+        let row = db.get_thread(id).await.map_err(queue_error)?;
+        Ok((certified, row))
+    }
+
+    async fn load_ready(&self, id: ThreadId) -> Result<Queue, JSONRPCErrorError> {
+        self.wait_for_queue_thread_index(id).await?;
+        self.load(id).await
+    }
+
     async fn load(&self, id: ThreadId) -> Result<Queue, JSONRPCErrorError> {
         let db = self.db()?;
         let mut metadata = db.get_thread(id).await.map_err(queue_error)?;
         let mut loaded = None;
         if metadata.is_none() {
             loaded = self.thread_manager.get_thread(id).await.ok();
-            // An unloaded thread may only be missing from an index still being built.
-            // Wait for its row or for certified coverage: a home with a permanent
-            // payload gap never certifies, yet its readable rows are still indexed.
             if loaded.is_none() {
-                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-                let still_building = || internal_error("thread index is still being built; retry shortly");
-                loop {
-                    if tokio::time::Instant::now() >= deadline {
-                        return Err(still_building());
-                    }
-                    // Read coverage before the row: a row indexed just before
-                    // certification is then visible, so certified absence is real.
-                    let (certified, row) = tokio::time::timeout_at(deadline, async {
-                        let certified = match db.get_backfill_state().await {
-                            Ok(state) => state.coverage_certified(),
-                            Err(error) => {
-                                tracing::warn!(%error, "failed to read thread index coverage");
-                                return Err(still_building());
-                            }
-                        };
-                        let row = db.get_thread(id).await.map_err(queue_error)?;
-                        Ok((certified, row))
-                    })
-                    .await
-                    .map_err(|_| still_building())??;
-                    if tokio::time::Instant::now() >= deadline {
-                        return Err(still_building());
-                    }
-                    metadata = row;
-                    if metadata.is_some() || certified {
-                        break;
-                    }
-                    let next_poll = deadline.min(
-                        tokio::time::Instant::now() + std::time::Duration::from_millis(250),
-                    );
-                    tokio::time::sleep_until(next_poll).await;
+                // Visibility can change while acquiring admission. Recheck
+                // without carrying another readiness wait under the lock.
+                let (certified, row) = Self::read_thread_index(db, id).await?;
+                metadata = row;
+                if metadata.is_none() && !certified {
+                    return Err(Self::thread_index_still_building());
                 }
             }
         }
@@ -796,7 +1016,7 @@ impl ThreadQueueRequestProcessor {
             Some(payload) => serde_json::from_str(&payload).map_err(queue_error)?,
             None => Queue::default(),
         };
-        if queue.version != 1 {
+        if !matches!(queue.version, LEGACY_QUEUE_VERSION | QUEUE_VERSION) {
             return Err(internal_error("unsupported persisted thread queue version"));
         }
         Ok(queue)
@@ -841,7 +1061,7 @@ impl ThreadQueueRequestProcessor {
             .retain(|id, _| queue.submissions.iter().any(|item| &item.id == id));
         queue.task_observations.retain(|id, _| {
             queue.submissions.iter().any(|item| &item.id == id)
-                || queue.accepted.iter().any(|item| &item.submission.id == id)
+                || queue.accepted.iter().any(|item| &item.0.queued_submission_id == id)
         });
         // A pause protects the prompts queued when a turn was interrupted; it
         // must not outlive them and silently disable later automatic follow-ups.
@@ -854,6 +1074,8 @@ impl ThreadQueueRequestProcessor {
                 .checked_add(1)
                 .ok_or_else(|| internal_error("queue revision overflow"))?;
         }
+        // Accept persisted v1 receipts on read; write the compact v2 representation.
+        queue.version = QUEUE_VERSION;
         let payload = queue.encode_with_budget(MAX_QUEUE_BYTES, protected_operation)?;
         let db = self.db()?;
         if let Some(mut metadata) = db.get_thread(id).await.map_err(queue_error)? {
@@ -871,6 +1093,11 @@ impl ThreadQueueRequestProcessor {
         db.write_thread_queue(id, &payload)
             .await
             .map_err(queue_error)
+    }
+
+    async fn lock_for_queue(&self, id: ThreadId) -> Result<(File, Arc<Mutex<u64>>), JSONRPCErrorError> {
+        self.wait_for_queue_thread_index(id).await?;
+        self.lock(id).await
     }
 
     /// File locks span SQLite writes *and* core admission without holding a DB
@@ -979,11 +1206,10 @@ impl ThreadQueueRequestProcessor {
                 .iter()
                 .position(|item| item.id == pending.submission_id)
         {
-            queue.accepted.push(AcceptedSubmission {
-                submission: queue.submissions.remove(index),
-                turn_id: pending.turn_id,
-                steered: true,
-            });
+            queue.accepted.push(
+                AcceptedSubmission::from_submission(queue.submissions.remove(index), pending.turn_id, true)
+                    .map_err(queue_error)?,
+            );
             if queue.accepted.len() > MAX_ACCEPTED_SUBMISSIONS {
                 queue.accepted.remove(0);
             }
@@ -1003,6 +1229,27 @@ impl ThreadQueueRequestProcessor {
 
     async fn recover(&self, id: ThreadId, queue: &mut Queue) -> Result<(), JSONRPCErrorError> {
         self.recover_steer(id, queue).await?;
+        let refused = self.origins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .refused_starts.get(&id).cloned();
+        if let Some(refused) = refused {
+            if queue.pending_start.as_ref().is_some_and(|pending| {
+                pending.turn_id == refused.turn_id && pending.submission_id == refused.submission_id
+            }) {
+                queue.pending_start = None;
+                queue.paused = refused.paused_before_claim;
+                if let Some(observation) = queue.task_observations.get_mut(&refused.submission_id) {
+                    observation.execution_started_at_unix_ms = refused.execution_started_before_claim;
+                }
+                self.save(id, queue).await?;
+                self.publish_recovery(id, queue.revision);
+            }
+            self.origins
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .refused_starts.remove(&id);
+        }
         let Some(pending) = &queue.pending_start else {
             return Ok(());
         };
@@ -1069,11 +1316,10 @@ impl ThreadQueueRequestProcessor {
             if outcome == PendingInputOutcome::RolledBack {
                 queue.retire_rolled_back_submission(submission, pending.turn_id);
             } else {
-                queue.accepted.push(AcceptedSubmission {
-                    submission,
-                    turn_id: pending.turn_id,
-                    steered: false,
-                });
+                queue.accepted.push(
+                    AcceptedSubmission::from_submission(submission, pending.turn_id, false)
+                        .map_err(queue_error)?,
+                );
                 if queue.accepted.len() > MAX_ACCEPTED_SUBMISSIONS {
                     queue.accepted.remove(0);
                 }
@@ -1086,8 +1332,12 @@ impl ThreadQueueRequestProcessor {
         if outcome != PendingInputOutcome::NotRecorded {
             self.remove_origin(id, &pending.submission_id);
         }
+        self.publish_recovery(id, queue.revision);
+        Ok(())
+    }
+
+    fn publish_recovery(&self, id: ThreadId, revision: u64) {
         let processor = self.clone();
-        let revision = queue.revision;
         let publication = self.publication(id);
         // Publication is owned independently of the request and never extends
         // the file-lock critical section with a transport wait. A later
@@ -1095,7 +1345,6 @@ impl ThreadQueueRequestProcessor {
         self.background_tasks.spawn(async move {
             processor.changed(id, revision, publication).await;
         });
-        Ok(())
     }
 
     async fn mutate<R>(
@@ -1103,8 +1352,10 @@ impl ThreadQueueRequestProcessor {
         id: ThreadId,
         mutation: impl FnOnce(&mut Queue) -> Result<(R, bool), JSONRPCErrorError>,
     ) -> Result<R, JSONRPCErrorError> {
-        let admission = self.lock(id).await?;
-        self.mutate_locked(id, admission, mutation).await
+        let admission = self.lock_for_queue(id).await?;
+        self.mutate_locked(id, admission, mutation)
+            .await
+            .map(|(result, _)| result)
     }
 
     async fn mutate_locked<R>(
@@ -1112,7 +1363,7 @@ impl ThreadQueueRequestProcessor {
         id: ThreadId,
         admission: (File, Arc<Mutex<u64>>),
         mutation: impl FnOnce(&mut Queue) -> Result<(R, bool), JSONRPCErrorError>,
-    ) -> Result<R, JSONRPCErrorError> {
+    ) -> Result<(R, Option<u64>), JSONRPCErrorError> {
         let (guard, publication) = admission;
         let mut queue = self.load(id).await?;
         self.recover(id, &mut queue).await?;
@@ -1124,7 +1375,7 @@ impl ThreadQueueRequestProcessor {
         if changed {
             self.changed(id, queue.revision, publication).await;
         }
-        Ok(result)
+        Ok((result, changed.then_some(queue.revision)))
     }
 
     pub(crate) async fn steer(
@@ -1154,15 +1405,15 @@ impl ThreadQueueRequestProcessor {
             // A response retry after transfer is owned by core's steer receipt.
             // A queued start, however, already owns the input on that turn.
             if snapshot.accepted.iter().any(|receipt| {
-                !receipt.steered
-                    && receipt.submission.client_user_message_id.as_deref() == Some(client_id)
-                    && receipt.turn_id == params.expected_turn_id
+                !receipt.0.steered
+                    && receipt.0.client_user_message_id.as_deref() == Some(client_id)
+                    && receipt.0.turn_id == params.expected_turn_id
             }) {
                 return Err(invalid_request("the queued submission already started on this turn"));
             }
             return self.turn_processor.turn_steer(request_id, params).await;
         };
-        let admission = self.lock(id).await?;
+        let admission = self.lock_for_queue(id).await?;
         let processor = self.clone();
         let request_id = request_id.clone();
         self.background_tasks
@@ -1184,9 +1435,9 @@ impl ThreadQueueRequestProcessor {
         let mut queue = self.load(id).await?;
         self.recover(id, &mut queue).await?;
         if queue.accepted.iter().any(|receipt| {
-            receipt.submission.id == item.id
-                && receipt.steered
-                && receipt.turn_id == params.expected_turn_id
+            receipt.0.queued_submission_id == item.id
+                && receipt.0.steered
+                && receipt.0.turn_id == params.expected_turn_id
         }) {
             return self.turn_processor.turn_steer(request_id, params).await;
         }
@@ -1236,14 +1487,14 @@ impl ThreadQueueRequestProcessor {
         // A committed snapshot without a pending transfer is read-only. It
         // need not wait behind another process's queue writer or open a lock file.
         {
-            let queue = self.load(id).await?;
+            let queue = self.load_ready(id).await?;
             if queue.pending_start.is_none() && queue.pending_steer.is_none() {
                 return queue.page(&params);
             }
         }
         // Recovery can change the revision. Re-read under the write lock
         // instead of using the pending state observed outside it.
-        let admission = self.lock(id).await?;
+        let admission = self.lock_for_queue(id).await?;
         let processor = self.clone();
         // Recovery can commit too. Keep durable state, capability bookkeeping
         // and change publication together when the requesting connection closes.
@@ -1271,7 +1522,7 @@ impl ThreadQueueRequestProcessor {
     ) -> Result<(), JSONRPCErrorError> {
         TurnRequestProcessor::validate_queue_input(&params.input)?;
         let id = parse_thread_id_for_request(&params.thread_id)?;
-        let mut admission = self.lock(id).await?;
+        let mut admission = self.lock_for_queue(id).await?;
         let mut sealed = None;
         let mut prepared_queue = None;
         if params.input.iter().any(|input| matches!(input, V2UserInput::LocalImage { .. })) {
@@ -1296,7 +1547,7 @@ impl ThreadQueueRequestProcessor {
                 // A failed seal is retained until the locked duplicate check:
                 // a winning retry still owns its original immutable snapshot.
                 sealed = Some(seal_queue_input(params.input.clone()).await);
-                admission = self.lock(id).await?;
+                admission = self.lock_for_queue(id).await?;
             } else {
                 prepared_queue = Some(queue);
             }
@@ -1361,7 +1612,10 @@ impl ThreadQueueRequestProcessor {
         self.outgoing
             .send_response(
                 origin.request_id,
-                ThreadQueueAddResponse { queued_submission },
+                ThreadQueueAddResponse {
+                    queued_submission,
+                    revision: added.then_some(queue.revision),
+                },
             )
             .await;
         drop(guard);
@@ -1380,14 +1634,18 @@ impl ThreadQueueRequestProcessor {
         &self,
         params: ThreadQueueUpdateParams,
     ) -> Result<ThreadQueueUpdateResponse, JSONRPCErrorError> {
-        let (queued_submission, _) = self.update_input(params, None, None).await?;
-        Ok(ThreadQueueUpdateResponse { queued_submission })
+        let (queued_submission, _, revision) = self.update_input(params, None, None).await?;
+        Ok(ThreadQueueUpdateResponse {
+            queued_submission,
+            revision,
+        })
     }
 
     pub(crate) async fn replace(
         &self,
         params: ThreadQueueReplaceParams,
     ) -> Result<ThreadQueueReplaceResponse, JSONRPCErrorError> {
+        let omit_echoed_input = params.omit_echoed_input.unwrap_or(false);
         let operation = if let Some(id) = params.operation_id {
             let expected_revision = replacement_operation_revision(&id)?;
             if expected_revision != params.expected_revision {
@@ -1395,29 +1653,33 @@ impl ThreadQueueRequestProcessor {
             }
             // Bind the typed request, not the JSON framing or a mutable local
             // file's current bytes. A retry owns the first sealed snapshot.
-            let bytes = serde_json::to_vec(&params.input).map_err(queue_error)?;
             Some(ReplacementOperation {
                 id,
                 expected_revision,
-                input_sha256: hex::encode(Sha256::digest(bytes)),
+                input_sha256: queue_input_sha256(&params.input).map_err(queue_error)?,
             })
         } else {
             None
         };
-        let (queued_submission, changed) = self
+        let (mut queued_submission, changed, _) = self
             .update_input(
                 ThreadQueueUpdateParams {
                     thread_id: params.thread_id,
                     queued_submission_id: params.queued_submission_id,
                     input: params.input,
+                    expected_revision: None,
                 },
                 Some(params.expected_revision),
                 operation,
             )
             .await?;
+        if omit_echoed_input {
+            queued_submission.input = Vec::new();
+        }
         Ok(ThreadQueueReplaceResponse {
             queued_submission,
-            obsolete_model_requests_prevented: u8::from(changed),
+            pending_submissions_superseded: Some(u8::from(changed)),
+            obsolete_model_requests_prevented: 0,
         })
     }
 
@@ -1429,11 +1691,11 @@ impl ThreadQueueRequestProcessor {
         let id = parse_thread_id_for_request(&params.thread_id)?;
         // The replacement and receipt share one SQLite write. Neither queue
         // recovery nor dispatch is needed to read the last committed state.
-        let queue = self.load(id).await?;
+        let queue = self.load_ready(id).await?;
         Ok(ThreadQueueReplaceStatusResponse {
             receipt: queue
                 .replacement_receipt(&params.operation_id)
-                .map(|receipt| receipt.disposition.clone()),
+                .map(|receipt| receipt.disposition.response()),
         })
     }
 
@@ -1442,32 +1704,50 @@ impl ThreadQueueRequestProcessor {
         params: ThreadQueueUpdateParams,
         expected_revision: Option<u64>,
         operation: Option<ReplacementOperation>,
-    ) -> Result<(QueuedSubmission, bool), JSONRPCErrorError> {
-        if let Some(operation) = &operation {
-            let id = parse_thread_id_for_request(&params.thread_id)?;
-            if let Some(reply) = self.load(id).await?.replay_replacement(&params, operation)? {
-                return Ok(reply);
-            }
+    ) -> Result<(QueuedSubmission, bool, Option<u64>), JSONRPCErrorError> {
+        let id = parse_thread_id_for_request(&params.thread_id)?;
+        validate_queue_submission_id(&params.queued_submission_id)?;
+        if let Some(operation) = &operation
+            && let Some(reply) = self.load_ready(id).await?.replay_replacement(&params, operation)?
+        {
+            return Ok((reply.0, reply.1, None));
         }
         TurnRequestProcessor::validate_queue_input(&params.input)?;
-        let execution_input = if params
+        validate_queue_submission_content(&params.input)?;
+        let (params, operation, execution_input) = if params
             .input
             .iter()
             .any(|input| matches!(input, V2UserInput::LocalImage { .. }))
         {
-            seal_queue_input(params.input.clone()).await.map(Some)
+            let admission = self.lock_for_queue(id).await?;
+            let processor = self.clone();
+            let (params, operation, replay) = self.background_tasks
+                .spawn(async move {
+                    let _admission = admission;
+                    let mut queue = processor.load(id).await?;
+                    if let Some(retry) = &operation
+                        && let Some(reply) = queue.replay_replacement(&params, retry)?
+                    {
+                        return Ok((params, operation, Some(reply)));
+                    }
+                    processor.recover(id, &mut queue).await?;
+                    Self::update_target(&queue, &params, expected_revision)?;
+                    Ok::<_, JSONRPCErrorError>((params, operation, None))
+                })
+                .await
+                .map_err(queue_error)??;
+            if let Some((submission, changed)) = replay {
+                return Ok((submission, changed, None));
+            }
+            // Do not hold queue admission over filesystem reads or image
+            // processing. A winning keyed retry can still own the snapshot
+            // even if this preparation fails.
+            let execution_input = seal_queue_input(params.input.clone()).await.map(Some);
+            (params, operation, execution_input)
         } else {
-            Ok(None)
+            (params, operation, Ok(None))
         };
-        // A simultaneous retry may win while this request reads the file.
-        // Preserve a failed seal until the locked receipt check for keyed calls.
-        let execution_input = if operation.is_none() {
-            Ok(execution_input?)
-        } else {
-            execution_input
-        };
-        let id = parse_thread_id_for_request(&params.thread_id)?;
-        let (guard, publication) = self.lock(id).await?;
+        let (guard, publication) = self.lock_for_queue(id).await?;
         let processor = self.clone();
         self.background_tasks
             .spawn(async move {
@@ -1475,12 +1755,12 @@ impl ThreadQueueRequestProcessor {
                 if let Some(operation) = &operation
                     && let Some(reply) = queue.replay_replacement(&params, operation)?
                 {
-                    return Ok(reply);
+                    return Ok((reply.0, reply.1, None));
                 }
-                let execution_input = execution_input?;
                 processor.recover(id, &mut queue).await?;
+                let target = Self::update_target(&queue, &params, expected_revision)?;
                 let (submission, changed) =
-                    Self::apply_update(&mut queue, params, expected_revision, execution_input)?;
+                    Self::apply_update(&mut queue, params, target, execution_input?);
                 if let Some(operation) = operation {
                     let operation_id = operation.id.clone();
                     queue.record_replacement(operation, &submission, changed)?;
@@ -1494,18 +1774,18 @@ impl ThreadQueueRequestProcessor {
                 if changed {
                     processor.changed(id, queue.revision, publication).await;
                 }
-                Ok((submission, changed))
+                Ok((submission, changed, changed.then_some(queue.revision)))
             })
             .await
             .map_err(queue_error)?
     }
 
-    fn apply_update(
-        queue: &mut Queue,
-        params: ThreadQueueUpdateParams,
+    fn update_target(
+        queue: &Queue,
+        params: &ThreadQueueUpdateParams,
         expected_revision: Option<u64>,
-        execution_input: Option<Vec<V2UserInput>>,
-    ) -> Result<(QueuedSubmission, bool), JSONRPCErrorError> {
+    ) -> Result<usize, JSONRPCErrorError> {
+        require_queue_revision(queue, params.expected_revision)?;
         let replace_error = |reason: &str, message: &str| {
             let mut error = invalid_request(message);
             error.data = Some(serde_json::json!({ "reason": reason }));
@@ -1522,10 +1802,11 @@ impl ThreadQueueRequestProcessor {
                 None => invalid_request(message),
             });
         }
-        let item = queue
+        let (index, item) = queue
             .submissions
-            .iter_mut()
-            .find(|item| item.id == params.queued_submission_id)
+            .iter()
+            .enumerate()
+            .find(|(_, item)| item.id == params.queued_submission_id)
             .ok_or_else(|| match expected_revision {
                 Some(_) => replace_error(
                     "submissionNotPending",
@@ -1547,6 +1828,16 @@ impl ThreadQueueRequestProcessor {
                 ));
             }
         }
+        Ok(index)
+    }
+
+    fn apply_update(
+        queue: &mut Queue,
+        params: ThreadQueueUpdateParams,
+        index: usize,
+        execution_input: Option<Vec<V2UserInput>>,
+    ) -> (QueuedSubmission, bool) {
+        let item = &mut queue.submissions[index];
         let changed = item.input != params.input
             || queue.execution_inputs.get(&item.id) != execution_input.as_ref();
         if let Some(input) = execution_input {
@@ -1555,7 +1846,7 @@ impl ThreadQueueRequestProcessor {
             queue.execution_inputs.remove(&item.id);
         }
         item.input = params.input;
-        Ok((item.clone(), changed))
+        (item.clone(), changed)
     }
 
     pub(crate) async fn delete(
@@ -1563,7 +1854,8 @@ impl ThreadQueueRequestProcessor {
         params: ThreadQueueDeleteParams,
     ) -> Result<ThreadQueueDeleteResponse, JSONRPCErrorError> {
         let id = parse_thread_id_for_request(&params.thread_id)?;
-        let admission = self.lock(id).await?;
+        validate_queue_submission_id(&params.queued_submission_id)?;
+        let admission = self.lock_for_queue(id).await?;
         let processor = self.clone();
         // Recovery can commit too. Keep durable state, capability bookkeeping
         // and change publication together when the requesting connection closes.
@@ -1579,8 +1871,9 @@ impl ThreadQueueRequestProcessor {
         id: ThreadId,
         admission: (File, Arc<Mutex<u64>>),
     ) -> Result<ThreadQueueDeleteResponse, JSONRPCErrorError> {
-        let deleted = self
+        let (deleted, revision) = self
             .mutate_locked(id, admission, |queue| {
+                require_queue_revision(queue, params.expected_revision)?;
                 if queue
                     .pending_start
                     .as_ref()
@@ -1596,7 +1889,7 @@ impl ThreadQueueRequestProcessor {
                     .retain(|item| item.id != params.queued_submission_id);
                 let deleted = before != queue.submissions.len();
                 let already_steered = queue.accepted.iter().any(|receipt| {
-                    receipt.steered && receipt.submission.id == params.queued_submission_id
+                    receipt.0.steered && receipt.0.queued_submission_id == params.queued_submission_id
                 });
                 Ok((deleted || already_steered, deleted))
             })
@@ -1604,7 +1897,7 @@ impl ThreadQueueRequestProcessor {
         if deleted {
             self.remove_origin(id, &params.queued_submission_id);
         }
-        Ok(ThreadQueueDeleteResponse { deleted })
+        Ok(ThreadQueueDeleteResponse { deleted, revision })
     }
 
     pub(crate) async fn reorder(
@@ -1612,7 +1905,8 @@ impl ThreadQueueRequestProcessor {
         params: ThreadQueueReorderParams,
     ) -> Result<ThreadQueueReorderResponse, JSONRPCErrorError> {
         let id = parse_thread_id_for_request(&params.thread_id)?;
-        let admission = self.lock(id).await?;
+        validate_queue_reorder_ids(&params.queued_submission_ids)?;
+        let admission = self.lock_for_queue(id).await?;
         let processor = self.clone();
         // Recovery can commit too. Keep durable state, capability bookkeeping
         // and change publication together when the requesting connection closes.
@@ -1628,13 +1922,15 @@ impl ThreadQueueRequestProcessor {
         id: ThreadId,
         admission: (File, Arc<Mutex<u64>>),
     ) -> Result<ThreadQueueReorderResponse, JSONRPCErrorError> {
-        self.mutate_locked(id, admission, |queue| {
-            queue
-                .reorder(&params.queued_submission_ids)
-                .map(|changed| ((), changed))
-        })
-        .await?;
-        Ok(ThreadQueueReorderResponse {})
+        let (_, revision) = self
+            .mutate_locked(id, admission, |queue| {
+                require_queue_revision(queue, params.expected_revision)?;
+                queue
+                    .reorder(&params.queued_submission_ids)
+                    .map(|changed| ((), changed))
+            })
+            .await?;
+        Ok(ThreadQueueReorderResponse { revision })
     }
 
     pub(crate) async fn start(
@@ -1644,12 +1940,19 @@ impl ThreadQueueRequestProcessor {
         cancellation: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<ThreadQueueStartResponse, JSONRPCErrorError> {
         let id = parse_thread_id_for_request(&params.thread_id)?;
+        validate_queue_submission_id(&params.queued_submission_id)?;
         let processor = self.clone();
         // Own the entire durable claim -> submit -> consume sequence on disconnect.
         self.background_tasks
             .spawn(async move {
                 processor
-                    .start_inner(id, Some(&params.queued_submission_id), Some(origin), cancellation)
+                    .start_inner(
+                        id,
+                        Some(&params.queued_submission_id),
+                        params.expected_revision,
+                        Some(origin),
+                        cancellation,
+                    )
                     .await?
                     .ok_or_else(|| invalid_params("queued submission not found"))
             })
@@ -1657,21 +1960,132 @@ impl ThreadQueueRequestProcessor {
             .map_err(queue_error)?
     }
 
+    async fn replay_accepted_start(
+        &self,
+        id: ThreadId,
+        turn_id: String,
+        origin: QueueOrigin,
+    ) -> ThreadQueueStartResponse {
+        let turn = match self.thread_manager.get_thread(id).await {
+            Ok(thread) => match self.turn_processor.replay_turn_start(
+                &origin.request_id,
+                id,
+                &thread,
+                turn_id.clone(),
+            ).await {
+                Ok(response) => return ThreadQueueStartResponse { turn: response.turn },
+                Err(error) => {
+                    tracing::debug!(%id, %turn_id, error = %error.message, "could not refresh accepted queue start outcome");
+                    None
+                }
+            },
+            Err(_) => {
+                let history = self.thread_store.read_thread(codex_thread_store::ReadThreadParams {
+                    thread_id: id,
+                    include_archived: false,
+                    include_history: true,
+                }).await.ok().and_then(|thread| thread.history);
+                if let Some(history) = history {
+                    let accepted_turn_id = turn_id.clone();
+                    tokio::task::spawn_blocking(move || {
+                        codex_app_server_protocol_projection::build_turns_from_rollout_items_with_items_view(
+                            &history.items,
+                            TurnItemsView::NotLoaded,
+                        ).into_iter().find(|turn| turn.id == accepted_turn_id)
+                    }).await.ok().flatten()
+                } else {
+                    None
+                }
+            }
+        };
+        self.outgoing.record_turn_start_scope(&origin.request_id, id, &turn_id).await;
+        // A settled queue receipt establishes the original start even if the
+        // current turn projection is unavailable (for example, after rollback).
+        // In that case replay the original start acknowledgement, not a
+        // fabricated new turn or a claim about its present terminal status.
+        ThreadQueueStartResponse {
+            turn: turn.unwrap_or_else(|| Turn {
+                id: turn_id,
+                items: Vec::new(),
+                items_view: TurnItemsView::NotLoaded,
+                error: None,
+                status: TurnStatus::InProgress,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
+                timing: None,
+                surfaced_result: None,
+            }),
+        }
+    }
+
     async fn start_inner(
         &self,
         id: ThreadId,
         selected: Option<&str>,
+        expected_revision: Option<u64>,
         origin: Option<QueueOrigin>,
         cancellation: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<Option<ThreadQueueStartResponse>, JSONRPCErrorError> {
-        let (guard, publication) = self.lock(id).await?;
+        let (guard, publication) = if selected.is_none() {
+            tokio::select! {
+                biased;
+                _ = self.kick_shutdown.cancelled() => return Ok(None),
+                admission = self.lock_for_queue(id) => admission?,
+            }
+        } else {
+            self.lock_for_queue(id).await?
+        };
         if cancellation.as_ref().is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
             return Err(invalid_request("queued start was cancelled by startup interrupt"));
         }
         let mut queue = self.load(id).await?;
+        let accepted = |queue: &Queue, selected| {
+            queue.accepted.iter().map(|receipt| &receipt.0)
+                .find(|receipt| !receipt.steered && receipt.queued_submission_id == selected)
+                .map(|receipt| receipt.turn_id.clone())
+        };
+        if let (Some(selected), Some(origin)) = (selected, origin.as_ref()) {
+            if let Some(outcome) = queue.rolled_back_submission(selected) {
+                return Err(outcome.retry_error());
+            }
+            if let Some(turn_id) = accepted(&queue, selected) {
+                drop(guard);
+                return Ok(Some(self.replay_accepted_start(id, turn_id, origin.clone()).await));
+            }
+        }
         self.recover(id, &mut queue).await?;
-        if let Some(outcome) = selected.and_then(|selected| queue.rolled_back_submission(selected)) {
-            return Err(outcome.retry_error());
+        if let (Some(selected), Some(origin)) = (selected, origin.as_ref()) {
+            if let Some(outcome) = queue.rolled_back_submission(selected) {
+                return Err(outcome.retry_error());
+            }
+            if let Some(turn_id) = accepted(&queue, selected) {
+                drop(guard);
+                return Ok(Some(self.replay_accepted_start(id, turn_id, origin.clone()).await));
+            }
+        }
+        require_queue_revision(&queue, expected_revision)?;
+        let pause_fence = self.origins.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pause_fences.get(&id).cloned();
+        if let Some(fence) = pause_fence {
+            if selected.is_none() {
+                return Ok(None);
+            }
+            if !fence.failed {
+                return Err(invalid_request("thread queue pause is settling; retry the queued start"));
+            }
+            // Before a manual start can resume an unresolved pause, retire
+            // the old capabilities under this admission and finish the pause.
+            self.origins.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear_thread(id);
+            if !queue.paused && (!queue.submissions.is_empty() || queue.pending_start.is_some()) {
+                queue.paused = true;
+                self.save(id, &mut queue).await?;
+                self.publish_recovery(id, queue.revision);
+            }
+            self.finish_pause_fence(id, &fence.generation, true);
         }
         if queue.pending_start.is_some() {
             return Err(invalid_request("a queued submission is still starting"));
@@ -1785,7 +2199,7 @@ impl ThreadQueueRequestProcessor {
                         return Err(outcome.retry_error());
                     }
                     if queue.pending_start.is_none()
-                        && !queue.accepted.iter().any(|receipt| receipt.submission.id == item.id)
+                        && !queue.accepted.iter().any(|receipt| receipt.0.queued_submission_id == item.id)
                     {
                         let mut error = invalid_request("the original submission input could not be reconciled; the queue entry was retained");
                         error.data = Some(serde_json::json!({
@@ -1803,51 +2217,47 @@ impl ThreadQueueRequestProcessor {
                     turn: response.turn,
                 }))
             }
-            Err(error) => {
-                // An active-turn refusal is decided before the reserved turn
-                // reaches core, so its outcome is certain: release the claim
-                // and leave the queue as it was. Holding it would block edits
-                // until the running turn ends and then pause the queue.
-                let refused_before_admission = error
-                    .data
-                    .as_ref()
-                    .and_then(|data| data.get("reason"))
-                    .and_then(serde_json::Value::as_str)
-                    == Some("activeTurnInProgress");
-                if refused_before_admission
-                    && queue
-                        .pending_start
-                        .as_ref()
-                        .is_some_and(|pending| pending.turn_id == turn_id)
-                {
-                    queue.pending_start = None;
-                    queue.paused = paused_before_claim;
-                    if let Some(observation) = queue.task_observations.get_mut(&item.id) {
-                        observation.execution_started_at_unix_ms = execution_started_before_claim;
-                    }
-                    if self.save(id, &mut queue).await.is_ok() {
-                        drop(guard);
-                        self.changed(id, queue.revision, publication).await;
-                        return Err(error);
-                    }
-                    // The release was not persisted; fall through to recovery.
+            Err(QueuedTurnStartError::Refused(error)) => {
+                // Retain the exact pre-submit proof until the release persists.
+                // If the first write fails, later recovery must not convert
+                // this known refusal into an uncertain, paused start.
+                self.origins.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .refused_starts.insert(id, RefusedQueueStart {
+                        submission_id: item.id,
+                        turn_id,
+                        paused_before_claim,
+                        execution_started_before_claim,
+                    });
+                let revision = queue.revision;
+                if let Err(recovery_error) = self.recover(id, &mut queue).await {
+                    tracing::warn!(%id, error = %recovery_error.message, "queued start refusal cleanup remains pending");
+                    self.publish_recovery(id, revision);
+                    self.retry_queue_recovery(id);
                 }
+                Err(error)
+            }
+            Err(QueuedTurnStartError::OutcomeUnknown(error)) => {
                 // The acknowledgement can fail after installation. Recovery,
                 // not a blind retry, decides whether input was actually recorded.
                 drop(guard);
                 self.changed(id, queue.revision, publication).await;
-                let processor = self.clone();
-                self.background_tasks.spawn(async move {
-                    if let Err(error) = processor.mutate(id, |_| Ok(((), false))).await {
-                        tracing::warn!(%id, error = %error.message, "queued start recovery remains pending");
-                    }
-                });
+                self.retry_queue_recovery(id);
                 Err(error)
             }
         }
     }
 
-    pub(super) async fn pause(&self, id: ThreadId, turn_id: &str) {
+    fn retry_queue_recovery(&self, id: ThreadId) {
+        let processor = self.clone();
+        self.background_tasks.spawn(async move {
+            if let Err(error) = processor.mutate(id, |_| Ok(((), false))).await {
+                tracing::warn!(%id, error = %error.message, "queued start recovery remains pending");
+            }
+        });
+    }
+
+    pub(super) async fn pause(&self, id: ThreadId, turn_id: &str) -> Result<(), JSONRPCErrorError> {
         use codex_protocol::timing::observations;
 
         let observation = observations::runtime_async_enabled().then(|| {
@@ -1866,15 +2276,62 @@ impl ThreadQueueRequestProcessor {
                 serde_json::Value::Null,
             );
         }
-        if let Err(error) = result {
+        if let Err(error) = &result {
             tracing::warn!(%id, error = %error.message, "failed to pause thread queue");
         }
+        result
     }
 
     pub(super) async fn pause_with_result(&self, id: ThreadId) -> Result<(), JSONRPCErrorError> {
-        let Some(db) = self.state_db.as_ref() else {
+        if self.state_db.is_none() {
             return Ok(());
-        };
+        }
+        // Fence automatic work before the first fallible await, without
+        // retiring origins from a newer mutation outside the file lock.
+        let generation = Arc::new(());
+        {
+            let mut origins = self.origins.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            origins.pause_fences.insert(id, PauseFence { generation: Arc::clone(&generation), failed: false });
+            origins.cancel_kick_wait(id);
+        }
+        let processor = self.clone();
+        let owner_generation = Arc::clone(&generation);
+        let owner = self.background_tasks.spawn(async move {
+            let result = processor.pause_owned(id).await;
+            if processor.finish_pause_fence(id, &owner_generation, result.is_ok()) {
+                // An add admitted after empty preflight may have deferred its
+                // kick to this fence. Older origins were retired under lock.
+                processor.kick(id);
+            }
+            result
+        });
+        match owner.await {
+            Ok(result) => result,
+            Err(error) => {
+                self.finish_pause_fence(id, &generation, false);
+                Err(queue_error(error))
+            }
+        }
+    }
+
+    fn finish_pause_fence(&self, id: ThreadId, generation: &Arc<()>, settled: bool) -> bool {
+        let mut origins = self.origins.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(fence) = origins.pause_fences.get_mut(&id)
+            && Arc::ptr_eq(&fence.generation, generation)
+        {
+            if settled {
+                origins.pause_fences.remove(&id);
+                return true;
+            }
+            fence.failed = true;
+        }
+        false
+    }
+
+    async fn pause_owned(&self, id: ThreadId) -> Result<(), JSONRPCErrorError> {
+        let db = self.db()?;
         if let Ok(thread) = self.thread_manager.get_thread(id).await
             && thread.rollout_path().is_none()
         {
@@ -1895,7 +2352,7 @@ impl ThreadQueueRequestProcessor {
             return Ok(());
         }
 
-        let admission = self.lock(id).await?;
+        let admission = self.lock_for_queue(id).await?;
         // Retire the current origins under the same admission as recovery and
         // the pause. A later explicit start can replace them only after our
         // durable mutation, and recovery must already see them retired.
@@ -1915,6 +2372,7 @@ impl ThreadQueueRequestProcessor {
             Ok(((), changed))
         })
         .await
+        .map(|((), _)| ())
     }
 
     pub(super) fn input_recorded(&self, id: ThreadId) {
@@ -1934,37 +2392,48 @@ impl ThreadQueueRequestProcessor {
         });
     }
 
+    pub(super) fn shutdown_automatic_starts(&self) {
+        self.kick_shutdown.cancel();
+    }
+
     pub(super) fn kick(&self, id: ThreadId) {
-        if !self.has_origins(id) {
+        if self.kick_shutdown.is_cancelled() {
             return;
         }
+        let Some(cancel) = self.origins.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .begin_kick_wait(id) else {
+            return;
+        };
         let processor = self.clone();
         self.background_tasks.spawn(async move {
-            let Ok(thread) = processor.thread_manager.get_thread(id).await else {
-                return;
+            let ready = if let Ok(thread) = processor.thread_manager.get_thread(id).await {
+                let mut status = thread.subscribe_status();
+                drop(thread);
+                // Completion precedes the final status. The wake belongs to
+                // this subscription until readiness, origin retirement or
+                // watch closure, not to an elapsed observation window.
+                tokio::select! {
+                    biased;
+                    _ = processor.kick_shutdown.cancelled() => false,
+                    _ = cancel.cancelled() => false,
+                    result = status.wait_for(|state| !matches!(state, AgentStatus::Running)) => {
+                        result.is_ok_and(|state| !matches!(
+                            *state,
+                            AgentStatus::Shutdown | AgentStatus::Errored(_) | AgentStatus::Interrupted
+                        ))
+                    }
+                }
+            } else {
+                false
             };
-            let mut status = thread.subscribe_status();
-            // Core emits completion before publishing its final agent status.
-            // Observe that existing watch rather than polling or starting in the listener.
-            let ready = {
-                let result = tokio::time::timeout(
-                    Duration::from_secs(10),
-                    status.wait_for(|state| !matches!(state, AgentStatus::Running)),
-                )
-                .await;
-                matches!(result, Ok(Ok(_)))
-            };
-            if !ready {
-                return;
-            }
-            if matches!(
-                thread.agent_status().await,
-                AgentStatus::Shutdown | AgentStatus::Errored(_) | AgentStatus::Interrupted
-            ) {
-                return;
-            }
-            if let Err(error) = processor.start_inner(id, None, None, None).await {
-                tracing::warn!(%id, error = %error.message, "queued follow-up was not started");
+            processor.origins.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .end_kick_wait(id, &cancel);
+            if ready && !cancel.is_cancelled() {
+                if let Err(error) = processor.start_inner(id, None, None, None, None).await {
+                    tracing::warn!(%id, error = %error.message, "queued follow-up was not started");
+                }
             }
         });
     }
@@ -2022,7 +2491,9 @@ fn pending_input_outcome(items: &[RolloutItem], turn_id: &str) -> PendingInputOu
     let mut history = ThreadHistoryBuilder::new();
     let mut outcome = PendingInputOutcome::NotRecorded;
     let mut removed_owner = false;
+    let mut legacy_owner = None;
     for item in items {
+        legacy_owner = legacy_input_owner_after(legacy_owner, item);
         match item {
             RolloutItem::EventMsg(EventMsg::ThreadRolledBack(_)) => {
                 let changes = history.handle_rollout_item_with_changes(item);
@@ -2034,7 +2505,8 @@ fn pending_input_outcome(items: &[RolloutItem], turn_id: &str) -> PendingInputOu
                 }
             }
             RolloutItem::EventMsg(EventMsg::UserMessage(_))
-                if history.has_active_turn() && history.active_turn_id() == Some(turn_id) =>
+                if legacy_owner == Some(turn_id)
+                    && history.has_active_turn() && history.active_turn_id() == Some(turn_id) =>
             {
                 let changes = history.handle_rollout_item_with_changes(item);
                 if changes.changed_items.iter().any(|change| {
@@ -2063,13 +2535,13 @@ fn pending_input_outcome(items: &[RolloutItem], turn_id: &str) -> PendingInputOu
 
 // A TurnStarted record alone says nothing about recoverable input ownership.
 fn pending_input_recorded(items: &[RolloutItem], turn_id: &str) -> bool {
-    let mut in_turn = false;
+    let mut legacy_owner = None;
     for item in items {
+        legacy_owner = legacy_input_owner_after(legacy_owner, item);
         match item {
-            RolloutItem::EventMsg(EventMsg::TurnStarted(event)) => {
-                in_turn = event.turn_id == turn_id
+            RolloutItem::EventMsg(EventMsg::UserMessage(_)) if legacy_owner == Some(turn_id) => {
+                return true;
             }
-            RolloutItem::EventMsg(EventMsg::UserMessage(_)) if in_turn => return true,
             RolloutItem::EventMsg(EventMsg::ItemCompleted(event))
                 if event.turn_id == turn_id
                     && matches!(&event.item, codex_protocol::items::TurnItem::UserMessage(_)) =>
@@ -2080,6 +2552,66 @@ fn pending_input_recorded(items: &[RolloutItem], turn_id: &str) -> bool {
         }
     }
     false
+}
+
+// The history projection may keep an aborted turn open for late *scoped*
+// items. Unscoped user input cannot establish queue custody after a terminal
+// boundary, even when that turn remains the projection's current target.
+fn legacy_input_owner_after<'a>(
+    previous: Option<&'a str>,
+    item: &'a RolloutItem,
+) -> Option<&'a str> {
+    match item {
+        RolloutItem::EventMsg(EventMsg::TurnStarted(event)) => Some(&event.turn_id),
+        RolloutItem::EventMsg(EventMsg::TurnComplete(event) | EventMsg::ImportedTurnClosed(event))
+            if previous == Some(event.turn_id.as_str()) => None,
+        RolloutItem::EventMsg(EventMsg::TurnAborted(event))
+            if event.turn_id.is_none() || event.turn_id.as_deref() == previous => None,
+        RolloutItem::EventMsg(EventMsg::ThreadRolledBack(_)) => None,
+        _ => previous,
+    }
+}
+
+fn require_queue_revision(
+    queue: &Queue,
+    expected_revision: Option<u64>,
+) -> Result<(), JSONRPCErrorError> {
+    if expected_revision.is_some_and(|expected| queue.revision != expected) {
+        let mut error = invalid_request("the queue changed; reload before mutating");
+        error.data = Some(serde_json::json!({ "reason": "queueRevisionMismatch" }));
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn validate_queue_submission_id(id: &str) -> Result<(), JSONRPCErrorError> {
+    if id.is_empty() {
+        return Err(invalid_params("queued submission id must not be empty"));
+    }
+    Ok(())
+}
+
+fn validate_queue_reorder_ids(ids: &[String]) -> Result<(), JSONRPCErrorError> {
+    let mut seen = HashSet::new();
+    for id in ids {
+        validate_queue_submission_id(id)?;
+        if !seen.insert(id) {
+            return Err(invalid_params(
+                "queuedSubmissionIds contains duplicate or unknown ids",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_queue_submission_content(input: &[V2UserInput]) -> Result<(), JSONRPCErrorError> {
+    if input
+        .iter()
+        .all(|item| matches!(item, V2UserInput::Text { text, .. } if text.is_empty()))
+    {
+        return Err(invalid_params("queued input must contain content"));
+    }
+    Ok(())
 }
 
 fn queue_error(error: impl std::fmt::Display) -> JSONRPCErrorError {
@@ -2100,6 +2632,9 @@ async fn seal_queue_input(input: Vec<V2UserInput>) -> Result<Vec<V2UserInput>, J
         let mut remaining = MAX_QUEUE_BYTES;
         for item in input {
             if let V2UserInput::LocalImage { path, detail } = item {
+                if path.as_os_str().is_empty() {
+                    return Err(invalid_params("queued image path must not be empty"));
+                }
                 if !std::fs::metadata(&path).map_err(queue_error)?.is_file() {
                     return Err(invalid_params("queued image must be a regular file"));
                 }
@@ -2129,7 +2664,7 @@ async fn seal_queue_input(input: Vec<V2UserInput>) -> Result<Vec<V2UserInput>, J
                 }
                 for item in prepared {
                     match item {
-                        ContentItem::InputImage { image_url, detail } => {
+                        ContentItem::InputImage { image_url, detail, .. } => {
                             sealed.push(V2UserInput::Image {
                                 url: image_url,
                                 detail,

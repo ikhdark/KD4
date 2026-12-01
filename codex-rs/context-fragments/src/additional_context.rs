@@ -5,12 +5,15 @@ use crate::ContextualUserFragment;
 const MAX_ADDITIONAL_CONTEXT_VALUE_BYTES: usize = 4_000;
 const MAX_ADDITIONAL_CONTEXT_SOURCE_LABEL_BYTES: usize = 1_536;
 const SOURCE_LABEL_TRUNCATION_MARKER: &str = "…source truncated…";
-const APPLICATION_CONTEXT_KIND: &str = "application";
-const APPLICATION_CONTEXT_TAG: &str = "application_context";
-const EXTERNAL_CONTEXT_KIND: &str = "untrusted";
-const EXTERNAL_CONTEXT_TAG: &str = "external_context";
+const APPLICATION_CONTEXT_OPEN: &str = "<application_context source=\"";
+const APPLICATION_CONTEXT_BODY_START: &str = "\" kind=\"application\">\n";
+const APPLICATION_CONTEXT_CLOSE: &str = "\n</application_context>";
+const EXTERNAL_CONTEXT_OPEN: &str = "<external_context source=\"";
+const EXTERNAL_CONTEXT_BODY_START: &str = "\" kind=\"untrusted\">\n";
+const EXTERNAL_CONTEXT_CLOSE: &str = "\n</external_context>";
 const LEGACY_ADDITIONAL_CONTEXT_END_MARKER_SUFFIX: &str = ">";
 const LEGACY_ADDITIONAL_CONTEXT_START_MARKER_PREFIX: &str = "<external_";
+const LEGACY_ADDITIONAL_CONTEXT_END_MARKER_PREFIX: &str = "</external_";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdditionalContextUserFragment {
@@ -21,6 +24,13 @@ pub struct AdditionalContextUserFragment {
 impl AdditionalContextUserFragment {
     pub fn new(key: String, value: String) -> Self {
         Self { key, value }
+    }
+
+    /// Render without copying a supplied value before clipping it.
+    pub fn render_value(key: &str, value: &str) -> String {
+        let source = escape_attr_value_with_byte_budget(key);
+        let body = escape_text_with_token_budget(value);
+        format!("{EXTERNAL_CONTEXT_OPEN}{source}{EXTERNAL_CONTEXT_BODY_START}{body}{EXTERNAL_CONTEXT_CLOSE}")
     }
 
     /// Whether rendering this untrusted value would omit source text.
@@ -54,20 +64,28 @@ impl ContextualUserFragment for AdditionalContextUserFragment {
         let trimmed = text.trim();
         matches_explicit_context(
             trimmed,
-            "<external_context source=\"",
-            "\" kind=\"untrusted\">\n",
-            "\n</external_context>",
+            EXTERNAL_CONTEXT_OPEN,
+            EXTERNAL_CONTEXT_BODY_START,
+            EXTERNAL_CONTEXT_CLOSE,
             Some(MAX_ADDITIONAL_CONTEXT_VALUE_BYTES),
         ) || matches_legacy_external_context(trimmed)
     }
 
     fn body(&self) -> std::borrow::Cow<'_, str> {
-        std::borrow::Cow::Owned(additional_context_body(
-            EXTERNAL_CONTEXT_TAG,
-            EXTERNAL_CONTEXT_KIND,
-            &self.key,
-            &self.value,
-        ))
+        std::borrow::Cow::Owned(Self::render_value(&self.key, &self.value))
+    }
+
+    fn body_if_fits(&self, max_bytes: usize) -> Option<std::borrow::Cow<'_, str>> {
+        if max_bytes
+            < EXTERNAL_CONTEXT_OPEN.len()
+                + EXTERNAL_CONTEXT_BODY_START.len()
+                + EXTERNAL_CONTEXT_CLOSE.len()
+        {
+            return None;
+        }
+
+        let body = self.body();
+        (body.len() <= max_bytes).then_some(body)
     }
 }
 
@@ -80,6 +98,12 @@ pub struct AdditionalContextDeveloperFragment {
 impl AdditionalContextDeveloperFragment {
     pub fn new(key: String, value: String) -> Self {
         Self { key, value }
+    }
+
+    /// Render a complete developer-owned value without copying the source first.
+    pub fn render_value(key: &str, value: &str) -> String {
+        let source = escape_attr_value_with_byte_budget(key);
+        application_context_body(&source, value, value.len())
     }
 }
 
@@ -103,20 +127,35 @@ impl ContextualUserFragment for AdditionalContextDeveloperFragment {
     fn matches_text(text: &str) -> bool {
         matches_explicit_context(
             text.trim(),
-            "<application_context source=\"",
-            "\" kind=\"application\">\n",
-            "\n</application_context>",
+            APPLICATION_CONTEXT_OPEN,
+            APPLICATION_CONTEXT_BODY_START,
+            APPLICATION_CONTEXT_CLOSE,
             None,
         )
     }
 
     fn body(&self) -> std::borrow::Cow<'_, str> {
-        std::borrow::Cow::Owned(additional_context_body(
-            APPLICATION_CONTEXT_TAG,
-            APPLICATION_CONTEXT_KIND,
-            &self.key,
+        std::borrow::Cow::Owned(Self::render_value(&self.key, &self.value))
+    }
+
+    fn body_if_fits(&self, max_bytes: usize) -> Option<std::borrow::Cow<'_, str>> {
+        // Every source byte becomes at least one rendered byte. Avoid even the
+        // escaping preflight when the original value cannot fit the envelope.
+        let overhead = application_context_envelope_bytes();
+        let remaining = max_bytes
+            .checked_sub(overhead)?
+            .checked_sub(self.value.len())?;
+        let source = escape_attr_value_with_byte_budget(&self.key);
+        let remaining = remaining.checked_sub(source.len())?;
+        let unused = self.value.bytes().try_fold(remaining, |remaining, byte| {
+            remaining.checked_sub(escaped_text_extra_bytes(byte))
+        })?;
+        let escaped_bytes = self.value.len() + (remaining - unused);
+        Some(std::borrow::Cow::Owned(application_context_body(
+            &source,
             &self.value,
-        ))
+            escaped_bytes,
+        )))
     }
 }
 
@@ -214,22 +253,43 @@ fn matches_legacy_external_context(trimmed: &str) -> bool {
         return false;
     };
 
-    value_and_close.ends_with(&format!("</external_{key}>"))
+    let Some(value) = value_and_close
+        .strip_suffix(LEGACY_ADDITIONAL_CONTEXT_END_MARKER_SUFFIX)
+        .and_then(|text| text.strip_suffix(key))
+        .and_then(|text| text.strip_suffix(LEGACY_ADDITIONAL_CONTEXT_END_MARKER_PREFIX))
+    else {
+        return false;
+    };
+
+    // Search for an earlier matching close without building a key-sized
+    // temporary tag. A legacy wrapper may not hide text after its own close.
+    !value
+        .split_inclusive(LEGACY_ADDITIONAL_CONTEXT_END_MARKER_SUFFIX)
+        .any(|part| {
+            part.strip_suffix(LEGACY_ADDITIONAL_CONTEXT_END_MARKER_SUFFIX)
+                .and_then(|part| part.strip_suffix(key))
+                .is_some_and(|part| part.ends_with(LEGACY_ADDITIONAL_CONTEXT_END_MARKER_PREFIX))
+        })
 }
 
-fn additional_context_body(tag: &str, kind: &str, key: &str, value: &str) -> String {
-    let body = if kind == APPLICATION_CONTEXT_KIND {
-        let mut escaped = String::new();
-        push_escaped_text(&mut escaped, value);
-        escaped
-    } else {
-        escape_text_with_token_budget(value)
-    };
-    format!(
-        "<{tag} source=\"{}\" kind=\"{kind}\">\n{}\n</{tag}>",
-        escape_attr_value_with_byte_budget(key),
-        body
-    )
+fn application_context_envelope_bytes() -> usize {
+    APPLICATION_CONTEXT_OPEN.len()
+        + APPLICATION_CONTEXT_BODY_START.len()
+        + APPLICATION_CONTEXT_CLOSE.len()
+}
+
+fn application_context_body(source: &str, value: &str, escaped_bytes_hint: usize) -> String {
+    let mut rendered = String::with_capacity(
+        application_context_envelope_bytes()
+            .saturating_add(source.len())
+            .saturating_add(escaped_bytes_hint),
+    );
+    rendered.push_str(APPLICATION_CONTEXT_OPEN);
+    rendered.push_str(source);
+    rendered.push_str(APPLICATION_CONTEXT_BODY_START);
+    push_escaped_text(&mut rendered, value);
+    rendered.push_str(APPLICATION_CONTEXT_CLOSE);
+    rendered
 }
 
 fn escape_attr_value_with_byte_budget(value: &str) -> String {
@@ -264,8 +324,9 @@ fn escape_attr_value_with_byte_budget(value: &str) -> String {
 
 fn escape_text_with_token_budget(value: &str) -> String {
     let max_bytes = MAX_ADDITIONAL_CONTEXT_VALUE_BYTES;
-    let escaped_bytes = value.chars().fold(0usize, |total, ch| {
-        total.saturating_add(escaped_text_char_len(ch))
+    // UTF-8 bytes are already counted by len(); only ASCII escapes expand.
+    let escaped_bytes = value.bytes().fold(value.len(), |total, byte| {
+        total.saturating_add(escaped_text_extra_bytes(byte))
     });
     if escaped_bytes <= max_bytes {
         let mut escaped = String::with_capacity(escaped_bytes);
@@ -273,28 +334,27 @@ fn escape_text_with_token_budget(value: &str) -> String {
         return escaped;
     }
 
-    let mut omitted_tokens = approx_tokens_from_byte_count(escaped_bytes.saturating_sub(max_bytes));
-    for _ in 0..4 {
+    let window = |omitted_tokens| {
         let marker = format!("…approximately {omitted_tokens} tokens truncated…");
         let bounds = escaped_bounds(
             value,
             max_bytes.saturating_sub(marker.len()),
             escaped_text_char_len,
         );
+        (marker, bounds)
+    };
+    let mut omitted_tokens = approx_tokens_from_byte_count(escaped_bytes.saturating_sub(max_bytes));
+    let (mut marker, mut bounds) = window(omitted_tokens);
+    for _ in 0..4 {
         let next_omitted_tokens =
             approx_tokens_from_byte_count(escaped_bytes.saturating_sub(bounds.2));
         if next_omitted_tokens == omitted_tokens {
             break;
         }
         omitted_tokens = next_omitted_tokens;
+        (marker, bounds) = window(omitted_tokens);
     }
 
-    let marker = format!("…approximately {omitted_tokens} tokens truncated…");
-    let bounds = escaped_bounds(
-        value,
-        max_bytes.saturating_sub(marker.len()),
-        escaped_text_char_len,
-    );
     let (prefix_end, suffix_start, kept_escaped_bytes) = bounds;
     let mut escaped = String::with_capacity(
         kept_escaped_bytes
@@ -347,12 +407,20 @@ fn escaped_bounds(
     )
 }
 
+fn escaped_text_extra_bytes(byte: u8) -> usize {
+    match byte {
+        b'&' => "&amp;".len() - 1,
+        b'<' => "&lt;".len() - 1,
+        b'>' => "&gt;".len() - 1,
+        _ => 0,
+    }
+}
+
 fn escaped_text_char_len(ch: char) -> usize {
-    match ch {
-        '&' => "&amp;".len(),
-        '<' => "&lt;".len(),
-        '>' => "&gt;".len(),
-        _ => ch.len_utf8(),
+    if ch.is_ascii() {
+        1 + escaped_text_extra_bytes(ch as u8)
+    } else {
+        ch.len_utf8()
     }
 }
 

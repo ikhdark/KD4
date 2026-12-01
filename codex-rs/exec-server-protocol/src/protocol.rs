@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use codex_file_system::FileSystemSandboxContext;
+use codex_file_system::ReadDirectoryPageOptions;
 pub use codex_file_system::WalkOptions;
 pub use codex_file_system::WalkOutcome;
 use codex_protocol::config_types::ShellEnvironmentPolicyInherit;
@@ -227,25 +228,37 @@ pub struct CapabilityReport {
 
 impl CapabilityReport {
     pub fn new(manifest: Option<CapabilityManifest>, query: CapabilityQuery) -> Self {
-        let methods = if query.methods.is_empty() {
+        let operations = if query.methods.is_empty() {
             manifest
                 .as_ref()
-                .map(|manifest| manifest.methods.clone())
+                .map(|manifest| {
+                    let support = if manifest.schema_version == CAPABILITY_MANIFEST_VERSION {
+                        CapabilitySupport::Supported
+                    } else {
+                        CapabilitySupport::Unknown
+                    };
+                    manifest
+                        .methods
+                        .iter()
+                        .cloned()
+                        .map(|method| (method, support))
+                        .collect()
+                })
                 .unwrap_or_default()
         } else {
-            query.methods
+            query
+                .methods
+                .into_iter()
+                .map(|method| {
+                    let support = manifest
+                        .as_ref()
+                        .map_or(CapabilitySupport::Unknown, |manifest| {
+                            manifest.method_support(&method)
+                        });
+                    (method, support)
+                })
+                .collect()
         };
-        let operations = methods
-            .into_iter()
-            .map(|method| {
-                let support = manifest
-                    .as_ref()
-                    .map_or(CapabilitySupport::Unknown, |manifest| {
-                        manifest.method_support(&method)
-                    });
-                (method, support)
-            })
-            .collect();
         Self {
             schema_version: CAPABILITY_MANIFEST_VERSION,
             inventory_complete: manifest.as_ref().is_some_and(|manifest| {
@@ -652,6 +665,10 @@ pub enum FsFileMutationOutcome {
     RecoveryRequired {
         retained_path: std::path::PathBuf,
         message: String,
+        // Keep the legacy variant tag so older peers conservatively report
+        // recovery (and never blindly retry) after a committed write.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        committed: bool,
     },
 }
 
@@ -668,6 +685,15 @@ impl From<codex_file_system::FileMutationOutcome> for FsFileMutationOutcome {
             } => Self::RecoveryRequired {
                 retained_path,
                 message,
+                committed: false,
+            },
+            codex_file_system::FileMutationOutcome::CommittedCleanupRequired {
+                retained_path,
+                message,
+            } => Self::RecoveryRequired {
+                retained_path,
+                message,
+                committed: true,
             },
         }
     }
@@ -683,6 +709,15 @@ impl From<FsFileMutationOutcome> for codex_file_system::FileMutationOutcome {
             FsFileMutationOutcome::RecoveryRequired {
                 retained_path,
                 message,
+                committed: true,
+            } => Self::CommittedCleanupRequired {
+                retained_path,
+                message,
+            },
+            FsFileMutationOutcome::RecoveryRequired {
+                retained_path,
+                message,
+                committed: false,
             } => Self::RecoveryRequired {
                 retained_path,
                 message,
@@ -745,6 +780,8 @@ pub struct FsCanonicalizeResponse {
 pub struct FsReadDirectoryParams {
     pub path: PathUri,
     pub sandbox: Option<FileSystemSandboxContext>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pagination: Option<ReadDirectoryPageOptions>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -759,6 +796,16 @@ pub struct FsReadDirectoryEntry {
 #[serde(rename_all = "camelCase")]
 pub struct FsReadDirectoryResponse {
     pub entries: Vec<FsReadDirectoryEntry>,
+    /// Acknowledges pagination; older executors may ignore the request field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pagination: Option<FsReadDirectoryPageInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FsReadDirectoryPageInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

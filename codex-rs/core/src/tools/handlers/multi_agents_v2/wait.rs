@@ -117,6 +117,19 @@ impl Handler {
                 "wait_agent_arguments",
             )));
         }
+        if args.acceptance.as_ref().is_some_and(|targets| {
+            targets.is_empty()
+                || targets.iter().any(|target| {
+                    target.criterion_ids.is_empty()
+                        || target.criterion_ids.iter().any(|id| id.trim().is_empty())
+                })
+        }) {
+            return Err(FunctionCallError::structured(ToolFailure::handler_refusal(
+                ToolFailureCode::InvalidInput,
+                "wait_agent: acceptance requires nonempty targets with nonempty criterion selections",
+                "wait_agent_arguments",
+            )));
+        }
         let min_timeout_ms = turn.config.multi_agent_v2.min_wait_timeout_ms;
         let max_timeout_ms = turn.config.multi_agent_v2.max_wait_timeout_ms;
         let default_timeout_ms = turn.config.multi_agent_v2.default_wait_timeout_ms;
@@ -1253,7 +1266,7 @@ impl PendingWakeArtifact {
         let thread_id = session.thread_id.to_string();
         let (captured, receipt) = tokio::sync::oneshot::channel();
         session.terminal_tasks.spawn(async move {
-            let artifact = crate::tools::command_output_artifact::create_durable_receipt_artifact(
+            let artifact = crate::tools::command_output_artifact::create_durable_recovery_artifact(
                 &home, &thread_id, &canonical,
             ).await;
             // If the receiver is gone, drop the guard before this producer

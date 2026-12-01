@@ -11,7 +11,10 @@ use codex_mcp::CODEX_APPS_MCP_SERVER_NAME;
 use codex_mcp::McpResourceClient;
 use codex_mcp::McpResourceServerCacheKey;
 use codex_protocol::capabilities::SelectedCapabilityRoot;
+use futures::FutureExt;
 use futures::StreamExt;
+use futures::future::BoxFuture;
+use futures::future::Shared;
 use tokio::sync::OnceCell;
 
 use crate::SkillsExtensionConfig;
@@ -24,13 +27,16 @@ use crate::catalog::SkillProviderResult;
 use crate::catalog::SkillReadResult;
 use crate::catalog::SkillResourceId;
 use crate::catalog::SkillSourceKind;
-use crate::provider::OrchestratorSkillProvider;
 use crate::provider::SkillListQuery;
 use crate::provider::SkillReadRequest;
+use crate::sources::ListedSkillCatalog;
+use crate::sources::OrchestratorCatalogSnapshot;
 use crate::sources::SkillProviders;
 
 const MAX_CACHED_ORCHESTRATOR_RESOURCES: usize = 100;
 const MAX_CACHED_ORCHESTRATOR_CONTENT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CACHED_EXECUTOR_PLANNING_READS: usize = 32;
+const MAX_CACHED_EXECUTOR_PLANNING_BYTES: usize = 2 * 1024 * 1024;
 // Each root already bounds its own file reads; cap the outer fanout too.
 const MAX_CONCURRENT_EXECUTOR_ROOTS: usize = 4;
 // Settle an optional discovery result before the host's five-second phase
@@ -38,6 +44,7 @@ const MAX_CONCURRENT_EXECUTOR_ROOTS: usize = 4;
 // another projection cannot restart a full wait. Explicit cancellation still
 // leaves the cell retryable, and no background task survives its caller.
 const CATALOG_DISCOVERY_BUDGET: std::time::Duration = std::time::Duration::from_secs(4);
+const CONTINUED_DISCOVERY_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn discovery_timeout() -> SkillProviderError {
     SkillProviderError::new("Skill discovery timed out; retry discovery to try again.")
@@ -53,8 +60,10 @@ pub(crate) struct ExecutorCatalogSnapshot {
 pub(crate) struct SkillsThreadState {
     config: Mutex<SkillsExtensionConfig>,
     orchestrator_skills_available: bool,
-    executor_cache: Mutex<Vec<CachedExecutorCatalog>>,
+    executor_cache: Mutex<ExecutorCatalogCaches>,
     orchestrator_cache: Mutex<Option<Arc<OrchestratorGenerationCache>>>,
+    orchestrator_observation: Mutex<Option<Arc<OrchestratorInitialObservation>>>,
+    pub(crate) list_projections: crate::tools::ListProjections,
 }
 
 impl SkillsThreadState {
@@ -62,8 +71,10 @@ impl SkillsThreadState {
         Self {
             config: Mutex::new(config),
             orchestrator_skills_available,
-            executor_cache: Mutex::new(Vec::new()),
+            executor_cache: Mutex::new(ExecutorCatalogCaches::default()),
             orchestrator_cache: Mutex::new(None),
+            orchestrator_observation: Mutex::new(None),
+            list_projections: Default::default(),
         }
     }
 
@@ -106,27 +117,21 @@ impl SkillsThreadState {
         settlement_deadline: tokio::time::Instant,
     ) -> ExecutorCatalogSnapshot {
         self.collect_executor_catalog(query, settlement_deadline, |root, query| {
-            self.executor_root_catalog(providers, root, query)
+            self.observe_executor_root(providers, root, query, true)
         })
         .await
     }
 
-    /// Returns the catalog that runtime contribution would observe without populating the
-    /// executor cache. Existing cached roots retain their stable snapshot; uncached roots are
-    /// discovered without advancing thread state.
+    /// Warm runtime catalogs are stable; cold estimates share neutral discovery
+    /// observations, which only a live contribution can adopt into the runtime cache.
     pub(crate) async fn estimate_executor_catalog_snapshot(
         &self,
         providers: &SkillProviders,
         query: SkillListQuery,
         settlement_deadline: tokio::time::Instant,
     ) -> SkillCatalog {
-        self.collect_executor_catalog(query, settlement_deadline, |root, query| async move {
-            match self.cached_executor_catalog(&root, &query) {
-                Some(cached) => cached,
-                None => Arc::new(catalog_or_warning(
-                    providers.list_executor_for_turn(query).await,
-                )),
-            }
+        self.collect_executor_catalog(query, settlement_deadline, |root, query| {
+            self.observe_executor_root(providers, root, query, false)
         })
         .await
         .catalog
@@ -161,18 +166,21 @@ impl SkillsThreadState {
             // as a root failure. Existing live slots keep their own retry deadlines.
         }
 
-        let mut catalog = SkillCatalog::default();
+        let mut resolved = Vec::with_capacity(roots.len());
         let mut incomplete = false;
         for (root, result) in roots.iter().zip(results) {
             // A queued root might already have a reusable catalog without ever
             // getting a fanout slot in this observation.
             if let Some(result) = result.or_else(|| self.cached_executor_catalog(root, &query)) {
-                catalog.extend_ref(&result);
+                resolved.push(result);
             } else {
                 incomplete = true;
             }
         }
+        let mut catalog = SkillCatalog::default();
+        catalog.extend_refs(resolved.iter().map(Arc::as_ref));
         if incomplete {
+            catalog.discovery_incomplete = true;
             catalog.warnings.push(discovery_timeout().message);
         }
         ExecutorCatalogSnapshot {
@@ -183,141 +191,162 @@ impl SkillsThreadState {
 
     pub(crate) async fn orchestrator_catalog_snapshot(
         &self,
-        mcp_resources: Option<&McpResourceClient>,
-        initialize: impl Future<Output = Result<SkillCatalog, SkillProviderError>> + Send,
+        providers: &SkillProviders,
+        query: SkillListQuery,
+        settlement_deadline: Option<tokio::time::Instant>,
     ) -> SkillCatalog {
-        self.orchestrator_catalog_snapshot_shared(mcp_resources, initialize)
-            .await.as_ref().clone()
+        self.orchestrator_catalog_snapshot_shared(providers, query, settlement_deadline)
+            .await
+            .as_ref()
+            .clone()
     }
 
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "Continuations wait for the base catalog instead of extending an empty default"
-    )]
-    pub(crate) async fn orchestrator_catalog_snapshot_shared(
+    /// Estimate may share a discovery observation, but it does not publish a
+    /// runtime inventory or advance/retry a published continuation.
+    pub(crate) async fn estimate_orchestrator_catalog_snapshot(
         &self,
-        mcp_resources: Option<&McpResourceClient>,
-        initialize: impl Future<Output = Result<SkillCatalog, SkillProviderError>> + Send,
-    ) -> Arc<SkillCatalog> {
-        let cache = self.orchestrator_cache(mcp_resources);
-        let continued = cache.continued_catalog.lock().await;
-        if let Some(catalog) = continued.as_ref() {
-            return catalog.clone();
+        providers: &SkillProviders,
+        query: SkillListQuery,
+        settlement_deadline: Option<tokio::time::Instant>,
+    ) -> SkillCatalog {
+        let mcp_resources = query.mcp_resources.clone();
+        let cache_key = orchestrator_cache_key(mcp_resources.as_deref());
+        let published = || {
+            self.orchestrator_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .filter(|cache| cache.mcp_cache_key == cache_key)
+                .and_then(|cache| cache.published())
+        };
+        if let Some(snapshot) = published() {
+            return snapshot.catalog.as_ref().clone();
         }
-        let deadline = *cache
-            .discovery_deadline
-            .get_or_init(|| tokio::time::Instant::now() + CATALOG_DISCOVERY_BUDGET);
-        shared_catalog_or_warning(
-            cache
-                .catalog
-                .get_or_init(|| async {
-                    tokio::time::timeout_at(deadline, initialize)
-                        .await
-                        .unwrap_or_else(|_| Err(discovery_timeout()))
-                        .map(Arc::new)
-                })
-                .await
-                .clone(),
+        let observation =
+            self.observe_orchestrator(providers, query, cache_key.clone(), settlement_deadline);
+        // A concurrent live caller may have just adopted the observation.
+        if let Some(snapshot) = published() {
+            self.drop_orchestrator_observation(&observation);
+            return snapshot.catalog.as_ref().clone();
+        }
+        let snapshot = observation.snapshot(settlement_deadline).await;
+        if orchestrator_cache_key(mcp_resources.as_deref()) != cache_key {
+            return discovery_warning(discovery_generation_changed());
+        }
+        snapshot.map_or_else(
+            || discovery_warning(discovery_timeout()),
+            |snapshot| snapshot.catalog.as_ref().clone(),
         )
     }
 
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "Serialize continuation pages so one page is never appended twice"
-    )]
+    pub(crate) async fn orchestrator_catalog_snapshot_shared(
+        &self,
+        providers: &SkillProviders,
+        query: SkillListQuery,
+        settlement_deadline: Option<tokio::time::Instant>,
+    ) -> Arc<SkillCatalog> {
+        let mcp_resources = query.mcp_resources.clone();
+        let cache = self.orchestrator_cache(mcp_resources.as_deref());
+        if let Some(snapshot) = cache.published() {
+            return Arc::clone(&snapshot.catalog);
+        }
+        let observation = self.observe_orchestrator(
+            providers,
+            query,
+            cache.mcp_cache_key.clone(),
+            settlement_deadline,
+        );
+        if let Some(snapshot) = cache.published() {
+            self.drop_orchestrator_observation(&observation);
+            return Arc::clone(&snapshot.catalog);
+        }
+        let snapshot = observation.snapshot(settlement_deadline).await;
+        if !cache.is_current(mcp_resources.as_deref()) {
+            return Arc::new(discovery_warning(discovery_generation_changed()));
+        }
+        if let Some(snapshot) = snapshot {
+            let catalog = cache.publish_initial(snapshot);
+            self.drop_orchestrator_observation(&observation);
+            return catalog;
+        }
+        cache.published().map_or_else(
+            || Arc::new(discovery_warning(discovery_timeout())),
+            |snapshot| Arc::clone(&snapshot.catalog),
+        )
+    }
+
+    fn observe_orchestrator(
+        &self,
+        providers: &SkillProviders,
+        query: SkillListQuery,
+        cache_key: Option<McpResourceServerCacheKey>,
+        settlement_deadline: Option<tokio::time::Instant>,
+    ) -> Arc<OrchestratorInitialObservation> {
+        let mut slot = self
+            .orchestrator_observation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(observation) = slot.as_ref().filter(|slot| slot.mcp_cache_key == cache_key) {
+            return Arc::clone(observation);
+        }
+        let deadline = initial_discovery_deadline(settlement_deadline);
+        let providers = providers.clone();
+        let observation = Arc::new(OrchestratorInitialObservation {
+            mcp_cache_key: cache_key,
+            deadline,
+            discovery: async move {
+                Arc::new(
+                    providers
+                        .list_orchestrator_for_turn(query, deadline, None, false)
+                        .await,
+                )
+            }
+            .boxed()
+            .shared(),
+        });
+        *slot = Some(Arc::clone(&observation));
+        observation
+    }
+
+    fn drop_orchestrator_observation(&self, used: &Arc<OrchestratorInitialObservation>) {
+        let mut slot = self
+            .orchestrator_observation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.as_ref().is_some_and(|slot| Arc::ptr_eq(slot, used)) {
+            // After runtime publication do not retain an old page tail through
+            // the neutral observation's result.
+            *slot = None;
+        }
+    }
+
     pub(crate) async fn continue_orchestrator_catalog_shared(
         &self,
         providers: &SkillProviders,
-        mut query: SkillListQuery,
-        expected_len: usize,
+        query: SkillListQuery,
+        expected: &Arc<SkillCatalog>,
     ) -> Arc<SkillCatalog> {
         let cache = self.orchestrator_cache(query.mcp_resources.as_deref());
-        let mut continued = cache.continued_catalog.lock().await;
-        let Some(base) = cache.catalog.get() else {
-            // A continuation cannot initialize discovery for a new generation.
-            return Arc::new(SkillCatalog::default());
-        };
-        let catalog = continued.get_or_insert_with(|| shared_catalog_or_warning(base.clone()));
-        if catalog.entries.len() != expected_len {
-            return catalog.clone();
-        }
-        let Some(continuation) = catalog.continuation.clone() else {
-            return catalog.clone();
-        };
-        query.continuation = Some(continuation);
-        match providers.list_orchestrator_for_turn(query).await {
-            Ok(next) => {
-                let catalog = Arc::make_mut(catalog);
-                catalog.continuation = next.continuation;
-                replace_orchestrator_warnings(&mut catalog.warnings, next.warnings);
-                catalog.extend_entries(next.entries);
-            }
-            Err(error) => {
-                replace_orchestrator_warnings(
-                    &mut Arc::make_mut(catalog).warnings,
-                    vec![error.model_message().to_string()],
-                );
-            }
-        }
-        catalog.clone()
+        cache.advance(providers, query, expected, false).await
     }
 
-    /// Explicit discovery can retry an outage without making every projection retry it.
-    pub(crate) fn retry_failed_orchestrator_catalog(&self) {
-        let mut cache = self
-            .orchestrator_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cache
-            .as_ref()
-            .is_some_and(|cache| match cache.catalog.get() {
-                Some(Err(_)) => true,
-                Some(Ok(catalog)) => {
-                    catalog.continuation.is_none()
-                        && catalog.warnings.iter().any(|warning| {
-                            OrchestratorSkillProvider::skipped_resource_count(warning).is_none()
-                        })
-                }
-                None => cache.discovery_deadline.get().is_some_and(|deadline| {
-                    *deadline <= tokio::time::Instant::now()
-                }),
-            })
-        {
-            *cache = None;
-        }
-    }
-
-    pub(crate) async fn estimate_orchestrator_catalog_snapshot(
+    /// A first-page explicit listing can retry a failed provider. Ordinary
+    /// readers continue to receive the last published catalog during that retry.
+    pub(crate) async fn retry_orchestrator_catalog_shared(
         &self,
-        mcp_resources: Option<&McpResourceClient>,
-        initialize: impl Future<Output = Result<SkillCatalog, SkillProviderError>> + Send,
-    ) -> SkillCatalog {
-        let cache_key = mcp_resources
-            .and_then(|resources| resources.server_cache_key(CODEX_APPS_MCP_SERVER_NAME));
-        let cache = self
-            .orchestrator_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .filter(|cache| cache.mcp_cache_key == cache_key)
-            .cloned();
-        if let Some(cache) = cache {
-            // Explicit discovery can append to the initial snapshot. Preview
-            // the same catalog contribution will render, without committing
-            // a cold estimate or starting additional discovery.
-            if let Some(catalog) = cache.continued_catalog.lock().await.as_ref() {
-                return catalog.as_ref().clone();
-            }
-            if let Some(catalog) = cache.catalog.get() {
-                return shared_catalog_or_warning(catalog.clone()).as_ref().clone();
-            }
+        providers: &SkillProviders,
+        query: SkillListQuery,
+    ) -> Arc<SkillCatalog> {
+        let cache = self.orchestrator_cache(query.mcp_resources.as_deref());
+        let Some(prior) = cache.published() else {
+            return self
+                .orchestrator_catalog_snapshot_shared(providers, query, None)
+                .await;
+        };
+        if prior.catalog.continuation.is_some() || !prior.can_retry_failed_discovery() {
+            return Arc::clone(&prior.catalog);
         }
-
-        initialize.await.unwrap_or_else(|err| SkillCatalog {
-            continuation: None,
-            warnings: vec![err.message],
-            ..Default::default()
-        })
+        cache.advance(providers, query, &prior.catalog, true).await
     }
 
     pub(crate) async fn read_skill(
@@ -325,11 +354,47 @@ impl SkillsThreadState {
         providers: &SkillProviders,
         request: SkillReadRequest,
     ) -> SkillProviderResult<Arc<SkillReadResult>> {
-        if request.authority.kind != SkillSourceKind::Orchestrator {
-            return providers.read(request).await.map(Arc::new);
+        if request.authority.kind == SkillSourceKind::Orchestrator {
+            let cached = self.read_orchestrator_skill(providers, request).await?;
+            Ok(Arc::clone(&cached.result))
+        } else {
+            providers.read(request).await.map(Arc::new)
         }
+    }
 
-        let cache = self.orchestrator_cache(request.mcp_resources.as_deref());
+    pub(crate) async fn read_main_skill(
+        &self,
+        providers: &SkillProviders,
+        request: SkillReadRequest,
+        planning_reads: &ExecutorSkillPlanningReads,
+    ) -> SkillProviderResult<Arc<SkillReadResult>> {
+        let Some(key) = ExecutorPlanningReadKey::for_request(&request) else {
+            return self.read_skill(providers, request).await;
+        };
+        let cached = planning_reads
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key);
+        if let Some(read) = cached {
+            return Ok(read);
+        }
+        let read = self.read_skill(providers, request).await?;
+        planning_reads
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, Arc::clone(&read));
+        Ok(read)
+    }
+
+    pub(crate) async fn read_orchestrator_skill(
+        &self,
+        providers: &SkillProviders,
+        request: SkillReadRequest,
+    ) -> SkillProviderResult<Arc<CachedOrchestratorSkillRead>> {
+        let mcp_resources = request.mcp_resources.clone();
+        let cache = self.orchestrator_cache(mcp_resources.as_deref());
         let cache_key = SkillReadCacheKey::from(&request);
         let slot = {
             let mut resources = cache
@@ -355,9 +420,16 @@ impl SkillsThreadState {
         // Cancelled initialization leaves the cell empty. Failures are shared
         // only with current waiters; the weak slot permits a later retry.
         let result = slot
-            .get_or_init(|| async { providers.read(request).await.map(Arc::new) })
+            .get_or_init(|| async {
+                providers.read(request).await.map(|read| {
+                    Arc::new(CachedOrchestratorSkillRead::new(read))
+                })
+            })
             .await
             .clone()?;
+        if !cache.is_current(mcp_resources.as_deref()) {
+            return Err(discovery_generation_changed());
+        }
         Ok(cache
             .resources
             .lock()
@@ -373,8 +445,7 @@ impl SkillsThreadState {
             .orchestrator_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cache_key = mcp_resources
-            .and_then(|resources| resources.server_cache_key(CODEX_APPS_MCP_SERVER_NAME));
+        let cache_key = orchestrator_cache_key(mcp_resources);
         if let Some(cache) = cache
             .as_ref()
             .filter(|cache| cache.mcp_cache_key == cache_key)
@@ -384,9 +455,8 @@ impl SkillsThreadState {
 
         let next_cache = Arc::new(OrchestratorGenerationCache {
             mcp_cache_key: cache_key,
-            catalog: OnceCell::new(),
-            discovery_deadline: OnceLock::new(),
-            continued_catalog: tokio::sync::Mutex::new(None),
+            published: Mutex::new(None),
+            advance_lock: tokio::sync::Mutex::new(()),
             resources: Mutex::new(OrchestratorResourceCache::default()),
         });
         *cache = Some(Arc::clone(&next_cache));
@@ -394,60 +464,68 @@ impl SkillsThreadState {
     }
 
     #[tracing::instrument(name = "skills.executor.catalog_root", level = "info", skip_all)]
-    async fn executor_root_catalog(
+    async fn observe_executor_root(
         &self,
         providers: &SkillProviders,
         root: SelectedCapabilityRoot,
         query: SkillListQuery,
+        adopt: bool,
     ) -> Arc<SkillCatalog> {
-        let binding = query
-            .bound_executor_roots
-            .iter()
-            .find(|bound| bound.selected_root() == &root)
-            .cloned();
-        // Discovery is authorized by the turn's current permissions, so a catalog
-        // discovered under different permissions is not reused.
-        let sandbox = executor_root_sandbox(&root, &query);
-        let (slot, deadline) = {
+        let key = ExecutorCatalogRootKey::new(&root, &query);
+        let slot = {
             let mut cache = self
                 .executor_cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(cached) = cache.iter().find(|cached| {
-                cached.root == root
-                    && cached.binding == binding
-                    && cached.sandbox == sandbox
-                    && (cached.reusable_success()
-                        || cached.turn_id == query.turn_id)
+            if let Some(runtime) = cache.runtime.iter().find(|cached| {
+                cached.key == key && cached.reusable_for(&query.turn_id)
             }) {
-                (Arc::clone(&cached.catalog), cached.discovery_deadline)
+                Arc::clone(runtime)
             } else {
-                cache.retain(|cached| cached.root != root);
-                let slot = Arc::new(OnceCell::new());
-                let deadline = tokio::time::Instant::now() + CATALOG_DISCOVERY_BUDGET;
-                cache.push(CachedExecutorCatalog {
-                    root,
-                    binding,
-                    sandbox,
-                    turn_id: query.turn_id.clone(),
-                    catalog: Arc::clone(&slot),
-                    discovery_deadline: deadline,
-                });
-                (slot, deadline)
+                let slot = cache
+                    .observations
+                    .iter()
+                    .find(|cached| {
+                        cached.key == key
+                            && cached.turn_id == query.turn_id
+                            && (!adopt
+                                || cached.catalog.get().is_none_or(|seen| !seen.all_sources_failed))
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        let slot = Arc::new(CachedExecutorCatalog {
+                            key,
+                            turn_id: query.turn_id.clone(),
+                            catalog: OnceCell::new(),
+                            discovery_deadline: tokio::time::Instant::now() + CATALOG_DISCOVERY_BUDGET,
+                        });
+                        cache.observations.retain(|cached| {
+                            cached.turn_id == query.turn_id && cached.key.root != root
+                        });
+                        cache.observations.push(Arc::clone(&slot));
+                        slot
+                    });
+                if adopt {
+                    // Only real observation may replace the stable runtime projection.
+                    cache.runtime.retain(|cached| cached.key.root != root);
+                    cache.runtime.push(Arc::clone(&slot));
+                    cache.observations.retain(|pending| !Arc::ptr_eq(pending, &slot));
+                }
+                slot
             }
         };
-        // Publish the slot before discovery, without holding the cache mutex
-        // across I/O. Cancellation leaves it empty for the next observer.
-        shared_catalog_or_warning(
-            slot.get_or_init(|| async {
-                tokio::time::timeout_at(deadline, providers.list_executor_for_turn(query))
+        // Estimates and live calls share the same slot without holding a cache
+        // mutex across I/O. A cancelled poll leaves the slot retryable.
+        let observed = slot
+            .catalog
+            .get_or_init(|| async {
+                providers
+                    .list_executor_for_turn(query, slot.discovery_deadline)
                     .await
-                    .unwrap_or_else(|_| Err(discovery_timeout()))
-                    .map(Arc::new)
+                    .into()
             })
-            .await
-            .clone(),
-        )
+            .await;
+        Arc::clone(&observed.catalog)
     }
 
     fn cached_executor_catalog(
@@ -455,23 +533,23 @@ impl SkillsThreadState {
         root: &SelectedCapabilityRoot,
         query: &SkillListQuery,
     ) -> Option<Arc<SkillCatalog>> {
-        self.executor_cache
+        let key = ExecutorCatalogRootKey::new(root, query);
+        let cache = self
+            .executor_cache
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache
+            .runtime
             .iter()
-            .find(|cached| {
-                &cached.root == root
-                    && cached.binding.as_ref()
-                        == query
-                            .bound_executor_roots
-                            .iter()
-                            .find(|bound| bound.selected_root() == root)
-                    && cached.sandbox.as_ref() == executor_root_sandbox(root, query).as_ref()
-                    && (cached.reusable_success()
-                        || cached.turn_id == query.turn_id)
+            .find(|cached| cached.key == key && cached.reusable_for(&query.turn_id))
+            .or_else(|| {
+                cache
+                    .observations
+                    .iter()
+                    .find(|cached| cached.key == key && cached.turn_id == query.turn_id)
             })
-            .and_then(|cached| cached.catalog.get().cloned())
-            .map(shared_catalog_or_warning)
+            .and_then(|cached| cached.catalog.get())
+            .map(|observed| Arc::clone(&observed.catalog))
     }
 }
 
@@ -489,61 +567,199 @@ fn executor_root_sandbox(
     .cloned()
 }
 
-struct CachedExecutorCatalog {
+#[derive(Default)]
+struct ExecutorCatalogCaches {
+    runtime: Vec<Arc<CachedExecutorCatalog>>,
+    observations: Vec<Arc<CachedExecutorCatalog>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ExecutorCatalogRootKey {
     root: SelectedCapabilityRoot,
     binding: Option<codex_exec_server::ResolvedSelectedCapabilityRoot>,
     sandbox: Option<codex_exec_server::FileSystemSandboxContext>,
+    include_bundled: bool,
+}
+
+impl ExecutorCatalogRootKey {
+    fn new(root: &SelectedCapabilityRoot, query: &SkillListQuery) -> Self {
+        Self {
+            root: root.clone(),
+            binding: query
+                .bound_executor_roots
+                .iter()
+                .find(|bound| bound.selected_root() == root)
+                .cloned(),
+            // Discovery is authorized by the requesting turn, not by the root.
+            sandbox: executor_root_sandbox(root, query),
+            include_bundled: query.include_bundled_skills,
+        }
+    }
+}
+
+struct CachedExecutorCatalog {
+    key: ExecutorCatalogRootKey,
     turn_id: String,
-    catalog: Arc<OnceCell<SkillProviderResult<Arc<SkillCatalog>>>>,
+    catalog: OnceCell<ObservedExecutorCatalog>,
     discovery_deadline: tokio::time::Instant,
 }
 
 impl CachedExecutorCatalog {
+    fn reusable_for(&self, turn_id: &str) -> bool {
+        self.turn_id == turn_id || self.reusable_success()
+    }
+
     fn reusable_success(&self) -> bool {
-        matches!(self.catalog.get(), Some(Ok(catalog)) if catalog.warnings.is_empty()
-            || tokio::time::Instant::now() < self.discovery_deadline + std::time::Duration::from_secs(30))
+        self.catalog.get().is_some_and(|observed| {
+            !observed.all_sources_failed
+                && ((observed.catalog.is_complete() && observed.catalog.warnings.is_empty())
+                    || tokio::time::Instant::now()
+                        < self.discovery_deadline + std::time::Duration::from_secs(30))
+        })
+    }
+}
+
+struct ObservedExecutorCatalog {
+    catalog: Arc<SkillCatalog>,
+    all_sources_failed: bool,
+}
+
+impl From<ListedSkillCatalog> for ObservedExecutorCatalog {
+    fn from(listed: ListedSkillCatalog) -> Self {
+        Self {
+            catalog: Arc::new(listed.catalog),
+            all_sources_failed: listed.all_sources_failed,
+        }
+    }
+}
+
+struct OrchestratorInitialObservation {
+    mcp_cache_key: Option<McpResourceServerCacheKey>,
+    deadline: tokio::time::Instant,
+    discovery: Shared<BoxFuture<'static, Arc<OrchestratorCatalogSnapshot>>>,
+}
+
+impl OrchestratorInitialObservation {
+    async fn snapshot(
+        &self,
+        settlement_deadline: Option<tokio::time::Instant>,
+    ) -> Option<Arc<OrchestratorCatalogSnapshot>> {
+        let discovery = self.discovery.clone();
+        if let Some(cutoff) = settlement_deadline.filter(|cutoff| *cutoff < self.deadline) {
+            // A shorter observer releases its own wait, not the shared work.
+            // The future is polled only by observers; it has no detached task.
+            tokio::time::timeout_at(cutoff, discovery).await.ok()
+        } else {
+            // Let each provider enforce the deadline and publish its accumulated
+            // pages instead of cancelling the shared attempt at that instant.
+            Some(discovery.await)
+        }
     }
 }
 
 struct OrchestratorGenerationCache {
     mcp_cache_key: Option<McpResourceServerCacheKey>,
-    catalog: OnceCell<SkillProviderResult<Arc<SkillCatalog>>>,
-    discovery_deadline: OnceLock<tokio::time::Instant>,
-    continued_catalog: tokio::sync::Mutex<Option<Arc<SkillCatalog>>>,
+    published: Mutex<Option<Arc<OrchestratorCatalogSnapshot>>>,
+    advance_lock: tokio::sync::Mutex<()>,
     resources: Mutex<OrchestratorResourceCache>,
 }
 
-// Malformed records are evidence of omissions in the accumulated generation.
-// Transport and pagination warnings describe only the latest attempt.
-fn replace_orchestrator_warnings(current: &mut Vec<String>, mut next: Vec<String>) {
-    let mut skipped = current
-        .iter()
-        .filter_map(|warning| OrchestratorSkillProvider::skipped_resource_count(warning))
-        .fold(0, usize::saturating_add);
-    next.retain(|warning| {
-        if let Some(count) = OrchestratorSkillProvider::skipped_resource_count(warning) {
-            skipped = skipped.saturating_add(count);
-            false
-        } else {
-            true
-        }
-    });
-    if skipped > 0 {
-        next.push(OrchestratorSkillProvider::skipped_resource_warning(skipped));
+impl OrchestratorGenerationCache {
+    fn is_current(&self, mcp_resources: Option<&McpResourceClient>) -> bool {
+        self.mcp_cache_key == orchestrator_cache_key(mcp_resources)
     }
-    *current = next;
+
+    fn published(&self) -> Option<Arc<OrchestratorCatalogSnapshot>> {
+        self.published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn publish_initial(&self, snapshot: Arc<OrchestratorCatalogSnapshot>) -> Arc<SkillCatalog> {
+        let mut published = self
+            .published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(&published.get_or_insert(snapshot).catalog)
+    }
+
+    fn publish(&self, snapshot: OrchestratorCatalogSnapshot) -> Arc<SkillCatalog> {
+        let catalog = Arc::clone(&snapshot.catalog);
+        *self
+            .published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(snapshot));
+        catalog
+    }
+
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "Serialize advances of the same snapshot; readers only use the publication lock"
+    )]
+    async fn advance(
+        &self,
+        providers: &SkillProviders,
+        query: SkillListQuery,
+        expected: &Arc<SkillCatalog>,
+        retry_failed: bool,
+    ) -> Arc<SkillCatalog> {
+        let _advance = self.advance_lock.lock().await;
+        let mcp_resources = query.mcp_resources.clone();
+        if !self.is_current(mcp_resources.as_deref()) {
+            return Arc::new(discovery_warning(discovery_generation_changed()));
+        }
+        let Some(prior) = self.published() else {
+            // Continuation cannot initialize discovery for a replacement generation.
+            return Arc::new(discovery_warning(discovery_generation_changed()));
+        };
+        let can_advance = if retry_failed {
+            prior.can_retry_failed_discovery()
+        } else {
+            prior.catalog.continuation.is_some()
+        };
+        if !Arc::ptr_eq(&prior.catalog, expected) || !can_advance {
+            return Arc::clone(&prior.catalog);
+        }
+
+        let next = providers
+            .list_orchestrator_for_turn(
+                query,
+                tokio::time::Instant::now() + CONTINUED_DISCOVERY_BUDGET,
+                Some(prior.as_ref()),
+                retry_failed,
+            )
+            .await;
+        if !self.is_current(mcp_resources.as_deref()) {
+            return Arc::new(discovery_warning(discovery_generation_changed()));
+        }
+        self.publish(next)
+    }
 }
 
-fn catalog_or_warning(result: SkillProviderResult<SkillCatalog>) -> SkillCatalog {
-    result.unwrap_or_else(|err| SkillCatalog {
-        continuation: None,
-        warnings: vec![err.message],
+fn orchestrator_cache_key(
+    mcp_resources: Option<&McpResourceClient>,
+) -> Option<McpResourceServerCacheKey> {
+    mcp_resources.and_then(|resources| resources.server_cache_key(CODEX_APPS_MCP_SERVER_NAME))
+}
+
+fn initial_discovery_deadline(
+    settlement_deadline: Option<tokio::time::Instant>,
+) -> tokio::time::Instant {
+    let local_deadline = tokio::time::Instant::now() + CATALOG_DISCOVERY_BUDGET;
+    settlement_deadline.map_or(local_deadline, |cutoff| local_deadline.min(cutoff))
+}
+
+fn discovery_generation_changed() -> SkillProviderError {
+    SkillProviderError::new("Orchestrator skill discovery changed generation; retry discovery.")
+}
+
+fn discovery_warning(error: SkillProviderError) -> SkillCatalog {
+    SkillCatalog {
+        discovery_incomplete: true,
+        warnings: vec![error.message],
         ..Default::default()
-    })
-}
-
-fn shared_catalog_or_warning(result: SkillProviderResult<Arc<SkillCatalog>>) -> Arc<SkillCatalog> {
-    result.unwrap_or_else(|err| Arc::new(catalog_or_warning(Err(err))))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -563,18 +779,104 @@ impl From<&SkillReadRequest> for SkillReadCacheKey {
     }
 }
 
-type ResourceReadSlot = OnceCell<SkillProviderResult<Arc<SkillReadResult>>>;
+// Completed prefixes are scoped to one turn's pre-sampling planning store.
+// A history-only replan does not change a stable selected environment's
+// contents. Do not reuse unbound resources, missing authority, failed reads
+// or prefixes discovered under a different binding or permission context.
+#[derive(Default)]
+pub(crate) struct ExecutorSkillPlanningReads(Mutex<ExecutorPlanningReadCache>);
+
+#[derive(PartialEq, Eq)]
+struct ExecutorPlanningReadKey {
+    read: SkillReadCacheKey,
+    sandbox: codex_exec_server::FileSystemSandboxContext,
+    max_text_bytes: usize,
+}
+
+impl ExecutorPlanningReadKey {
+    fn for_request(request: &SkillReadRequest) -> Option<Self> {
+        if request.authority.kind != SkillSourceKind::Executor {
+            return None;
+        }
+        // The opaque resource identity includes the exact process-local root binding.
+        request.resource.bound_root()?;
+        let (environment_id, _) = request.resource.environment_path()?;
+        let sandbox = codex_extension_api::environment_file_system_sandbox(
+            &request.executor_file_system_sandboxes,
+            environment_id,
+        )?;
+        Some(Self {
+            read: SkillReadCacheKey::from(request),
+            sandbox: sandbox.clone(),
+            max_text_bytes: request.max_text_bytes?,
+        })
+    }
+}
+
+#[derive(Default)]
+struct ExecutorPlanningReadCache {
+    recent: VecDeque<(ExecutorPlanningReadKey, Arc<SkillReadResult>)>,
+    contents_bytes: usize,
+}
+
+impl ExecutorPlanningReadCache {
+    fn get(&mut self, key: &ExecutorPlanningReadKey) -> Option<Arc<SkillReadResult>> {
+        let index = self.recent.iter().position(|(cached, _)| cached == key)?;
+        let (key, result) = self.recent.remove(index)?;
+        self.recent.push_back((key, Arc::clone(&result)));
+        Some(result)
+    }
+
+    fn insert(&mut self, key: ExecutorPlanningReadKey, result: Arc<SkillReadResult>) {
+        let bytes = result.contents.len();
+        if bytes > MAX_CACHED_EXECUTOR_PLANNING_BYTES || self.get(&key).is_some() {
+            return;
+        }
+        while self.recent.len() >= MAX_CACHED_EXECUTOR_PLANNING_READS
+            || self.contents_bytes.saturating_add(bytes) > MAX_CACHED_EXECUTOR_PLANNING_BYTES
+        {
+            let Some((_, oldest)) = self.recent.pop_front() else {
+                break;
+            };
+            self.contents_bytes -= oldest.contents.len();
+        }
+        self.contents_bytes += bytes;
+        self.recent.push_back((key, result));
+    }
+}
+
+pub(crate) struct CachedOrchestratorSkillRead {
+    pub(crate) result: Arc<SkillReadResult>,
+    fingerprint: OnceLock<u64>,
+}
+
+impl CachedOrchestratorSkillRead {
+    fn new(result: SkillReadResult) -> Self {
+        Self {
+            result: Arc::new(result),
+            fingerprint: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn fingerprint(&self) -> u64 {
+        *self.fingerprint.get_or_init(|| {
+            crate::tools::read::value_fingerprint(self.result.contents.as_str())
+        })
+    }
+}
+
+type ResourceReadSlot = OnceCell<SkillProviderResult<Arc<CachedOrchestratorSkillRead>>>;
 
 #[derive(Default)]
 struct OrchestratorResourceCache {
-    entries: HashMap<SkillReadCacheKey, Arc<SkillReadResult>>,
+    entries: HashMap<SkillReadCacheKey, Arc<CachedOrchestratorSkillRead>>,
     recent: VecDeque<SkillReadCacheKey>,
     in_flight: HashMap<SkillReadCacheKey, Weak<ResourceReadSlot>>,
     contents_bytes: usize,
 }
 
 impl OrchestratorResourceCache {
-    fn get(&mut self, key: &SkillReadCacheKey) -> Option<Arc<SkillReadResult>> {
+    fn get(&mut self, key: &SkillReadCacheKey) -> Option<Arc<CachedOrchestratorSkillRead>> {
         let result = self.entries.get(key).cloned()?;
         self.recent.retain(|entry| entry != key);
         self.recent.push_back(key.clone());
@@ -584,12 +886,12 @@ impl OrchestratorResourceCache {
     fn insert(
         &mut self,
         key: SkillReadCacheKey,
-        result: Arc<SkillReadResult>,
-    ) -> Arc<SkillReadResult> {
+        result: Arc<CachedOrchestratorSkillRead>,
+    ) -> Arc<CachedOrchestratorSkillRead> {
         if let Some(cached) = self.get(&key) {
             return cached;
         }
-        let bytes = result.contents.len();
+        let bytes = result.result.contents.len();
         if bytes > MAX_CACHED_ORCHESTRATOR_CONTENT_BYTES {
             return result;
         }
@@ -600,7 +902,7 @@ impl OrchestratorResourceCache {
                 break;
             };
             if let Some(evicted) = self.entries.remove(&oldest) {
-                self.contents_bytes -= evicted.contents.len();
+                self.contents_bytes -= evicted.result.contents.len();
             }
         }
         self.contents_bytes += bytes;
@@ -610,14 +912,10 @@ impl OrchestratorResourceCache {
     }
 }
 
-#[derive(Clone, Debug, Default)]
-pub(crate) struct ExecutorSkillsStepState(pub(crate) Arc<SkillCatalog>);
-
 /// Warnings already shown for one turn.
 ///
-/// Turn input is contributed again when a pending plan is rebuilt, for example after pre-turn
-/// compaction. That rebuild also sees the step's executor catalog through both the ready roots and
-/// [`ExecutorSkillsStepState`], so the same diagnostic can reach one contribution twice.
+/// Turn input can be contributed again when a pending plan is rebuilt, for example after pre-turn
+/// compaction, so the same diagnostic can reach that turn more than once.
 #[derive(Default)]
 pub(crate) struct EmittedTurnWarnings(Mutex<HashSet<String>>);
 

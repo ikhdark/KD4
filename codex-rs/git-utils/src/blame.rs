@@ -6,13 +6,16 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
-use crate::historical::ReadCancellation;
 use crate::historical::disabled_filter_config;
+use crate::historical::git_diagnostic;
 use crate::historical::read_git;
+use crate::historical::read_git_command;
 use crate::historical::read_git_command_with;
 use crate::historical::read_git_lossy;
 use crate::historical::relative_git_path;
 use crate::historical::resolve_read_revision;
+use crate::historical::spawn_git_read;
+use crate::historical::strip_git_line_ending;
 use crate::historical::valid_oid;
 use crate::inspection::repository_root;
 use crate::operations::GitCommandControl;
@@ -85,9 +88,7 @@ pub async fn blame_range(
             "blame requires a one-based inclusive range of 1-{MAX_BLAME_LINES} lines"
         ));
     }
-    let control = GitCommandControl::new();
-    let _cancellation = ReadCancellation(control.clone());
-    tokio::task::spawn_blocking(move || {
+    spawn_git_read(move |control| {
         let mut result = BlameResult {
             repository_root: None,
             path,
@@ -101,14 +102,13 @@ pub async fn blame_range(
             groups: Vec::new(),
             unavailable_reason: None,
         };
-        if let Err(error) = capture_blame(&cwd, &mut result, &control) {
+        if let Err(error) = capture_blame(&cwd, &mut result, control) {
             result.groups.clear();
             result.unavailable_reason = Some(error);
         }
-        result
+        Ok(result)
     })
     .await
-    .map_err(|error| error.to_string())
 }
 
 fn capture_blame(
@@ -151,40 +151,23 @@ fn capture_blame(
         Some(fields[2].to_string())
     };
     let working = result.source == BlameSource::WorkingTree;
-    // An uncommitted rename is absent from the baseline tree but tracked by the
-    // index; Git follows it to its committed source like any tracked path.
-    let mut indexed = false;
-    if working && blob.is_none() {
-        let entries = run(
-            &[
-                "--literal-pathspecs",
-                "ls-files",
-                "-z",
-                "--stage",
-                "--",
-                &result.path,
-            ],
-            MAX_BLAME_BYTES,
-        )?;
-        for entry in entries.split_terminator('\0') {
-            let (header, name) = entry.split_once('\t').ok_or("invalid Git index entry")?;
-            if name == result.path {
-                if !header.starts_with("100644 ") && !header.starts_with("100755 ") {
-                    return Err(
-                        "blame requires a regular file, not a tree, symlink or submodule".into(),
-                    );
-                }
-                indexed = true;
-            }
-        }
-    }
+    let normalization = working
+        .then(|| WorkingNormalization::capture(&root, &result.path, control))
+        .transpose()?;
+    // An uncommitted rename can be absent from the baseline but tracked by
+    // the index. Use the same index observation we revalidate for EOL.
+    let indexed = if let Some(normalization) = &normalization && blob.is_none() {
+        normalization.is_indexed_regular(&result.path)?
+    } else {
+        false
+    };
     let tracked = blob.is_some() || indexed;
     if working && tracked {
         // Git adds MERGE_HEAD as another parent of the working-tree commit,
         // crediting commits outside the single resolved baseline.
         let merge_head = run(&["rev-parse", "--git-path", "MERGE_HEAD"], 32 * 1024)?;
         if root
-            .join(merge_head.trim_end_matches(['\r', '\n']))
+            .join(strip_git_line_ending(&merge_head))
             .try_exists()
             .map_err(|error| error.to_string())?
         {
@@ -194,59 +177,7 @@ fn capture_blame(
     // --contents is fed a captured private file, never a live path or a filter.
     // Even working-tree attribution uses the single resolved commit as baseline.
     let mut snapshot = None;
-    let contents = if working {
-        // --no-textconv does not disable clean/encoding/ident conversion of
-        // --contents. Refuse those attributes rather than execute a filter;
-        // Git's built-in EOL normalization applies, as it does for git_diff.
-        let attributes = run(
-            &[
-                "check-attr",
-                "-z",
-                "filter",
-                "working-tree-encoding",
-                "ident",
-                "--",
-                &result.path,
-            ],
-            32 * 1024,
-        )?;
-        let fields = attributes.split_terminator('\0').collect::<Vec<_>>();
-        if fields.len() != 9
-            || fields
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .any(|&[_, _, value]| !matches!(value, "unspecified" | "unset"))
-        {
-            return Err("working-tree attribution is unavailable for files with filter, working-tree-encoding or ident attributes; use committed attribution".into());
-        }
-        // check-attr and blame read the index copy of a .gitattributes that
-        // Git cannot read from the working tree; hash-object --path never
-        // loads the index. Refuse when those attribute views can differ.
-        let attribute_files = std::iter::once(".gitattributes".to_string())
-            .chain(
-                result
-                    .path
-                    .match_indices('/')
-                    .map(|(end, _)| format!("{}/.gitattributes", &result.path[..end])),
-            )
-            .collect::<Vec<_>>();
-        let mut ls_files = vec!["--literal-pathspecs", "ls-files", "-z", "--cached", "--"];
-        ls_files.extend(attribute_files.iter().map(String::as_str));
-        let indexed_attributes = read_git_lossy(&root, &ls_files, MAX_BLAME_BYTES, control)?;
-        for name in indexed_attributes
-            .split_terminator('\0')
-            .filter(|name| attribute_files.iter().any(|file| file == name))
-        {
-            // Git reads the working-tree copy only as a regular file below 100 MiB.
-            let file = root.join(name);
-            let readable = std::fs::symlink_metadata(&file)
-                .is_ok_and(|metadata| metadata.is_file() && metadata.len() < 100 * 1024 * 1024)
-                && std::fs::File::open(file).is_ok();
-            if !readable {
-                return Err(format!("working-tree attribution is unavailable while {name} is in the index but missing or unreadable in the working tree; use committed attribution"));
-            }
-        }
+    let contents = if let Some(normalization) = &normalization {
         let path = root.join(&result.path);
         let canonical_root = root.canonicalize().map_err(|error| error.to_string())?;
         let canonical_path = path.canonicalize().map_err(|error| error.to_string())?;
@@ -269,7 +200,7 @@ fn capture_blame(
                 .eq(result.path.split('/').map(std::ffi::OsStr::new));
             let parent = path.parent().ok_or("invalid working-tree path")?;
             let owner = read_git(parent, &["rev-parse", "--show-toplevel"], 32 * 1024, control)?;
-            let owner = PathBuf::from(owner.trim_end_matches(['\r', '\n']))
+            let owner = PathBuf::from(strip_git_line_ending(&owner))
                 .canonicalize()
                 .map_err(|error| error.to_string())?;
             if !exact || owner != canonical_root {
@@ -288,7 +219,16 @@ fn capture_blame(
         temp.write_all(&bytes).map_err(|error| error.to_string())?;
         let name = temp.path().to_str().ok_or("snapshot path is not UTF-8")?;
         let has_cr = bytes.contains(&b'\r');
-        result.blob_oid = Some(working_blob_oid(&root, &result.path, name, has_cr, control)?);
+        let oid = working_blob_oid(
+            &root,
+            &result.path,
+            name,
+            has_cr,
+            &normalization.filters,
+            control,
+        )?;
+        normalization.revalidate(&root, &result.path, control)?;
+        result.blob_oid = Some(oid);
         snapshot = Some(temp);
         String::from_utf8(bytes).map_err(|_| "working-tree blame requires UTF-8 text")?
     } else {
@@ -353,7 +293,29 @@ fn capture_blame(
             ]);
         }
         args.extend([&commit, "--", &result.path]);
-        let output = read_git_lossy(&root, &args, MAX_BLAME_BYTES, control)?;
+        let output = if let Some(normalization) = &normalization {
+            // --no-textconv alone does not stop clean/process filters on
+            // --contents when a live attribute has changed since admission.
+            let output = read_git_command_with(
+                &root,
+                &args,
+                None,
+                &normalization.filters,
+                MAX_BLAME_BYTES,
+                control,
+            );
+            if let Err(error) = normalization.revalidate(&root, &result.path, control) {
+                result.blob_oid = None;
+                return Err(error);
+            }
+            let output = output?;
+            if !output.status.success() {
+                return Err(format!("Git read failed: {}", git_diagnostic(&output.stderr)));
+            }
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        } else {
+            read_git_lossy(&root, &args, MAX_BLAME_BYTES, control)?
+        };
         result.groups = parse_blame(&output)?;
         result.groups.sort_by_key(|group| group.range.start);
         let mut next = result.range.start;
@@ -405,6 +367,126 @@ fn capture_blame(
     Ok(())
 }
 
+/// Effective conversion inputs observed on both sides of the normalization
+/// and blame commands. Working-tree attributes are preserved rather than
+/// replaced with the historical commit's attributes.
+#[derive(PartialEq)]
+struct WorkingNormalization {
+    attributes: String,
+    index_entries: String,
+    core_config: Vec<u8>,
+    filters: Vec<(String, &'static str)>,
+}
+
+impl WorkingNormalization {
+    fn capture(root: &Path, path: &str, control: &GitCommandControl) -> Result<Self, String> {
+        let filters = disabled_filter_config(root, control)?;
+        let attributes = read_git(
+            root,
+            &[
+                "check-attr",
+                "-z",
+                "filter",
+                "working-tree-encoding",
+                "ident",
+                "text",
+                "crlf",
+                "eol",
+                "--",
+                path,
+            ],
+            32 * 1024,
+            control,
+        )?;
+        let fields = attributes.split_terminator('\0').collect::<Vec<_>>();
+        if fields.len() != 18 {
+            return Err("invalid working-tree blame attributes".into());
+        }
+        for triple in fields.as_chunks::<3>().0 {
+            if matches!(triple[1], "filter" | "working-tree-encoding" | "ident")
+                && !matches!(triple[2], "unspecified" | "unset")
+            {
+                return Err("working-tree attribution is unavailable for files with filter, working-tree-encoding or ident attributes; use committed attribution".into());
+            }
+        }
+
+        // check-attr and blame can use indexed .gitattributes when the live
+        // copy is unusable; hash-object --path does not load the index.
+        let attribute_files = std::iter::once(".gitattributes".to_owned())
+            .chain(
+                path.match_indices('/')
+                    .map(|(end, _)| format!("{}/.gitattributes", &path[..end])),
+            )
+            .collect::<Vec<_>>();
+        let mut args = vec!["--literal-pathspecs", "ls-files", "-z", "--stage", "--", path];
+        args.extend(attribute_files.iter().map(String::as_str));
+        let index_entries = read_git(root, &args, MAX_BLAME_BYTES, control)?;
+        for entry in index_entries.split_terminator('\0') {
+            let (_, name) = entry.split_once('\t').ok_or("invalid Git index entry")?;
+            if !attribute_files.iter().any(|file| file == name) {
+                continue;
+            }
+            // Git reads the working-tree copy only as a regular file below 100 MiB.
+            let file = root.join(name);
+            let readable = std::fs::symlink_metadata(&file)
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() < 100 * 1024 * 1024)
+                && std::fs::File::open(file).is_ok();
+            if !readable {
+                return Err(format!("working-tree attribution is unavailable while {name} is in the index but missing or unreadable in the working tree; use committed attribution"));
+            }
+        }
+
+        let config = read_git_command(
+            root,
+            &[
+                "config",
+                "--null",
+                "--get-regexp",
+                r"^core\.(autocrlf|eol|safecrlf)$",
+            ],
+            64 * 1024,
+            control,
+        )?;
+        let core_config = if config.status.success() {
+            config.stdout
+        } else if config.status.code() == Some(1) {
+            Vec::new()
+        } else {
+            return Err(format!(
+                "Git blame normalization config read failed: {}",
+                git_diagnostic(&config.stderr),
+            ));
+        };
+        Ok(Self {
+            attributes,
+            index_entries,
+            core_config,
+            filters,
+        })
+    }
+
+    fn is_indexed_regular(&self, path: &str) -> Result<bool, String> {
+        let mut indexed = false;
+        for entry in self.index_entries.split_terminator('\0') {
+            let (header, name) = entry.split_once('\t').ok_or("invalid Git index entry")?;
+            if name == path {
+                if !header.starts_with("100644 ") && !header.starts_with("100755 ") {
+                    return Err("blame requires a regular file, not a tree, symlink or submodule".into());
+                }
+                indexed = true;
+            }
+        }
+        Ok(indexed)
+    }
+
+    fn revalidate(&self, root: &Path, path: &str, control: &GitCommandControl) -> Result<(), String> {
+        if Self::capture(root, path, control)? != *self {
+            return Err("working-tree blame normalization inputs changed during capture; retry or use committed attribution".into());
+        }
+        Ok(())
+    }
+}
+
 /// Identity of the content Git blames for captured working-tree bytes: its
 /// built-in EOL normalization, except that auto conversion (text=auto or
 /// core.autocrlf) keeps bytes whose index copy already has CRLF ("safer
@@ -414,6 +496,7 @@ fn working_blob_oid(
     path: &str,
     snapshot: &str,
     has_cr: bool,
+    filters: &[(String, &'static str)],
     control: &GitCommandControl,
 ) -> Result<String, String> {
     let hash = |conversion: &str, config: &[(String, &'static str)]| -> Result<String, String> {
@@ -431,7 +514,7 @@ fn working_blob_oid(
         } else {
             Err(format!(
                 "invalid working-tree blob identity: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                crate::historical::git_diagnostic(&output.stderr)
             ))
         }
     };
@@ -443,10 +526,7 @@ fn working_blob_oid(
     }
     // Configured drivers stay disabled even if attributes changed after
     // check-attr: --path conversion never runs a filter.
-    let normalized = hash(
-        format!("--path={path}").as_str(),
-        &disabled_filter_config(root, control)?,
-    )?;
+    let normalized = hash(format!("--path={path}").as_str(), filters)?;
     if raw == normalized {
         return Ok(raw);
     }

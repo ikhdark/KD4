@@ -1,89 +1,127 @@
 use crate::context::AdditionalContextDeveloperFragment;
 use crate::context::AdditionalContextUserFragment;
 use crate::context::ContextualUserFragment;
+use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::AdditionalContextEntry;
 use codex_protocol::protocol::AdditionalContextKind;
 use indexmap::IndexMap;
+use indexmap::IndexSet;
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 const ADDITIONAL_CONTEXT_AGGREGATE_BYTE_BUDGET: usize = 160_000;
 const ADDITIONAL_CONTEXT_MAX_ITEMS: usize = 256;
+const CONTROL_BYTES: usize = 1024;
+const RECOVERY_SOURCE: &str = "__codex_additional_context_recovery__";
+const TOMBSTONE: &str = "This source's previous additional-context value is obsolete (previous_value_obsolete=\"true\"). It is no longer available; do not treat earlier values from this source as current. Any replacement follows separately.";
 const ADDITIONAL_CONTEXT_RESET_SOURCE: &str = "__codex_additional_context_reset__";
 const ADDITIONAL_CONTEXT_RESET: &str = "Additional context snapshot replaced. All previously supplied additional context values are obsolete (previous_value_obsolete=\"true\"). Only additional-context entries following this reset in the current update remain available. Do not infer omitted values from earlier messages.";
 
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct AdditionalContextStore {
-    values: IndexMap<String, AdditionalContextEntry>,
-    delivered: IndexMap<String, AdditionalContextEntry>,
+    values: Arc<IndexMap<String, AdditionalContextEntry>>,
+    #[serde(default)]
+    delivered_keys: IndexSet<String>,
     delivery_invalidated: bool,
     #[serde(default)]
-    legacy: Vec<ResponseItem>,
+    legacy: Arc<Vec<ResponseItem>>,
 }
 
 impl AdditionalContextStore {
     pub(crate) fn is_current(&self, values: &IndexMap<String, AdditionalContextEntry>) -> bool {
-        self.values == *values && !self.delivery_invalidated && self.legacy.is_empty()
+        self.values.as_ref() == values && !self.delivery_invalidated && self.legacy.is_empty()
     }
 
     pub(crate) fn from_legacy_history(history: &[ResponseItem]) -> Self {
         Self {
-            legacy: history
-                .iter()
-                .filter(|item| {
-                    matches!(item,
-                ResponseItem::Message { role, content, .. } if role == "developer"
-                    && content.iter().any(|part| matches!(part,
-                        codex_protocol::models::ContentItem::InputText { text }
-                            if AdditionalContextDeveloperFragment::matches_text(text))))
-                })
-                .cloned()
-                .collect(),
+            legacy: Arc::new(EffectiveContext::from_history(history).application_items(history)),
             ..Self::default()
         }
     }
 
     pub(crate) fn restore(value: &serde_json::Value, history: &[ResponseItem]) -> Option<Self> {
-        let mut state: Self = serde_json::from_value(value.clone()).ok()?;
+        let mut state = Self::deserialize(value).ok()?;
         Self::validate_application_context(&state.values).ok()?;
+        if let Some(delivered) = value.get("delivered") {
+            // Earlier version-1 records duplicated each acknowledged value.
+            let delivered =
+                IndexMap::<String, AdditionalContextEntry>::deserialize(delivered).ok()?;
+            for (key, entry) in delivered {
+                if state.values.get(&key) != Some(&entry) {
+                    return None;
+                }
+                state.delivered_keys.insert(key);
+            }
+            // Apply whole-snapshot admission once for an older checkpoint.
+            state.delivery_invalidated = true;
+        }
         if state
-            .delivered
+            .delivered_keys
             .iter()
-            .any(|(key, entry)| state.values.get(key) != Some(entry))
+            .any(|key| !state.values.contains_key(key))
         {
             return None;
         }
-        state.legacy.retain(|item| history.contains(item));
-        state.reconcile_history(history);
+        let effective = EffectiveContext::from_history(history);
+        if !state.legacy.is_empty() {
+            state.legacy = Arc::new(
+                EffectiveContext::from_history(&state.legacy)
+                    .application_items(&state.legacy)
+                    .into_iter()
+                    .filter_map(|mut item| {
+                        let ResponseItem::Message { id, content, .. } = &mut item else {
+                            return None;
+                        };
+                        let before = content.len();
+                        content.retain(|part| {
+                            matches!(part, ContentItem::InputText { text }
+                                if effective.contains(AdditionalContextKind::Application, text))
+                        });
+                        if content.len() != before {
+                            *id = None;
+                        }
+                        (!content.is_empty()).then_some(item)
+                    })
+                    .collect(),
+            );
+        }
+        state.reconcile_effective(&effective);
         Some(state)
     }
 
-    /// Account for the complete source before excerpt truncation. Otherwise a
-    /// huge source appears to fit and its omitted middle becomes unrecoverable.
-    /// The application envelope supplies a conservative, untruncated size only;
-    /// it never changes the authority of the admitted or retained source.
+    /// Select clipped and non-inline sources using the same snapshot admission
+    /// as merge. Reserve one bounded directory if any originals are omitted.
     pub(crate) fn recovery_sources(
         values: &IndexMap<String, AdditionalContextEntry>,
     ) -> Vec<String> {
-        let mut remaining = ADDITIONAL_CONTEXT_AGGREGATE_BYTE_BUDGET.saturating_sub(2050);
-        let mut sources = Vec::new();
-        for (key, entry) in policy_first(values) {
-            let full_source =
-                AdditionalContextDeveloperFragment::new(key.clone(), entry.value.clone())
-                    .into_response_input_item();
-            let bytes = serialized_item_bytes(&full_source).saturating_add(1);
-            let clipped_value = entry.kind == AdditionalContextKind::Untrusted
-                && AdditionalContextUserFragment::value_requires_recovery(&entry.value);
-            if (!clipped_value && bytes <= remaining) || entry.kind == AdditionalContextKind::Application {
-                remaining = remaining.saturating_sub(bytes);
-            } else {
-                sources.push(key.clone());
-                // Reserve a bounded recovery notice so later small values do
-                // not spend the room needed to keep this source recoverable.
-                remaining = remaining.saturating_sub(2048);
-            }
+        if plan_snapshot(values, false).1.is_empty() {
+            return Vec::new();
         }
-        sources
+        plan_snapshot(values, true).1.into_iter().cloned().collect()
+    }
+
+    pub(crate) fn insert_recovery_notice(
+        values: &mut IndexMap<String, AdditionalContextEntry>,
+        notice: String,
+    ) {
+        let mut key = RECOVERY_SOURCE.to_string();
+        for index in 0.. {
+            if !values.contains_key(&key) {
+                break;
+            }
+            key = format!("{RECOVERY_SOURCE}{index}");
+        }
+        values.shift_insert(
+            0,
+            key,
+            AdditionalContextEntry {
+                value: notice,
+                kind: AdditionalContextKind::Untrusted,
+            },
+        );
     }
 
     /// Reject a policy update atomically rather than silently dropping its middle
@@ -98,11 +136,17 @@ impl AdditionalContextStore {
             .filter(|(_, entry)| entry.kind == AdditionalContextKind::Application)
         {
             count += 1;
-            bytes = bytes.saturating_add(serialized_item_bytes(&render_entry(key, entry)) + 1);
+            // Raw content is a lower bound on its escaped wire size.
+            let entry_bytes = if entry.value.len() > ADDITIONAL_CONTEXT_AGGREGATE_BYTE_BUDGET {
+                entry.value.len()
+            } else {
+                serialized_item_bytes(&render_entry(key, entry)) + 1
+            };
+            bytes = bytes.saturating_add(entry_bytes);
         }
         // Reserve one reset/rejection notice for replacing an older snapshot.
         if count >= ADDITIONAL_CONTEXT_MAX_ITEMS
-            || bytes > ADDITIONAL_CONTEXT_AGGREGATE_BYTE_BUDGET - 2048
+            || bytes > ADDITIONAL_CONTEXT_AGGREGATE_BYTE_BUDGET - 2 * CONTROL_BYTES
         {
             return Err(format!(
                 "Application policy update rejected: {bytes} serialized bytes across {count} fragments exceed the whole-policy allowance. Previous application policy is unchanged."
@@ -116,54 +160,76 @@ impl AdditionalContextStore {
         &self,
         history: &[ResponseItem],
     ) -> Vec<ResponseItem> {
-        let values = self
-            .values
-            .iter()
-            .filter(|(_, entry)| entry.kind == AdditionalContextKind::Application)
-            .map(|(key, entry)| (key.clone(), entry.clone()))
-            .collect();
-        let mut retained = self
-            .legacy
-            .iter()
-            .filter(|item| !history.contains(item))
-            .cloned()
-            .collect::<Vec<_>>();
-        retained.extend(
-            Self::default()
-                .merge(values)
-                .into_iter()
-                .filter(|input| {
-                    let ResponseInputItem::Message { role, content, .. } = input else {
-                        return false;
+        let effective = EffectiveContext::from_history(history);
+        if !self.legacy.is_empty() {
+            // Legacy snapshots did not declare an admission budget. Do not
+            // silently discard policy while narrowing replay to relevant parts.
+            return self
+                .legacy
+                .iter()
+                .cloned()
+                .filter_map(|mut item| {
+                    let ResponseItem::Message { id, content, .. } = &mut item else {
+                        return None;
                     };
-                    !history.iter().any(|item| {
-                        matches!(item,
-                            ResponseItem::Message { role: retained_role, content: retained_content, .. }
-                                if retained_role == role && retained_content == content
-                        )
-                    })
+                    let before = content.len();
+                    content.retain(|part| {
+                        matches!(part, ContentItem::InputText { text }
+                        if !effective.contains(AdditionalContextKind::Application, text))
+                    });
+                    if content.len() != before {
+                        // A partial copy may coexist with the original history ID.
+                        *id = None;
+                    }
+                    (!content.is_empty()).then_some(item)
                 })
-                .map(ResponseItem::from),
-        );
-        retained
+                .collect();
+        }
+
+        let current: Vec<_> = application_entries(&self.values)
+            .map(|(key, entry)| render_entry(key, entry))
+            .collect();
+        let current_labels: std::collections::HashSet<_> = current
+            .iter()
+            .filter_map(|item| {
+                input_text(item).and_then(|text| source_and_body(text).map(|(source, _)| source))
+            })
+            .collect();
+        let obsolete = effective
+            .application
+            .keys()
+            .any(|key| !current_labels.contains(key));
+        let mut retained = Vec::new();
+        if obsolete {
+            retained.push(control_item(
+                ADDITIONAL_CONTEXT_RESET_SOURCE,
+                ADDITIONAL_CONTEXT_RESET,
+                AdditionalContextKind::Application,
+            ));
+        }
+        retained.extend(current.into_iter().filter(|item| {
+            obsolete
+                || !input_text(item).is_some_and(|text| {
+                    effective.contains(AdditionalContextKind::Application, text)
+                })
+        }));
+        retained.into_iter().map(ResponseItem::from).collect()
     }
 
-    /// Reconcile acknowledgements, not the authoritative supplied snapshot. An
-    /// identical map must be eligible for delivery again after context loss.
-    pub(crate) fn reconcile_history(&mut self, items: &[ResponseItem]) {
-        let before = self.delivered.len();
-        self.delivered.retain(|key, entry| {
-            let ResponseInputItem::Message { role, content, .. } = render_entry(key, entry) else {
+    pub(crate) fn reconcile_history(&mut self, history: &[ResponseItem]) {
+        self.reconcile_effective(&EffectiveContext::from_history(history));
+    }
+
+    fn reconcile_effective(&mut self, effective: &EffectiveContext<'_>) {
+        let before = self.delivered_keys.len();
+        self.delivered_keys.retain(|key| {
+            let Some(entry) = self.values.get(key) else {
                 return false;
             };
-            items.iter().any(|item| {
-                matches!(item,
-                    ResponseItem::Message { role: retained_role, content: retained_content, .. }
-                        if retained_role == &role && retained_content == &content
-                )
-            })
+            let item = render_entry(key, entry);
+            input_text(&item).is_some_and(|text| effective.contains(entry.kind, text))
         });
-        self.delivery_invalidated |= self.delivered.len() != before;
+        self.delivery_invalidated |= self.delivered_keys.len() != before;
     }
 
     pub(crate) fn merge(
@@ -173,132 +239,331 @@ impl AdditionalContextStore {
         if self.is_current(&values) {
             return Vec::new();
         }
+        let (desired, _) = plan_snapshot(&values, false);
+        let mut batch = WireBudget::batch();
         let mut fragments = Vec::new();
-        // Include the JSON array brackets and each message's serialized envelope.
-        let mut retained_bytes = 2;
         let mut overflowed = false;
-        let mut delivered = self.delivered.clone();
         let needs_legacy_reset = !self.legacy.is_empty();
         if needs_legacy_reset {
-            let reset = render_entry(
+            let reset = control_item(
                 ADDITIONAL_CONTEXT_RESET_SOURCE,
-                &AdditionalContextEntry {
-                    value: ADDITIONAL_CONTEXT_RESET.to_string(),
-                    kind: AdditionalContextKind::Application,
-                },
+                ADDITIONAL_CONTEXT_RESET,
+                AdditionalContextKind::Application,
             );
-            push_bounded_item(&mut fragments, &mut retained_bytes, reset);
+            if batch.add(&reset) {
+                fragments.push(reset);
+            }
         }
-        for (key, old) in &self.delivered {
-            if values.get(key).is_some_and(|new| new.kind == old.kind) {
+        for key in &self.delivered_keys {
+            let old = &self.values[key];
+            if desired.contains_key(key.as_str()) && values[key].kind == old.kind {
                 continue;
             }
-            // Revoke at the former authority, including application -> untrusted
-            // transitions. Unchanged sources need neither a reset nor a replay.
-            let tombstone = render_entry(key, &AdditionalContextEntry {
-                value: "This source's previous additional-context value is obsolete (previous_value_obsolete=\"true\"). It is no longer available; do not treat earlier values from this source as current. Any replacement follows separately.".to_string(),
-                kind: old.kind,
-            });
-            if !push_bounded_item(&mut fragments, &mut retained_bytes, tombstone) {
+            let tombstone = control_item(key, TOMBSTONE, old.kind);
+            if !batch.add(&tombstone) {
                 overflowed = true;
                 break;
             }
-            delivered.shift_remove(key);
+            fragments.push(tombstone);
         }
-        for (key, entry) in policy_first(&values) {
-            if overflowed {
-                break;
+        if !overflowed {
+            for (key, item) in &desired {
+                if self.delivered_keys.contains(*key) && self.values.get(*key) == values.get(*key) {
+                    continue;
+                }
+                if !batch.add(item) {
+                    overflowed = true;
+                    break;
+                }
+                fragments.push(item.clone());
             }
-            if self.delivered.get(key) == Some(entry) {
-                continue;
-            }
-            if !push_bounded_item(
-                &mut fragments,
-                &mut retained_bytes,
-                render_entry(key, entry),
-            ) {
-                overflowed = true;
-                break;
-            }
-            delivered.insert(key.clone(), entry.clone());
         }
-
+        let delivered = desired.keys().map(|key| (*key).to_string()).collect();
         if overflowed {
-            // An arbitrary set of source names cannot be identified in a bounded
-            // omission notice. Reset earlier context explicitly, then replay the
-            // admitted portion of the current snapshot, including unchanged values.
-            // Retain developer authority when replacing the staged legacy
-            // reset or invalidating a previously delivered application value.
+            // Only an actual overlarge delta, such as many revocations, needs
+            // a reset and replay. Persistently omitted items do not join it.
             let kind = if needs_legacy_reset
                 || self
-                    .delivered
-                    .values()
-                    .any(|entry| entry.kind == AdditionalContextKind::Application)
+                    .delivered_keys
+                    .iter()
+                    .any(|key| self.values[key].kind == AdditionalContextKind::Application)
             {
                 AdditionalContextKind::Application
             } else {
                 AdditionalContextKind::Untrusted
             };
-            let reset = render_entry(
-                ADDITIONAL_CONTEXT_RESET_SOURCE,
-                &AdditionalContextEntry {
-                    value: ADDITIONAL_CONTEXT_RESET.to_string(),
-                    kind,
-                },
-            );
-            fragments.clear();
-            delivered.clear();
-            retained_bytes = 2 + serialized_item_bytes(&reset) + 1;
-            fragments.push(reset);
-            for (key, entry) in policy_first(&values) {
-                if fragments.len() == ADDITIONAL_CONTEXT_MAX_ITEMS {
-                    break;
-                }
-                // An oversized entry does not consume the remaining budget: a
-                // later, smaller entry may still fit the replacement snapshot.
-                if push_bounded_item(
-                    &mut fragments,
-                    &mut retained_bytes,
-                    render_entry(key, entry),
-                ) {
-                    delivered.insert(key.clone(), entry.clone());
+            fragments = desired.into_values().collect();
+            if fragments.len() == ADDITIONAL_CONTEXT_MAX_ITEMS
+                && let Some(shared) = fragments.windows(2).position(|pair| {
+                    matches!(
+                        pair,
+                        [ResponseInputItem::Message { role: left, .. },
+                         ResponseInputItem::Message { role: right, .. }] if left == right
+                    )
+                })
+            {
+                // Application entries precede untrusted entries, so a full
+                // two-role snapshot has a pair with the same role. Leave room
+                // for the reset by combining that pair without changing content,
+                // authority, or chronology.
+                if let ResponseInputItem::Message { content: tail, .. } =
+                    fragments.remove(shared + 1)
+                    && let ResponseInputItem::Message { content: head, .. } = &mut fragments[shared]
+                {
+                    head.extend(tail);
                 }
             }
+            fragments.insert(
+                0,
+                control_item(
+                    ADDITIONAL_CONTEXT_RESET_SOURCE,
+                    ADDITIONAL_CONTEXT_RESET,
+                    kind,
+                ),
+            );
         }
-
-        // The supplied map remains authoritative even for omitted entries.
-        // An unchanged remerge must not restore or repeatedly emit older values.
-        self.legacy.clear();
-        self.values = values;
-        self.delivered = delivered;
+        self.legacy = Arc::default();
+        self.values = Arc::new(values);
+        self.delivered_keys = delivered;
         self.delivery_invalidated = false;
         fragments
     }
 }
 
-fn policy_first(
+fn application_entries(
     values: &IndexMap<String, AdditionalContextEntry>,
 ) -> impl Iterator<Item = (&String, &AdditionalContextEntry)> {
     values
         .iter()
         .filter(|(_, entry)| entry.kind == AdditionalContextKind::Application)
-        .chain(
-            values
-                .iter()
-                .filter(|(_, entry)| entry.kind != AdditionalContextKind::Application),
-        )
+}
+
+fn plan_snapshot(
+    values: &IndexMap<String, AdditionalContextEntry>,
+    reserve_notice: bool,
+) -> (IndexMap<&str, ResponseInputItem>, Vec<&String>) {
+    let mut budget = WireBudget {
+        remaining: ADDITIONAL_CONTEXT_AGGREGATE_BYTE_BUDGET
+            - 2
+            - CONTROL_BYTES
+            - if reserve_notice { CONTROL_BYTES } else { 0 },
+        slots: ADDITIONAL_CONTEXT_MAX_ITEMS - usize::from(reserve_notice),
+    };
+    let mut selected = IndexMap::new();
+    let mut omitted = Vec::new();
+    for (key, entry) in application_entries(values).chain(
+        values
+            .iter()
+            .filter(|(_, entry)| entry.kind == AdditionalContextKind::Untrusted),
+    ) {
+        // Refusal here avoids copying or escaping raw values that cannot fit.
+        if budget.slots == 0
+            || entry.value.len() > budget.remaining
+            || (entry.kind == AdditionalContextKind::Untrusted
+                && AdditionalContextUserFragment::value_requires_recovery(&entry.value))
+        {
+            omitted.push(key);
+            continue;
+        }
+        let item = render_entry(key, entry);
+        if budget.add(&item) {
+            selected.insert(key.as_str(), item);
+        } else {
+            omitted.push(key);
+        }
+    }
+    (selected, omitted)
 }
 
 fn render_entry(key: &str, entry: &AdditionalContextEntry) -> ResponseInputItem {
-    match entry.kind {
-        AdditionalContextKind::Untrusted => {
-            AdditionalContextUserFragment::new(key.to_string(), entry.value.clone())
-                .into_response_input_item()
+    control_item(key, &entry.value, entry.kind)
+}
+
+fn control_item(key: &str, value: &str, kind: AdditionalContextKind) -> ResponseInputItem {
+    let (role, text) = match kind {
+        AdditionalContextKind::Untrusted => (
+            "user",
+            AdditionalContextUserFragment::render_value(key, value),
+        ),
+        AdditionalContextKind::Application => (
+            "developer",
+            AdditionalContextDeveloperFragment::render_value(key, value),
+        ),
+    };
+    ResponseInputItem::Message {
+        role: role.into(),
+        content: vec![ContentItem::InputText { text }],
+        phase: None,
+    }
+}
+
+fn input_text(item: &ResponseInputItem) -> Option<&str> {
+    match item {
+        ResponseInputItem::Message { content, .. } => match content.first()? {
+            ContentItem::InputText { text } => Some(text),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct EffectiveContext<'a> {
+    application: HashMap<&'a str, (&'a str, usize, usize)>,
+    untrusted: HashMap<&'a str, (&'a str, usize, usize)>,
+}
+
+impl<'a> EffectiveContext<'a> {
+    fn from_history(history: &'a [ResponseItem]) -> Self {
+        let mut result = Self::default();
+        for (item_index, item) in history.iter().enumerate() {
+            let ResponseItem::Message { role, content, .. } = item else {
+                continue;
+            };
+            let is_developer = role == "developer";
+            if !is_developer
+                && (role != "user"
+                    || item
+                        .id()
+                        .is_some_and(|id| crate::event_mapping::is_user_input_item_id(id.as_str())))
+            {
+                continue;
+            }
+            for (part_index, part) in content.iter().enumerate() {
+                let ContentItem::InputText { text } = part else {
+                    continue;
+                };
+                let Some((source, body)) = source_and_body(text) else {
+                    continue;
+                };
+                let valid = if is_developer {
+                    AdditionalContextDeveloperFragment::matches_text(text)
+                } else {
+                    AdditionalContextUserFragment::matches_text(text)
+                };
+                if !valid {
+                    continue;
+                }
+                if source == ADDITIONAL_CONTEXT_RESET_SOURCE && body == ADDITIONAL_CONTEXT_RESET {
+                    result.untrusted.clear();
+                    if is_developer {
+                        result.application.clear();
+                    }
+                    continue;
+                }
+                let map = if is_developer {
+                    &mut result.application
+                } else {
+                    &mut result.untrusted
+                };
+                if body == TOMBSTONE {
+                    map.remove(source);
+                } else {
+                    map.insert(source, (text, item_index, part_index));
+                }
+            }
         }
-        AdditionalContextKind::Application => {
-            AdditionalContextDeveloperFragment::new(key.to_string(), entry.value.clone())
-                .into_response_input_item()
+        result
+    }
+
+    fn contains(&self, kind: AdditionalContextKind, text: &str) -> bool {
+        let Some((source, _)) = source_and_body(text) else {
+            return false;
+        };
+        let map = match kind {
+            AdditionalContextKind::Application => &self.application,
+            AdditionalContextKind::Untrusted => &self.untrusted,
+        };
+        map.get(source)
+            .is_some_and(|(latest, _, _)| *latest == text)
+    }
+
+    fn application_items(&self, history: &[ResponseItem]) -> Vec<ResponseItem> {
+        let mut positions: Vec<_> = self
+            .application
+            .values()
+            .map(|(_, item, part)| (*item, *part))
+            .collect();
+        positions.sort_unstable();
+        positions
+            .chunk_by(|left, right| left.0 == right.0)
+            .filter_map(|parts| {
+                let ResponseItem::Message {
+                    id,
+                    role,
+                    content,
+                    phase,
+                    internal_chat_message_metadata_passthrough,
+                } = &history[parts.first()?.0]
+                else {
+                    return None;
+                };
+                Some(ResponseItem::Message {
+                    // A narrowed copy may coexist with the original message.
+                    id: (parts.len() == content.len()).then(|| id.clone()).flatten(),
+                    role: role.clone(),
+                    content: parts
+                        .iter()
+                        .map(|(_, index)| content[*index].clone())
+                        .collect(),
+                    phase: phase.clone(),
+                    internal_chat_message_metadata_passthrough:
+                        internal_chat_message_metadata_passthrough.clone(),
+                })
+            })
+            .collect()
+    }
+}
+
+fn source_and_body(text: &str) -> Option<(&str, &str)> {
+    let text = text.trim();
+    let (source, rest, open, close) =
+        if let Some(rest) = text.strip_prefix("<application_context source=\"") {
+            let (source, rest) = rest.split_once('"')?;
+            (
+                source,
+                rest,
+                " kind=\"application\">\n",
+                "\n</application_context>",
+            )
+        } else {
+            let (source, rest) = text
+                .strip_prefix("<external_context source=\"")?
+                .split_once('"')?;
+            (
+                source,
+                rest,
+                " kind=\"untrusted\">\n",
+                "\n</external_context>",
+            )
+        };
+    Some((source, rest.strip_prefix(open)?.strip_suffix(close)?))
+}
+
+struct WireBudget {
+    remaining: usize,
+    slots: usize,
+}
+
+impl WireBudget {
+    fn batch() -> Self {
+        Self {
+            remaining: ADDITIONAL_CONTEXT_AGGREGATE_BYTE_BUDGET - 2,
+            slots: ADDITIONAL_CONTEXT_MAX_ITEMS,
         }
+    }
+
+    fn add(&mut self, item: &ResponseInputItem) -> bool {
+        if self.slots == 0 {
+            return false;
+        }
+        let bytes = serialized_item_bytes(item) + 1;
+        if bytes > self.remaining {
+            return false;
+        }
+        self.remaining -= bytes;
+        self.slots -= 1;
+        true
     }
 }
 
@@ -327,20 +592,3 @@ fn serialized_item_bytes(item: &ResponseInputItem) -> usize {
         .expect("additional-context text messages are serializable");
     counter.0
 }
-
-fn push_bounded_item(
-    fragments: &mut Vec<ResponseInputItem>,
-    retained_bytes: &mut usize,
-    item: ResponseInputItem,
-) -> bool {
-    let item_bytes = serialized_item_bytes(&item) + 1;
-    if fragments.len() == ADDITIONAL_CONTEXT_MAX_ITEMS
-        || item_bytes > ADDITIONAL_CONTEXT_AGGREGATE_BYTE_BUDGET.saturating_sub(*retained_bytes)
-    {
-        return false;
-    }
-    *retained_bytes += item_bytes;
-    fragments.push(item);
-    true
-}
-

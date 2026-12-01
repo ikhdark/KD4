@@ -1,6 +1,5 @@
 use crate::metrics::Result;
-use crate::metrics::validation::validate_tag_key;
-use crate::metrics::validation::validate_tag_value;
+use crate::metrics::validation::validate_tag;
 use codex_utils_string::sanitize_metric_tag_value;
 
 pub const APP_VERSION_TAG: &str = "app.version";
@@ -68,8 +67,7 @@ impl<'a> SessionMetricTagValues<'a> {
         let Some(value) = value else {
             return Ok(());
         };
-        validate_tag_key(key)?;
-        validate_tag_value(value)?;
+        validate_tag(key, value)?;
         tags.push((key, value));
         Ok(())
     }

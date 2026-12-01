@@ -133,6 +133,13 @@ impl CommandInvocation {
         }
     }
 
+    pub fn direct_argv(&self) -> Option<Vec<String>> {
+        let Self::Argv { program, args } = self else {
+            return None;
+        };
+        Some(std::iter::once(program).chain(args).cloned().collect())
+    }
+
     pub fn to_exec_args(
         &self,
         shell: &impl CommandShell,
@@ -425,19 +432,19 @@ pub fn powershell_script_failure_advisory(
         return None;
     }
 
-    let lower = output.to_ascii_lowercase();
+    let contains = |needle: &str| contains_ascii_case_insensitive(output, needle);
     // A later successful command can mask a non-terminating PowerShell error.
     // Require an error record before interpreting successful output as a failure hint.
     if exit_code == Some(0)
-        && !(lower.contains("categoryinfo") && lower.contains("fullyqualifiederrorid"))
+        && !(contains("categoryinfo") && contains("fullyqualifiederrorid"))
     {
         return None;
     }
-    let looks_like_measure_object_failure = lower.contains("measure-object")
-        && lower.contains("cannot convert")
-        && lower.contains("scriptblock")
-        && lower.contains("system.string")
-        && lower.contains("property");
+    let looks_like_measure_object_failure = contains("measure-object")
+        && contains("cannot convert")
+        && contains("scriptblock")
+        && contains("system.string")
+        && contains("property");
     if looks_like_measure_object_failure {
         return Some(
             "Hint: this host could not convert the Measure-Object -Property ScriptBlock. Older PowerShell hosts require property names; pipe computed numbers first, for example `... | ForEach-Object { <number> } | Measure-Object -Sum`. Modern PowerShell supports ScriptBlock properties.",
@@ -453,16 +460,33 @@ pub fn powershell_script_failure_advisory(
         "terminatorexpectedatendofstring",
     ]
     .iter()
-    .any(|needle| lower.contains(needle));
+    .any(|needle| contains(needle));
 
     if looks_like_syntax_failure {
         return Some(
             "Hint: correct the PowerShell script syntax at the reported location; script_body encoding does not repair invalid source.",
         );
     }
-    (!is_powershell_script && (lower.contains("positionalparameternotfound")
-        || lower.contains("parameter cannot be processed"))).then_some(
+    (!is_powershell_script && (contains("positionalparameternotfound")
+        || contains("parameter cannot be processed"))).then_some(
         "Hint: check PowerShell parameter binding and quoting; use script_body only when nested shell quoting changed the intended script.",
     )
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let haystack = haystack.as_bytes();
+    let [first, rest @ ..] = needle.as_bytes() else {
+        return true;
+    };
+    memchr::memchr2_iter(
+        first.to_ascii_lowercase(),
+        first.to_ascii_uppercase(),
+        haystack,
+    )
+    .any(|start| {
+        haystack[start + 1..]
+            .get(..rest.len())
+            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(rest))
+    })
 }
 

@@ -32,17 +32,30 @@ impl HookMcpExecutor for CoreHookMcpExecutor {
                 .await?;
             let mut text = String::new();
             for content in &result.content {
+                if tokio::time::Instant::now() >= call.wall_deadline {
+                    bail!("MCP hook timed out while collecting output");
+                }
                 if content.get("type").and_then(Value::as_str) == Some("text")
                     && let Some(part) = content.get("text").and_then(Value::as_str)
                 {
-                    if text.len().saturating_add(part.len()).saturating_add(1) > 1024 * 1024 {
-                        bail!("MCP hook output exceeds the 1 MiB hook capture bound");
+                    let separator = usize::from(!text.is_empty());
+                    if text.len().saturating_add(part.len()).saturating_add(separator)
+                        > call.max_output_bytes
+                    {
+                        return Err(HookMcpCall::output_limit_error(call.max_output_bytes));
                     }
-                    if !text.is_empty() { text.push('\n'); }
+                    if separator != 0 {
+                        text.push('\n');
+                    }
                     text.push_str(part);
                 }
             }
-            if result.is_error == Some(true) { bail!("MCP tool returned an error: {text}"); }
+            if tokio::time::Instant::now() >= call.wall_deadline {
+                bail!("MCP hook timed out while collecting output");
+            }
+            if result.is_error == Some(true) {
+                bail!("MCP tool returned an error: {text}");
+            }
             Ok(text)
         }.boxed()
     }

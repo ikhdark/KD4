@@ -7,8 +7,20 @@ import type { ResourceTemplate } from "../ResourceTemplate";
 import type { Tool } from "../Tool";
 import type { McpAuthStatus } from "./McpAuthStatus";
 
-export type McpServerStatus = { name: string, serverInfo: McpServerInfo | null, tools: { [key in string]: Tool }, resources: Array<Resource>, resourceTemplates: Array<ResourceTemplate>,
+export type McpServerStatus = { name: string, serverInfo: McpServerInfo | null, tools: { [key in string]: Tool },
 /**
- * Resource discovery errors for this server. Nonempty means its resource inventory is incomplete.
+ * Local conversion errors for this server's tool inventory, if any.
  */
-resourceErrors: Array<string>, authStatus: McpAuthStatus, };
+toolErrors?: Array<string>, resources: Array<Resource>, resourceTemplates: Array<ResourceTemplate>,
+/**
+ * Resource discovery or conversion errors. Nonempty means this server's resource inventory is incomplete.
+ */
+resourceErrors: Array<string>,
+/**
+ * When `authError` is present, this value is a compatibility fallback, not a confirmed status.
+ */
+authStatus: McpAuthStatus,
+/**
+ * Nonfatal auth check failure; the status could not be determined.
+ */
+authError?: string, };

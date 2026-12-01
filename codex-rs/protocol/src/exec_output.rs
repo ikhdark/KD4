@@ -3,14 +3,15 @@
 //! Windows users frequently run into code pages such as CP1251 or CP866 when invoking commands
 //! through VS Code. Those bytes show up as invalid UTF-8 and used to be replaced with the standard
 //! Unicode replacement character. We now lean on `chardetng` and `encoding_rs` so we can
-//! automatically detect and decode the vast majority of legacy encodings before falling back to
-//! lossy UTF-8 decoding.
+//! automatically detect and decode the vast majority of legacy encodings, with localized
+//! replacement when the selected encoding cannot decode a byte sequence.
 
 use chardetng::EncodingDetector;
 use chardetng::Iso2022JpDetection;
 use chardetng::Utf8Detection;
 use encoding_rs::Encoding;
 use encoding_rs::IBM866;
+use encoding_rs::UTF_8;
 use encoding_rs::WINDOWS_1252;
 use std::time::Duration;
 
@@ -35,7 +36,7 @@ impl StreamOutput<String> {
 impl StreamOutput<Vec<u8>> {
     pub fn from_utf8_lossy(&self) -> StreamOutput<String> {
         StreamOutput {
-            text: bytes_to_string_smart(&self.text),
+            text: bytes_to_string_smart_with_truncation(&self.text, self.truncated),
             truncated_after_lines: self.truncated_after_lines,
             truncated: self.truncated,
         }
@@ -67,107 +68,100 @@ impl Default for ExecToolCallOutput {
 
 /// Attempts to convert arbitrary bytes to UTF-8 with best-effort encoding detection.
 pub fn bytes_to_string_smart(bytes: &[u8]) -> String {
-    if bytes.is_empty() {
-        return String::new();
+    bytes_to_string_smart_with_truncation(bytes, false)
+}
+
+/// Decodes retained output, using a producer-known truncation to avoid treating an incomplete
+/// final code point as evidence against the encoding of the retained prefix.
+pub fn bytes_to_string_smart_with_truncation(bytes: &[u8], truncated: bool) -> String {
+    let utf8_error = match std::str::from_utf8(bytes) {
+        Ok(utf8) => return utf8.to_owned(),
+        Err(error) => error,
+    };
+
+    if let Some((encoding, bom_len)) = Encoding::for_bom(bytes) {
+        // Explicit stream metadata takes precedence over statistical detection.
+        // Preserve a UTF-8 BOM as before, but consume the UTF-16 byte order marker.
+        let bytes = if encoding == UTF_8 {
+            bytes
+        } else {
+            &bytes[bom_len..]
+        };
+        return decode_bytes(bytes, encoding);
     }
 
-    if let Ok(utf8_str) = std::str::from_utf8(bytes) {
-        return utf8_str.to_owned();
-    }
-
-    let encoding = detect_encoding(bytes);
+    // A final non-ASCII byte after ASCII alone could be a complete legacy character.
+    // Without any preceding multibyte evidence, keep the ordinary detection policy.
+    let ambiguous_utf8_tail =
+        utf8_error.error_len().is_none() && bytes[..utf8_error.valid_up_to()].is_ascii();
+    let encoding = detect_encoding(bytes, truncated && !ambiguous_utf8_tail);
     decode_bytes(bytes, encoding)
 }
 
-// Windows-1252 reassigns a handful of 0x80-0x9F slots to smart punctuation (curly quotes, dashes,
-// ™). CP866 uses those *same byte values* for uppercase Cyrillic letters. When chardetng sees shell
-// snippets that mix these bytes with ASCII it sometimes guesses IBM866, so “smart quotes” render as
-// Cyrillic garbage (“УФЦ”) in VS Code. However, CP866 uppercase tokens are perfectly valid output
-// (e.g., `ПРИ test`) so we cannot flip every 0x80-0x9F byte to Windows-1252 either. The compromise
-// is to only coerce IBM866 to Windows-1252 when (a) the high bytes are exclusively the punctuation
-// values listed below and (b) we spot adjacent ASCII. This targets the real failure case without
-// clobbering legitimate Cyrillic text. If another code page has a similar collision, introduce a
-// dedicated allowlist (like this one) plus unit tests that capture the actual shell output we want
-// to preserve. Windows-1252 byte values for smart punctuation.
-const WINDOWS_1252_PUNCT_BYTES: [u8; 8] = [
-    0x91, // ‘ (left single quotation mark)
-    0x92, // ’ (right single quotation mark)
-    0x93, // “ (left double quotation mark)
-    0x94, // ” (right double quotation mark)
-    0x95, // • (bullet)
-    0x96, // – (en dash)
-    0x97, // — (em dash)
-    0x99, // ™ (trade mark sign)
-];
-
-fn detect_encoding(bytes: &[u8]) -> &'static Encoding {
-    // chardetng 0.1 always considered ISO-2022-JP and was called with UTF-8 allowed.
+fn detect_encoding(bytes: &[u8], truncated: bool) -> &'static Encoding {
+    // A retained prefix need not end at a character boundary. Do not let EOF
+    // penalize otherwise plausible multibyte encodings when capture stopped early.
     let mut detector = EncodingDetector::new(Iso2022JpDetection::Allow);
-    detector.feed(bytes, true);
+    detector.feed(bytes, !truncated);
     let encoding = detector.guess(None, Utf8Detection::Allow);
 
-    // chardetng occasionally reports IBM866 for short strings that only contain Windows-1252 “smart
-    // punctuation” bytes (0x80-0x9F) because that range maps to Cyrillic letters in IBM866. When
-    // those bytes show up alongside an ASCII word (typical shell output: `"“`test), we know the
-    // intent was likely CP1252 quotes/dashes. Prefer WINDOWS_1252 in that specific situation so we
-    // render the characters users expect instead of Cyrillic junk. References:
-    // - Windows-1252 reserving 0x80-0x9F for curly quotes/dashes:
-    //   https://en.wikipedia.org/wiki/Windows-1252
-    // - CP866 mapping 0x93/0x94/0x96 to Cyrillic letters, so the same bytes show up as “УФЦ” when
-    //   mis-decoded: https://www.unicode.org/Public/MAPPINGS/VENDORS/MICSFT/PC/CP866.TXT
     if encoding == IBM866 && looks_like_windows_1252_punctuation(bytes) {
-        return WINDOWS_1252;
+        WINDOWS_1252
+    } else {
+        encoding
     }
-
-    encoding
 }
 
 fn decode_bytes(bytes: &[u8], encoding: &'static Encoding) -> String {
-    let (decoded, _, had_errors) = encoding.decode(bytes);
-
-    if had_errors {
-        return String::from_utf8_lossy(bytes).into_owned();
-    }
-
+    // The selected decoder already replaces malformed sequences locally. Falling
+    // back to UTF-8 would damage the rest of a correctly detected legacy stream.
+    let (decoded, _) = encoding.decode_without_bom_handling(bytes);
     decoded.into_owned()
 }
 
-/// Detect whether the byte stream looks like Windows-1252 “smart punctuation” wrapped around
-/// otherwise-ASCII text.
-///
-/// Context: IBM866 and Windows-1252 share the 0x80-0x9F slot range. In IBM866 these bytes decode to
-/// Cyrillic letters, whereas Windows-1252 maps them to curly quotes and dashes. chardetng can guess
-/// IBM866 for short snippets that only contain those bytes, which turns shell output such as
-/// `“test”` into unreadable Cyrillic. To avoid that, we treat inputs comprising a handful of bytes
-/// from the problematic range plus ASCII letters as CP1252 punctuation. We deliberately do *not*
-/// cap how many of those punctuation bytes we accept: VS Code frequently prints several quoted
-/// phrases (e.g., `"foo" - "bar"`), and truncating the count would once again mis-decode those as
-/// Cyrillic. If we discover additional encodings with overlapping byte ranges, prefer adding
-/// encoding-specific byte allowlists like `WINDOWS_1252_PUNCT` and tests that exercise real-world
-/// shell snippets.
+/// CP866 maps these Windows-1252 punctuation bytes to Cyrillic letters. Override
+/// only when each ambiguous byte has a punctuation role in otherwise ASCII text.
 fn looks_like_windows_1252_punctuation(bytes: &[u8]) -> bool {
-    let mut saw_extended_punctuation = false;
-    let mut saw_ascii_word = false;
+    let mut single_quote_open = false;
+    let mut double_quote_open = false;
+    let mut at_line_start = true;
+    let mut saw_ascii_letter = false;
+    let mut saw_punctuation = false;
 
-    for &byte in bytes {
-        if byte >= 0xA0 {
-            return false;
+    for (index, &byte) in bytes.iter().enumerate() {
+        if byte.is_ascii() {
+            saw_ascii_letter |= byte.is_ascii_alphabetic();
+            at_line_start = matches!(byte, b'\r' | b'\n')
+                || (at_line_start && matches!(byte, b' ' | b'\t'));
+            continue;
         }
-        if (0x80..=0x9F).contains(&byte) {
-            if !is_windows_1252_punct(byte) {
-                return false;
-            }
-            saw_extended_punctuation = true;
+
+        let previous = index.checked_sub(1).map(|i| bytes[i]);
+        let next = bytes.get(index + 1).copied();
+        let word_boundary = |byte: u8| byte.is_ascii() && !byte.is_ascii_alphanumeric();
+        let starts_quote = previous.is_none_or(word_boundary)
+            && next.is_some_and(|byte| byte.is_ascii_alphanumeric());
+        let ends_quote = previous.is_some_and(|byte| byte.is_ascii_graphic())
+            && next.is_none_or(word_boundary);
+        let space = |byte: u8| matches!(byte, b' ' | b'\t');
+
+        match byte {
+            0x91 if starts_quote && !single_quote_open => single_quote_open = true,
+            0x92 if previous.is_some_and(|byte| byte.is_ascii_alphabetic())
+                && next.is_some_and(|byte| byte.is_ascii_alphabetic()) => {} // apostrophe
+            0x92 if ends_quote && single_quote_open => single_quote_open = false,
+            0x93 if starts_quote && !double_quote_open => double_quote_open = true,
+            0x94 if ends_quote && double_quote_open => double_quote_open = false,
+            0x95 if at_line_start && next.is_some_and(space) => {} // bullet
+            0x96 | 0x97 if previous.is_some_and(space) && next.is_some_and(space) => {} // dash
+            0x99 if previous.is_some_and(|byte| byte.is_ascii_alphanumeric())
+                && next.is_none_or(word_boundary) => {} // trademark
+            _ => return false,
         }
-        if byte.is_ascii_alphabetic() {
-            saw_ascii_word = true;
-        }
+        at_line_start = false;
+        saw_punctuation = true;
     }
 
-    saw_extended_punctuation && saw_ascii_word
-}
-
-fn is_windows_1252_punct(byte: u8) -> bool {
-    WINDOWS_1252_PUNCT_BYTES.contains(&byte)
+    saw_punctuation && saw_ascii_letter && !single_quote_open && !double_quote_open
 }
 

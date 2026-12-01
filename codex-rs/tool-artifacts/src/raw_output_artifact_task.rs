@@ -159,10 +159,34 @@ impl RawOutputArtifactTask {
         Self::spawn_with_target(Some(state), ready, Some(target))
     }
 
+    /// Binds a pending capture to a producer-reserved lookup ID. Reservation
+    /// does not claim that the file already exists or that capture succeeded.
+    pub fn spawn_pending_with_id(
+        state: Arc<Mutex<RawOutputArtifact>>,
+        ready: CancellationToken,
+        id: ToolOutputArtifactId,
+    ) -> Option<Self> {
+        let target = state.try_lock().ok().map(|state| state.clone());
+        if !matches!(target, Some(RawOutputArtifact::Pending { .. })) {
+            ready.cancel();
+            return None;
+        }
+        Self::spawn_with_target_and_id(Some(state), ready, target, Some(id))
+    }
+
     pub fn spawn_with_target(
         state: Option<Arc<Mutex<RawOutputArtifact>>>,
         ready: CancellationToken,
         target: Option<RawOutputArtifact>,
+    ) -> Option<Self> {
+        Self::spawn_with_target_and_id(state, ready, target, None)
+    }
+
+    fn spawn_with_target_and_id(
+        state: Option<Arc<Mutex<RawOutputArtifact>>>,
+        ready: CancellationToken,
+        target: Option<RawOutputArtifact>,
+        reserved_id: Option<ToolOutputArtifactId>,
     ) -> Option<Self> {
         let Some(state) = state else { ready.cancel(); return None; };
         let (codex_home, thread_id, previous) = match target {
@@ -178,7 +202,7 @@ impl RawOutputArtifactTask {
             }
             _ => { ready.cancel(); return None; }
         };
-        let id = ToolOutputArtifactId::new();
+        let id = reserved_id.unwrap_or_else(ToolOutputArtifactId::new);
         let path = codex_home.join("command-output").join(&thread_id).join(format!("{id}.log"));
         let mut capture = Self { state, ready, writer: None, handle: None, _residency: None, id, path, bytes: 0, digest: Sha256::new(),
             incomplete: false, ceiling_omitted: None, failure: None, finished: false };
@@ -242,14 +266,15 @@ impl RawOutputArtifactTask {
     /// without stalling the async executor.
     pub async fn write_chunk_off_executor(task: &mut Option<Self>, output: &[u8]) {
         let Some(current) = task.as_mut() else { return; };
-        if !current.write_reaches_disk(output.len()) {
-            current.write_chunk(output);
+        let retained = current.account_chunk(output);
+        if !current.write_reaches_disk(retained.len()) {
+            current.write_retained_chunk(retained);
             return;
         }
         let Some(mut owned) = task.take() else { return; };
-        let bytes = output.to_vec();
+        let bytes = retained.to_vec();
         match tokio::task::spawn_blocking(move || {
-            owned.write_chunk(&bytes);
+            owned.write_retained_chunk(&bytes);
             owned
         })
         .await
@@ -275,19 +300,26 @@ impl RawOutputArtifactTask {
     }
 
     pub fn write_chunk(&mut self, output: &[u8]) {
-        if output.is_empty() { return; }
-        // Keep the exact prefix up to the ceiling; count, never store, the rest.
+        let retained = self.account_chunk(output);
+        self.write_retained_chunk(retained);
+    }
+
+    // Keep the exact prefix up to the ceiling; count, never store, the rest.
+    fn account_chunk<'a>(&mut self, output: &'a [u8]) -> &'a [u8] {
         let room = super::MAX_COMMAND_LOG_BYTES.saturating_sub(self.bytes);
         let kept = usize::try_from(room).map_or(output.len(), |room| output.len().min(room));
         if kept < output.len() {
             let omitted = (output.len() - kept) as u64;
             self.ceiling_omitted = Some(self.ceiling_omitted.unwrap_or(0).saturating_add(omitted));
+            if kept == 0 {
+                self.publish_live();
+            }
         }
-        let output = &output[..kept];
-        if output.is_empty() {
-            self.publish_live();
-            return;
-        }
+        &output[..kept]
+    }
+
+    fn write_retained_chunk(&mut self, output: &[u8]) {
+        if output.is_empty() { return; }
         if self.writer.is_none()
             && self.failure.is_none()
             && let Err(error) = self.initialize_writer()
@@ -619,6 +651,8 @@ struct CommandLogIdentity {
 struct CommandLogLineIndex {
     // Exact byte boundaries only. A boundary at EOF need not start a line.
     points: Vec<(usize, u64)>,
+    // Distributed prefix checkpoints cannot be displaced by deep page cursors.
+    scan_points: Vec<(usize, u64)>,
 }
 
 const COMMAND_LOG_INDEX_POINTS: usize = 1024;
@@ -627,15 +661,45 @@ const COMMAND_LOG_INDEX_CACHE_ENTRIES: usize = 32;
 
 impl CommandLogLineIndex {
     fn before(&self, line: usize) -> (usize, u64) {
-        let end = self.points.partition_point(|(known, _)| *known <= line);
-        end.checked_sub(1).map_or((1, 0), |index| self.points[index])
+        [&self.points, &self.scan_points].into_iter().filter_map(|points| {
+            let end = points.partition_point(|(known, _)| *known <= line);
+            end.checked_sub(1).map(|index| points[index])
+        }).max_by_key(|(line, _)| *line).unwrap_or((1, 0))
     }
 
     fn record(&mut self, line: usize, offset: u64) {
-        if self.points.binary_search_by_key(&line, |(line, _)| *line).is_ok() { return; }
-        if self.points.len() == COMMAND_LOG_INDEX_POINTS { self.points.remove(0); }
-        let index = self.points.partition_point(|(known, _)| *known < line);
-        self.points.insert(index, (line, offset));
+        record_line_point(&mut self.points, line, offset);
+    }
+}
+
+fn record_line_point(points: &mut Vec<(usize, u64)>, line: usize, offset: u64) {
+    if points.binary_search_by_key(&line, |(line, _)| *line).is_ok() { return; }
+    if points.len() == COMMAND_LOG_INDEX_POINTS / 2 { points.remove(0); }
+    let index = points.partition_point(|(known, _)| *known < line);
+    points.insert(index, (line, offset));
+}
+
+/// Store at most one observed line boundary per bucket without reading ahead.
+struct LineCheckpointStride {
+    bytes: u64,
+    next: u64,
+}
+
+impl LineCheckpointStride {
+    fn new(length: u64) -> Self {
+        let bytes = length.div_ceil((COMMAND_LOG_INDEX_POINTS / 2) as u64).max(1);
+        Self { bytes, next: bytes }
+    }
+
+    fn resume(&mut self, offset: u64) {
+        self.next = (offset / self.bytes).saturating_add(1).saturating_mul(self.bytes);
+    }
+
+    fn record(&mut self, line: usize, offset: u64, index: &mut CommandLogLineIndex) {
+        if offset >= self.next {
+            record_line_point(&mut index.scan_points, line, offset);
+            self.resume(offset);
+        }
     }
 }
 
@@ -654,10 +718,14 @@ fn retain_command_log_index(identity: CommandLogIdentity, mut index: CommandLogL
         && let Some(previous) = cache.remove(position)
     {
         for (line, offset) in previous.index.points { index.record(line, offset); }
+        for (line, offset) in previous.index.scan_points {
+            record_line_point(&mut index.scan_points, line, offset);
+        }
     }
     let bytes = std::mem::size_of::<CachedCommandLogIndex>()
         .saturating_add(identity.path.capacity().saturating_mul(2))
-        .saturating_add(index.points.capacity().saturating_mul(std::mem::size_of::<(usize, u64)>()));
+        .saturating_add(index.points.capacity().saturating_add(index.scan_points.capacity())
+            .saturating_mul(std::mem::size_of::<(usize, u64)>()));
     if bytes > COMMAND_LOG_INDEX_CACHE_BYTES { return; }
     while cache.len() >= COMMAND_LOG_INDEX_CACHE_ENTRIES
         || cache.iter().map(|entry| entry.bytes).sum::<usize>().saturating_add(bytes) > COMMAND_LOG_INDEX_CACHE_BYTES
@@ -704,19 +772,85 @@ fn open_command_log(path: &Path) -> std::io::Result<(File, Option<CommandLogIden
     Ok((file, identity))
 }
 
+// Mirror only the no-I/O argument contract of structured::select. A skipped
+// selector cannot validate content, filters against rows, or JSON root shape.
+fn omitted_structured_argument_error(selector: &ToolOutputSelector) -> Option<&'static str> {
+    let ToolOutputSelector::Structured {
+        format, fields, filters, start_row, end_row, max_rows, pointer, ..
+    } = selector else { unreachable!("structured selector owner"); };
+    let valid_pointer = |pointer: &str| {
+        (pointer.is_empty() || pointer.starts_with('/'))
+            && !pointer.split('~').skip(1).any(|part| !part.starts_with(['0', '1']))
+    };
+    (*start_row == 0
+        || end_row.is_some_and(|end| end < *start_row)
+        || !(1..=super::structured::MAX_ROWS).contains(max_rows)
+        || fields.len() > 64 || filters.len() > 64
+        || !valid_pointer(pointer)
+        || fields.iter().any(|field| !valid_pointer(field))
+        || filters.iter().any(|filter| {
+            use super::structured::Operator::{Exists, Missing};
+            !valid_pointer(&filter.pointer)
+                || (matches!(filter.op, Exists | Missing) != filter.value.is_none())
+        })
+        || (*format != super::structured::Format::Json && !pointer.is_empty()))
+        .then_some("structured requires 1-based start_row <= end_row, max_rows 1..1000, at most 64 fields/filters, RFC 6901 pointers, and a value for every filter except exists/missing; pointer is JSON-only")
+}
+
+fn check_read_cancellation(cancellation: Option<&CancellationToken>) -> std::io::Result<()> {
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return Err(std::io::Error::other("command log recovery cancelled"));
+    }
+    Ok(())
+}
+
+struct CommandLogReader<'a> {
+    file: File,
+    cancellation: Option<&'a CancellationToken>,
+}
+
+impl Read for CommandLogReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        check_read_cancellation(self.cancellation)?;
+        // An OS read already in progress cannot be interrupted here.
+        let count = if self.cancellation.is_some() { buf.len().min(64 * 1024) } else { buf.len() };
+        self.file.read(&mut buf[..count])
+    }
+}
+
+impl Seek for CommandLogReader<'_> {
+    fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+        check_read_cancellation(self.cancellation)?;
+        self.file.seek(from)
+    }
+}
+
 /// Return None for an old/indexed artifact so its existing recovery owner handles it.
 /// Reads are thread-confined, bounded-memory and never mutate saved logs.
 pub async fn read_command_log(
     home: &Path, thread_id: &str, artifact_id: &str,
     selectors: &[ToolOutputSelector], max_bytes: usize,
 ) -> Result<Option<serde_json::Value>, super::ReadToolOutputError> {
+    read_command_log_cancellable(home, thread_id, artifact_id, selectors, max_bytes, None).await
+}
+
+pub async fn read_command_log_cancellable(
+    home: &Path, thread_id: &str, artifact_id: &str,
+    selectors: &[ToolOutputSelector], max_bytes: usize,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Option<serde_json::Value>, super::ReadToolOutputError> {
     let id = artifact_id.parse::<ToolOutputArtifactId>()
         .map_err(|_| super::ReadToolOutputError::InvalidArtifactId)?;
     if id.to_string() != artifact_id { return Err(super::ReadToolOutputError::InvalidArtifactId); }
+    let cancellation = cancellation.cloned();
     let path = home.join("command-output").join(thread_id).join(format!("{id}.log"));
     let selectors = selectors.to_vec();
     let artifact_id = artifact_id.to_owned();
     tokio::task::spawn_blocking(move || {
+        let cancellation = cancellation.as_ref();
+        let io_error = |error: std::io::Error| super::ReadToolOutputError::Io(error.to_string());
+        let check_cancelled = || check_read_cancellation(cancellation).map_err(io_error);
+        check_cancelled()?;
         let metadata = match std::fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -783,11 +917,16 @@ pub async fn read_command_log(
             serde_json::to_value(super::invalid_selector_result(selector.clone(), message))
                 .map_err(|error| super::ReadToolOutputError::Io(error.to_string()))
         };
-        let mut offsets = std::collections::BTreeMap::new();
+        let omitted = |selector: &ToolOutputSelector| {
+            serde_json::to_value(super::ToolOutputSelectorResult::state(
+                selector.clone(), super::ToolOutputSelectorStatus::AggregateOmitted,
+            )).map_err(|error| super::ReadToolOutputError::Io(error.to_string()))
+        };
         let mut ranges = Vec::with_capacity(selectors.len());
         let mut byte_ranges = Vec::new();
         let mut search_snapshot = None;
         for selector in &selectors {
+            check_cancelled()?;
             if matches!(selector, ToolOutputSelector::Tail { .. }) {
                 let mut selected = match super::tail_window_limit(selector, remaining) {
                     Err(message) => super::invalid_selector_result(selector.clone(), message),
@@ -806,8 +945,7 @@ pub async fn read_command_log(
                         file.seek(SeekFrom::Start(length - count as u64))
                             .map_err(|error| super::ReadToolOutputError::Io(error.to_string()))?;
                         let mut window = vec![0; count];
-                        file.read_exact(&mut window)
-                            .map_err(|error| super::ReadToolOutputError::Io(error.to_string()))?;
+                        CommandLogReader { file, cancellation }.read_exact(&mut window).map_err(io_error)?;
                         super::tail_selector_result(selector.clone(), &window, length, remaining)
                     }
                 };
@@ -839,22 +977,37 @@ pub async fn read_command_log(
                             "search is limited to {limit} retained bytes; use exact byte/line selections of this artifact, never rerun its producer"
                         ),
                     })
+                } else if remaining == 0 {
+                    match super::search_argument_error(selector, metadata.len()) {
+                        Some(message) => super::invalid_selector_result(selector.clone(), message),
+                        None => super::ToolOutputSelectorResult::state(
+                            selector.clone(), super::ToolOutputSelectorStatus::AggregateOmitted,
+                        ),
+                    }
                 } else {
                     if search_snapshot.is_none() {
                         let (file, _identity) = open_command_log(&path)
                             .map_err(|error| super::ReadToolOutputError::Io(error.to_string()))?;
                         let mut bytes = Vec::new();
-                        file.take(super::MAX_RAW_OUTPUT_ARTIFACT_BYTES as u64 + 1)
-                            .read_to_end(&mut bytes)
-                            .map_err(|error| super::ReadToolOutputError::Io(error.to_string()))?;
+                        CommandLogReader { file, cancellation }
+                            .take(super::MAX_RAW_OUTPUT_ARTIFACT_BYTES as u64 + 1)
+                            .read_to_end(&mut bytes).map_err(io_error)?;
+                        check_cancelled()?;
                         if bytes.len() as u64 != metadata.len() {
                             return Err(super::ReadToolOutputError::Io("command log changed during search".into()));
                         }
-                        search_snapshot = Some(bytes);
+                        search_snapshot = Some(super::CommandSearchSnapshot::new(
+                            bytes, status["complete"] == true && status["bytes"].as_u64() == Some(metadata.len()),
+                        ));
                     }
-                    super::search_command_snapshot(search_snapshot.as_deref().unwrap_or_default(), selector.clone(),
-                        status["complete"] == true && status["bytes"].as_u64() == Some(metadata.len()), remaining)
+                    let snapshot = search_snapshot.as_ref().expect("snapshot prepared");
+                    if cancellation.is_some() {
+                        snapshot.select_cancellable(selector.clone(), remaining, cancellation)
+                    } else {
+                        snapshot.select(selector.clone(), remaining)
+                    }
                 };
+                check_cancelled()?;
                 let bytes = serde_json::to_vec(&selected)
                     .map_err(|error| super::ReadToolOutputError::Io(error.to_string()))?;
                 remaining = remaining.saturating_sub(bytes.len());
@@ -863,14 +1016,23 @@ pub async fn read_command_log(
                 continue;
             }
             if matches!(selector, ToolOutputSelector::Structured { .. }) {
+                if remaining == 0 {
+                    results.push(match omitted_structured_argument_error(selector) {
+                        Some(message) => invalid(selector, message.into())?,
+                        None => omitted(selector)?,
+                    });
+                    continue;
+                }
                 let file = File::open(&path)
                     .map_err(|error| super::ReadToolOutputError::Io(error.to_string()))?;
-                let selected = super::structured::select(
-                    BufReader::new(file), selector.clone(),
+                let selected = super::structured::select_cancellable(
+                    BufReader::new(CommandLogReader { file, cancellation }), selector.clone(),
                     status["complete"] == true && status["bytes"].as_u64() == Some(metadata.len()),
+                    cancellation,
                     |frame| frame.value.as_ref().map_or(remaining, |value| serde_json::to_vec(value)
                         .map_or(0, |bytes| remaining.saturating_sub(bytes.len()))),
                 );
+                check_cancelled()?;
                 // Like the snapshot owner, charge only a delivered (ok) page.
                 remaining = remaining.saturating_sub(selected.value.as_ref()
                     .filter(|_| selected.status == super::ToolOutputSelectorStatus::Ok)
@@ -900,63 +1062,84 @@ pub async fn read_command_log(
                 results.push(invalid(selector, "expected 1-based start <= end".into())?);
                 continue;
             }
+            if *start as u64 > metadata.len().max(1) {
+                results.push(invalid(selector, "line range starts beyond the retained log".into())?);
+                continue;
+            }
             ranges.push((*start, *end));
-            offsets.insert(*start, None);
         }
-        let io_error = |error: std::io::Error| super::ReadToolOutputError::Io(error.to_string());
-        let (file, identity) = if offsets.is_empty() {
-            (File::open(&path).map_err(io_error)?, None)
+        let (mut reader, identity) = if remaining == 0 || (ranges.is_empty() && byte_ranges.is_empty()) {
+            (None, None)
         } else {
-            open_command_log(&path).map_err(io_error)?
+            let (file, identity) = if ranges.is_empty() {
+                (File::open(&path).map_err(io_error)?, None)
+            } else {
+                open_command_log(&path).map_err(io_error)?
+            };
+            (Some(BufReader::new(CommandLogReader { file, cancellation })), identity)
         };
         let mut line_index = identity.as_ref().and_then(|identity|
             COMMAND_LOG_INDEXES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter().find(|entry| &entry.identity == identity).map(|entry| entry.index.clone())
         ).unwrap_or_default();
-        let mut reader = BufReader::new(file);
+        let mut stride = identity.as_ref().map(|identity| LineCheckpointStride::new(identity.bytes));
         let mut scanned_line = 1usize;
         let mut offset = 0u64;
-        // Resume at an authenticated exact checkpoint. Cold reads retain the
-        // original prefix scan, recording only requested starts and page cursors.
-        for (start, position) in &mut offsets {
-            let (known_line, known_offset) = line_index.before(*start);
-            if known_line > scanned_line {
-                reader.seek(SeekFrom::Start(known_offset)).map_err(io_error)?;
-                (scanned_line, offset) = (known_line, known_offset);
+        ranges.sort_unstable();
+        let mut pending = ranges.as_slice();
+        // Merge adjacent/overlapping requests as before, but don't validate or
+        // scan a later independent group until it can deliver source bytes.
+        while let Some(&(start, first_end)) = pending.first() {
+            if remaining == 0 {
+                for &(start, end) in pending {
+                    results.push(omitted(&ToolOutputSelector::Lines { start, end })?);
+                }
+                break;
             }
-            while scanned_line < *start {
-                let available = reader.fill_buf().map_err(io_error)?;
-                if available.is_empty() { break; }
-                let newline = available.iter().position(|byte| *byte == b'\n');
-                let count = newline.map_or(available.len(), |index| index + 1);
-                reader.consume(count);
-                offset += count as u64;
-                if newline.is_some() { scanned_line += 1; }
+            let reader = reader.as_mut().expect("reader available with delivery capacity");
+            let mut end = first_end;
+            let mut valid_start = None;
+            let mut consumed = 0;
+            reader.seek(SeekFrom::Start(offset)).map_err(io_error)?;
+            if let Some(stride) = &mut stride { stride.resume(offset); }
+            for &(candidate, candidate_end) in pending {
+                if candidate > end.saturating_add(1) { break; }
+                consumed += 1;
+                let (known_line, known_offset) = line_index.before(candidate);
+                if known_line > scanned_line {
+                    (scanned_line, offset) = (known_line, known_offset);
+                    reader.seek(SeekFrom::Start(offset)).map_err(io_error)?;
+                    if let Some(stride) = &mut stride { stride.resume(offset); }
+                }
+                while scanned_line < candidate {
+                    let available = reader.fill_buf().map_err(io_error)?;
+                    if available.is_empty() { break; }
+                    let newline = available.iter().position(|byte| *byte == b'\n');
+                    let count = newline.map_or(available.len(), |index| index + 1);
+                    reader.consume(count);
+                    offset += count as u64;
+                    if newline.is_some() {
+                        scanned_line += 1;
+                        if let Some(stride) = &mut stride { stride.record(scanned_line, offset, &mut line_index); }
+                    }
+                }
+                // A final newline reaches a boundary, not another line. Keep
+                // line one selectable even for an empty log.
+                if scanned_line == candidate
+                    && (candidate == 1 || !reader.fill_buf().map_err(io_error)?.is_empty())
+                {
+                    valid_start.get_or_insert(offset);
+                    end = end.max(candidate_end);
+                    line_index.record(scanned_line, offset);
+                } else {
+                    results.push(invalid(
+                        &ToolOutputSelector::Lines { start: candidate, end: candidate_end },
+                        "line range starts beyond the retained log".into(),
+                    )?);
+                }
             }
-            // A final newline reaches a boundary, not another line. Keep line
-            // one selectable even when there are no retained bytes.
-            if scanned_line == *start
-                && (*start == 1 || !reader.fill_buf().map_err(io_error)?.is_empty())
-            {
-                *position = Some(offset);
-                line_index.record(scanned_line, offset);
-            }
-        }
-        // Check each submitted start before the canonical union can hide an
-        // invalid selector behind a valid range whose end clamps to EOF.
-        let mut valid_ranges = Vec::with_capacity(ranges.len());
-        for (start, end) in ranges {
-            if offsets[&start].is_some() {
-                valid_ranges.push((start, end));
-            } else {
-                results.push(invalid(
-                    &ToolOutputSelector::Lines { start, end },
-                    "line range starts beyond the retained log".into(),
-                )?);
-            }
-        }
-        for (start, end) in super::normalize_line_ranges(valid_ranges) {
-            let position = offsets[&start].expect("normalized start was validated");
+            pending = &pending[consumed..];
+            let Some(position) = valid_start else { continue; };
             reader.seek(SeekFrom::Start(position)).map_err(io_error)?;
             let mut line = start;
             let mut selection = Vec::new();
@@ -980,7 +1163,13 @@ pub async fn read_command_log(
                         let start = position;
                         let mut byte_end = start + count as u64;
                         let mut lines_left = end - line + 1;
-                        if bytes.last() == Some(&b'\n') { lines_left -= 1; }
+                        let mut line_at_end = line;
+                        if let Some(stride) = &mut stride { stride.resume(start); }
+                        if bytes.last() == Some(&b'\n') {
+                            lines_left -= 1;
+                            line_at_end = line_at_end.saturating_add(1);
+                            if let Some(stride) = &mut stride { stride.record(line_at_end, byte_end, &mut line_index); }
+                        }
                         while lines_left > 0 {
                             let available = reader.fill_buf().map_err(io_error)?;
                             if available.is_empty() { break; }
@@ -988,7 +1177,11 @@ pub async fn read_command_log(
                             let count = newline.map_or(available.len(), |index| index + 1);
                             reader.consume(count);
                             byte_end += count as u64;
-                            if newline.is_some() { lines_left -= 1; }
+                            if newline.is_some() {
+                                lines_left -= 1;
+                                line_at_end = line_at_end.saturating_add(1);
+                                if let Some(stride) = &mut stride { stride.record(line_at_end, byte_end, &mut line_index); }
+                            }
                         }
                         next_bytes = Some((start, byte_end));
                         error = Some(format!(
@@ -1029,10 +1222,17 @@ pub async fn read_command_log(
         }
         let normalized_bytes = super::normalize_byte_ranges_with_fit(byte_ranges, |_, _| true);
         for (start, end) in normalized_bytes {
+            if remaining == 0 && start < end {
+                results.push(omitted(&ToolOutputSelector::Bytes { start, end })?);
+                continue;
+            }
             let count = (end - start).min(remaining as u64) as usize;
-            reader.seek(SeekFrom::Start(start)).map_err(io_error)?;
             let mut bytes = vec![0; count];
-            reader.read_exact(&mut bytes).map_err(io_error)?;
+            if count != 0 {
+                let reader = reader.as_mut().expect("reader available with delivery capacity");
+                reader.seek(SeekFrom::Start(start)).map_err(io_error)?;
+                reader.read_exact(&mut bytes).map_err(io_error)?;
+            }
             remaining -= count;
             let delivered_end = start + count as u64;
             let mut item = serde_json::json!({
@@ -1065,6 +1265,7 @@ pub async fn read_command_log(
                 }
             }
         }
+        check_cancelled()?;
         if let Some(identity) = identity { retain_command_log_index(identity, line_index); }
         let mut response = serde_json::json!({
             "artifact_id":artifact_id,

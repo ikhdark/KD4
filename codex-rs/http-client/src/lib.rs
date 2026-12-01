@@ -59,6 +59,7 @@ pub use crate::transport::HttpTransport;
 pub use crate::transport::ReqwestTransport;
 pub use crate::transport::StreamResponse;
 pub use crate::transport::TransportTiming;
+pub use crate::transport::TransportTimingHandoff;
 pub use crate::transport::TransportIntervalObservation;
 pub use crate::transport::TransportIntervalObserver;
 pub use crate::transport::capture_transport_timing_observed;

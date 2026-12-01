@@ -1,4 +1,3 @@
-use std::cell::OnceCell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::Hash;
 use std::hash::Hasher;
@@ -36,7 +35,8 @@ const MAX_SKILL_RESPONSE_BYTES: usize = 512 * 1024;
 struct ReadArgs {
     authority: SkillToolAuthority,
     package: String,
-    resource: String,
+    /// Omit for the package's main instructions. Use an explicit resource for other files.
+    resource: Option<String>,
     cursor: Option<String>,
 }
 
@@ -61,7 +61,7 @@ impl ToolExecutor<ToolCall> for ReadTool {
     fn spec(&self) -> ToolSpec {
         skill_function_tool::<ReadArgs, ReadResponse>(
             TOOL_NAME,
-            "Read a page from an enabled skill using known authority, package, and resource handles. Use skills.list only when a required handle is missing. Handles remain opaque and are routed to their owner. Pass next_cursor back as cursor to continue. Restart from the first page if the cursor is reported stale.",
+            "Read a page from an enabled skill using known authority and package handles. Omit resource for the main instructions, or pass an explicit resource handle for another file. Use skills.list only when a needed handle is missing. Handles remain opaque and are routed to their owner. Pass next_cursor back as cursor with the same package and resource selection to continue. Restart from the first page if the cursor is reported stale.",
         )
     }
 
@@ -78,13 +78,19 @@ impl ToolExecutor<ToolCall> for ReadTool {
             let response_byte_budget = call.response_byte_budget(MAX_SKILL_RESPONSE_BYTES);
             let authority = args.authority.into_authority();
             validate_handle("package", &args.package, MAX_HANDLE_BYTES)?;
-            validate_handle("resource", &args.resource, MAX_HANDLE_BYTES)?;
+            if let Some(resource) = args.resource.as_deref() {
+                validate_handle("resource", resource, MAX_HANDLE_BYTES)?;
+            }
+            let cursor = args
+                .cursor
+                .as_deref()
+                .map(PaginationCursor::parse)
+                .transpose()?;
 
             let catalog = self.context.catalog(&call.turn_id, args.authority).await;
-            let package_is_available = catalog.entries.iter().any(|entry| {
+            let Some(package) = catalog.entries.iter().find(|entry| {
                 entry.enabled && entry.authority == authority && entry.id.0 == args.package
-            });
-            if !package_is_available {
+            }) else {
                 return Err(FunctionCallError::RespondToModel(
                     if catalog.discovery_blocked() {
                         "skill package has not been discovered; use skills.list and follow next_cursor to retry discovery after repeated pagination. Known skill packages remain readable"
@@ -95,13 +101,16 @@ impl ToolExecutor<ToolCall> for ReadTool {
                     }
                     .to_string(),
                 ));
-            }
+            };
 
-            let requested_resource = SkillResourceId::new(args.resource);
+            let requested_resource = args
+                .resource
+                .map(SkillResourceId::new)
+                .unwrap_or_else(|| package.main_prompt.clone());
             let result = self
                 .context
                 .thread_state
-                .read_skill(
+                .read_orchestrator_skill(
                     &self.context.providers,
                     SkillReadRequest {
                         authority,
@@ -124,23 +133,27 @@ impl ToolExecutor<ToolCall> for ReadTool {
                     );
                     FunctionCallError::RespondToModel(err.model_message().to_string())
                 })?;
-            let fingerprint = OnceCell::new();
-            let start = parse_pagination_cursor(
-                args.cursor.as_deref(),
-                result.contents.as_str(),
-                &fingerprint,
-            )?;
-            if start > result.contents.len() || !result.contents.is_char_boundary(start) {
-                return Err(FunctionCallError::RespondToModel(
-                    "skills.read cursor is invalid".to_string(),
-                ));
-            }
+            let contents = result.result.contents.as_str();
+            let start = match cursor {
+                Some(cursor) => {
+                    if cursor.fingerprint != result.fingerprint() {
+                        return Err(FunctionCallError::RespondToModel(
+                            "skills.read cursor is stale; restart from the first page".to_string(),
+                        ));
+                    }
+                    if !contents.is_char_boundary(cursor.offset) {
+                        return Err(PaginationCursor::invalid());
+                    }
+                    cursor.offset
+                }
+                None => 0,
+            };
             let response = page_response(
-                result.resource.as_str(),
-                &result.contents,
+                result.result.resource.as_str(),
+                contents,
                 start,
                 response_byte_budget,
-                &fingerprint,
+                || result.fingerprint(),
             )?;
 
             external_json_output(&response)
@@ -153,65 +166,93 @@ fn page_response<'a>(
     contents: &'a str,
     start: usize,
     max_response_bytes: usize,
-    fingerprint: &OnceCell<u64>,
+    fingerprint: impl FnOnce() -> u64,
 ) -> Result<ReadResponse<'a>, FunctionCallError> {
     let response = |end, next_cursor| ReadResponse {
         resource,
         contents: &contents[start..end],
         next_cursor,
     };
-    if contents.len() - start <= max_response_bytes {
-        let complete = response(contents.len(), None);
-        if serialized_len(&complete)? <= max_response_bytes {
-            return Ok(complete);
-        }
-    }
-
-    let fingerprint = *fingerprint.get_or_init(|| value_fingerprint(contents));
-    let mut lower = start;
-    let mut upper =
-        contents.floor_char_boundary(start.saturating_add(max_response_bytes).min(contents.len()));
-    let mut best = None;
-    while lower < upper {
-        // Probe strictly above lower so a multibyte character cannot stall the search.
-        let end = contents.ceil_char_boundary(lower.midpoint(upper).saturating_add(1));
-        let candidate = response(end, Some(pagination_cursor(fingerprint, end)));
-        if serialized_len(&candidate)? <= max_response_bytes {
-            lower = end;
-            best = Some(candidate);
-        } else {
-            upper = contents.floor_char_boundary(end.saturating_sub(1));
-        }
-    }
-    best.ok_or_else(|| {
+    let no_room = || {
         FunctionCallError::RespondToModel(
             "skills.read response budget leaves no room for contents".to_string(),
         )
-    })
+    };
+    // Measure both envelopes exactly once. A JSON-escaped character is additive,
+    // and decimal offsets change the cursor size only at powers of ten.
+    let complete_room = max_response_bytes
+        .checked_sub(serialized_len(&response(start, None))?)
+        .ok_or_else(no_room)?;
+    let paged_room = max_response_bytes.checked_sub(serialized_len(&response(
+        start,
+        Some(pagination_cursor(0, 0)),
+    ))?);
+    let mut escaped_len = 0;
+    let mut end = start;
+    let mut paged_end = start;
+    for ch in contents[start..].chars() {
+        escaped_len += json_string_char_len(ch);
+        if escaped_len > complete_room {
+            break;
+        }
+        end += ch.len_utf8();
+        if paged_room.is_some_and(|room| escaped_len + end.ilog10() as usize <= room) {
+            paged_end = end;
+        }
+    }
+    if end == contents.len() {
+        return Ok(response(end, None));
+    }
+    if paged_end > start {
+        return Ok(response(
+            paged_end,
+            Some(pagination_cursor(fingerprint(), paged_end)),
+        ));
+    }
+    Err(no_room())
+}
+
+fn json_string_char_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\u{0008}' | '\t' | '\n' | '\u{000c}' | '\r' => 2,
+        '\u{0000}'..='\u{001f}' => 6,
+        _ => ch.len_utf8(),
+    }
 }
 
 fn pagination_cursor(fingerprint: u64, offset: usize) -> String {
     format!("{fingerprint:016x}:{offset}")
 }
 
-fn parse_pagination_cursor(
-    cursor: Option<&str>,
-    contents: &str,
-    cached_fingerprint: &OnceCell<u64>,
-) -> Result<usize, FunctionCallError> {
-    let Some(cursor) = cursor else {
-        return Ok(0);
-    };
-    let invalid = || FunctionCallError::RespondToModel("skills.read cursor is invalid".to_string());
-    let (fingerprint, offset) = cursor.split_once(':').ok_or_else(invalid)?;
-    if u64::from_str_radix(fingerprint, 16).ok()
-        != Some(*cached_fingerprint.get_or_init(|| value_fingerprint(contents)))
-    {
-        return Err(FunctionCallError::RespondToModel(
-            "skills.read cursor is stale; restart from the first page".to_string(),
-        ));
+struct PaginationCursor {
+    fingerprint: u64,
+    offset: usize,
+}
+
+impl PaginationCursor {
+    fn parse(cursor: &str) -> Result<Self, FunctionCallError> {
+        const FINGERPRINT_HEX_DIGITS: usize = 16;
+        const MAX_OFFSET_DIGITS: usize = usize::MAX.ilog10() as usize + 1;
+        if cursor.len() > FINGERPRINT_HEX_DIGITS + 1 + MAX_OFFSET_DIGITS {
+            return Err(Self::invalid());
+        }
+        let (fingerprint, offset) = cursor.split_once(':').ok_or_else(Self::invalid)?;
+        if fingerprint.len() != FINGERPRINT_HEX_DIGITS
+            || !fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || offset.is_empty()
+            || !offset.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Err(Self::invalid());
+        }
+        Ok(Self {
+            fingerprint: u64::from_str_radix(fingerprint, 16).map_err(|_| Self::invalid())?,
+            offset: offset.parse().map_err(|_| Self::invalid())?,
+        })
     }
-    offset.parse::<usize>().map_err(|_| invalid())
+
+    fn invalid() -> FunctionCallError {
+        FunctionCallError::RespondToModel("skills.read cursor is invalid".to_string())
+    }
 }
 
 pub(crate) fn value_fingerprint(value: &(impl Hash + ?Sized)) -> u64 {

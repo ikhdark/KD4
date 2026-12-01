@@ -80,10 +80,11 @@ samplingRequestId?: string,
 physicalAttemptIds?: Array<string>, progressKinds?: Array<TurnTimingProgressKind>,
 /**
  * False only after the next completed continuation is observed choosing
- * the same complete ordered tool actions (names and arguments). True also
- * covers an unknown or unobserved next action; this is not a completion test.
+ * the same complete ordered tool actions (names and arguments). True may
+ * cover an unknown or unobserved next action; absence is also unknown.
+ * This is not a completion test.
  */
-nextStructuredActionChanged: boolean, unchangedRelevantState: boolean, attemptKind: TurnTimingAttemptKind, isContinuation: boolean,
+nextStructuredActionChanged?: boolean, unchangedRelevantState: boolean, attemptKind: TurnTimingAttemptKind, isContinuation: boolean,
 /**
  * Directly observed model-stream wait for this physical attempt.
  */
@@ -117,8 +118,21 @@ executorMaxConcurrentToolCalls: number,
  */
 toolActiveUnionNs: number, outputTokens: number, reasoningOutputTokens: number,
 /**
- * Provider-reported usage for this physical attempt. Missing usage stays
- * null, including failed attempts for which the provider reported none.
+ * Provider-reported receipts keyed by retained physical attempt ID.
+ * A missing key is unknown, not zero. Sum this map only with appropriate
+ * receipt and attempt-retention coverage; never add the compatibility
+ * receipt below.
+ */
+tokenUsageByAttempt?: { [key in string]: TurnTimingProviderTokenUsage },
+/**
+ * Owner of the compatibility `tokenUsage` receipt when observed.
+ * Absent for legacy or unattributed usage.
+ */
+tokenUsagePhysicalAttemptId?: string,
+/**
+ * Compatibility view of one receipt, never a logical-request total.
+ * For attributed usage, this is the last retained attempt in dispatch
+ * order with a receipt and duplicates its entry in `tokenUsageByAttempt`.
  */
 tokenUsage?: TurnTimingProviderTokenUsage,
 /**

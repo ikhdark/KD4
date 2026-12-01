@@ -748,20 +748,23 @@ impl AppsRequirementsToml {
 /// Merge app requirements from a lower-precedence source into an existing higher-precedence set.
 /// This lets managed sources (for example Cloud/MDM) enforce setting disablement across layers,
 /// while exact tool approval settings keep the higher-precedence value when present.
+/// Returns whether the lower-precedence source contributed a policy rule.
 pub(crate) fn merge_app_requirements_descending(
     base: &mut AppsRequirementsToml,
     incoming: AppsRequirementsToml,
-) {
+) -> bool {
+    let mut changed = false;
     for (app_id, incoming_requirement) in incoming.apps {
         let base_requirement = base.apps.entry(app_id).or_default();
         let higher_precedence = base_requirement.enabled;
         let lower_precedence = incoming_requirement.enabled;
-        base_requirement.enabled =
-            if higher_precedence == Some(false) || lower_precedence == Some(false) {
-                Some(false)
-            } else {
-                higher_precedence.or(lower_precedence)
-            };
+        let enabled = if higher_precedence == Some(false) || lower_precedence == Some(false) {
+            Some(false)
+        } else {
+            higher_precedence.or(lower_precedence)
+        };
+        changed |= enabled != higher_precedence;
+        base_requirement.enabled = enabled;
 
         let Some(incoming_tools) = incoming_requirement.tools else {
             continue;
@@ -769,11 +772,13 @@ pub(crate) fn merge_app_requirements_descending(
         let base_tools = base_requirement.tools.get_or_insert_with(Default::default);
         for (tool_name, incoming_tool) in incoming_tools.tools {
             let base_tool = base_tools.tools.entry(tool_name).or_default();
-            if base_tool.approval_mode.is_none() {
+            if base_tool.approval_mode.is_none() && incoming_tool.approval_mode.is_some() {
                 base_tool.approval_mode = incoming_tool.approval_mode;
+                changed = true;
             }
         }
     }
+    changed
 }
 
 /// Base config deserialized from system `requirements.toml` or MDM.
@@ -1007,7 +1012,12 @@ impl ConfigRequirementsWithSources {
 
         if let Some(incoming_apps) = other.apps.take() {
             if let Some(existing_apps) = self.apps.as_mut() {
-                merge_app_requirements_descending(&mut existing_apps.value, incoming_apps);
+                if merge_app_requirements_descending(&mut existing_apps.value, incoming_apps)
+                    && existing_apps.source != source
+                {
+                    existing_apps.source =
+                        RequirementSource::composite([existing_apps.source.clone(), source]);
+                }
             } else {
                 self.apps = Some(Sourced::new(incoming_apps, source));
             }
@@ -1356,7 +1366,6 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
                     source: requirement_source,
                 } = sourced_hooks;
                 let allowed = value;
-                let allowed_for_error = format!("{allowed:?}");
                 let requirement_source_for_error = requirement_source.clone();
                 let constrained = Constrained::new(allowed.clone(), move |candidate| {
                     if candidate == &allowed {
@@ -1365,7 +1374,7 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
                         Err(ConstraintError::InvalidValue {
                             field_name: "hooks",
                             candidate: format!("{candidate:?}"),
-                            allowed: allowed_for_error.clone(),
+                            allowed: format!("{allowed:?}"),
                             requirement_source: requirement_source_for_error.clone(),
                         })
                     }

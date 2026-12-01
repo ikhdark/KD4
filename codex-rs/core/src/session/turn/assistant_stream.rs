@@ -42,6 +42,7 @@ struct ProposedPlanItemState {
     completed: bool,
     /// Text accepted by the canonical event queue, retained if the final item never arrives.
     streamed_text: String,
+    streamed_from_item_id: Option<String>,
 }
 
 /// Aggregated state used only while streaming a plan-mode response.
@@ -133,6 +134,7 @@ impl ProposedPlanItemState {
             started: false,
             completed: false,
             streamed_text: String::new(),
+            streamed_from_item_id: None,
         }
     }
 
@@ -149,7 +151,13 @@ impl ProposedPlanItemState {
         self.started = true;
     }
 
-    async fn push_delta(&mut self, sess: &Session, turn_context: &TurnContext, delta: &str) {
+    async fn push_delta(
+        &mut self,
+        sess: &Session,
+        turn_context: &TurnContext,
+        source_item_id: &str,
+        delta: &str,
+    ) {
         // A delta without a preceding ItemStarted event produces an invalid
         // client-visible item stream. Treat both out-of-phase cases as inert.
         if !self.started || self.completed {
@@ -178,6 +186,9 @@ impl ProposedPlanItemState {
                 .await;
             if published.is_some() {
                 self.streamed_text.push_str(delta);
+                if self.streamed_from_item_id.as_deref() != Some(source_item_id) {
+                    self.streamed_from_item_id = Some(source_item_id.to_owned());
+                }
             }
             sess.finish_prepared_event_dispatch(turn_context, dispatch)
                 .await;
@@ -462,11 +473,12 @@ async fn handle_plan_segments_inner(
                     }
                     state
                         .plan_item_state
-                        .push_delta(sess, turn_context, &delta)
+                        .push_delta(sess, turn_context, item_id, &delta)
                         .await;
                 }
             }
-            ProposedPlanSegment::ProposedPlanEnd => {}
+            // Only an explicitly closed block from the final message can complete the plan.
+            ProposedPlanSegment::ProposedPlanEnd | ProposedPlanSegment::ProposedPlanUnterminated => {}
         }
     }
 }
@@ -571,26 +583,6 @@ pub(super) async fn flush_assistant_text_segments_all(
     emitted
 }
 
-/// Emit completion for plan items by parsing the finalized assistant message.
-async fn maybe_complete_plan_item_from_message(state: &mut PlanModeStreamState, item: &ResponseItem) {
-    if let ResponseItem::Message { role, content, .. } = item
-        && role == "assistant"
-    {
-        let mut text = String::new();
-        for entry in content {
-            if let ContentItem::OutputText { text: chunk } = entry {
-                text.push_str(chunk);
-            }
-        }
-        if let Some(plan_text) = extract_proposed_plan_text(&text) {
-            state
-                .plan_item_state
-                .complete_with_text(plan_text, /*start_if_missing*/ true)
-                .await;
-        }
-    }
-}
-
 /// Emit a completed agent message in plan mode, respecting deferred starts.
 async fn emit_agent_message_in_plan_mode(
     agent_message: codex_protocol::items::AgentMessageItem,
@@ -657,9 +649,27 @@ pub(super) async fn handle_assistant_item_done_in_plan_mode(
     assistant_output: &mut Option<FinalizedAssistantOutput>,
     final_message_candidate: &mut Option<codex_protocol::protocol::AcceptedFinalMessage>,
 ) -> std::io::Result<bool> {
-    if let ResponseItem::Message { role, .. } = item
+    if let ResponseItem::Message { role, id, content, .. } = item
         && role == "assistant"
     {
+        let text = content
+            .iter()
+            .filter_map(|entry| match entry {
+                ContentItem::OutputText { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        let plan_text = extract_proposed_plan_text(&text);
+        // Only an unfinished source item may leave a recoverable preview. If
+        // its finalized message has no closed plan, drop the abandoned text
+        // but still let cleanup close the live item (or a later plan fill it).
+        if plan_text.is_none()
+            && let Some(source_item_id) = state.plan_item_state.streamed_from_item_id.as_deref()
+            && id.as_ref().map(|id| id.as_str()) == Some(source_item_id)
+        {
+            state.plan_item_state.streamed_text.clear();
+            state.plan_item_state.streamed_from_item_id = None;
+        }
         let finalized_turn_item = finalize_non_tool_response_item(
             sess,
             TurnItemContributorPolicy::Run(turn_store),
@@ -671,7 +681,12 @@ pub(super) async fn handle_assistant_item_done_in_plan_mode(
         record_completed_response_item_with_finalized_facts(
             sess, turn_context, item, finalized_facts.as_ref(),
         ).await?;
-        maybe_complete_plan_item_from_message(state, item).await;
+        if let Some(text) = plan_text.as_ref() {
+            state
+                .plan_item_state
+                .complete_with_text(text.clone(), /*start_if_missing*/ true)
+                .await;
+        }
         if let Some(finalized_turn_item) = finalized_turn_item {
             emit_turn_item_in_plan_mode(
                 sess,
@@ -692,23 +707,14 @@ pub(super) async fn handle_assistant_item_done_in_plan_mode(
         {
             update_final_message_candidate(final_message_candidate, candidate);
         } else if final_message_candidate.is_none()
-            && let ResponseItem::Message { content, .. } = item
+            && let Some(text) = plan_text
         {
-            let text = content
-                .iter()
-                .filter_map(|entry| match entry {
-                    ContentItem::OutputText { text } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect::<String>();
-            if let Some(text) = extract_proposed_plan_text(&text) {
-                *final_message_candidate = Some(codex_protocol::protocol::AcceptedFinalMessage {
-                    item_id: state.plan_item_state.item_id.clone(),
-                    text,
-                    origin: codex_protocol::protocol::AcceptedFinalMessageOrigin::Plan,
-                    completion_attempt_id: String::new(),
-                });
-            }
+            *final_message_candidate = Some(codex_protocol::protocol::AcceptedFinalMessage {
+                item_id: state.plan_item_state.item_id.clone(),
+                text,
+                origin: codex_protocol::protocol::AcceptedFinalMessageOrigin::Plan,
+                completion_attempt_id: String::new(),
+            });
         }
 
         if let Some(agent_message) = final_last_agent_message {

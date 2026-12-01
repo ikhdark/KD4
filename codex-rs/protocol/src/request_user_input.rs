@@ -30,7 +30,10 @@ pub struct RequestUserInputQuestion {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq, JsonSchema, TS)]
+#[schemars(deny_unknown_fields)]
 pub struct RequestUserInputArgs {
+    /// Between one and three questions, with distinct nonblank IDs.
+    #[schemars(with = "Vec<RawRequestUserInputQuestion>", length(min = 1, max = 3))]
     pub questions: Vec<RequestUserInputQuestion>,
     /// Accepted for legacy callers; this hint cannot set the host deadline.
     #[serde(rename = "autoResolutionMs", skip_serializing_if = "Option::is_none")]
@@ -38,31 +41,35 @@ pub struct RequestUserInputArgs {
     pub auto_resolution_ms: Option<u64>,
 }
 
+// The strict argument shape is separate from the reusable session event types.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RawRequestUserInputQuestionOption {
+    label: String,
+    description: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RawRequestUserInputQuestion {
+    #[schemars(schema_with = "crate::validation::nonblank_text_schema")]
+    id: String,
+    #[schemars(length(max = 12))]
+    header: String,
+    question: String,
+    #[serde(rename = "isOther", default)]
+    is_other: bool,
+    #[serde(rename = "isSecret", default)]
+    is_secret: bool,
+    #[schemars(length(min = 2, max = 4))]
+    options: Option<Vec<RawRequestUserInputQuestionOption>>,
+}
+
 impl<'de> Deserialize<'de> for RequestUserInputArgs {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct RawRequestUserInputQuestionOption {
-            label: String,
-            description: String,
-        }
-
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct RawRequestUserInputQuestion {
-            id: String,
-            header: String,
-            question: String,
-            #[serde(rename = "isOther", default)]
-            is_other: bool,
-            #[serde(rename = "isSecret", default)]
-            is_secret: bool,
-            options: Option<Vec<RawRequestUserInputQuestionOption>>,
-        }
-
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct RawRequestUserInputArgs {
@@ -170,6 +177,10 @@ pub struct RequestUserInputEvent {
     /// Uses `#[serde(default)]` for backwards compatibility.
     #[serde(default)]
     pub turn_id: String,
+    /// Per-prompt identity for direct clients using a call-id-less answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub response_key: Option<String>,
     pub questions: Vec<RequestUserInputQuestion>,
     #[serde(rename = "autoResolutionMs", skip_serializing_if = "Option::is_none")]
     #[schemars(rename = "autoResolutionMs")]

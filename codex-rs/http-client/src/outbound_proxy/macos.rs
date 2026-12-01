@@ -9,6 +9,7 @@ use super::RequestOrigin;
 use super::OutboundProxyRoute;
 use super::RouteFailureClass;
 use super::SystemProxyDecision;
+use super::validate_native_proxy_url;
 use system_configuration::core_foundation::array::CFArray;
 use system_configuration::core_foundation::array::CFArrayRef;
 use system_configuration::core_foundation::base::CFEqual;
@@ -57,6 +58,8 @@ unsafe extern "C" {
     static kCFProxyTypeKey: CFStringRef;
     static kCFProxyHostNameKey: CFStringRef;
     static kCFProxyPortNumberKey: CFStringRef;
+    static kCFProxyUsernameKey: CFStringRef;
+    static kCFProxyPasswordKey: CFStringRef;
     static kCFProxyAutoConfigurationURLKey: CFStringRef;
     static kCFProxyAutoConfigurationJavaScriptKey: CFStringRef;
     static kCFProxyTypeNone: CFStringRef;
@@ -81,7 +84,14 @@ unsafe extern "C" {
     ) -> CFRunLoopSourceRef;
 }
 
-pub(super) fn resolve(request_url: &str, origin: &RequestOrigin) -> SystemProxyDecision {
+pub(super) fn resolve(
+    request_url: &str,
+    origin: &RequestOrigin,
+    is_cancelled: &dyn Fn() -> bool,
+) -> SystemProxyDecision {
+    if is_cancelled() {
+        return SystemProxyDecision::Unavailable { failure: RouteFailureClass::ConnectTimeout };
+    }
     let Some(target_url) = cf_url(request_url) else {
         return SystemProxyDecision::Unavailable {
             failure: RouteFailureClass::InvalidProxyConfig,
@@ -100,7 +110,7 @@ pub(super) fn resolve(request_url: &str, origin: &RequestOrigin) -> SystemProxyD
         };
     };
 
-    proxy_array_decision(&proxies, &target_url, origin)
+    proxy_array_decision(&proxies, &target_url, origin, is_cancelled)
 }
 
 fn system_proxy_settings() -> Option<CFDictionary<CFString, CFType>> {
@@ -129,11 +139,13 @@ fn proxy_array_decision(
     proxies: &ProxyArray,
     target_url: &CFURL,
     origin: &RequestOrigin,
+    is_cancelled: &dyn Fn() -> bool,
 ) -> SystemProxyDecision {
     proxy_entries_decision(
         proxies
             .into_iter()
-            .map(|proxy| proxy_entry_decision(&proxy, target_url, origin)),
+            .take_while(|_| !is_cancelled())
+            .map(|proxy| proxy_entry_decision(&proxy, target_url, origin, is_cancelled)),
     )
 }
 
@@ -181,6 +193,7 @@ fn proxy_entry_decision(
     proxy: &ProxyDictionary,
     target_url: &CFURL,
     origin: &RequestOrigin,
+    is_cancelled: &dyn Fn() -> bool,
 ) -> ProxyEntryDecision {
     let Some(proxy_type) = cf_string_value(proxy, unsafe { kCFProxyTypeKey }) else {
         return ProxyEntryDecision::Unavailable(RouteFailureClass::ProxyResolutionUnavailable);
@@ -208,7 +221,12 @@ fn proxy_entry_decision(
         let Some(pac_url) = cf_url_value(proxy, unsafe { kCFProxyAutoConfigurationURLKey }) else {
             return ProxyEntryDecision::Unavailable(RouteFailureClass::ProxyResolutionUnavailable);
         };
-        return pac_decision(execute_pac_url(&pac_url, target_url), target_url, origin);
+        return pac_decision(
+            execute_pac_url(&pac_url, target_url, is_cancelled),
+            target_url,
+            origin,
+            is_cancelled,
+        );
     }
 
     if cf_string_equals(&proxy_type, unsafe {
@@ -220,7 +238,7 @@ fn proxy_entry_decision(
             return ProxyEntryDecision::Unavailable(RouteFailureClass::ProxyResolutionUnavailable);
         };
         return pac_decision(
-            execute_pac(|callback, context| unsafe {
+            execute_pac(is_cancelled, |callback, context| unsafe {
                 CFNetworkExecuteProxyAutoConfigurationScript(
                     script.as_concrete_TypeRef(),
                     target_url.as_concrete_TypeRef(),
@@ -230,6 +248,7 @@ fn proxy_entry_decision(
             }),
             target_url,
             origin,
+            is_cancelled,
         );
     }
 
@@ -240,6 +259,7 @@ fn pac_decision(
     result: Result<ProxyArray, RouteFailureClass>,
     target_url: &CFURL,
     origin: &RequestOrigin,
+    is_cancelled: &dyn Fn() -> bool,
 ) -> ProxyEntryDecision {
     let proxies = match result {
         Ok(proxies) => proxies,
@@ -249,7 +269,7 @@ fn pac_decision(
         Err(failure) => return ProxyEntryDecision::Unavailable(failure),
     };
 
-    match proxy_array_decision(&proxies, target_url, origin) {
+    match proxy_array_decision(&proxies, target_url, origin, is_cancelled) {
         SystemProxyDecision::Direct => ProxyEntryDecision::Direct,
         SystemProxyDecision::Proxy { url } => ProxyEntryDecision::Proxy { url },
         SystemProxyDecision::Fallback { routes } => ProxyEntryDecision::Fallback(routes),
@@ -260,8 +280,12 @@ fn pac_decision(
     }
 }
 
-fn execute_pac_url(pac_url: &CFURL, target_url: &CFURL) -> Result<ProxyArray, RouteFailureClass> {
-    execute_pac(|callback, context| unsafe {
+fn execute_pac_url(
+    pac_url: &CFURL,
+    target_url: &CFURL,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<ProxyArray, RouteFailureClass> {
+    execute_pac(is_cancelled, |callback, context| unsafe {
         CFNetworkExecuteProxyAutoConfigurationURL(
             pac_url.as_concrete_TypeRef(),
             target_url.as_concrete_TypeRef(),
@@ -272,11 +296,15 @@ fn execute_pac_url(pac_url: &CFURL, target_url: &CFURL) -> Result<ProxyArray, Ro
 }
 
 fn execute_pac(
+    is_cancelled: &dyn Fn() -> bool,
     create_source: impl FnOnce(
         CFProxyAutoConfigurationResultCallback,
         *mut CFStreamClientContext,
     ) -> CFRunLoopSourceRef,
 ) -> Result<ProxyArray, RouteFailureClass> {
+    if is_cancelled() {
+        return Err(RouteFailureClass::ConnectTimeout);
+    }
     let mut state = PacRunLoopState { result: None };
     let mut context = CFStreamClientContext {
         version: 0,
@@ -297,8 +325,12 @@ fn execute_pac(
     run_loop.add_source(&source, mode);
 
     let started_at = Instant::now();
-    while state.result.is_none() && started_at.elapsed() < PAC_EXECUTION_TIMEOUT {
-        CFRunLoop::run_in_mode(mode, Duration::from_millis(50), true);
+    while state.result.is_none() && !is_cancelled() {
+        let remaining = PAC_EXECUTION_TIMEOUT.saturating_sub(started_at.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        CFRunLoop::run_in_mode(mode, remaining.min(Duration::from_millis(25)), true);
     }
 
     if state.result.is_none() {
@@ -337,11 +369,43 @@ fn concrete_proxy_entry(proxy: &ProxyDictionary, proxy_scheme: &str) -> ProxyEnt
     };
 
     let host = bracket_ipv6_host(&host);
-    let url = match cf_i32_value(proxy, unsafe { kCFProxyPortNumberKey }) {
-        Some(port) if port > 0 => format!("{proxy_scheme}://{host}:{port}"),
-        _ => format!("{proxy_scheme}://{host}"),
+    let authority = match cf_i32_value(proxy, unsafe { kCFProxyPortNumberKey }) {
+        Some(port) if port > 0 => format!("{host}:{port}"),
+        _ => host,
     };
-    ProxyEntryDecision::Proxy { url }
+    let username = cf_string_value(proxy, unsafe { kCFProxyUsernameKey });
+    let password = cf_string_value(proxy, unsafe { kCFProxyPasswordKey });
+    let userinfo = if username.is_some() || password.is_some() {
+        format!(
+            "{}:{}@",
+            encode_proxy_credential(username.map(|value| value.to_string()).as_deref().unwrap_or("")),
+            encode_proxy_credential(password.map(|value| value.to_string()).as_deref().unwrap_or("")),
+        )
+    } else {
+        String::new()
+    };
+    let url = format!("{proxy_scheme}://{userinfo}{authority}");
+    match validate_native_proxy_url(&url) {
+        Ok(_) => ProxyEntryDecision::Proxy { url },
+        Err(failure) => ProxyEntryDecision::Unavailable(failure),
+    }
+}
+
+fn encode_proxy_credential(value: &str) -> String {
+    // Encode raw CF strings, including '%' itself, so the consumer's single
+    // userinfo decode reconstructs the original UTF-8 bytes and no delimiters.
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    encoded
 }
 
 fn bracket_ipv6_host(host: &str) -> String {

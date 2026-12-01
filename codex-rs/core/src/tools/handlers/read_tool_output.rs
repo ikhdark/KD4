@@ -7,7 +7,7 @@ use crate::tools::command_output_artifact::ToolOutputSelector;
 use crate::tools::command_output_artifact::ToolOutputSelectorStatus;
 use crate::tools::command_output_artifact::ToolOutputSnapshot;
 use crate::tools::command_output_artifact::find_other_thread_artifact_owner;
-use crate::tools::command_output_artifact::load_tool_output_snapshot;
+use crate::tools::command_output_artifact::load_tool_output_snapshot_cancellable;
 use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
@@ -371,10 +371,10 @@ async fn select_and_deliver(
     let mut halved_after_stall = false;
     attempt.phase = "command_selection";
     loop {
-        let Some(mut output) = crate::tools::command_output_artifact::capture::read_command_log(
+        let Some(mut output) = crate::tools::command_output_artifact::capture::read_command_log_cancellable(
             invocation.step_context.turn.config.codex_home.as_path(),
             &source_thread_id.to_string(), &args.artifact_id,
-            &selectors, command_limit,
+            &selectors, command_limit, Some(&invocation.cancellation_token),
         ).await.map_err(|error| FunctionCallError::RespondToModel(error.for_model()))? else {
             if command_identity.is_some() {
                 return Err(FunctionCallError::RespondToModel(
@@ -505,10 +505,11 @@ async fn select_and_deliver(
         )
     };
     attempt.phase = "snapshot_load";
-    let snapshot = match load_tool_output_snapshot(
+    let snapshot = match load_tool_output_snapshot_cancellable(
         invocation.step_context.turn.config.codex_home.as_path(),
         &source_thread_id.to_string(),
         &args.artifact_id,
+        &invocation.cancellation_token,
     )
     .await
     {

@@ -278,6 +278,15 @@ pub(crate) async fn worker_startup_preflight(
     sandbox.permissions = config.permissions.permission_profile().clone().into();
     sandbox.workspace_roots = config.workspace_roots.iter()
         .map(codex_utils_path_uri::PathUri::from_abs_path).collect();
+    // Report the tier the worker would send now, without pinning inherited workers.
+    let tier_at_preflight = info.service_tier_for_request(crate::session::get_service_tier(
+        config
+            .service_tier
+            .clone()
+            .or_else(|| session.services.agent_control.root_service_tier()),
+        config.features.enabled(codex_features::Feature::FastMode),
+        &info,
+    ));
     super::backend_capabilities::effective_snapshot(
         environment, &cwd, sandbox,
         serde_json::json!({
@@ -286,6 +295,7 @@ pub(crate) async fn worker_startup_preflight(
             "model": model, "model_metadata_fallback": info.used_fallback_model_metadata,
             "input_modalities": info.input_modalities, "responses_lite": info.use_responses_lite,
             "reasoning_effort": effort, "service_tier": config.service_tier,
+            "service_tier_at_preflight": tier_at_preflight,
             "developer_instructions_revision": super::backend_capabilities::configuration_identity(&config.developer_instructions)?,
             "base_override_revision": super::backend_capabilities::configuration_identity(&config.base_instructions)?,
             "approval_policy": config.permissions.approval_policy.value(),
@@ -472,14 +482,55 @@ fn find_spawn_agent_model_name(
         .find(|model| model.model == requested_model)
         .map(|model| model.model.clone())
         .ok_or_else(|| {
-            let available = available_models
-                .iter()
-                .map(|model| model.model.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
+            const MAX_SUGGESTIONS: usize = 6;
+            const MAX_MODEL_NAME_BYTES: usize = 96;
+
+            let requested_preview = &requested_model[..requested_model
+                .floor_char_boundary(requested_model.len().min(MAX_MODEL_NAME_BYTES))];
+            let requested_suffix = if requested_preview.len() < requested_model.len() {
+                "…"
+            } else {
+                ""
+            };
+            let mut suggestions = Vec::with_capacity(MAX_SUGGESTIONS);
+            for model in available_models {
+                let name = model.model.as_str();
+                // Don't print truncated names as if they were valid exact overrides.
+                if name.len() > MAX_MODEL_NAME_BYTES || name.chars().any(char::is_control) {
+                    continue;
+                }
+                let shared_prefix = name
+                    .bytes()
+                    .zip(requested_preview.bytes())
+                    .take_while(|(left, right)| left.eq_ignore_ascii_case(right))
+                    .count();
+                let score = (shared_prefix, model.is_default);
+                let index = suggestions.partition_point(|(current, _)| *current >= score);
+                if index < MAX_SUGGESTIONS {
+                    if suggestions.len() == MAX_SUGGESTIONS {
+                        suggestions.pop();
+                    }
+                    suggestions.insert(index, (score, name));
+                }
+            }
+            let catalog_size = available_models.len();
+            let catalog_hint = if suggestions.len() < catalog_size {
+                " For the full catalog, page app-server model/list with includeHidden: true and the same provider configuration."
+            } else {
+                ""
+            };
+            let suggestions = if suggestions.is_empty() {
+                "none shown".to_string()
+            } else {
+                suggestions
+                    .into_iter()
+                    .map(|(_, name)| name)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
             // Leading text matched by multi_agents_v2/spawn.rs pre_effect_settings_refusal.
             FunctionCallError::RespondToModel(format!(
-                "Unknown model `{requested_model}` for spawn_agent. Available models: {available}"
+                "Unknown model `{requested_preview}{requested_suffix}` for spawn_agent. Available models ({catalog_size} total): {suggestions}.{catalog_hint}"
             ))
         })
 }

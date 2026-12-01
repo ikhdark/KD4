@@ -6,9 +6,9 @@
 //! When a later launch has the identical key, its exact `-Command` script is handed
 //! to such a host over a private named pipe.
 //!
-//! Spares live in one process-wide pool (at most two hosts, up to two per key so
-//! back-to-back launches find a host that had time to initialize) shared by every
-//! thread in an app-server. `CODEX_THREAD_ID` is the only per-thread variable, so it
+//! Spares live in one process-wide pool shared by all app-server threads. The two
+//! slots can warm the same key for back-to-back launches or hold one host each for
+//! two keys. `CODEX_THREAD_ID` is the only per-thread variable, so it
 //! is excluded from the key and bound by the bootstrap at handoff, before caller code.
 //!
 //! A host is created like an ordinary launch, then lowered to below normal while
@@ -18,8 +18,8 @@
 //! The bootstrap (`speculative_shell_bootstrap.ps1`) always starts with `-NoProfile`,
 //! so a discarded speculation never runs user profile code. For a login launch it
 //! accepts only when every `$PROFILE` file is absent or empty, which makes skipping
-//! profile loading equivalent; once it reports a non-empty profile, no further login
-//! hosts are prepared in this process. It accepts only scripts that parse and admit an
+//! profile loading equivalent. A non-empty profile temporarily suppresses new
+//! login spares for that launch key. It accepts only scripts that parse and admit an
 //! appended `$?` capture, dot-sources the script at global scope and leaves the exit
 //! code to the host's `-Command` rule (`$?` of the last statement, or an explicit
 //! `exit`). A key mismatch, decline, timeout, dead host or failure before commit
@@ -46,6 +46,8 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 #[cfg(windows)]
 use std::time::Duration;
+#[cfg(windows)]
+use std::time::Instant;
 
 use codex_utils_pty::SpawnedProcess;
 
@@ -59,14 +61,18 @@ const ENABLE_ENV: &str = "KD4_SPECULATIVE_SHELL";
 /// Process-wide bound on idle speculative hosts.
 #[cfg(windows)]
 const POOL_CAP: usize = 2;
-/// Spares kept per key, so back-to-back launches each find a host started at
-/// least two launches earlier rather than one still initializing.
-#[cfg(windows)]
-const SPARES_PER_KEY: usize = 2;
 #[cfg(windows)]
 const IDLE_LIMIT: Duration = Duration::from_secs(45);
+/// Profile paths are resolved by PowerShell. Recheck a negative result periodically
+/// instead of assuming the same launch key implies unchanged profile files.
 #[cfg(windows)]
-const HANDOFF_TIMEOUT: Duration = Duration::from_secs(5);
+const PROFILE_RECHECK_INTERVAL: Duration = Duration::from_secs(45);
+/// Don't wait for a speculative host longer than the startup it is meant to save.
+#[cfg(windows)]
+const PRE_COMMIT_TIMEOUT: Duration = Duration::from_millis(100);
+/// Once commitment is attempted, allow time to acknowledge it but never retry cold.
+#[cfg(windows)]
+const COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Screened one-line bootstrap. It warms the parser, connects to the private pipe,
 /// reads `thread-id \n priority-class \n byte-length \n script`, and replies `R`
@@ -181,21 +187,80 @@ struct Prepared {
     observation: codex_utils_pty::process_observation::ObservedProcess,
     pipe: tokio::net::windows::named_pipe::NamedPipeServer,
     generation: u64,
-    started: std::time::Instant,
+    started: Instant,
     /// Priority class to restore before caller code; 0 when the host was not lowered.
     restore_class: u32,
 }
 
-/// Process-wide idle spares, oldest first.
+/// Keep the expiry attached to idle membership, not to the process lifetime.
 #[cfg(windows)]
-static POOL: LazyLock<tokio::sync::Mutex<Vec<Prepared>>> =
-    LazyLock::new(|| tokio::sync::Mutex::new(Vec::new()));
+struct IdleSpare {
+    prepared: Prepared,
+    _expiry: tokio_util::task::AbortOnDropHandle<()>,
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct SparePool {
+    /// Oldest first.
+    spares: Vec<IdleSpare>,
+    profile_declines: Vec<(SpeculativeShellKey, Instant)>,
+}
+
+#[cfg(windows)]
+enum Admission {
+    FreeSlot,
+    Replace(usize),
+}
+
+#[cfg(windows)]
+impl SparePool {
+    fn admission(&self, key: &SpeculativeShellKey) -> Option<Admission> {
+        let now = Instant::now();
+        if self
+            .profile_declines
+            .iter()
+            .any(|(declined, until)| declined == key && *until > now)
+        {
+            return None;
+        }
+        if self.spares.len() < POOL_CAP {
+            return Some(Admission::FreeSlot);
+        }
+        if self.spares.iter().any(|spare| spare.prepared.key == *key) {
+            return None;
+        }
+        // A missing key can acquire one slot, but its second spare must not
+        // evict the last spare of another key. The oldest is the victim when
+        // both slots serve the same key or neither key matches.
+        Some(Admission::Replace(0))
+    }
+
+    fn decline_profile(&mut self, key: &SpeculativeShellKey) -> Vec<Prepared> {
+        let now = Instant::now();
+        self.profile_declines
+            .retain(|(declined, until)| declined != key && *until > now);
+        if self.profile_declines.len() == POOL_CAP {
+            self.profile_declines.remove(0);
+        }
+        self.profile_declines
+            .push((key.clone(), now + PROFILE_RECHECK_INTERVAL));
+        self.spares
+            .extract_if(.., |spare| spare.prepared.key == *key)
+            .map(|spare| spare.prepared)
+            .collect()
+    }
+}
+
+#[cfg(windows)]
+static POOL: LazyLock<tokio::sync::Mutex<SparePool>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(SparePool::default()));
+/// Reserve the only in-flight startup before checking admission. Demand can
+/// still take idle hosts, and a failed replacement leaves its victim available.
+#[cfg(windows)]
+static TOP_UP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 #[cfg(windows)]
 static GENERATION: AtomicU64 = AtomicU64::new(0);
-/// Set when a login launch was declined for a non-empty profile: every later login
-/// host would decline the same way, so none is prepared again in this process.
-#[cfg(windows)]
-static LOGIN_PROFILE_DECLINED: AtomicBool = AtomicBool::new(false);
 
 /// Dropping a host handle terminates its job synchronously; keep that off async
 /// workers and outside the pool lock.
@@ -291,64 +356,80 @@ impl SpeculativeShellSlot {
 
         let prepared = {
             let mut pool = POOL.lock().await;
-            let Some(index) = pool.iter().position(|prepared| prepared.key == launch.key) else {
+            let Some(index) = pool
+                .spares
+                .iter()
+                .position(|spare| spare.prepared.key == launch.key)
+            else {
                 return Ok(None);
             };
-            pool.remove(index)
+            pool.spares.remove(index).prepared
         };
         let mut checked_out = CheckedOutSpare(Some(prepared));
         let Prepared { process, pid, pipe, started, restore_class, .. } =
             checked_out.0.as_mut().expect("checked-out spare");
         let started = *started;
-        let handoff_started = std::time::Instant::now();
+        let handoff_started = Instant::now();
         let mut commit_attempted = false;
-        let handoff = async {
-            // A host that died during startup must not hold the launch until the
-            // handoff deadline; its exit releases the ordinary fallback at once.
-            tokio::select! {
-                connected = pipe.connect() => connected?,
-                () = async {
-                    while !process.session.has_exited() {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                } => return Err(std::io::Error::other("speculative host exited before handoff")),
-            }
-            // Only the host itself may receive the script.
-            if !pipe_client_is(pipe, *pid) {
-                return Err(std::io::Error::other(
-                    "handoff pipe client is not the speculative host",
-                ));
-            }
-            let bytes = launch.script.as_bytes();
-            let header = format!("{}\n{}\n{}\n", launch.thread_id, restore_class, bytes.len());
-            pipe.write_all(header.as_bytes()).await?;
-            pipe.write_all(bytes).await?;
-            pipe.flush().await?;
-            let mut reply = [0_u8; 1];
-            pipe.read_exact(&mut reply).await?;
-            match reply[0] {
-                b'R' => {}
-                b'P' => return Ok(Reply::DeclinedProfile),
-                _ => return Ok(Reply::Declined),
+        let outcome = async {
+            let declined = tokio::time::timeout(PRE_COMMIT_TIMEOUT, async {
+                // A host that died during startup must not hold the launch until the
+                // handoff deadline; its exit releases the ordinary fallback at once.
+                tokio::select! {
+                    connected = pipe.connect() => connected?,
+                    () = async {
+                        while !process.session.has_exited() {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    } => return Err(std::io::Error::other("speculative host exited before handoff")),
+                }
+                // Only the host itself may receive the script.
+                if !pipe_client_is(pipe, *pid) {
+                    return Err(std::io::Error::other(
+                        "handoff pipe client is not the speculative host",
+                    ));
+                }
+                let bytes = launch.script.as_bytes();
+                let header = format!("{}\n{}\n{}\n", launch.thread_id, restore_class, bytes.len());
+                pipe.write_all(header.as_bytes()).await?;
+                pipe.write_all(bytes).await?;
+                pipe.flush().await?;
+                let mut reply = [0_u8; 1];
+                pipe.read_exact(&mut reply).await?;
+                Ok::<_, std::io::Error>(match reply[0] {
+                    b'R' => None,
+                    b'P' => Some(Reply::DeclinedProfile),
+                    _ => Some(Reply::Declined),
+                })
+            })
+            .await
+            .map_err(|_| std::io::ErrorKind::TimedOut)??;
+            if let Some(declined) = declined {
+                return Ok(declined);
             }
 
             // The write can reach the host even if the deadline or a later
             // pipe failure prevents us from seeing its acknowledgement.
             commit_attempted = true;
             SpeculativeCommitWatch::set_uncertain(true);
-            pipe.write_all(b"C").await?;
-            pipe.flush().await?;
-            pipe.read_exact(&mut reply).await?;
-            if reply[0] != b'A' {
-                return Err(std::io::Error::other("unexpected speculative shell commit reply"));
-            }
-            Ok(Reply::Accepted)
-        };
-        let outcome = tokio::time::timeout(HANDOFF_TIMEOUT, handoff).await;
+            tokio::time::timeout(COMMIT_TIMEOUT, async {
+                let mut reply = [0_u8; 1];
+                pipe.write_all(b"C").await?;
+                pipe.flush().await?;
+                pipe.read_exact(&mut reply).await?;
+                if reply[0] != b'A' {
+                    return Err(std::io::Error::other("unexpected speculative shell commit reply"));
+                }
+                Ok(Reply::Accepted)
+            })
+            .await
+            .map_err(|_| std::io::ErrorKind::TimedOut)?
+        }
+        .await;
         let handoff_ms = handoff_started.elapsed().as_secs_f64() * 1000.0;
         let lead_ms = handoff_started.duration_since(started).as_secs_f64() * 1000.0;
         let reason = match outcome {
-            Ok(Ok(Reply::Accepted)) => {
+            Ok(Reply::Accepted) => {
                 // The host now runs this call's command: record it as this call's
                 // requested root, as an ordinary launch here would be.
                 SpeculativeCommitWatch::set_uncertain(false);
@@ -359,13 +440,14 @@ impl SpeculativeShellSlot {
                 retire(pipe);
                 return Ok(Some(process));
             }
-            Ok(Ok(Reply::DeclinedProfile)) => {
-                LOGIN_PROFILE_DECLINED.store(true, Ordering::Release);
+            Ok(Reply::DeclinedProfile) => {
+                let stale = POOL.lock().await.decline_profile(&launch.key);
+                retire(stale);
                 "declined_profile".to_string()
             }
-            Ok(Ok(Reply::Declined)) => "declined".to_string(),
-            Ok(Err(error)) => format!("failed: {error}"),
-            Err(_) => "timeout".to_string(),
+            Ok(Reply::Declined) => "declined".to_string(),
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => "timeout".to_string(),
+            Err(error) => format!("failed: {error}"),
         };
         drop(checked_out);
         if commit_attempted {
@@ -435,32 +517,20 @@ fn pipe_client_is(pipe: &tokio::net::windows::named_pipe::NamedPipeServer, pid: 
 }
 
 #[cfg(windows)]
-async fn spares_for(key: &SpeculativeShellKey) -> usize {
-    POOL.lock()
-        .await
-        .iter()
-        .filter(|prepared| prepared.key == *key)
-        .count()
-}
-
-/// Starts spares one after another until the key has [`SPARES_PER_KEY`].
-#[cfg(windows)]
 async fn top_up(key: SpeculativeShellKey) {
-    for _ in 0..SPARES_PER_KEY {
-        if spares_for(&key).await >= SPARES_PER_KEY || !prepare(key.clone()).await {
+    let _reservation = TOP_UP.lock().await;
+    for _ in 0..POOL_CAP {
+        if !prepare(&key).await {
             return;
         }
     }
 }
 
-/// Adds one spare for `key`; `false` when none was added.
+/// Adds one spare while the caller holds the startup reservation.
 #[cfg(windows)]
-async fn prepare(key: SpeculativeShellKey) -> bool {
+async fn prepare(key: &SpeculativeShellKey) -> bool {
     use tokio::net::windows::named_pipe::ServerOptions;
-    if key.is_login() && LOGIN_PROFILE_DECLINED.load(Ordering::Acquire) {
-        return false;
-    }
-    if spares_for(&key).await >= SPARES_PER_KEY {
+    if POOL.lock().await.admission(key).is_none() {
         return false;
     }
     let name = format!("kd4-speculative-shell-{}", uuid::Uuid::new_v4().simple());
@@ -491,7 +561,7 @@ async fn prepare(key: SpeculativeShellKey) -> bool {
     }
     args.extend(key.flags.iter().cloned());
     args.push(BOOTSTRAP.trim_end().to_string());
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     // The host runs below normal until handoff so speculative startup yields to
     // demand work; the bootstrap restores the class Windows assigned at creation
     // (parent, job and image-execution policy included) before running caller code.
@@ -515,22 +585,43 @@ async fn prepare(key: SpeculativeShellKey) -> bool {
     let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     let evicted = {
         let mut pool = POOL.lock().await;
-        if pool.iter().filter(|prepared| prepared.key == key).count() >= SPARES_PER_KEY {
-            // Concurrent launches already re-armed this key.
-            drop(pool);
-            retire((process, observation, pipe));
-            return false;
-        }
-        let evicted = (pool.len() >= POOL_CAP).then(|| pool.remove(0));
-        pool.push(Prepared {
-            key,
-            process,
-            pid,
-            observation,
-            pipe,
-            generation,
-            started,
-            restore_class,
+        let evicted = match pool.admission(key) {
+            Some(Admission::FreeSlot) => None,
+            Some(Admission::Replace(index)) => Some(pool.spares.remove(index).prepared),
+            None => {
+                // A handoff may have declined this login key during the spawn.
+                drop(pool);
+                retire((process, observation, pipe));
+                return false;
+            }
+        };
+        let idle_deadline = tokio::time::Instant::now() + IDLE_LIMIT;
+        let expiry = tokio::spawn(async move {
+            tokio::time::sleep_until(idle_deadline).await;
+            let expired = {
+                let mut pool = POOL.lock().await;
+                pool.spares
+                    .iter()
+                    .position(|spare| spare.prepared.generation == generation)
+                    .map(|index| pool.spares.remove(index).prepared)
+            };
+            if let Some(expired) = expired {
+                tracing::info!(target: "codex_speculative_shell", outcome = "expired", generation, "speculative shell expired");
+                retire(expired);
+            }
+        });
+        pool.spares.push(IdleSpare {
+            prepared: Prepared {
+                key: key.clone(),
+                process,
+                pid,
+                observation,
+                pipe,
+                generation,
+                started,
+                restore_class,
+            },
+            _expiry: tokio_util::task::AbortOnDropHandle::new(expiry),
         });
         evicted
     };
@@ -539,19 +630,6 @@ async fn prepare(key: SpeculativeShellKey) -> bool {
         retire(evicted);
     }
     tracing::info!(target: "codex_speculative_shell", outcome = "prepared", generation, "speculative shell prepared");
-    tokio::spawn(async move {
-        tokio::time::sleep(IDLE_LIMIT).await;
-        let expired = {
-            let mut pool = POOL.lock().await;
-            pool.iter()
-                .position(|prepared| prepared.generation == generation)
-                .map(|index| pool.remove(index))
-        };
-        if let Some(expired) = expired {
-            tracing::info!(target: "codex_speculative_shell", outcome = "expired", generation, "speculative shell expired");
-            retire(expired);
-        }
-    });
     true
 }
 

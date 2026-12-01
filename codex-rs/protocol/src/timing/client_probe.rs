@@ -4,82 +4,125 @@
 //! Missing files, partial writes, overflow (stage 0) and missing endpoints fail
 //! qualification; none of them is evidence that an operation did not occur.
 //! A finalized journal also needs a complete terminal seal (stage 1).
-use std::fs::File;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::sync::OnceLock;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::thread;
+use std::time::Duration;
 
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
 const TERMINAL_ROW_RESERVE: u64 = 512;
+const QUEUE_CAPACITY: usize = 4096;
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const OVERFLOW_STAGE: u64 = 0;
 const SEAL_STAGE: u64 = 1;
 
-static JOURNAL: OnceLock<Option<Mutex<Journal>>> = OnceLock::new();
+static JOURNAL: OnceLock<Option<Probe>> = OnceLock::new();
 
-#[derive(PartialEq, Eq)]
-enum JournalState {
-    Open,
-    Failed,
-    Sealed,
+struct Probe {
+    admission: Arc<Mutex<Admission>>,
+    finished: Mutex<mpsc::Receiver<()>>,
+}
+
+struct Admission {
+    // The writer never holds this lock during file work.
+    sender: Option<mpsc::SyncSender<Event>>,
+    terminal: Option<Terminal>,
+}
+
+enum Terminal {
+    Overflow(Event),
+    Seal,
+}
+
+#[derive(Clone, Copy)]
+struct Event {
+    at_ns: u64,
+    stage: u64,
+    connection: u64,
+    thread: u64,
+    turn: u64,
+    operation: u64,
+    values: [u64; 4],
+}
+
+fn now_ns() -> u64 {
+    u64::try_from(super::process_monotonic_ns()).unwrap_or(u64::MAX)
 }
 
 struct Journal {
     file: File,
     sequence: u64,
     bytes: u64,
-    state: JournalState,
+    domain: u64,
 }
 
 impl Journal {
-    fn row(
-        &self,
-        stage: u64,
-        connection: u64,
-        thread: u64,
-        turn: u64,
-        operation: u64,
-        values: [u64; 4],
-    ) -> [u64; 14] {
-        [
+    fn encode(&self, event: Event) -> serde_json::Result<Vec<u8>> {
+        let mut bytes = serde_json::to_vec(&[
             1,
             u64::from(std::process::id()),
-            key(super::process_clock_domain_id()),
+            self.domain,
             self.sequence + 1,
-            u64::try_from(super::process_monotonic_ns()).unwrap_or(u64::MAX),
-            stage,
-            connection,
-            thread,
-            turn,
-            operation,
-            values[0],
-            values[1],
-            values[2],
-            values[3],
-        ]
+            event.at_ns,
+            event.stage,
+            event.connection,
+            event.thread,
+            event.turn,
+            event.operation,
+            event.values[0],
+            event.values[1],
+            event.values[2],
+            event.values[3],
+        ])?;
+        bytes.push(b'\n');
+        Ok(bytes)
     }
 
-    fn append(&mut self, bytes: &[u8]) -> bool {
-        if self.bytes + bytes.len() as u64 > MAX_BYTES || self.file.write_all(bytes).is_err() {
-            self.state = JournalState::Failed;
-            return false;
+    fn append(&mut self, bytes: &[u8]) -> Option<()> {
+        if self.bytes + bytes.len() as u64 > MAX_BYTES {
+            return None;
         }
+        self.file.write_all(bytes).ok()?;
         self.bytes += bytes.len() as u64;
         self.sequence += 1;
-        true
+        Some(())
+    }
+
+    fn drain(
+        &mut self,
+        receiver: mpsc::Receiver<Event>,
+        admission: &Mutex<Admission>,
+    ) -> Option<()> {
+        while let Ok(event) = receiver.recv() {
+            let bytes = self.encode(event).ok()?;
+            if self.bytes + bytes.len() as u64 > MAX_BYTES - TERMINAL_ROW_RESERVE {
+                let overflow = self.encode(Event { stage: OVERFLOW_STAGE, ..event }).ok()?;
+                return self.append(&overflow);
+            }
+            self.append(&bytes)?;
+        }
+        let terminal = admission.lock().ok()?.terminal.take()?;
+        let row = match terminal {
+            Terminal::Overflow(event) => Event { stage: OVERFLOW_STAGE, ..event },
+            Terminal::Seal => Event {
+                at_ns: now_ns(),
+                stage: SEAL_STAGE,
+                connection: 0,
+                thread: 0,
+                turn: 0,
+                operation: 0,
+                values: [0; 4],
+            },
+        };
+        let bytes = self.encode(row).ok()?;
+        self.append(&bytes)
     }
 }
 
-fn encode_row(row: &[u64; 14]) -> serde_json::Result<Vec<u8>> {
-    let mut bytes = serde_json::to_vec(row)?;
-    bytes.push(b'\n');
-    Ok(bytes)
-}
-
-fn journal() -> Option<&'static Mutex<Journal>> {
+fn probe() -> Option<&'static Probe> {
     JOURNAL
         .get_or_init(|| {
             if std::env::var("CODEX_CLIENT_OBSERVATIONS").as_deref() != Ok("1") {
@@ -94,18 +137,35 @@ fn journal() -> Option<&'static Mutex<Journal>> {
                 .create_new(true)
                 .open(directory.join(format!("client-probe-{}.jsonl", std::process::id())))
                 .ok()?;
-            Some(Mutex::new(Journal {
+            let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
+            let (finished_tx, finished) = mpsc::channel();
+            let admission = Arc::new(Mutex::new(Admission {
+                sender: Some(sender),
+                terminal: None,
+            }));
+            let worker_admission = Arc::clone(&admission);
+            let mut journal = Journal {
                 file,
                 sequence: 0,
                 bytes: 0,
-                state: JournalState::Open,
-            }))
+                domain: key(super::process_clock_domain_id()),
+            };
+            thread::Builder::new()
+                .name("client-probe-observations".into())
+                .spawn(move || {
+                    let _ = journal.drain(receiver, &worker_admission);
+                    drop(journal);
+                    let _ = finished_tx.send(());
+                })
+                .ok()?;
+            Some(Probe { admission, finished: Mutex::new(finished) })
         })
         .as_ref()
 }
 
+/// Prepare the writer on the cold/owner path; a destination alone never arms it.
 pub fn enabled() -> bool {
-    journal().is_some()
+    probe().is_some()
 }
 
 /// FNV-1a identity only, never a content digest or proof of uniqueness.
@@ -131,6 +191,7 @@ pub fn instance() -> u64 {
 /// thread key, turn key, operation key, and four owner-defined numeric values.
 /// Stages 100/101/102 = runtime ready/shutdown/join; 110/111/112 = facade;
 /// 120 = extension warning enqueue outcome; 121 = public client receipt.
+/// A hot-boundary record offers to the bounded writer, not to the filesystem.
 pub fn record(
     stage: u64,
     connection: u64,
@@ -140,50 +201,35 @@ pub fn record(
     values: [u64; 4],
 ) {
     // Only the journal owner can publish terminal stages.
-    if matches!(stage, OVERFLOW_STAGE | SEAL_STAGE) {
+    if matches!(stage, OVERFLOW_STAGE | SEAL_STAGE) || matches!(JOURNAL.get(), Some(None)) {
         return;
     }
-    let Some(journal) = journal() else { return };
-    // No async suspension or other owner lock is held inside this critical section.
-    let Ok(mut journal) = journal.lock() else {
-        return;
-    };
-    if journal.state != JournalState::Open {
-        return;
-    }
-    let mut row = journal.row(stage, connection, thread, turn, operation, values);
-    let Ok(bytes) = encode_row(&row) else {
-        journal.state = JournalState::Failed;
-        return;
-    };
-    if journal.bytes + bytes.len() as u64 > MAX_BYTES - TERMINAL_ROW_RESERVE {
-        row[5] = OVERFLOW_STAGE;
-        if let Ok(overflow) = encode_row(&row) {
-            let _ = journal.append(&overflow);
+    let at_ns = now_ns();
+    let Some(probe) = probe() else { return };
+    let Ok(mut admission) = probe.admission.lock() else { return };
+    let Some(sender) = &admission.sender else { return };
+    let event = Event { at_ns, stage, connection, thread, turn, operation, values };
+    if let Err(error) = sender.try_send(event) {
+        if let mpsc::TrySendError::Full(event) = error {
+            admission.terminal = Some(Terminal::Overflow(event));
         }
-        journal.state = JournalState::Failed;
-        return;
+        // Close the prefix after a handoff loss or writer failure.
+        admission.sender.take();
     }
-    let _ = journal.append(&bytes);
 }
 
 /// Finalize an existing journal after a normal, process-owned drain.
-/// A failed or poisoned journal is never sealed, and a failed seal is not retried.
+/// A failed or overflowing journal is never sealed. If the writer cannot
+/// finish within the shutdown budget, no seal is inferred by this operation.
 pub fn seal_after_normal_drain() {
-    let Some(Some(journal)) = JOURNAL.get() else {
-        return;
-    };
-    let Ok(mut journal) = journal.lock() else {
-        return;
-    };
-    if journal.state != JournalState::Open {
-        return;
+    let Some(Some(probe)) = JOURNAL.get() else { return };
+    let Ok(mut admission) = probe.admission.lock() else { return };
+    if admission.sender.is_some() {
+        admission.terminal = Some(Terminal::Seal);
+        admission.sender.take();
     }
-    let Ok(bytes) = encode_row(&journal.row(SEAL_STAGE, 0, 0, 0, 0, [0; 4])) else {
-        journal.state = JournalState::Failed;
-        return;
-    };
-    if journal.append(&bytes) {
-        journal.state = JournalState::Sealed;
+    drop(admission);
+    if let Ok(finished) = probe.finished.lock() {
+        let _ = finished.recv_timeout(DRAIN_TIMEOUT);
     }
 }

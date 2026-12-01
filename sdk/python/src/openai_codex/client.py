@@ -1063,11 +1063,24 @@ class CodexClient:
         )
 
     def model_list(self, include_hidden: bool = False) -> ModelListResponse:
-        return self.request(
-            "model/list",
-            {"includeHidden": include_hidden},
-            response_model=ModelListResponse,
-        )
+        with self._operation():
+            params: JsonObject = {"includeHidden": include_hidden}
+            response = self.request("model/list", params, response_model=ModelListResponse)
+            if response.next_cursor is None:
+                return response
+
+            data = list(response.data)
+            cursor = response.next_cursor
+            seen: set[str] = set()
+            while cursor is not None:
+                if cursor in seen:
+                    raise CodexError("model/list returned a repeated pagination cursor")
+                seen.add(cursor)
+                params["cursor"] = cursor
+                page = self.request("model/list", params, response_model=ModelListResponse)
+                data.extend(page.data)
+                cursor = page.next_cursor
+            return response.model_copy(update={"data": data, "next_cursor": None})
 
     def request_with_retry_on_overload(
         self,

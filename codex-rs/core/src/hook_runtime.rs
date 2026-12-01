@@ -25,8 +25,11 @@ use codex_hooks::SubagentHookContext;
 use codex_hooks::UserPromptSubmitRequest;
 use codex_otel::HOOK_RUN_DURATION_METRIC;
 use codex_otel::HOOK_RUN_METRIC;
+use codex_protocol::items::HookPromptFragment;
 use codex_protocol::items::TurnItem;
 use codex_protocol::items::UserMessageItem;
+use codex_protocol::items::build_hook_prompt_message;
+use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::CodexErrorInfo;
@@ -40,6 +43,7 @@ use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::WarningEvent;
 use codex_thread_store::ReadThreadParams;
+use codex_utils_output_truncation::approx_token_count;
 use serde_json::Value;
 use tracing::instrument;
 
@@ -178,8 +182,9 @@ pub(crate) async fn run_pre_tool_use_hooks(
         mcp_tool_name: tool_name.mcp_tool_name(),
         tool_use_id,
         tool_input: tool_input.clone(),
-        turn_tool_calls: turn_context.dispatched_tool_names(),
+        turn_tool_calls: Vec::new(),
     };
+    let history_count = turn_context.dispatched_tool_count();
     let preview_runs = hooks.preview_pre_tool_use(&request);
     emit_hook_started_events(sess, turn_context, preview_runs).await;
 
@@ -189,8 +194,25 @@ pub(crate) async fn run_pre_tool_use_hooks(
         block_reason,
         additional_contexts,
         updated_input,
-    } = hooks.run_pre_tool_use(request).await;
+    } = hooks
+        .run_pre_tool_use_with_tool_history(request, || {
+            turn_context.dispatched_tool_names(history_count)
+        })
+        .await;
     emit_hook_completed_events(sess, turn_context, hook_events).await;
+    // Reserve budget for the controlling denial before optional context.
+    let block_reason = if should_block {
+        prepare_hook_feedback(
+            sess,
+            turn_context,
+            "pre_tool_use_denial",
+            "tool",
+            block_reason,
+        )
+        .await
+    } else {
+        None
+    };
     if let Err(error) = record_additional_contexts(sess, turn_context, additional_contexts).await {
         return PreToolUseHookResult::Blocked(format!("Could not record hook context: {error}"));
     }
@@ -257,7 +279,16 @@ pub(crate) async fn run_permission_request_hooks(
     } = hooks.run_permission_request(request).await;
     emit_hook_completed_events(sess, turn_context, hook_events).await;
 
-    decision
+    match decision {
+        Some(PermissionRequestDecision::Deny { message }) => {
+            let message = admit_hook_feedback(
+                sess, turn_context, "permission_request_denial", "tool", message,
+            )
+            .await;
+            Some(PermissionRequestDecision::Deny { message })
+        }
+        decision => decision,
+    }
 }
 
 /// Runs matching `PostToolUse` hooks after a tool has produced a successful output.
@@ -299,6 +330,11 @@ pub(crate) async fn run_post_tool_use_hooks(
     emit_hook_started_events(sess, turn_context, preview_runs).await;
 
     let mut outcome = hooks.run_planned_post_tool_use(plan, request).await;
+    let feedback_role = if outcome.should_block { "developer" } else { "tool" };
+    outcome.feedback_message = prepare_hook_feedback(
+        sess, turn_context, "post_tool_use_feedback", feedback_role, outcome.feedback_message,
+    )
+    .await;
     if let Some(stop_reason) = &outcome.stop_reason {
         let _ = turn_context.post_tool_stop_reason.set(stop_reason.clone());
     }
@@ -376,6 +412,23 @@ pub(crate) async fn run_turn_stop_hooks(
 
     let mut outcome = hooks.run_stop(request, dispatched_mcp_servers).await;
     emit_hook_completed_events(sess, turn_context, std::mem::take(&mut outcome.hook_events)).await;
+    match admit_stop_hook_fragments(
+        sess,
+        turn_context,
+        std::mem::take(&mut outcome.continuation_fragments),
+    )
+    .await
+    {
+        Ok(fragments) => outcome.continuation_fragments = fragments,
+        Err(()) => {
+            // Keep the block, but do not resample with an incomplete set of directives
+            // or tell the model to fetch a source that was not retained.
+            outcome.block_reason = Some(
+                "Required Stop hook feedback could not be retained; recovery is unavailable."
+                    .to_string(),
+            );
+        }
+    }
     TurnStopHookOutcome { stop: outcome }
 }
 
@@ -901,6 +954,16 @@ fn single_developer_input_text(item: &ResponseItem) -> Option<&str> {
     }
 }
 
+pub(crate) fn post_tool_rejection_context_items(rejections: Vec<String>) -> Vec<ResponseItem> {
+    // The hook-supplied reason was separately admitted. Keep the fixed control
+    // message visible even when there is no budget left for optional context:
+    // the tool already ran and its side effects were not undone.
+    rejections
+        .into_iter()
+        .map(|text| ContextualUserFragment::into(HookAdditionalContext::new(text)))
+        .collect()
+}
+
 pub(crate) async fn prepare_additional_context_items(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
@@ -913,72 +976,201 @@ pub(crate) async fn prepare_additional_context_items(
         let mut budget = turn_context.hook_context_budget.lock().await;
         additional_context_messages_with_budget(additional_contexts, &mut budget)
     };
-    let omitted = omitted_contexts.len();
-    if omitted > 0 {
-        // Retain outside the shared budget lock. A blocked/failed store must not hold
-        // admission hostage, and failure must still leave model-visible disclosure.
-        let recovery = sess
-            .retain_context_source(
-                "hook_additional_context",
-                serde_json::json!(
-                    omitted_contexts
-                        .into_iter()
-                        .map(|text| { serde_json::json!({"role": "developer", "text": text}) })
-                        .collect::<Vec<_>>()
-                ),
-            )
-            .await;
-        if let Err(error) = &recovery {
-            tracing::warn!(%error, "could not retain omitted hook context");
-        }
-        messages.push(hook_context_omission_notice(
-            omitted,
-            recovery.as_ref().ok(),
-        ));
-        sess.send_event(
+    if !omitted_contexts.is_empty() {
+        let omitted = omitted_contexts.len();
+        let (notice, _) = retain_omitted_hook_source(
+            sess,
             turn_context,
-            EventMsg::Warning(WarningEvent {
-                message: format!(
-                    "Omitted {omitted} hook context fragment(s) because the shared context budget was exhausted."
-                ),
-            }),
+            "hook_additional_context",
+            omitted,
+            omitted_contexts
+                .into_iter()
+                .map(|(index, text)| {
+                    serde_json::json!({"role": "developer", "text": text, "source_index": index})
+                })
+                .collect(),
         )
         .await;
+        messages.push(ContextualUserFragment::into(RenderedContextFragment::new(
+            "developer", notice,
+        )));
     }
     messages
 }
 
-// A separate bounded control envelope cannot be consumed by optional hook bodies.
+// Keep the existing per-fragment limit in addition to the shared turn budget.
+const HOOK_OUTPUT_TOKEN_LIMIT: usize = 2_500;
+// Recovery controls are separate from optional hook bodies.
 const HOOK_CONTEXT_CONTROL_BYTES: usize = 1024;
 
-fn hook_context_omission_notice(omitted: usize, recovery: Option<&Value>) -> ResponseItem {
+async fn retain_omitted_hook_source(
+    sess: &Arc<Session>,
+    turn_context: &Arc<TurnContext>,
+    source: &str,
+    omitted: usize,
+    items: Vec<Value>,
+) -> (String, bool) {
+    // Never hold the turn admission lock across artifact storage or event emission.
     let prefix = format!(
-        "Omitted {omitted} whole hook context fragment(s) due to the context budget; no partial instructions were admitted. "
+        "Omitted {omitted} whole hook fragment(s) due to the context budget; no partial instructions were admitted. "
     );
-    let mut notice = match recovery {
-        Some(recovery) => format!(
-            "{prefix}Recover the exact source before acting on it; preserve its original role/authority, not fresh verification. Recovery: {recovery}"
-        ),
-        None => format!("{prefix}Recovery unavailable; the missing context remains unresolved."),
+    let items = Value::Array(items);
+    let recovery = match sess.retain_context_source_ref(source, &items).await {
+        Ok(recovery) => Ok(recovery),
+        Err(error) => {
+            tracing::warn!(%error, source, "could not retain omitted hook context in session artifacts");
+            // Do not retry the hook or lose the original when only the
+            // session artifact store failed. The private spool is best effort
+            // and short-lived, so use it only after durable retention fails.
+            retain_hook_source_in_spool(sess, source, &items).await
+        }
     };
-    if notice.len() > HOOK_CONTEXT_CONTROL_BYTES {
-        notice = format!("{prefix}Recovery unavailable: source locator exceeds the control limit.");
+    let (notice, recoverable) = match recovery {
+        Ok(recovery) => {
+            let notice = format!(
+                "{prefix}Recover the exact source before acting on it; preserve its original role/authority. Recovery: {recovery}"
+            );
+            if notice.len() <= HOOK_CONTEXT_CONTROL_BYTES {
+                (notice, true)
+            } else {
+                (format!("{prefix}Recovery locator exceeds the control limit; context remains unresolved."), false)
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, source, "could not retain omitted hook context in the fallback spool");
+            (format!("{prefix}Recovery unavailable; the missing context remains unresolved."), false)
+        }
+    };
+    sess.send_event(
+        turn_context,
+        EventMsg::Warning(WarningEvent {
+            message: if recoverable {
+                format!("{source}: omitted {omitted} hook fragment(s) from inline context; complete source retained.")
+            } else {
+                format!("{source}: omitted {omitted} hook fragment(s); could not deliver a recovery locator.")
+            },
+        }),
+    )
+    .await;
+    (notice, recoverable)
+}
+
+async fn retain_hook_source_in_spool(
+    sess: &Arc<Session>,
+    source: &str,
+    items: &Value,
+) -> anyhow::Result<Value> {
+    let exact = serde_json::to_vec(&serde_json::json!({
+        "kind": "context_source",
+        "source": source,
+        "items": items,
+    }))?;
+    let path = codex_hooks::retain_hook_completion_output(sess.thread_id(), &exact).await?;
+    Ok(serde_json::json!({
+        "recovery_tool": "read_file",
+        "path": path.display().to_string(),
+        "retention": "temporary; recover now",
+    }))
+}
+
+async fn prepare_hook_feedback(
+    sess: &Arc<Session>,
+    turn_context: &Arc<TurnContext>,
+    source: &str,
+    role: &str,
+    text: Option<String>,
+) -> Option<String> {
+    Some(admit_hook_feedback(sess, turn_context, source, role, text?).await)
+}
+
+async fn admit_hook_feedback(
+    sess: &Arc<Session>,
+    turn_context: &Arc<TurnContext>,
+    source: &str,
+    role: &str,
+    text: String,
+) -> String {
+    if approx_token_count(&text) <= HOOK_OUTPUT_TOKEN_LIMIT
+        && turn_context.hook_context_budget.lock().await.try_take(&text)
+    {
+        return text;
     }
-    ContextualUserFragment::into(RenderedContextFragment::new("developer", notice))
+    retain_omitted_hook_source(
+        sess,
+        turn_context,
+        source,
+        1,
+        vec![serde_json::json!({"role": role, "text": text})],
+    )
+    .await
+    .0
+}
+
+async fn admit_stop_hook_fragments(
+    sess: &Arc<Session>,
+    turn_context: &Arc<TurnContext>,
+    fragments: Vec<HookPromptFragment>,
+) -> Result<Vec<HookPromptFragment>, ()> {
+    let mut admitted = Vec::new();
+    let mut omitted = Vec::new();
+    let mut notice_anchor = None;
+    {
+        let mut budget = turn_context.hook_context_budget.lock().await;
+        for (source_index, fragment) in fragments.into_iter().enumerate() {
+            if fragment.text.trim().is_empty() {
+                continue;
+            }
+            if approx_token_count(&fragment.text) <= HOOK_OUTPUT_TOKEN_LIMIT
+                && let Some(ResponseItem::Message { content, .. }) =
+                    build_hook_prompt_message(std::slice::from_ref(&fragment))
+                && let [ContentItem::InputText { text }] = content.as_slice()
+                && budget.try_take(text)
+            {
+                admitted.push(fragment);
+            } else {
+                notice_anchor.get_or_insert_with(|| (admitted.len(), fragment.hook_run_id.clone()));
+                omitted.push((source_index, fragment));
+            }
+        }
+    }
+    if let Some((index, hook_run_id)) = notice_anchor {
+        let (notice, recoverable) = retain_omitted_hook_source(
+            sess,
+            turn_context,
+            "stop_hook_feedback",
+            omitted.len(),
+            omitted
+                .into_iter()
+                .map(|(index, fragment)| serde_json::json!({
+                    "role": "user", "hook_run_id": fragment.hook_run_id, "text": fragment.text,
+                    "source_index": index,
+                }))
+                .collect(),
+        )
+        .await;
+        if !recoverable {
+            return Err(());
+        }
+        // The notice occupies the first omitted position. The artifact carries
+        // the original attribution for every omitted fragment.
+        admitted.insert(index, HookPromptFragment::from_single_hook(notice, hook_run_id));
+    }
+    Ok(admitted)
 }
 
 fn additional_context_messages_with_budget(
     additional_contexts: Vec<String>,
     budget: &mut ModelContextBudget,
-) -> (Vec<ResponseItem>, Vec<String>) {
+) -> (Vec<ResponseItem>, Vec<(usize, String)>) {
     let mut omitted = Vec::new();
     let messages = additional_contexts
         .into_iter()
-        .map(HookAdditionalContext::new)
-        .filter_map(|fragment| {
-            let text = fragment.render();
-            if !budget.try_take(&text) {
-                omitted.push(text);
+        .enumerate()
+        .filter_map(|(index, source)| {
+            let within_fragment_budget = approx_token_count(&source) <= HOOK_OUTPUT_TOKEN_LIMIT;
+            let text = HookAdditionalContext::new(source).render();
+            if !within_fragment_budget || !budget.try_take(&text) {
+                omitted.push((index, text));
                 return None;
             }
             Some(ContextualUserFragment::into(RenderedContextFragment::new(

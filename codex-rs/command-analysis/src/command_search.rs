@@ -223,7 +223,13 @@ pub fn skipped_hidden_rg_directories_with_cancellation(
         return Vec::new();
     }
     let roles = RgArgumentRoles::parse(&argv);
-    if !roles.searches || roles.hidden {
+    if !roles.searches || roles.hidden || roles.hidden_advice_has_unmodeled_filters {
+        return Vec::new();
+    }
+    // A hidden directory at rg's depth limit cannot expose a searched file:
+    // its first possible file is one level deeper. Explicit roots are depth 0
+    // and are already traversed by rg even when they are hidden.
+    if roles.max_depth.is_some_and(|depth| depth <= 1) {
         return Vec::new();
     }
     let roots = if roles.path_indices.is_empty() {
@@ -259,6 +265,7 @@ pub fn skipped_hidden_rg_directories_with_cancellation(
             walk.add_custom_ignore_filename(".rgignore");
         }
         walk.hidden(false)
+            .max_depth(roles.max_depth.map(|depth| depth - 1))
             .ignore(!roles.no_ignore_dot)
             .parents(!roles.no_ignore_parent)
             .git_ignore(!roles.no_ignore_vcs)
@@ -575,6 +582,8 @@ struct RgArgumentRoles<'a> {
     input_files: Vec<&'a str>,
     searches: bool,
     follows_links: bool,
+    max_depth: Option<usize>,
+    hidden_advice_has_unmodeled_filters: bool,
     no_ignore_global: bool,
     no_ignore_parent: bool,
     no_ignore_dot: bool,
@@ -646,15 +655,31 @@ impl<'a> RgArgumentRoles<'a> {
             "--files" => self.files_mode = true,
             "--type-list" => self.type_list = true,
             "-e" | "--regexp" => self.explicit_pattern = true,
-            "-f" | "--file" | "--ignore-file" => {
-                self.explicit_pattern |= flag != "--ignore-file";
-                if flag != "--ignore-file" && value == Some("-") {
+            "-f" | "--file" => {
+                self.explicit_pattern = true;
+                if value == Some("-") {
                     self.uses_stdin = true;
                 } else {
                     self.input_files.extend(value);
                 }
             }
+            "--ignore-file" => {
+                self.input_files.extend(value);
+                self.hidden_advice_has_unmodeled_filters = true;
+            }
+            "-d" | "--max-depth" | "--maxdepth" => {
+                self.max_depth = value.and_then(|value| value.parse().ok());
+                self.hidden_advice_has_unmodeled_filters |= self.max_depth.is_none();
+            }
+            // The diagnostic walk does not reconstruct rg's ordered glob,
+            // type or other explicit path filters. A candidate would not be
+            // attributable to --hidden alone, so do not run the walk.
+            "-g" | "--glob" | "--iglob" | "-t" | "--type" | "-T" | "--type-not"
+            | "--max-filesize" | "--one-file-system" => {
+                self.hidden_advice_has_unmodeled_filters = true;
+            }
             "-L" | "--follow" => self.follows_links = true,
+            "--no-follow" => self.follows_links = false,
             "-h" | "--help" | "-V" | "--version" | "--pcre2-version"
             | "--generate" => self.searches = false,
             _ => {}
@@ -669,6 +694,8 @@ impl<'a> RgArgumentRoles<'a> {
             input_files: Vec::new(),
             searches: true,
             follows_links: false,
+            max_depth: None,
+            hidden_advice_has_unmodeled_filters: false,
             no_ignore_global: false,
             no_ignore_parent: false,
             no_ignore_dot: false,

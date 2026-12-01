@@ -14,7 +14,6 @@ use codex_exec_server::HttpResponseBodyStream;
 use codex_http_client::HttpClientBuilder;
 use codex_protocol::protocol::McpAuthStatus;
 use futures::FutureExt;
-use futures::StreamExt;
 use futures::future::BoxFuture;
 use http::HeaderMap;
 use http::HeaderName;
@@ -27,8 +26,8 @@ use tracing::debug;
 
 use crate::oauth::StoredOAuthTokenStatus;
 use crate::oauth::oauth_token_status;
-use crate::oauth_http_client::MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES;
 use crate::oauth_http_client::OAuthHttpClientAdapter;
+use crate::oauth_http_client::read_oauth_response_body;
 use crate::utils::build_default_headers;
 use codex_config::types::AuthKeyringBackendKind;
 use codex_config::types::OAuthCredentialsStoreMode;
@@ -60,6 +59,18 @@ impl HttpClient for DiscoveryHttpClient {
         &self,
         params: HttpRequestParams,
     ) -> BoxFuture<'_, Result<HttpRequestResponse, ExecServerError>> {
+        async move {
+            let (mut response, body) = self.http_request_stream(params).await?;
+            response.body = read_oauth_response_body(body).await?.into();
+            Ok(response)
+        }
+        .boxed()
+    }
+
+    fn http_request_stream(
+        &self,
+        params: HttpRequestParams,
+    ) -> BoxFuture<'_, Result<(HttpRequestResponse, HttpResponseBodyStream), ExecServerError>> {
         async move {
             let client = match params.redirect_policy {
                 HttpRedirectPolicy::Follow => &self.follow_redirects,
@@ -97,33 +108,13 @@ impl HttpClient for DiscoveryHttpClient {
                     })
                 })
                 .collect();
-            let mut stream = response.bytes_stream();
-            let mut body = Vec::new();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|error| ExecServerError::HttpRequest(error.to_string()))?;
-                if chunk.len() > MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES - body.len() {
-                    return Err(ExecServerError::HttpRequest(format!(
-                        "OAuth HTTP response body exceeds {MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES} bytes"
-                    )));
-                }
-                body.extend_from_slice(&chunk);
-            }
-            Ok(HttpRequestResponse {
-                status,
-                headers,
-                body: body.into(),
-            })
-        }
-        .boxed()
-    }
-
-    fn http_request_stream(
-        &self,
-        _params: HttpRequestParams,
-    ) -> BoxFuture<'_, Result<(HttpRequestResponse, HttpResponseBodyStream), ExecServerError>> {
-        async {
-            Err(ExecServerError::Protocol(
-                "OAuth discovery client only supports buffered requests".to_string(),
+            Ok((
+                HttpRequestResponse {
+                    status,
+                    headers,
+                    body: Vec::new().into(),
+                },
+                HttpResponseBodyStream::local(response),
             ))
         }
         .boxed()
@@ -144,6 +135,7 @@ pub enum McpLoginRequirement {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpAuthState {
     Unsupported,
+    Unknown,
     LoggedOut(McpLoginRequirement),
     BearerToken,
     OAuth,
@@ -153,6 +145,8 @@ impl From<McpAuthState> for McpAuthStatus {
     fn from(value: McpAuthState) -> Self {
         match value {
             McpAuthState::Unsupported => Self::Unsupported,
+            // Keep the wire status compatible; status responses expose check errors separately.
+            McpAuthState::Unknown => Self::Unsupported,
             McpAuthState::LoggedOut(_) => Self::NotLoggedIn,
             McpAuthState::BearerToken => Self::BearerToken,
             McpAuthState::OAuth => Self::OAuth,
@@ -383,7 +377,7 @@ async fn discover_streamable_http_oauth_with_headers(
         Arc::new(
             OAuthHttpClientAdapter::new(Arc::new(http_client), url, default_headers)
                 .map_err(anyhow::Error::from_boxed)?
-                .with_buffered_responses(),
+                .with_timeout_cap(DISCOVERY_TIMEOUT),
         ),
     )
     .await?;

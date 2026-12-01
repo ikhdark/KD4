@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::Weak;
 use std::time::Instant;
 
 use codex_code_mode::CellId;
@@ -65,6 +66,7 @@ struct CellDispatchState {
     user_intent_epoch: u64,
     /// Plan fence of the authoring step; unset until the cell is bound.
     plan_sampling: Option<crate::plan_store::PlanSamplingRevision>,
+    parent_timing: Option<Weak<TurnTimingState>>,
     environment_scope: Option<(u64, Vec<codex_protocol::protocol::TurnEnvironmentSelection>)>,
     terminal: bool,
     pending_continuations: Vec<PendingOwnerDrainedContinuation>,
@@ -140,6 +142,19 @@ impl CodeModeDispatchBroker {
             .get_mut(cell_id)
         {
             cell.plan_sampling = plan_sampling;
+        }
+    }
+
+    pub(super) fn bind_cell_parent_timing(&self, cell_id: &CellId, timing: &Arc<TurnTimingState>) {
+        if let Some(cell) = self
+            .cells
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(cell_id)
+            && !cell.terminal
+            && cell.parent_timing.is_none()
+        {
+            cell.parent_timing = Some(Arc::downgrade(timing));
         }
     }
 
@@ -521,6 +536,7 @@ fn dispatch_gate(
             ready: watch::channel(false).0,
             user_intent_epoch: 0,
             plan_sampling: None,
+            parent_timing: None,
             environment_scope: None,
             terminal: false,
             pending_continuations: Vec::new(),
@@ -536,6 +552,7 @@ fn close_cell(cells: &Mutex<HashMap<CellId, CellDispatchState>>, cell_id: &CellI
     };
     let remove = cells.get_mut(cell_id).is_some_and(|cell| {
         cell.terminal = true;
+        cell.parent_timing = None;
         cell.ready.send_replace(false);
         cell.pending_continuations.is_empty()
     });
@@ -717,6 +734,30 @@ impl CodeModeSessionDelegate for CodeModeDispatchBroker {
                 }
             }
         })
+    }
+
+    fn nested_parent_joined(
+        &self,
+        cell_id: &CellId,
+        runtime_tool_call_id: &str,
+        suspended_at: Instant,
+        resumed_at: Instant,
+    ) {
+        let timing = self
+            .cells
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(cell_id)
+            .and_then(|cell| cell.parent_timing.as_ref())
+            .and_then(Weak::upgrade);
+        if let Some(timing) = timing {
+            timing.record_nested_parent_join(
+                cell_id.as_str(),
+                runtime_tool_call_id,
+                suspended_at,
+                resumed_at,
+            );
+        }
     }
 
     fn cell_closed(&self, cell_id: &CellId) {

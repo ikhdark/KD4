@@ -41,7 +41,7 @@ const REFRESH_PLAN_CONCURRENCY: usize = 4;
 pub(crate) async fn queue_strict_refresh(
     thread_manager: &Arc<ThreadManager>,
     config_manager: &ConfigManager,
-) -> io::Result<()> {
+) -> io::Result<String> {
     let refresh_id = refresh_trace_id();
     let started = std::time::Instant::now();
     if refresh_trace_enabled() { tracing::info!(target: "codex_plugin_refresh", phase = "requested", refresh_id, config_generation = config_manager.policy_generation(), kind = "strict"); }
@@ -78,13 +78,17 @@ pub(crate) async fn queue_strict_refresh(
             next_index += 1;
         }
     }
+    let request_id = uuid::Uuid::new_v4().to_string();
+    for (_, _, config) in &mut refreshes {
+        config.refresh_id = Some(request_id.clone());
+    }
     thread_manager
         .queue_mcp_server_refreshes_atomically(refreshes)
         .instrument(refresh_trace_span(refresh_id, None))
         .await
         .map_err(|err| io::Error::other(format!("failed to queue MCP refresh batch: {err}")))?;
     if refresh_trace_enabled() { tracing::info!(target: "codex_plugin_refresh", phase = "queued", refresh_id, config_generation = config_manager.policy_generation(), elapsed_us = started.elapsed().as_micros() as u64); }
-    Ok(())
+    Ok(request_id)
 }
 
 #[expect(
@@ -175,6 +179,7 @@ async fn build_refresh_config(
     let mcp_servers = codex_mcp::configured_mcp_servers(&mcp_config);
     if refresh_trace_enabled() { tracing::info!(target: "codex_plugin_refresh", phase = "materialized", config_generation = captured_generation, current_generation = config_manager.policy_generation(), server_count = mcp_servers.len(), elapsed_us = started.elapsed().as_micros() as u64); }
     Ok(McpServerRefreshConfig {
+        refresh_id: None,
         mcp_servers: serde_json::to_value(mcp_servers).map_err(io::Error::other)?,
         mcp_oauth_credentials_store_mode: serde_json::to_value(
             config.mcp_oauth_credentials_store_mode,

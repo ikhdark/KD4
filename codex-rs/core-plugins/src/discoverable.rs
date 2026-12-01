@@ -5,6 +5,8 @@ use codex_core_skills::config_rules::skill_config_rules_from_stack;
 use codex_login::CodexAuth;
 use codex_plugin::PluginId;
 use std::collections::HashSet;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use tracing::warn;
 
 use crate::OPENAI_API_CURATED_MARKETPLACE_NAME;
@@ -124,16 +126,37 @@ impl PluginsManager {
         // the installed/remote plugin loaders, which can wait on other owners.
         let mut discoverable_plugins = Vec::new();
         for (candidates, snapshot) in [(curated, curated_snapshot), (other, None)] {
-            for (marketplace_name, plugin) in candidates {
-                match self
-                    .tool_suggest_metadata_for_marketplace_plugin(
-                        &marketplace_name,
-                        &plugin,
-                        &skill_config_rules,
-                        snapshot.as_ref(),
-                    )
-                    .await
-                {
+            let next_candidate = AtomicUsize::new(0);
+            let resolve = || async {
+                let mut resolved = Vec::new();
+                loop {
+                    let index = next_candidate.fetch_add(1, Ordering::Relaxed);
+                    let Some((marketplace_name, plugin)) = candidates.get(index) else {
+                        break;
+                    };
+                    let metadata = self
+                        .tool_suggest_metadata_for_marketplace_plugin(
+                            marketplace_name,
+                            plugin,
+                            &skill_config_rules,
+                            snapshot.as_ref(),
+                        )
+                        .await;
+                    resolved.push((index, metadata));
+                }
+                resolved
+            };
+            // Work-conserving bounded fan-out without spawning tasks or adding a stream dependency.
+            let (first, second, third, fourth) =
+                tokio::join!(resolve(), resolve(), resolve(), resolve());
+            let mut resolved = first;
+            resolved.extend(second);
+            resolved.extend(third);
+            resolved.extend(fourth);
+            // Keep the previous candidate order for sort ties and diagnostics.
+            resolved.sort_unstable_by_key(|(index, _)| *index);
+            for (index, metadata) in resolved {
+                match metadata {
                     Ok(plugin) => {
                         discoverable_plugins.push(ToolSuggestDiscoverablePlugin {
                             id: plugin.config_name,
@@ -152,7 +175,7 @@ impl PluginsManager {
                     Err(err) => {
                         warn!(
                             "failed to load discoverable plugin suggestion {}: {err:#}",
-                            plugin.id
+                            candidates[index].1.id
                         );
                     }
                 }

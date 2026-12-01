@@ -14,7 +14,10 @@ use crate::DEFAULT_SPAWN_AGENT_REASONING_EFFORT;
 
 const SPAWN_AGENT_SERVICE_TIER_OVERRIDE_DESCRIPTION: &str =
     "Optional worker service tier: omit to use this chat's subagent tier when supported, otherwise inherit the root's live tier. `default` selects Standard, `priority` selects Fast. Set only when requested; an explicit override remains local to this worker and takes precedence over the chat preference.";
-const SPAWN_AGENT_V2_FULL_HISTORY_OVERRIDE_GUIDANCE: &str = "Full-history forks (`fork_turns=\"all\"`) are disabled by default; prefer `none` or an integer from 1 through 5.";
+// JSON Schema patterns use ECMAScript syntax; these are the Unicode White_Space
+// characters removed by Rust's str::trim (not ECMAScript's different \s set).
+const TRIM_WHITESPACE: &str =
+    r"\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000";
 /// `message` and the aliases the V2 handler accepts for the same task text.
 /// Keep these plaintext: durable objectives are rendered inside ordinary capsule
 /// or history-bootstrap text, not delivered as Responses EncryptedContent.
@@ -142,9 +145,20 @@ pub fn create_spawn_agent_tool_v2(options: SpawnAgentToolOptions) -> ToolSpec {
                 SPAWN_AGENT_V2_MESSAGE_FIELDS
                     .into_iter()
                     .chain(std::iter::once("assignment"))
-                    .map(|field| JsonSchema {
-                        required: Some(vec![field.to_string()]),
-                        ..JsonSchema::object(BTreeMap::new(), None, None)
+                    .map(|field| JsonSchema::object(BTreeMap::new(), Some(vec![field.into()]), None))
+                    .collect(),
+            ),
+            // Both fields are objects in the enclosing schema. Check the pair
+            // independently so compact_handoff cannot hide a second task form.
+            any_of: Some(
+                ["assignment", "compact_handoff"]
+                    .into_iter()
+                    .map(|field| {
+                        JsonSchema::object(
+                            BTreeMap::from([(field.into(), JsonSchema::null(None))]),
+                            None,
+                            None,
+                        )
                     })
                     .collect(),
             ),
@@ -258,7 +272,7 @@ pub fn create_followup_task_tool() -> ToolSpec {
 pub fn create_wait_agent_tool_v2(options: WaitAgentTimeoutOptions) -> ToolSpec {
     ToolSpec::Function(ResponsesApiTool {
         name: "wait_agent".to_string(),
-        description: "Wait in-turn. Supply nonempty targets (child task names or thread IDs) for selected-child completion subscriptions; completion_mode is any (default), ready, or all. Pins current producer attempts, returns durable terminal outcomes and exact result_recovery references, not deliverable acceptance. For repeated any or ready waits, remove returned terminal attempts from the next target set; pending means not returned by this call, not necessarily still running. Repeating an already-terminal target may return immediately again; include it again only for a newly admitted follow-up attempt or intentional recovery. No status polling, mailbox consumption, cursor advancement or worker cancellation; cancellation/deadline returns partial outcomes and pending obligations. Independent of unrelated mail; omit targets for the existing progress/input wait. mailbox_only:true waits for mailbox, deferred-result or new user input even when descendants settled. Default progress mode returns at the first event, not necessarily completion, or immediately when owned assignments settled. On input wake return from the exec cell and process input. Empty typed_deltas alone is not a reason to wait again. Default-mode admission bookkeeping and delivered completion events are folded internally. Omit cursor to retain position; supply one only to replay. Message content arrives on your next request."
+        description: "Wait in-turn. Supply nonempty targets (child task names or thread IDs) for selected-child completion subscriptions; completion_mode is any (default), ready, or all. Pins current producer attempts, returns durable terminal outcomes and exact result_recovery references, not deliverable acceptance. For repeated any or ready waits, remove returned terminal attempts from the next target set; pending means not returned by this call, not necessarily still running. Repeating an already-terminal target may return immediately again; include it again only for a newly admitted follow-up attempt or intentional recovery. No status polling, mailbox consumption, cursor advancement or worker cancellation; cancellation/deadline returns partial outcomes and pending obligations. Independent of unrelated mail; omit targets for the existing progress/input wait. mailbox_only:true waits for mailbox, deferred-result or new user input even when descendants settled. Default progress mode returns at the first event, not necessarily completion, or immediately when owned assignments settled. On input wake return from the exec cell and process input. Empty typed_deltas alone is not a reason to wait again. Default-mode admission bookkeeping and delivered completion events are folded internally. Acceptance and dependency waits return a distinct readiness delta when observed; input or deadlines may wake them first. Omit cursor to continue from the automatically retained position; supply one only to replay. Message content arrives on your next request."
             .to_string(),
         strict: false,
         defer_loading: None,
@@ -276,10 +290,10 @@ pub fn create_list_agents_tool() -> ToolSpec {
         )),
     )]);
     properties.insert("compact".into(), JsonSchema::boolean(Some(
-        "Omit repeated task-message previews; status, results, failures and required actions remain complete. Default false.".into(),
+        "Omit repeated task-message previews; ordinary terminal reports stay inline and oversized reports have exact recovery. Default false.".into(),
     )));
     properties.insert("status_only".into(), JsonSchema::boolean(Some(
-        "Opt in to liveness polling without task previews or completed report/surfaced-result bodies. Completed statuses become distinct completed/completed_with_surface strings with exact immutable completed_report_recovery arguments. If report retention fails, completed reports remain inline. Errors, stopped reports, blockers and required actions remain complete. Default false.".into(),
+        "Opt in to liveness polling without task previews or completed report/surfaced-result bodies. Completed statuses become distinct completed/completed_with_surface strings with exact immutable completed_report_recovery arguments. If report retention fails, full reports remain inline. Errors and stopped reports keep their classification; only oversized report bodies move to recovery. Default false.".into(),
     )));
     properties.insert("since_revision".into(), JsonSchema::string(Some(
         "Prior visible-view revision for the same root, prefix, compact and status_only modes. An exact match returns unchanged:true with empty arrays (retain the previous visible snapshot); otherwise a replacement snapshot includes additions and deletions. Omitted task previews do not affect this revision. Omitted reports have a separate canonical completed_report_recovery identity, returned even when the visible view is unchanged.".into(),
@@ -288,7 +302,7 @@ pub fn create_list_agents_tool() -> ToolSpec {
     ToolSpec::Function(ResponsesApiTool {
         name: "list_agents".to_string(),
         description:
-            "List live agents in the current root thread tree, including /root and possibly the caller. For subagent cancellation, select only the intended active descendants; do not forward every returned row to interrupt_agent. For routine liveness polling use status_only:true and reuse since_revision; terminal reports are delivered automatically. Full details remain the default, and compact:true alone preserves final results. Recover omitted reports with completed_report_recovery through the advertised read_tool_output entrypoint; for a current full snapshot request status_only:false with a targeted path_prefix and no since_revision before waking the worker just to resend text. Revisions and completed lifecycle statuses do not certify source freshness or task completion."
+            "List live agents in the current root thread tree, including /root and possibly the caller. For subagent cancellation, select only the intended active descendants; do not forward every returned row to interrupt_agent. For routine liveness polling use status_only:true and reuse since_revision; terminal reports are delivered automatically. Full details remain the default for small reports; large terminal reports use exact recovery even in a full view. Recover omitted reports with completed_report_recovery through the advertised read_tool_output entrypoint; for a current snapshot request status_only:false with a targeted path_prefix and no since_revision before waking the worker just to resend text. Revisions and completed lifecycle statuses do not certify source freshness or task completion."
                 .to_string(),
         strict: false,
         defer_loading: None,
@@ -403,6 +417,7 @@ fn spawn_agent_output_schema_v2(hide_agent_metadata: bool) -> Value {
         "properties": {
             "task_name": {"type": "string"},
             "assignment_id": {"type": "string"},
+            "attempt_id": {"type": "string", "description": "Exact initial attempt of the spawned assignment."},
             "integration_plan": integration_plan,
             "coverage_id": {"type": "string", "description": "Parent-owned plan inventory ID for the dispatch; worker admission does not resolve it."},
             "effective_capabilities": {"type": "object", "description": "Launch-time backend/model/workspace and inherited restriction snapshot; configuration_revision binds its identity. Advisory only, never a permission grant."},
@@ -431,12 +446,12 @@ fn spawn_agent_output_schema_v2(hide_agent_metadata: bool) -> Value {
                 }
             }
         },
-        "required": ["task_name", "assignment_id", "integration_plan", "overlap_warnings"],
+        "required": ["task_name", "assignment_id", "attempt_id", "integration_plan", "overlap_warnings"],
         "additionalProperties": false
     });
     if !hide_agent_metadata {
         spawned["properties"]["nickname"] = json!({"type": ["string", "null"]});
-        spawned["required"] = json!(["task_name", "nickname", "assignment_id", "integration_plan", "overlap_warnings"]);
+        spawned["required"] = json!(["task_name", "nickname", "assignment_id", "attempt_id", "integration_plan", "overlap_warnings"]);
     }
     spawned
 }
@@ -456,7 +471,7 @@ fn list_agents_output_schema() -> Value {
                             "description": "Canonical task name for the agent when available, otherwise the agent id."
                         },
                         "agent_status": {
-                            "description": "Last known lifecycle status, not task acceptance. Only status_only:true replaces completed bodies with distinct status strings; see completed_report_recovery for exact full recovery.",
+                            "description": "Last known lifecycle status, not task acceptance. Status-only mode and the inline report budget can replace completed bodies with distinct status strings; use completed_report_recovery for exact full recovery.",
                             "oneOf": [
                                 agent_status_output_schema(),
                                 { "type": "string", "enum": ["completed", "completed_with_surface"] }
@@ -498,7 +513,7 @@ fn list_agents_output_schema() -> Value {
             "task_text_recovery": { "type": ["string", "null"] },
             "completed_report_recovery": {
                 "type": "object",
-                "description": "Exact immutable completed statuses captured by this call, including final messages and authoritative surfaced values. Its canonical_sha256 identifies omitted content independently of the visible revision and can change on unchanged:true. Invoke tool through its advertised namespace with these arguments and follow any continuation; the artifact is caller-thread scoped and survives later report changes or agent deletion.",
+                "description": "Exact immutable terminal statuses omitted by this call, including final messages, surfaced values, and any over-budget failure or stop details. Its canonical_sha256 identifies omitted content independently of the visible revision and can change on unchanged:true. Invoke tool through its advertised namespace with these arguments and follow any continuation; the artifact is caller-thread scoped and survives later report changes or agent deletion.",
                 "properties": {
                     "tool": { "type": "string", "enum": ["read_tool_output"] },
                     "arguments": {
@@ -537,7 +552,100 @@ fn list_agents_output_schema() -> Value {
 
 
 
+fn wait_readiness_deltas_schema(field: &str, readiness: Value) -> Value {
+    json!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {(field): readiness},
+            "required": [field],
+            "additionalProperties": false
+        },
+        "minItems": 1,
+        "maxItems": 1
+    })
+}
+
 fn wait_output_schema_v2() -> Value {
+    let acceptance_target = json!({
+        "type": "object",
+        "properties": {
+            "assignment_id": {"type": "string"},
+            "attempt_id": {"type": "string"},
+            "criterion_ids": {"type": "array", "items": {"type": "string"}}
+        },
+        "required": ["assignment_id", "attempt_id", "criterion_ids"],
+        "additionalProperties": false
+    });
+    let assessment = json!({
+        "type": "object",
+        "properties": {
+            "criterion_id": {"type": "string"},
+            "satisfied": {"type": "boolean"},
+            "reason": {"type": "string"}
+        },
+        "required": ["criterion_id", "satisfied", "reason"],
+        "additionalProperties": false
+    });
+    let acceptance = wait_readiness_deltas_schema("acceptance_readiness", json!({
+        "type": "object",
+        "properties": {
+            "cursor": {"type": "string", "description": "Pass as acceptance_cursor to wait for distinct satisfaction."},
+            "satisfied": {"type": "boolean"},
+            "observations": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "target": acceptance_target,
+                        "criteria": {"type": "array", "items": assessment}
+                    },
+                    "required": ["target", "criteria"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "required": ["cursor", "satisfied", "observations"],
+        "additionalProperties": false
+    }));
+    let blocker = json!({
+        "type": "object",
+        "properties": {
+            "assignment_id": {"type": "string"},
+            "state": {"enum": ["unknown", "self_reference", "cyclic", "incomplete", "blocked", "failed", "violated", "abandoned"]},
+            "detail": {"type": "string"}
+        },
+        "required": ["assignment_id", "state", "detail"],
+        "additionalProperties": false
+    });
+    let dependency = wait_readiness_deltas_schema("dependency_readiness", json!({
+        "type": "object",
+        "properties": {
+            "assignment_id": {"type": "string"},
+            "attempt_id": {"type": "string"},
+            "revision": {"type": "integer", "description": "Observation revision, not permission to reuse authority."},
+            "cursor": {"type": "string", "description": "Pass as dependency_cursor to wait for a change."},
+            "ready": {"type": "boolean"},
+            "blockers": {"type": "array", "items": blocker}
+        },
+        "required": ["assignment_id", "attempt_id", "revision", "cursor", "ready", "blockers"],
+        "additionalProperties": false
+    }));
+    let progress = json!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {
+                "assignment_id": {"type": "string"},
+                "thread_id": {"type": "string"}
+            },
+            "anyOf": [
+                {"type": "object", "required": ["assignment_id"]},
+                {"type": "object", "required": ["thread_id"]}
+            ],
+            "additionalProperties": true
+        }
+    });
     json!({
         "type": "object",
         "properties": {
@@ -551,29 +659,41 @@ fn wait_output_schema_v2() -> Value {
             },
             "completion": {
                 "type": "object",
-                "description": "Selected-child result: reason completed/cancelled/timed_out, mode any/all, terminal outcomes with exact attempt recovery, pending bindings (or unresolved_targets during setup), acceptance:not_evaluated. Completed is lifecycle only.",
+                "description": "Selected-child result: reason completed/cancelled/timed_out, mode any/ready/all, terminal outcomes with exact attempt recovery, pending bindings (or unresolved_targets during setup), acceptance:not_evaluated. Completed is lifecycle only.",
                 "properties": {
                     "reason": {"enum": ["completed", "cancelled", "timed_out"]},
-                    "mode": {"enum": ["any", "all"]},
+                    "mode": {"enum": ["any", "ready", "all"]},
                     "outcomes": {"type": "array", "items": {"type": "object", "additionalProperties": true}},
                     "pending": {"type": "array", "items": {"type": "object", "additionalProperties": true}},
                     "unresolved_targets": {"type": "array", "items": {"type": "string"}},
                     "acceptance": {"const": "not_evaluated"}
                 },
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "properties": {"unresolved_targets": {"type": "null"}},
+                        "required": ["pending"]
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "reason": {"enum": ["cancelled", "timed_out"]},
+                            "outcomes": {"type": "array", "maxItems": 0},
+                            "pending": {"type": "null"}
+                        },
+                        "required": ["unresolved_targets"]
+                    }
+                ],
                 "required": ["reason", "mode", "outcomes", "acceptance"],
                 "additionalProperties": false
             },
             "cursor": {
                 "type": ["string", "null"],
-                "description": "Durable typed-task wake cursor to pass to the next wait."
+                "description": "Durable wake position. Omit cursor on ordinary progress waits to continue automatically. Supply an explicit cursor only to replay from that position; readiness modes have their own cursors."
             },
             "typed_deltas": {
-                "type": "array",
-                "description": "Durable typed-task deltas after the supplied cursor.",
-                "items": {
-                    "type": "object",
-                    "additionalProperties": true
-                }
+                "description": "Ordinary progress deltas, or one readiness observation at index 0. Input or a deadline can wake the call before an observation.",
+                "oneOf": [progress, acceptance, dependency]
             },
             "truncated_count": {
                 "type": "integer",
@@ -650,9 +770,15 @@ fn spawn_agent_common_properties_v2() -> BTreeMap<String, JsonSchema> {
         ),
         (
             "fork_turns".to_string(),
-            JsonSchema::string(Some(format!(
-                "Optional fork mode. Omitted or `none` creates a lineage-preserving TaskCapsule fork with no parent conversation; prefer this for self-contained tasks. Use the smallest sufficient integer string from 1 through 5 only when prior conversation is needed. {SPAWN_AGENT_V2_FULL_HISTORY_OVERRIDE_GUIDANCE}"
-            ))),
+            JsonSchema {
+                // Match the handler's trim, ASCII case folding and usize parsing.
+                pattern: Some(format!(
+                    r"^[{TRIM_WHITESPACE}]*(?:(?:[nN][oO][nN][eE]|[aA][lL][lL]|\+?0*[1-5])[{TRIM_WHITESPACE}]*)?$"
+                )),
+                ..JsonSchema::string(Some(
+                    "Omit or use \"none\" for a lineage-preserving TaskCapsule fork without parent conversation; prefer this for self-contained tasks. If prior conversation is needed, use the smallest sufficient string \"1\" through \"5\". \"all\" requires the disabled-by-default full-history override.".into()
+                ))
+            },
         ),
         (
             "service_tier".to_string(),
@@ -680,8 +806,71 @@ pub fn criterion_evidence_policy_schema() -> JsonSchema {
     JsonSchema::object(BTreeMap::from([
         ("kind".into(), JsonSchema::string_enum(vec![json!("report_only"), json!("source_inspection"), json!("validation_execution")], Some("Declared assurance, not inferred coverage. Omission of the entire policy leaves a legacy claim unverified.".into()))),
         ("required_evidence".into(), JsonSchema::string(Some("Exact assignment required_evidence entry supporting this criterion; required for inspection/execution, omitted or null for report_only.".into())).allow_null()),
-        ("freshness".into(), JsonSchema::string_enum(vec![json!("current"), json!("historical")], Some("Defaults to current. Current source acquisition is rehashed. Current validation_execution requires an exact required_evidence command and a matching native input-bound receipt. Relative source operands are resolved from the assignment repository root; use an absolute operand for launches from another directory. Parent exec attaches successful native evidence to matching active attempts; unbound receipts can only establish historical execution. Choose historical only for an explicitly historical execution requirement, never to weaken a current-correctness requirement.".into()))),
+        ("freshness".into(), JsonSchema::string_enum(vec![json!("current"), json!("historical")], Some("Defaults to current. Current source acquisition is rehashed. Current validation_execution requires an exact required_evidence command and a matching native input-bound receipt. Relative source operands are resolved from the assignment repository root; use an absolute operand for launches from another directory. A worker's successful native exec can attach current proof only to its own declared, active attempt. Parent exec can also attach successful native evidence to matching active attempts; unbound receipts can only establish historical execution. Choose historical only for an explicitly historical execution requirement, never to weaken a current-correctness requirement.".into()))),
     ]), Some(vec!["kind".into()]), Some(false.into()))
+}
+
+fn nonblank_text_schema() -> JsonSchema {
+    JsonSchema {
+        min_length: Some(1),
+        pattern: Some(format!("[^{TRIM_WHITESPACE}]")),
+        ..JsonSchema::string(None)
+    }
+}
+
+fn assignment_role_constraints() -> Vec<JsonSchema> {
+    [
+        ("worker", true, None),
+        ("architect", false, None),
+        ("explorer", false, None),
+        ("reviewer", false, Some("review")),
+        ("verifier", false, Some("verification")),
+        ("integrator", true, Some("integration")),
+    ]
+    .into_iter()
+    .map(|(role, writable, relation_kind)| {
+        let mut properties = BTreeMap::from([
+            ("role".into(), JsonSchema::string_enum(vec![json!(role)], None)),
+            ("write_scope".into(), JsonSchema {
+                min_items: writable.then_some(1),
+                max_items: (!writable).then_some(0),
+                ..JsonSchema::default()
+            }),
+        ]);
+        let mut required = Vec::new();
+        if writable {
+            // The owned source criterion must bind at least one declared entry.
+            properties.insert("required_evidence".into(), JsonSchema {
+                min_items: Some(1),
+                ..JsonSchema::default()
+            });
+        }
+        // Omission selects the worker. Only workers can reference an architecture contract.
+        if role != "worker" {
+            required.push("role".into());
+            properties.insert("architecture_contract_ref".into(), JsonSchema::null(None));
+        }
+        let relation = if let Some(kind) = relation_kind {
+            required.push("relation".into());
+            JsonSchema::object(
+                BTreeMap::from([
+                    ("kind".into(), JsonSchema::string_enum(vec![json!(kind)], None)),
+                    ("target_assignment_ids".into(), JsonSchema {
+                        max_items: (kind != "integration").then_some(1),
+                        ..JsonSchema::default()
+                    }),
+                ]),
+                None,
+                None,
+            )
+        } else {
+            // The outer relation schema requires an object when supplied.
+            JsonSchema::null(None)
+        };
+        properties.insert("relation".into(), relation);
+        JsonSchema::object(properties, (!required.is_empty()).then_some(required), None)
+    })
+    .collect()
 }
 
 fn writable_assignment_schema() -> JsonSchema {
@@ -722,8 +911,8 @@ fn writable_assignment_schema() -> JsonSchema {
     let policy = JsonSchema::one_of(vec![source_policy, validation_policy, report_policy], Some(
         "Writable assignments must retain owned source_inspection. A current validation_execution criterion can additionally bind native input-bound validation evidence; other verification can be recorded as report_only.".into()));
     let criterion = JsonSchema::object(BTreeMap::from([
-        ("id".into(), JsonSchema::string(None)),
-        ("text".into(), JsonSchema::string(None)),
+        ("id".into(), nonblank_text_schema()),
+        ("text".into(), nonblank_text_schema()),
         ("evidence_policy".into(), policy),
     ]), Some(vec!["id".into(), "text".into(), "evidence_policy".into()]), Some(false.into()));
     let paths = JsonSchema::object(BTreeMap::from([
@@ -736,7 +925,10 @@ fn writable_assignment_schema() -> JsonSchema {
     let strings = JsonSchema::array(JsonSchema::string(None), None);
     let relation = JsonSchema::object(BTreeMap::from([
         ("kind".into(), JsonSchema::string_enum(vec![json!("review"), json!("verification"), json!("integration")], None)),
-        ("target_assignment_ids".into(), strings.clone()),
+        ("target_assignment_ids".into(), JsonSchema {
+            min_items: Some(1),
+            ..strings.clone()
+        }),
     ]), Some(vec!["kind".into(), "target_assignment_ids".into()]), Some(false.into()));
     let architecture_contract_ref = JsonSchema::object(BTreeMap::from([
         ("architect_assignment_id".into(), JsonSchema::string(None)),
@@ -745,7 +937,8 @@ fn writable_assignment_schema() -> JsonSchema {
         ("contract_sha256".into(), JsonSchema::string(None)),
     ]), Some(vec!["architect_assignment_id".into(), "architect_attempt_id".into(), "contract_version".into(), "contract_sha256".into()]), Some(false.into()));
     JsonSchema {
-        description: Some("Required for writable workers, mutually exclusive with message. Declare exact write scopes, typed path/create/delete/move prohibitions, nonempty assignment-specific criteria with owned source-inspection policies, required evidence, and stop condition. Source manifests and complete observed handoff deltas are verified; missing/invalid/oversized capture rejects launch. Opaque commands, external IO and nested delegation cannot enforce this footprint. Workers can run permitted builds, benchmarks and verification within their assignment; collect other results with report_only criteria. Native input-bound validation criteria are additive to owned source inspection. Root owns integration and acceptance. Historical evidence is never promoted to current correctness.".into()),
+        one_of: Some(assignment_role_constraints()),
+        description: Some("Required for writable workers and other typed roles, mutually exclusive with message. Declare exact write scopes, typed path/create/delete/move prohibitions, nonempty assignment-specific criteria with owned source-inspection policies, required evidence, and stop condition. Source manifests and complete observed handoff deltas are verified; missing/invalid/oversized capture rejects launch. Opaque commands, external IO and nested delegation cannot enforce this footprint. Workers can run permitted builds, benchmarks and verification within their assignment; collect other results with report_only criteria. Native input-bound validation criteria are additive to owned source inspection. Root owns integration and acceptance. Historical evidence is never promoted to current correctness.".into()),
         ..JsonSchema::object(BTreeMap::from([
             ("role".into(), JsonSchema::string_enum(
                 vec![json!("worker"), json!("explorer"), json!("architect"), json!("reviewer"), json!("verifier"), json!("integrator")],
@@ -759,14 +952,17 @@ fn writable_assignment_schema() -> JsonSchema {
                 description: Some("Worker only. Exact sealed contract reference from a declared architect dependency. The worker assignment must match the normalized contract.".into()),
                 ..architecture_contract_ref
             }),
-            ("objective".into(), JsonSchema::string(None)),
-            ("acceptance_criteria".into(), JsonSchema::array(criterion, None)),
+            ("objective".into(), nonblank_text_schema()),
+            ("acceptance_criteria".into(), JsonSchema {
+                min_items: Some(1),
+                ..JsonSchema::array(criterion, None)
+            }),
             ("read_scope".into(), JsonSchema {
                 description: Some("Primary inputs and overlap identity for this assignment. Not a read restriction: the worker may read and search any other relevant, permitted file; only write_scope and prohibitions limit changes.".into()),
                 ..scopes.clone()
             }),
-            ("write_scope".into(), nonempty_scopes),
-            ("stop_condition".into(), JsonSchema::string(None)),
+            ("write_scope".into(), JsonSchema { description: Some("Required array. Empty for read-only roles; worker and integrator require explicit nonempty write scope. Role-specific authorization is enforced at admission.".into()), ..scopes }),
+            ("stop_condition".into(), nonblank_text_schema()),
             ("required_evidence".into(), JsonSchema::array(JsonSchema::one_of(vec![inspection, validation_command], None), Some("Writable assignments must include owned source inspection. Each entry must bind an exact source_inspection or current validation_execution criterion; report_only does not bind entries.".into()))),
             ("prohibited_changes".into(), JsonSchema::array(JsonSchema::one_of(vec![paths, operations], None), Some("Typed prohibitions only, e.g. [{\"kind\":\"delete\"},{\"kind\":\"move\"}]; use [] when no extra prohibition is needed. Free-text strings are not valid write contracts.".into()))),
             ("risk_hints".into(), strings.clone()),
@@ -809,9 +1005,9 @@ The read-only `message` must include task type, scope, exclusions, detection cri
 Launch authorized independent assignments in the same batch, not a serial spawn loop. In exec, use bounded Promise.allSettled and retain every success and failure; failed siblings do not justify respawning successes.
 Sequence only real dependencies or shared-resource conflicts. Integrate completions with the next substantive step/final, not an acknowledgment-only model round.
 It can message its children and peers, but cannot message ancestors. Its final answer and terminal outcome are delivered to its parent automatically when it finishes.
-Supply exactly one of read-only `message` (or its aliases) or writable `assignment`. Invalid writable contracts are rejected before execution. Workers can run commands and manage their own processes under inherited permissions, approval and validation policy. Commands are not OS-confined to assignment scopes. Message-only workers must remain read-only. Writable workers use the scope-checked patch owner, submit native assignment-specific evidence and an exact scoped change declaration; root independently reviews acceptance. Spawn returns durable assignment/attempt identities and advisory overlap warnings, never redundancy or completion proof.
+Supply exactly one of read-only `message` (or its aliases) or typed `assignment`. Invalid writable contracts are rejected before execution. Workers can run commands and manage their own processes under inherited permissions, approval and validation policy. Commands are not OS-confined to assignment scopes. Message-only workers must remain read-only. Writable workers use the scope-checked patch owner, submit native assignment-specific evidence and an exact scoped change declaration; root independently reviews acceptance. The returned assignment_id and attempt_id identify the initial attempt; overlap warnings are advisory, never redundancy or completion proof.
 
-Omitted `fork_turns` and `fork_turns="none"` create a lineage-preserving TaskCapsule fork: the capsule is the sole structured bootstrap and no parent conversation or conversation-derived capability selection is inherited. Integers from 1 through 5 retain bounded history. `fork_turns="all"` is disabled by default and is only available with the configuration escape hatch."#
+Omitted `fork_turns` and `fork_turns="none"` create a lineage-preserving TaskCapsule fork: the capsule is the sole structured bootstrap and no parent conversation or conversation-derived capability selection is inherited. The strings "1" through "5" retain bounded history. `fork_turns="all"` is disabled by default and is only available with the configuration escape hatch."#
     );
 
     if let Some(usage_hint_text) = usage_hint_text {
@@ -831,30 +1027,36 @@ fn wait_agent_tool_parameters_v2(options: WaitAgentTimeoutOptions) -> JsonSchema
     let properties = BTreeMap::from([
         (
             "acceptance".into(),
-            JsonSchema::array(JsonSchema::object(BTreeMap::from([
-                ("assignment_id".into(), JsonSchema::string(None)),
-                ("attempt_id".into(), JsonSchema::string(None)),
-                ("criterion_ids".into(), JsonSchema::array(JsonSchema::string(None), None)),
-            ]), Some(vec!["assignment_id".into(), "attempt_id".into(), "criterion_ids".into()]), Some(false.into())),
-            Some("Nonempty explicit criterion selections for current caller, descendant or declared dependency attempts. Each criterion must have an explicit evidence policy. Initial call observes status; pass acceptance_readiness.cursor as acceptance_cursor to wait for distinct satisfaction. Reuses lifecycle subscriptions, rejects stale attempts, and never cancels other work or implies whole-task completion. Only timeout_ms and acceptance_cursor may accompany this mode.".into())),
+            JsonSchema {
+                min_items: Some(1),
+                ..JsonSchema::array(JsonSchema::object(BTreeMap::from([
+                    ("assignment_id".into(), JsonSchema::string(None)),
+                    ("attempt_id".into(), JsonSchema::string(None)),
+                    ("criterion_ids".into(), JsonSchema {
+                        min_items: Some(1),
+                        ..JsonSchema::array(nonblank_text_schema(), None)
+                    }),
+                ]), Some(vec!["assignment_id".into(), "attempt_id".into(), "criterion_ids".into()]), Some(false.into())),
+                Some("Explicit criterion selections for current caller, descendant or declared dependency attempts. Each criterion must have an explicit evidence policy. Initial call observes status; pass typed_deltas[0].acceptance_readiness.cursor as acceptance_cursor to wait for distinct satisfaction. Reuses lifecycle subscriptions, rejects stale attempts, and never cancels other work or implies whole-task completion. Only timeout_ms and acceptance_cursor may accompany this mode, except for explicit false mode flags.".into()))
+            },
         ),
         (
             "acceptance_cursor".into(),
-            JsonSchema::string(Some("Last delivered acceptance_readiness.cursor; requires acceptance. Duplicate or unrelated updates do not redeliver satisfaction.".into())),
+            JsonSchema::string(Some("Last delivered typed_deltas[0].acceptance_readiness.cursor; requires acceptance. Duplicate or unrelated updates do not redeliver satisfaction.".into())),
         ),
         (
             "dependencies_only".to_string(),
-            JsonSchema::boolean(Some("Observe this worker's declared prerequisite authority, not child completion. Initial call returns ready/blockers; pass its dependency_readiness.cursor as dependency_cursor to wait for a change. Cannot combine with targets, completion_mode, mailbox_only or cursor. Stale worker attempts are rejected; input, cancellation and deadlines still wake the wait.".into())),
+            JsonSchema::boolean(Some("Observe this worker's declared prerequisite authority, not child completion. Initial call returns ready/blockers; pass typed_deltas[0].dependency_readiness.cursor as dependency_cursor to wait for a change. Cannot combine with targets, completion_mode, mailbox_only:true or cursor. Stale worker attempts are rejected; input, cancellation and deadlines still wake the wait.".into())),
         ),
         (
             "dependency_cursor".to_string(),
-            JsonSchema::string(Some("Last delivered dependency_readiness.cursor. Requires dependencies_only:true; duplicate/irrelevant notifications are folded internally. Omit for an immediate authoritative observation.".into())),
+            JsonSchema::string(Some("Last delivered typed_deltas[0].dependency_readiness.cursor. Requires dependencies_only:true; duplicate/irrelevant notifications are folded internally. Omit for an immediate authoritative observation.".into())),
         ),
         (
             "targets".to_string(),
             JsonSchema {
                 min_items: Some(1),
-                ..JsonSchema::array(JsonSchema::string(None), Some("Optional nonempty selected descendant task names or thread IDs. Duplicates are coalesced. Pins producer attempts at subscription; cannot combine with mailbox_only or cursor.".into()))
+                ..JsonSchema::array(JsonSchema::string(None), Some("Optional nonempty selected descendant task names or thread IDs. Duplicates are coalesced. Pins producer attempts at subscription; cannot combine with mailbox_only:true or cursor.".into()))
             },
         ),
         (
@@ -887,6 +1089,47 @@ fn wait_agent_tool_parameters_v2(options: WaitAgentTimeoutOptions) -> JsonSchema
         ),
     ]);
 
-    JsonSchema::object(properties, /*required*/ None, Some(false.into()))
+    // The outer object owns field types and descriptions. Closed branches constrain
+    // just the combinations, including explicit false flags accepted by WaitArgs.
+    let mode = |required: Option<&str>, fields: &[(&str, JsonSchema)]| {
+        let mut fields = fields
+            .iter()
+            .map(|(field, schema)| ((*field).into(), schema.clone()))
+            .collect::<BTreeMap<_, _>>();
+        fields.insert("timeout_ms".into(), JsonSchema::default());
+        JsonSchema::object(fields, required.map(|field| vec![field.into()]), Some(false.into()))
+    };
+    let flag = |value| JsonSchema {
+        enum_values: Some(vec![json!(value)]),
+        ..JsonSchema::boolean(None)
+    };
+    JsonSchema {
+        one_of: Some(vec![
+            // Progress and mailbox-only waits have the same accepted field shape.
+            mode(None, &[
+                ("cursor", JsonSchema::default()),
+                ("mailbox_only", JsonSchema::default()),
+                ("dependencies_only", flag(false)),
+            ]),
+            mode(Some("targets"), &[
+                ("targets", JsonSchema::default()),
+                ("completion_mode", JsonSchema::default()),
+                ("mailbox_only", flag(false)),
+                ("dependencies_only", flag(false)),
+            ]),
+            mode(Some("dependencies_only"), &[
+                ("dependencies_only", flag(true)),
+                ("dependency_cursor", JsonSchema::default()),
+                ("mailbox_only", flag(false)),
+            ]),
+            mode(Some("acceptance"), &[
+                ("acceptance", JsonSchema::default()),
+                ("acceptance_cursor", JsonSchema::default()),
+                ("mailbox_only", flag(false)),
+                ("dependencies_only", flag(false)),
+            ]),
+        ]),
+        ..JsonSchema::object(properties, None, Some(false.into()))
+    }
 }
 

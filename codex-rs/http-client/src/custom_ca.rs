@@ -52,12 +52,34 @@ type PemSection = (SectionKind, Vec<u8>);
 static NATIVE_ROOT_STORE: LazyLock<RootCertStore> = LazyLock::new(load_native_root_store);
 
 fn load_native_root_store() -> RootCertStore {
-    let mut root_store = RootCertStore::empty();
     let rustls_native_certs::CertificateResult { certs, errors, .. } =
         rustls_native_certs::load_native_certs();
-    if !errors.is_empty() {
+    native_root_store_from_certs(certs, errors.len())
+}
+
+fn load_native_root_store_from_pem(pem: &[u8]) -> RootCertStore {
+    // Match the native file loader's reader, error recovery, and ordering.
+    let mut certs = Vec::new();
+    let mut error_count = 0;
+    for result in CertificateDer::pem_reader_iter(pem) {
+        match result {
+            Ok(cert) => certs.push(cert),
+            Err(_) => error_count += 1,
+        }
+    }
+    certs.sort_unstable_by(|a, b| a.cmp(b));
+    certs.dedup();
+    native_root_store_from_certs(certs, error_count)
+}
+
+fn native_root_store_from_certs(
+    certs: Vec<CertificateDer<'static>>,
+    error_count: usize,
+) -> RootCertStore {
+    let mut root_store = RootCertStore::empty();
+    if error_count != 0 {
         warn!(
-            native_root_error_count = errors.len(),
+            native_root_error_count = error_count,
             "encountered errors while loading native root certificates"
         );
     }
@@ -75,7 +97,15 @@ struct CaBundleCacheKey {
     source_env: Option<&'static str>,
     path: Option<PathBuf>,
     pem_sha256: Option<[u8; 32]>,
-    native_roots_sha256: Option<[u8; 32]>,
+    native_roots: NativeRootsCacheKey,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum NativeRootsCacheKey {
+    Platform,
+    // The configured PEM digest also identifies the native input.
+    ConfiguredBundle,
+    LoadedRoots([u8; 32]),
 }
 
 impl CaBundleCacheKey {
@@ -84,7 +114,7 @@ impl CaBundleCacheKey {
             source_env: bundle.map(|bundle| bundle.source_env),
             path: bundle.map(|bundle| bundle.path.clone()),
             pem_sha256: pem_data.map(|pem_data| Sha256::digest(pem_data).into()),
-            native_roots_sha256: None,
+            native_roots: NativeRootsCacheKey::Platform,
         }
     }
 }
@@ -315,9 +345,19 @@ fn cached_rustls_client_config(
     bundle: Option<&ConfiguredCaBundle>,
 ) -> Result<Arc<ClientConfig>, BuildCustomCaTransportError> {
     let pem_data = bundle.map(ConfiguredCaBundle::read_pem_data).transpose()?;
-    let roots = native_root_store();
+    // With a single native file that is also the configured bundle, use one read
+    // for both roles. The contents are still read on every call to observe rotation.
+    let shared_native_pem = pem_data.as_deref().filter(|_| {
+        bundle.is_some_and(|bundle| {
+            env::var_os(SSL_CERT_FILE_ENV).as_deref() == Some(bundle.path.as_os_str())
+                && env::var_os("SSL_CERT_DIR").is_none()
+        })
+    });
+    let roots = shared_native_pem.is_none().then(native_root_store);
     let mut key = CaBundleCacheKey::new(bundle, pem_data.as_deref());
-    if matches!(&roots, Cow::Owned(_)) {
+    if shared_native_pem.is_some() {
+        key.native_roots = NativeRootsCacheKey::ConfiguredBundle;
+    } else if let Some(Cow::Owned(roots)) = &roots {
         let mut hasher = Sha256::new();
         for root in &roots.roots {
             hasher.update([u8::from(root.name_constraints.is_some())]);
@@ -332,16 +372,31 @@ fn cached_rustls_client_config(
                 hasher.update(field);
             }
         }
-        key.native_roots_sha256 = Some(hasher.finalize().into());
+        key.native_roots = NativeRootsCacheKey::LoadedRoots(hasher.finalize().into());
     }
+    if let Some(config) = RUSTLS_CLIENT_CONFIGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .cloned()
+    {
+        return Ok(config);
+    }
+
+    // Parsing, configuration construction, and diagnostics must not block cache hits.
+    let pem = pem_data.as_deref().map(CaBundlePem::new);
+    let roots = match (roots, pem.as_ref()) {
+        (Some(roots), _) => roots,
+        (None, Some(pem)) => Cow::Owned(load_native_root_store_from_pem(&pem.contents)),
+        (None, None) => unreachable!("a shared native bundle requires configured PEM data"),
+    };
+    let config = build_rustls_client_config_from_pem_data(bundle, pem.as_ref(), &roots)?;
     let mut configs = RUSTLS_CLIENT_CONFIGS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(config) = configs.get(&key) {
-        return Ok(config.clone());
+    if let Some(existing) = configs.get(&key) {
+        return Ok(existing.clone());
     }
-
-    let config = build_rustls_client_config_from_pem_data(bundle, pem_data.as_deref(), &roots)?;
     configs.retain(|cached_key, _| cached_key.source_env != key.source_env);
     configs.insert(key, config.clone());
     Ok(config)
@@ -364,7 +419,7 @@ fn cached_reqwest_certificates(
     // A cold or invalid bundle must not block hits for an existing bundle
     // while parsing, converting certificates or emitting diagnostic events.
     let certificates = bundle
-        .load_certificates_from_pem_data(&pem_data)?
+        .load_certificates_from_pem_data(&CaBundlePem::new(&pem_data))?
         .into_iter()
         .enumerate()
         .map(|(idx, cert)| {
@@ -400,7 +455,7 @@ fn cached_reqwest_certificates(
 
 fn build_rustls_client_config_from_pem_data(
     bundle: Option<&ConfiguredCaBundle>,
-    pem_data: Option<&[u8]>,
+    pem_data: Option<&CaBundlePem<'_>>,
     roots: &RootCertStore,
 ) -> Result<Arc<ClientConfig>, BuildCustomCaTransportError> {
     ensure_rustls_crypto_provider();
@@ -692,7 +747,7 @@ struct ConfiguredCaBundle {
 impl ConfiguredCaBundle {
     fn load_certificates_from_pem_data(
         &self,
-        pem_data: &[u8],
+        pem_data: &CaBundlePem<'_>,
     ) -> Result<Vec<CertificateDer<'static>>, BuildCustomCaTransportError> {
         match self.parse_certificates(pem_data) {
             Ok(certificates) => {
@@ -720,44 +775,33 @@ impl ConfiguredCaBundle {
     ///
     /// This accepts a few common real-world variants so Codex behaves like other CA-aware tooling:
     /// leading comments are preserved, unrestricted `TRUSTED CERTIFICATE` labels are normalized,
-    /// nonempty AUX policies are rejected, and embedded CRLs are ignored when well-formed enough for the
-    /// section iterator to classify them.
+    /// nonempty AUX policies are rejected, and embedded CRL payloads are ignored.
     fn parse_certificates(
         &self,
-        pem_data: &[u8],
+        pem_data: &CaBundlePem<'_>,
     ) -> Result<Vec<CertificateDer<'static>>, BuildCustomCaTransportError> {
-        let normalized_pem = NormalizedPem::from_pem_data(self.source_env, &self.path, pem_data);
+        if pem_data.ignored_crls {
+            info!(
+                source_env = self.source_env,
+                ca_path = %self.path.display(),
+                "ignoring X509 CRL entries found in custom CA bundle"
+            );
+        }
+        let normalized_pem =
+            NormalizedPem::from_pem_data(self.source_env, &self.path, &pem_data.contents);
 
         let mut certificates = Vec::new();
-        let mut logged_crl_presence = false;
         for section_result in normalized_pem.sections() {
-            // Known limitation: if `rustls-pki-types` fails while parsing a malformed CRL section,
-            // that error is reported here before we can classify the block as ignorable. A bundle
-            // containing valid certificates plus a malformed `X509 CRL` therefore still fails to
-            // load today, even though well-formed CRLs are ignored.
-            let (section_kind, der, trusted) = match section_result {
-                Ok(section) => section,
-                Err(error) => return Err(self.pem_parse_error(&error)),
-            };
-            match section_kind {
-                SectionKind::Certificate => {
-                    let cert_der = if trusted {
-                        trusted_certificate_for_server_auth(&der)
-                            .map_err(|detail| self.invalid_ca_file(detail))?
-                    } else {
-                        der.as_slice()
-                    };
-                    certificates.push(CertificateDer::from(cert_der.to_vec()));
-                }
-                SectionKind::Crl if !logged_crl_presence => {
-                    info!(
-                        source_env = self.source_env,
-                        ca_path = %self.path.display(),
-                        "ignoring X509 CRL entries found in custom CA bundle"
-                    );
-                    logged_crl_presence = true;
-                }
-                _ => {}
+            let (section_kind, der, trusted) =
+                section_result.map_err(|error| self.pem_parse_error(&error))?;
+            if section_kind == SectionKind::Certificate {
+                let cert_der = if trusted {
+                    trusted_certificate_for_server_auth(&der)
+                        .map_err(|detail| self.invalid_ca_file(detail))?
+                } else {
+                    der.as_slice()
+                };
+                certificates.push(CertificateDer::from(cert_der.to_vec()));
             }
         }
 
@@ -805,6 +849,58 @@ impl ConfiguredCaBundle {
             source_env: self.source_env,
             path: self.path.clone(),
             detail: detail.to_string(),
+        }
+    }
+}
+
+/// Filter CRLs before either PEM decoder sees their payload.
+struct CaBundlePem<'a> {
+    contents: Cow<'a, [u8]>,
+    ignored_crls: bool,
+}
+
+impl<'a> CaBundlePem<'a> {
+    fn new(pem: &'a [u8]) -> Self {
+        let mut filtered = Vec::new();
+        let mut retained_from = 0;
+        let mut offset = 0;
+        let mut in_crl = false;
+        let mut ignored_crls = false;
+        for line in pem.split_inclusive(|byte| matches!(*byte, b'\n' | b'\r')) {
+            let line_end = offset + line.len();
+            if line.starts_with(b"-----BEGIN ") {
+                // A new block ends even an unterminated CRL.
+                if in_crl {
+                    retained_from = offset;
+                }
+                in_crl = line.trim_ascii_end() == b"-----BEGIN X509 CRL-----";
+                if in_crl {
+                    filtered.extend_from_slice(&pem[retained_from..offset]);
+                    // Preserve a section boundary without asking the PEM parser
+                    // to decode anything. This must not join two fragments of a certificate.
+                    filtered.extend_from_slice(
+                        b"-----BEGIN OMITTED CRL-----\n-----END OMITTED CRL-----\n",
+                    );
+                    ignored_crls = true;
+                }
+            }
+            if in_crl {
+                retained_from = line_end;
+                if line.starts_with(b"-----END X509 CRL-----") {
+                    in_crl = false;
+                }
+            }
+            offset = line_end;
+        }
+        let contents = if ignored_crls {
+            filtered.extend_from_slice(&pem[retained_from..]);
+            Cow::Owned(filtered)
+        } else {
+            Cow::Borrowed(pem)
+        };
+        Self {
+            contents,
+            ignored_crls,
         }
     }
 }

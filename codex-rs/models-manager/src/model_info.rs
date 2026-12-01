@@ -20,17 +20,31 @@ const LOCAL_PRAGMATIC_TEMPLATE: &str = "You are a deeply pragmatic, effective so
 const PERSONALITY_PLACEHOLDER: &str = "{{ personality }}";
 
 pub fn with_config_overrides(mut model: ModelInfo, config: &ModelsManagerConfig) -> ModelInfo {
+    // Runtime config already rejects nonpositive limits. Direct callers can
+    // construct ModelsManagerConfig, so do not replace valid catalog limits
+    // (or unknown fallback limits) with invalid overrides.
     if let Some(context_window) = config.model_context_window {
-        model.context_window = Some(
-            model
-                .max_context_window
-                .map_or(context_window, |max_context_window| {
-                    context_window.min(max_context_window)
-                }),
-        );
+        if context_window > 0 {
+            model.context_window = Some(
+                model
+                    .max_context_window
+                    .map_or(context_window, |max_context_window| {
+                        context_window.min(max_context_window)
+                    }),
+            );
+        } else {
+            warn!(context_window, "ignoring nonpositive context window override");
+        }
     }
     if let Some(auto_compact_token_limit) = config.model_auto_compact_token_limit {
-        model.auto_compact_token_limit = Some(auto_compact_token_limit);
+        if auto_compact_token_limit > 0 {
+            model.auto_compact_token_limit = Some(auto_compact_token_limit);
+        } else {
+            warn!(
+                auto_compact_token_limit,
+                "ignoring nonpositive auto-compaction token limit override"
+            );
+        }
     }
     if let Some(token_limit) = config.tool_output_token_limit {
         model.truncation_policy = match model.truncation_policy.mode {
@@ -47,7 +61,9 @@ pub fn with_config_overrides(mut model: ModelInfo, config: &ModelsManagerConfig)
     }
 
     if let Some(base_instructions) = &config.base_instructions {
-        model.base_instructions = base_instructions.clone();
+        if model.base_instructions != *base_instructions {
+            model.base_instructions = base_instructions.clone();
+        }
         model.uses_default_base_instructions = false;
         clear_instruction_messages(&mut model);
     } else {
@@ -106,11 +122,27 @@ pub(crate) fn namespaced_model_suffix(model: &str) -> Option<&str> {
 
 /// Build a minimal fallback model descriptor for missing/unknown slugs.
 pub fn model_info_from_slug(slug: &str) -> ModelInfo {
+    fallback_model_info(slug, None)
+}
+
+/// Build fallback metadata with an explicit prompt, without resolving the live default.
+pub(crate) fn model_info_from_slug_with_base_instructions(
+    slug: &str,
+    base_instructions: String,
+) -> ModelInfo {
+    fallback_model_info(slug, Some(base_instructions))
+}
+
+fn fallback_model_info(slug: &str, explicit_base_instructions: Option<String>) -> ModelInfo {
     warn!("Unknown model {slug} is used. This will use fallback model metadata.");
-    let base_instructions = crate::prompt_resolver::resolve_prompt(slug, None)
-        .content
-        .to_string();
-    let model_messages = local_personality_messages_for_slug(slug, &base_instructions);
+    let uses_default_base_instructions = explicit_base_instructions.is_none();
+    let base_instructions = explicit_base_instructions
+        .unwrap_or_else(|| crate::prompt_resolver::resolve_fallback_prompt(slug));
+    let model_messages = if uses_default_base_instructions {
+        local_personality_messages_for_slug(slug, &base_instructions)
+    } else {
+        None
+    };
     ModelInfo {
         slug: slug.to_string(),
         display_name: slug.to_string(),
@@ -127,7 +159,7 @@ pub fn model_info_from_slug(slug: &str) -> ModelInfo {
         availability_nux: None,
         upgrade: None,
         base_instructions,
-        uses_default_base_instructions: true,
+        uses_default_base_instructions,
         model_messages,
         // Unknown models cannot be assumed to know how to load the skills catalog.
         include_skills_usage_instructions: true,

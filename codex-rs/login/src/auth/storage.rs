@@ -13,6 +13,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Duration;
+use std::time::Instant;
 use tracing::warn;
 
 use super::BedrockApiKeyAuth;
@@ -286,6 +288,26 @@ pub(super) trait AuthStorageBackend: Debug + Send + Sync {
         }
         self.save(auth)
     }
+    /// Read a snapshot without rebinding the lifecycle observed by this storage handle.
+    fn read_same_lifecycle(&self) -> std::io::Result<Option<AuthDotJson>> {
+        self.load()
+    }
+
+    /// Merge an OAuth rotation into the current document if its predecessor
+    /// credentials and login lifecycle still match.
+    fn update_managed_tokens(
+        &self,
+        expected: &AuthDotJson,
+        update: &dyn Fn(&mut AuthDotJson),
+    ) -> std::io::Result<()> {
+        let current = self.load()?.ok_or_else(auth_changed)?;
+        let next = updated_managed_tokens(&current, expected, update)?;
+        if next == current {
+            return Ok(());
+        }
+        self.save_if_unchanged(Some(&current), &next)
+    }
+
     fn prepare_replacement(&self) -> std::io::Result<()> {
         Ok(())
     }
@@ -297,6 +319,26 @@ pub(super) trait AuthStorageBackend: Debug + Send + Sync {
 #[derive(Debug, thiserror::Error)]
 #[error("authentication changed before credential commit")]
 struct AuthCommitChanged;
+
+pub(super) fn same_managed_oauth_predecessor(a: &AuthDotJson, b: &AuthDotJson) -> bool {
+    a.resolved_mode() == AuthMode::Chatgpt
+        && b.resolved_mode() == AuthMode::Chatgpt
+        && a.oauth_context == b.oauth_context
+        && a.tokens == b.tokens
+}
+
+fn updated_managed_tokens(
+    current: &AuthDotJson,
+    expected: &AuthDotJson,
+    update: &dyn Fn(&mut AuthDotJson),
+) -> std::io::Result<AuthDotJson> {
+    if current.tokens.is_none() || !same_managed_oauth_predecessor(current, expected) {
+        return Err(auth_changed());
+    }
+    let mut next = current.clone();
+    update(&mut next);
+    Ok(next)
+}
 
 fn auth_changed() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::PermissionDenied, AuthCommitChanged)
@@ -318,11 +360,22 @@ struct TransactionalAuthStorage {
     observed: Mutex<Option<String>>,
 }
 
+// Only wait for short overlap; a stuck writer remains visible as WouldBlock.
+const AUTH_TRANSACTION_READ_WAIT: Duration = Duration::from_millis(250);
+
 static EPHEMERAL_REVISIONS: Lazy<Mutex<HashMap<String, String>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
 impl TransactionalAuthStorage {
     fn transaction<T>(
         &self,
+        action: impl FnOnce(&mut String) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        self.transaction_with_wait(Duration::ZERO, action)
+    }
+
+    fn transaction_with_wait<T>(
+        &self,
+        wait: Duration,
         action: impl FnOnce(&mut String) -> std::io::Result<T>,
     ) -> std::io::Result<T> {
         if self.ephemeral {
@@ -333,12 +386,20 @@ impl TransactionalAuthStorage {
             return action(revisions.entry(key).or_default());
         }
         let path = self.home.join("auth-lifecycle");
-        let _lock = codex_file_system::try_acquire_atomic_write_lock(&path)?.ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "credential transaction is busy",
-            )
-        })?;
+        let started = Instant::now();
+        let _lock = loop {
+            if let Some(lock) = codex_file_system::try_acquire_atomic_write_lock(&path)? {
+                break lock;
+            }
+            let remaining = wait.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "credential transaction is busy",
+                ));
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        };
         let mut revision = match std::fs::read_to_string(&path) {
             Ok(value) => value,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -347,11 +408,22 @@ impl TransactionalAuthStorage {
         action(&mut revision)
     }
 
+    fn require_observed_lifecycle(&self, revision: &str) -> std::io::Result<()> {
+        let observed = self
+            .observed
+            .lock()
+            .map_err(|_| std::io::Error::other("auth snapshot lock poisoned"))?;
+        if observed.as_deref() != Some(revision) {
+            return Err(auth_changed());
+        }
+        Ok(())
+    }
+
     fn load_recording_lifecycle(
         &self,
         load: impl FnOnce(&dyn AuthStorageBackend) -> std::io::Result<Option<AuthDotJson>>,
     ) -> std::io::Result<Option<AuthDotJson>> {
-        self.transaction(|revision| {
+        self.transaction_with_wait(AUTH_TRANSACTION_READ_WAIT, |revision| {
             let auth = load(self.inner.as_ref())?;
             *self
                 .observed
@@ -457,20 +529,39 @@ impl AuthStorageBackend for TransactionalAuthStorage {
         expected: Option<&AuthDotJson>,
         auth: &AuthDotJson,
     ) -> std::io::Result<()> {
-        self.transaction(|revision| {
-            let observed = self
-                .observed
-                .lock()
-                .map_err(|_| std::io::Error::other("auth snapshot lock poisoned"))?
-                .clone();
-            if observed.as_deref() != Some(revision.as_str())
-                || self.inner.load()?.as_ref() != expected
-            {
+        self.transaction_with_wait(AUTH_TRANSACTION_READ_WAIT, |revision| {
+            self.require_observed_lifecycle(revision)?;
+            let current = self.inner.load()?;
+            if current.as_ref() != expected {
                 return Err(auth_changed());
             }
-            // A conditional update retains its lifecycle; payload comparison
-            // fences overlapping refresh/bootstrap updates within that lifecycle.
-            self.inner.save(auth)
+            if current.as_ref() != Some(auth) {
+                self.inner.save(auth)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn read_same_lifecycle(&self) -> std::io::Result<Option<AuthDotJson>> {
+        self.transaction_with_wait(AUTH_TRANSACTION_READ_WAIT, |revision| {
+            self.require_observed_lifecycle(revision)?;
+            self.inner.load()
+        })
+    }
+
+    fn update_managed_tokens(
+        &self,
+        expected: &AuthDotJson,
+        update: &dyn Fn(&mut AuthDotJson),
+    ) -> std::io::Result<()> {
+        self.transaction_with_wait(AUTH_TRANSACTION_READ_WAIT, |revision| {
+            self.require_observed_lifecycle(revision)?;
+            let current = self.inner.load()?.ok_or_else(auth_changed)?;
+            let next = updated_managed_tokens(&current, expected, update)?;
+            if next != current {
+                self.inner.save(&next)?;
+            }
+            Ok(())
         })
     }
 }

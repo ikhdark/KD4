@@ -19,9 +19,11 @@ pub struct QueuedSubmission {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadQueueListParams {
+    #[schemars(length(min = 1))]
     pub thread_id: String,
     #[ts(optional = nullable)]
     pub cursor: Option<String>,
+    /// Defaults to 100. The server clamps supplied values to 1–100, including zero to one.
     #[ts(optional = nullable)]
     pub limit: Option<u32>,
 }
@@ -44,6 +46,11 @@ pub struct ThreadQueueListResponse {
 pub struct ThreadQueueSnapshot {
     #[ts(type = "number")]
     pub revision: u64,
+    /// True when update, delete, reorder, and start enforce `expectedRevision`.
+    /// Do not send guarded operations to a peer that did not advertise support.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub supports_expected_revision: Option<bool>,
     pub paused: bool,
     pub pending_start: Option<ThreadQueuePendingStart>,
     /// Bounded recent receipts. An absent ID is unknown/expired, never proof of
@@ -57,6 +64,10 @@ pub struct ThreadQueueSnapshot {
 pub struct ThreadQueuePendingStart {
     pub queued_submission_id: String,
     pub turn_id: String,
+    /// Correlates a keyed add even when its acknowledgement was lost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub client_user_message_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -65,14 +76,26 @@ pub struct ThreadQueuePendingStart {
 pub struct ThreadQueueAcceptedSubmission {
     pub queued_submission_id: String,
     pub turn_id: String,
+    /// Correlates a keyed add even when its acknowledgement was lost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub client_user_message_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadQueueAddParams {
+    #[schemars(length(min = 1))]
     pub thread_id: String,
+    /// Must contain usable input. Text and inline local-path content share a 1,048,576-character
+    /// limit. The durable queue is limited to 100 entries and 16 MiB of serialized state,
+    /// including any sealed local image data.
+    #[schemars(length(min = 1))]
     pub input: Vec<UserInput>,
+    /// Stable identity within this thread. Retrying the same input returns the existing
+    /// submission while its entry or bounded receipt is retained; different input conflicts.
+    /// Supply an ID for retry recovery. Omission requests an unkeyed add, not a safe retry.
     #[ts(optional = nullable)]
     pub client_user_message_id: Option<String>,
 }
@@ -82,15 +105,27 @@ pub struct ThreadQueueAddParams {
 #[ts(export_to = "v2/")]
 pub struct ThreadQueueAddResponse {
     pub queued_submission: QueuedSubmission,
+    /// Revision committed by this call. Absent on older peers, no-ops, and replays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub revision: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadQueueUpdateParams {
+    #[schemars(length(min = 1))]
     pub thread_id: String,
+    #[schemars(length(min = 1))]
     pub queued_submission_id: String,
+    /// Replacement input must contain usable content.
+    #[schemars(length(min = 1))]
     pub input: Vec<UserInput>,
+    /// When present, require this snapshot revision before making a new change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub expected_revision: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -98,20 +133,37 @@ pub struct ThreadQueueUpdateParams {
 #[ts(export_to = "v2/")]
 pub struct ThreadQueueUpdateResponse {
     pub queued_submission: QueuedSubmission,
+    /// Revision committed by this call. Absent on older peers, no-ops, and replays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub revision: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadQueueReplaceParams {
+    #[schemars(length(min = 1))]
     pub thread_id: String,
+    #[schemars(length(min = 1))]
     pub queued_submission_id: String,
     /// Revision from the same queue snapshot as the selected submission.
     #[ts(type = "number")]
     pub expected_revision: u64,
+    /// Replacement input must contain usable content.
+    #[schemars(length(min = 1))]
     pub input: Vec<UserInput>,
-    /// Optional retry identity, formatted as `<expectedRevision>:<canonical lowercase UUID>`.
+    /// When true, omit input from the acknowledgement without changing the
+    /// stored submission, revision, or retry identity. Older servers may
+    /// still echo the full input. Omitted, null or false keeps the legacy response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub omit_echoed_input: Option<bool>,
+    /// Supply and retain this ID before sending if the outcome must be recoverable.
+    /// Format: `<expectedRevision>:<canonical lowercase UUID>`. The decimal prefix
+    /// must match `expectedRevision`; omission is supported but cannot be looked up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "nullable_replacement_operation_id_schema")]
     #[ts(optional)]
     pub operation_id: Option<String>,
 }
@@ -120,8 +172,19 @@ pub struct ThreadQueueReplaceParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadQueueReplaceResponse {
+    /// The stored submission. If `omitEchoedInput` was requested and supported,
+    /// `input` is empty in this acknowledgement only. Use the queue list for
+    /// the authoritative input.
     pub queued_submission: QueuedSubmission,
-    /// One obsolete queued dispatch prevented if the effective input changed; otherwise zero.
+    /// One pending submission superseded if its effective input changed, otherwise zero.
+    /// Absent only when reading a response from a legacy server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "nullable_zero_or_one_schema")]
+    #[ts(optional)]
+    pub pending_submissions_superseded: Option<u8>,
+    /// Deprecated compatibility field; current servers always return zero.
+    /// Legacy servers could return one; neither value proves a provider request was prevented.
+    #[schemars(schema_with = "zero_or_one_schema")]
     pub obsolete_model_requests_prevented: u8,
 }
 
@@ -129,8 +192,10 @@ pub struct ThreadQueueReplaceResponse {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadQueueReplaceStatusParams {
+    #[schemars(length(min = 1))]
     pub thread_id: String,
     /// Exact operation identity supplied to `thread/queue/replace`.
+    #[schemars(schema_with = "replacement_operation_id_schema")]
     pub operation_id: String,
 }
 
@@ -139,6 +204,14 @@ pub struct ThreadQueueReplaceStatusParams {
 #[ts(export_to = "v2/")]
 pub struct ThreadQueueReplaceReceipt {
     pub queued_submission_id: String,
+    /// Original pending-submission supersession count; absent on legacy servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "nullable_zero_or_one_schema")]
+    #[ts(optional)]
+    pub pending_submissions_superseded: Option<u8>,
+    /// Deprecated compatibility field; current servers always return zero.
+    /// Legacy servers could return one.
+    #[schemars(schema_with = "zero_or_one_schema")]
     pub obsolete_model_requests_prevented: u8,
 }
 
@@ -146,16 +219,68 @@ pub struct ThreadQueueReplaceReceipt {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadQueueReplaceStatusResponse {
-    /// A committed operation's disposition, or null for unknown/expired.
+    /// A committed operation's disposition, or null if no receipt is retained.
+    /// At most 100 receipts per thread are kept, further bounded by the queue's
+    /// storage budget. A null receipt is not proof of rejection: refresh
+    /// `thread/queue/list` to reconcile current state; do not blindly resubmit.
+    #[schemars(required, schema_with = "nullable_replacement_receipt_schema")]
     pub receipt: Option<ThreadQueueReplaceReceipt>,
+}
+
+const REPLACEMENT_OPERATION_ID_PATTERN: &str =
+    "^(0|[1-9][0-9]{0,19}):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
+
+fn replacement_operation_id_schema(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    operation_id_pattern(String::json_schema(generator))
+}
+
+fn nullable_replacement_operation_id_schema(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    operation_id_pattern(Option::<String>::json_schema(generator))
+}
+
+fn operation_id_pattern(schema: schemars::schema::Schema) -> schemars::schema::Schema {
+    let mut schema = schema.into_object();
+    schema.string.get_or_insert_with(Default::default).pattern =
+        Some(REPLACEMENT_OPERATION_ID_PATTERN.to_owned());
+    schema.into()
+}
+
+fn zero_or_one_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+    let mut schema = u8::json_schema(generator).into_object();
+    schema.enum_values = Some(vec![0.into(), 1.into()]);
+    schema.into()
+}
+
+fn nullable_zero_or_one_schema(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    let mut schema = Option::<u8>::json_schema(generator).into_object();
+    schema.enum_values = Some(vec![0.into(), 1.into(), serde_json::Value::Null]);
+    schema.into()
+}
+
+fn nullable_replacement_receipt_schema(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    generator.subschema_for::<Option<ThreadQueueReplaceReceipt>>()
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadQueueDeleteParams {
+    #[schemars(length(min = 1))]
     pub thread_id: String,
+    #[schemars(length(min = 1))]
     pub queued_submission_id: String,
+    /// When present, require this snapshot revision before making a new change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub expected_revision: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -163,28 +288,63 @@ pub struct ThreadQueueDeleteParams {
 #[ts(export_to = "v2/")]
 pub struct ThreadQueueDeleteResponse {
     pub deleted: bool,
+    /// Revision committed by this call. Absent on older peers, no-ops, and replays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub revision: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadQueueReorderParams {
+    #[schemars(length(min = 1))]
     pub thread_id: String,
     /// Listed entries move to the front; omitted entries retain their relative order.
+    /// Listed IDs must be nonempty and unique.
+    #[schemars(schema_with = "unique_queued_submission_ids_schema")]
     pub queued_submission_ids: Vec<String>,
+    /// When present, require this snapshot revision before making a new change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub expected_revision: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
-pub struct ThreadQueueReorderResponse {}
+pub struct ThreadQueueReorderResponse {
+    /// Revision committed by this call. Absent on older peers and no-ops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub revision: Option<u64>,
+}
+
+fn unique_queued_submission_ids_schema(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    let mut schema = Vec::<String>::json_schema(generator).into_object();
+    let mut id = String::json_schema(generator).into_object();
+    id.string.get_or_insert_with(Default::default).min_length = Some(1);
+    let array = schema.array.get_or_insert_with(Default::default);
+    array.unique_items = Some(true);
+    array.items = Some(schemars::schema::SingleOrVec::Single(Box::new(id.into())));
+    schema.into()
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadQueueStartParams {
+    #[schemars(length(min = 1))]
     pub thread_id: String,
+    #[schemars(length(min = 1))]
     pub queued_submission_id: String,
+    /// When present, require this snapshot revision before making a new change.
+    /// Already accepted starts can still be replayed; no new turn is dispatched on a mismatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub expected_revision: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -199,6 +359,9 @@ pub struct ThreadQueueStartResponse {
 #[ts(export_to = "v2/")]
 pub struct ThreadQueueChangedNotification {
     pub thread_id: String,
+    /// Committed revision at publication; this is an invalidation, not a queue
+    /// snapshot. Notifications may coalesce; refresh after reconnect or a lost
+    /// acknowledgement. A replacement no-op does not advance the revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     #[ts(type = "number")]

@@ -313,6 +313,9 @@ impl Connection {
             let interrupt_capability =
                 codex_code_mode_protocol::host::Capability::new(HostRequest::INTERRUPT_CAUSE_CAPABILITY)
                     .map_err(|error| error.to_string())?;
+            let nested_join_capability = codex_code_mode_protocol::host::Capability::new(
+                codex_code_mode_protocol::host::NESTED_PARENT_JOIN_CAPABILITY,
+            ).map_err(|error| error.to_string())?;
             let hello = ClientHello::new(
                 // Timeout pause is optional so older matched hosts remain usable.
                 SupportedProtocolVersions::try_new([ProtocolVersion::V1])
@@ -323,6 +326,7 @@ impl Connection {
                     state_capability.clone(),
                     receipt_capability.clone(),
                     interrupt_capability.clone(),
+                    nested_join_capability.clone(),
                     codex_code_mode_protocol::host::Capability::new(
                         codex_code_mode_protocol::host::TIMEOUT_PAUSE_CAPABILITY,
                     ).map_err(|error| error.to_string())?,
@@ -353,6 +357,7 @@ impl Connection {
                             codex_code_mode_protocol::host::TIMEOUT_PAUSE_CAPABILITY,
                         ).map_err(|error| error.to_string())?),
                         hello.capabilities().contains(&interrupt_capability),
+                        hello.capabilities().contains(&nested_join_capability),
                     ))
                 }
                 Some(HostToClient::HandshakeRejected { reason }) => {
@@ -378,6 +383,7 @@ impl Connection {
             receipt_recovery,
             timeout_pause,
             interrupt_cause_supported,
+            nested_parent_join,
         ) = match handshake_result {
             Ok(enabled) => enabled,
             Err(err) => {
@@ -420,6 +426,7 @@ impl Connection {
         driver.named_state_snapshots = named_state_snapshots;
         driver.receipt_recovery = receipt_recovery;
         driver.timeout_pause = timeout_pause;
+        driver.nested_parent_join = nested_parent_join;
         let driver_task = tokio::spawn(driver.run());
         tokio::spawn(
             ConnectionSupervisor {

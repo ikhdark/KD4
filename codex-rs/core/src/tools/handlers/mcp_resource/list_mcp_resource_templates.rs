@@ -12,7 +12,6 @@ use super::ListResourceTemplatesPayload;
 use super::ListResourcesArgs;
 use super::canonical_all_list_resource_templates;
 use super::canonical_single_list_resource_templates;
-use super::ensure_cursor_has_server;
 use super::ensure_model_can_access_mcp_server;
 use super::execute_resource_call;
 use super::list_mcp_server_page;
@@ -58,7 +57,6 @@ impl ListMcpResourceTemplatesHandler {
 
         let args: ListResourcesArgs = parse_args_with_default(arguments.clone())?;
         let args = args.normalize()?;
-        ensure_cursor_has_server(args.server.as_deref(), args.cursor.as_deref())?;
         self.handle_parsed_call(invocation, args, arguments).await
     }
 
@@ -78,7 +76,11 @@ impl ListMcpResourceTemplatesHandler {
         } = invocation;
         let turn = std::sync::Arc::clone(&step_context.turn);
         let manager = step_context.mcp.manager();
-        let ListResourcesArgs { server, cursor } = args;
+        let ListResourcesArgs {
+            server,
+            cursor,
+            page_only,
+        } = args;
 
         let invocation = McpInvocation {
             server: server.clone().unwrap_or_else(|| "codex".to_string()),
@@ -98,6 +100,7 @@ impl ListMcpResourceTemplatesHandler {
                     ensure_model_can_access_mcp_server(turn.as_ref(), &server_name)?;
                     let result = list_mcp_server_page(
                         cursor.clone(),
+                        page_only,
                         || async {
                             let collection = manager
                                 .list_all_resource_templates(|candidate| candidate == server_name)

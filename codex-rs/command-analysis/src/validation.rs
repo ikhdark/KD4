@@ -160,9 +160,14 @@ pub fn repository_runners(cwd: &std::path::Path) -> Runners {
         .get_or_init(Default::default)
         .get_or_load(&root, &oid, || load_repository_runners(&root, &oid));
     let mut runners = cached.runners;
+    if runners.is_empty() {
+        return runners;
+    }
     // The declarations own the root justfile, not a nearer foreign producer.
     // Explicit owner-changing Just options are separately rejected by matches.
-    let root_justfile_selected = cwd.ancestors().find_map(|directory| {
+    let root_justfile_selected = cached.justfile.is_some() && runners.iter().any(|runner| {
+        runner.programs.iter().any(|program| program == "just")
+    }) && cwd.ancestors().find_map(|directory| {
         let candidates = [directory.join("justfile"), directory.join(".justfile")];
         let mut existing = candidates.iter().filter(|path| path.is_file());
         let selected = existing.next()?;
@@ -290,7 +295,10 @@ fn load_repository_runner_batch(
     let newline = bytes.iter().position(|byte| *byte == b'\n')?;
     let header = std::str::from_utf8(&bytes[..newline]).ok()?;
     if header == format!("{object} missing") {
-        return (!truncated).then(CachedRepositoryRunners::default);
+        // The complete commit and missing-object headers precede the
+        // unrelated Justfile response. Bounding that later body does not
+        // invalidate the immutable absence already reported by Git.
+        return Some(CachedRepositoryRunners::default());
     }
     let fields = header.split_whitespace().collect::<Vec<_>>();
     if fields.len() != 3 || !fields[0].bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -570,8 +578,10 @@ pub async fn resolve_command_launch_analysis_with_shell(
                 && runners.iter().any(|runner| runner.matches(program, args)
                     && runner.admission_runner.as_deref() == Some("rust_build_status")
                     && runner.operations.contains(&ValidationOperation::Check));
-            let (policy, selection) = analyze_policy_with_runners(&invocation, &runners);
-            if supported && policy == ValidationPolicyClassification::TargetedCompilation {
+            if supported
+                && let (ValidationPolicyClassification::TargetedCompilation, selection) =
+                    analyze_policy_with_runners(&invocation, &runners)
+            {
                 let command = std::iter::once(program.clone()).chain(args.iter().cloned())
                     .collect::<Vec<_>>();
                 compilation_completion_args(args, managed_lane).and_then(|(args, locked)| {
@@ -640,19 +650,19 @@ pub async fn analyze_validation_policy_with_shell(
     };
     let cwd = cwd.map(std::path::Path::to_path_buf);
     crate::run_blocking_command_analysis(move || {
-        let runners = cwd.as_deref().map(repository_runners).unwrap_or_default();
+        let load_runners = || cwd.as_deref().map(repository_runners).unwrap_or_default();
         if let CommandInvocation::Script(script) = &invocation
             && shell_type == Some(codex_shell_command::shell_detect::ShellType::Cmd)
         {
             // CMD quoting and separators are not POSIX shell syntax. Route
             // selected-shell scripts through the same policy as literal cmd argv.
-            return codex_shell_command::validation::analyze_validation_policy_argv_with_runners(
+            return codex_shell_command::validation::analyze_validation_policy_argv_with_runner_lookup(
                 "cmd",
                 &["/c".to_owned(), script.clone()],
-                &runners,
+                load_runners,
             );
         }
-        analyze_policy_with_runners(&invocation, &runners)
+        analyze_policy_with_runner_lookup(&invocation, load_runners)
     })
     .await
 }
@@ -681,16 +691,23 @@ fn analyze_policy_with_runners(
     invocation: &CommandInvocation,
     runners: &[codex_shell_command::validation::RepositoryRunner],
 ) -> (ValidationPolicyClassification, String) {
+    analyze_policy_with_runner_lookup(invocation, || runners)
+}
+
+fn analyze_policy_with_runner_lookup<R: AsRef<[codex_shell_command::validation::RepositoryRunner]>>(
+    invocation: &CommandInvocation,
+    load_runners: impl FnOnce() -> R,
+) -> (ValidationPolicyClassification, String) {
     use codex_shell_command::validation as commands;
     match invocation {
         CommandInvocation::Argv { program, args } => {
-            commands::analyze_validation_policy_argv_with_runners(program, args, runners)
+            commands::analyze_validation_policy_argv_with_runner_lookup(program, args, load_runners)
         }
         CommandInvocation::Script(script) => {
-            commands::analyze_validation_policy_script_with_runners(script, runners, false)
+            commands::analyze_validation_policy_script_with_runner_lookup(script, false, load_runners)
         }
         CommandInvocation::PowerShellScript(script) => {
-            commands::analyze_validation_policy_script_with_runners(script, runners, true)
+            commands::analyze_validation_policy_script_with_runner_lookup(script, true, load_runners)
         }
     }
 }
@@ -739,28 +756,58 @@ pub fn classify_validation_invocations(
 
 fn literal_program_name(program: &str) -> Option<&str> {
     let name = program.rsplit(['/', '\\']).next()?;
-    Some(name.strip_suffix(".exe").unwrap_or(name))
+    Some(match name.rsplit_once('.') {
+        Some((stem, extension)) if extension.eq_ignore_ascii_case("exe") => stem,
+        _ => name,
+    })
 }
 
 /// Literal launch lowering for named compiler operands. This is not a claim
 /// that arbitrary project or transitive compiler inputs have been discovered.
-fn literal_compilation_launch(command: &[String], depth: usize) -> Option<Vec<String>> {
-        if depth > 8 { return None; }
-        let (program, args) = command.split_first()?;
-        let binary = literal_program_name(program)?.to_ascii_lowercase();
-        let child = match binary.as_str() {
-            "pwsh" | "powershell" => codex_shell_command::powershell::extract_powershell_command(command)
-                .and_then(|(_, script)| codex_shell_command::validation::standalone_powershell_argv(script))?,
-            "sh" | "bash" => codex_shell_command::bash::extract_bash_command(command)
-                .and_then(|(_, script)| codex_shell_command::validation::standalone_argv(script))?,
-            "env" | "command" | "time" | "exec" | "rustup" => {
-                let codex_shell_command::validation::ExecutionWrapper::Child(index) =
-                    codex_shell_command::validation::decode_execution_wrapper(&binary, args) else { return None; };
-                args[index..].to_vec()
+fn literal_compilation_launch(
+    command: &[String],
+    depth: usize,
+    context: &mut Vec<Vec<String>>,
+) -> Option<Vec<String>> {
+    if depth > 8 { return None; }
+    let (program, args) = command.split_first()?;
+    let binary = literal_program_name(program)?.to_ascii_lowercase();
+    let child = match binary.as_str() {
+        "pwsh" | "powershell" => codex_shell_command::powershell::extract_powershell_command(command)
+            .and_then(|(_, script)| codex_shell_command::validation::standalone_powershell_argv(script))?,
+        "sh" | "bash" => codex_shell_command::bash::extract_bash_command(command)
+            .and_then(|(_, script)| codex_shell_command::validation::standalone_argv(script))?,
+        "env" | "command" | "time" | "exec" | "rustup" => {
+            let codex_shell_command::validation::ExecutionWrapper::Child(index) =
+                codex_shell_command::validation::decode_execution_wrapper(&binary, args) else { return None; };
+            let wrapper = &args[..index];
+            if binary == "rustup" {
+                // The decoded prefix ends with the selected toolchain and an
+                // optional separator. Rustup's display flags are not inputs.
+                let toolchain = wrapper.last().filter(|arg| *arg != "--")
+                    .or_else(|| wrapper.iter().rev().nth(1))?;
+                context.push(vec![binary, toolchain.clone()]);
+            } else if matches!(binary.as_str(), "env" | "command" | "exec")
+                && !wrapper.is_empty()
+                && !(wrapper.len() == 1 && wrapper[0] == "--")
+            {
+                context.push(std::iter::once(binary).chain(wrapper.iter().cloned()).collect());
             }
-            _ => return Some(command.to_vec()),
-        };
-        literal_compilation_launch(&child, depth + 1)
+            args[index..].to_vec()
+        }
+        _ => return Some(command.to_vec()),
+    };
+    literal_compilation_launch(&child, depth + 1, context)
+}
+
+/// Extra input identity for a single statically decoded compiler launch.
+/// This does not grant admission or authorize a retry of opaque shell text.
+pub fn compilation_wrapper_context(command: &[String]) -> Vec<Vec<String>> {
+    let mut context = Vec::new();
+    if literal_compilation_launch(command, 0, &mut context).is_none() {
+        context.clear();
+    }
+    context
 }
 
 pub fn explicit_compilation_inputs(selection: &str, launch_command: &[String]) -> Option<Vec<std::path::PathBuf>> {
@@ -768,7 +815,7 @@ pub fn explicit_compilation_inputs(selection: &str, launch_command: &[String]) -
     let [command] = commands.as_slice() else { return None; };
     let (program, args) = command.split_first()?;
     let binary = literal_program_name(program)?;
-    let actual = literal_compilation_launch(launch_command, 0)?;
+    let actual = literal_compilation_launch(launch_command, 0, &mut Vec::new())?;
     let (actual_program, actual_args) = actual.split_first()?;
     if !literal_program_name(actual_program)?.eq_ignore_ascii_case(binary)
         || actual_args != args { return None; }
@@ -811,7 +858,7 @@ pub fn explicit_compilation_inputs(selection: &str, launch_command: &[String]) -
 }
 
 pub fn compilation_cargo_cwd(command: &[String], cwd: &std::path::Path) -> Option<std::path::PathBuf> {
-    let command = literal_compilation_launch(command, 0)?;
+    let command = literal_compilation_launch(command, 0, &mut Vec::new())?;
     let (program, args) = command.split_first()?;
     let binary = literal_program_name(program)?.to_ascii_lowercase();
     if binary == "cargo" { return Some(cwd.to_path_buf()); }
@@ -831,48 +878,118 @@ pub fn compilation_cargo_cwd(command: &[String], cwd: &std::path::Path) -> Optio
     } else { None }
 }
 
-/// Distinct target/options inputs get their own first admission. Canonical
-/// option groups prevent Cargo flag-order/short-option aliases bypassing an
-/// unchanged repeat; unknown option spellings remain literal.
+/// Distinct target/options inputs get their own first admission. Canonicalize
+/// known option spellings and sets without losing Cargo precedence or rewriting
+/// delegated arguments. Unknown option arity keeps the entire leaf literal.
 pub fn compilation_source_selection(selection: &str) -> String {
-    let Ok(mut commands) = serde_json::from_str::<Vec<Vec<String>>>(selection) else { return selection.to_owned(); };
+    let Ok(mut commands) = serde_json::from_str::<Vec<Vec<String>>>(selection) else {
+        return selection.to_owned();
+    };
     for command in &mut commands {
-        if command.first().is_none_or(|program| program != "cargo") { continue; }
-        let mut groups = Vec::new();
-        let mut index = 1;
-        while let Some(arg) = command.get(index) {
-            let (mut flag, inline) = arg.split_once('=').map_or((arg.as_str(), None), |(flag, value)| (flag, Some(value)));
-            flag = match flag { "-p" => "--package", "-F" => "--features", "-j" => "--jobs", other => other };
-            if matches!(flag, "--color" | "--message-format" | "--jobs" | "--target-dir")
-                || arg.starts_with("-j") && arg.len() > 2 {
-                if inline.is_none() && !(arg.starts_with("-j") && arg.len() > 2) { index += 1; }
-                index += 1;
-                continue;
-            }
-            if matches!(flag, "--quiet" | "-q" | "--verbose" | "--keep-going" | "--timings"
-                | "--future-incompat-report" | "--locked" | "--offline" | "--frozen")
-                || arg.strip_prefix('-').is_some_and(|flags| !flags.is_empty() && flags.bytes().all(|flag| flag == b'v')) {
-                index += 1;
-                continue;
-            }
-            let takes_value = matches!(flag, "--package" | "--features" | "--jobs" | "--manifest-path" | "--target" | "--target-dir" | "--profile" | "--config" | "--bin" | "--example" | "--test" | "--bench" | "--message-format" | "--color");
-            let group = if takes_value {
-                let mut value = inline.map(str::to_owned).or_else(|| { index += 1; command.get(index).cloned() }).unwrap_or_default();
-                if flag == "--features" {
-                    let mut features = value.split([',', ' ']).filter(|value| !value.is_empty()).collect::<Vec<_>>();
-                    features.sort_unstable(); features.dedup(); value = features.join(",");
-                }
-                vec![flag.to_owned(), value]
-            } else if let Some(value) = arg.strip_prefix("-p").filter(|value| !value.is_empty()) {
-                vec!["--package".into(), value.to_owned()]
-            } else { vec![arg.clone()] };
-            groups.push(group);
-            index += 1;
+        if command.first().is_some_and(|program| program == "cargo")
+            && let Some(canonical) = canonical_cargo_source_selection(command)
+        {
+            *command = canonical;
         }
-        groups.sort();
-        *command = std::iter::once("cargo".to_owned()).chain(groups.into_iter().flatten()).collect();
     }
     serde_json::to_string(&commands).unwrap_or_else(|_| selection.to_owned())
+}
+
+fn canonical_cargo_source_selection(command: &[String]) -> Option<Vec<String>> {
+    let mut groups = Vec::<Vec<String>>::new();
+    let mut features = std::collections::BTreeSet::new();
+    // Rustup's leading +toolchain is a compilation input, not an opaque
+    // option. Keep it exact without disabling normalization of Cargo flags.
+    let toolchain = command.get(1).filter(|arg| arg.starts_with('+') && arg.len() > 1);
+    let mut index = if toolchain.is_some() { 2 } else { 1 };
+    while let Some(arg) = command.get(index) {
+        if arg == "--" {
+            break;
+        }
+        let (flag, inline) = if let Some(value) = arg.strip_prefix("-F").filter(|v| !v.is_empty()) {
+            ("--features", Some(value.strip_prefix('=').unwrap_or(value)))
+        } else if let Some(value) = arg.strip_prefix("-p").filter(|v| !v.is_empty()) {
+            ("--package", Some(value.strip_prefix('=').unwrap_or(value)))
+        } else if let Some(value) = arg.strip_prefix("-j").filter(|v| !v.is_empty()) {
+            ("--jobs", Some(value.strip_prefix('=').unwrap_or(value)))
+        } else {
+            let (flag, value) = arg.split_once('=').map_or((arg.as_str(), None), |(flag, value)| {
+                (flag, Some(value))
+            });
+            let flag = match flag {
+                "-p" => "--package",
+                "-F" => "--features",
+                "-j" => "--jobs",
+                other => other,
+            };
+            (flag, value)
+        };
+        index += 1;
+        match flag {
+            "--color" | "--message-format" | "--jobs" | "--target-dir" | "--package"
+            | "--features" | "--manifest-path" | "--target" | "--profile" | "--config"
+            | "--bin" | "--example" | "--test" | "--bench" => {
+                let value = if let Some(value) = inline {
+                    value
+                } else {
+                    let value = command.get(index)?.as_str();
+                    if value == "--" {
+                        return None;
+                    }
+                    index += 1;
+                    value
+                };
+                match flag {
+                    "--color" | "--message-format" | "--jobs" | "--target-dir" => {}
+                    "--features" => features.extend(
+                        value.split([',', ' ']).filter(|feature| !feature.is_empty()),
+                    ),
+                    _ => groups.push(vec![flag.to_owned(), value.to_owned()]),
+                }
+            }
+            // Do not let a malformed value on a switch reserve the same
+            // unchanged-input key as a valid command without that switch.
+            "--quiet" | "-q" | "--verbose" | "--keep-going" | "--future-incompat-report"
+            | "--locked" | "--offline" | "--frozen" if inline.is_none() => {}
+            "--timings" => {}
+            flag if inline.is_none() && flag.strip_prefix('-').is_some_and(|flags| {
+                !flags.is_empty() && flags.bytes().all(|flag| flag == b'v')
+            }) => {}
+            "-r" if inline.is_none() => groups.push(vec!["--release".to_owned()]),
+            "check" | "--release" | "--lib" | "--bins" | "--examples" | "--tests"
+            | "--benches" | "--all-targets" | "--all-features" | "--no-default-features"
+                if inline.is_none() =>
+            {
+                groups.push(vec![arg.clone()]);
+            }
+            _ => return None,
+        }
+    }
+    if !features.is_empty() {
+        groups.push(vec![
+            "--features".to_owned(),
+            features.into_iter().collect::<Vec<_>>().join(","),
+        ]);
+    }
+    // Stable by flag: multiple --config values merge left to right; any
+    // other repeated value option keeps its original order too. Package
+    // selectors are a set, so their existing order-independent key is safe.
+    groups.sort_by(|left, right| {
+        left[0].cmp(&right[0]).then_with(|| {
+            if left[0] == "--package" {
+                left[1].cmp(&right[1])
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+    });
+    Some(
+        std::iter::once("cargo".to_owned())
+            .chain(toolchain.cloned())
+            .chain(groups.into_iter().flatten())
+            .chain(command[index..].iter().cloned())
+            .collect(),
+    )
 }
 
 

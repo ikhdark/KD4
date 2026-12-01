@@ -1,9 +1,13 @@
 //! Segmented owner-recorded dependencies. A streamed prefix releases a tool,
 //! not the rest of its model request. This projection never changes scheduling.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
-use codex_protocol::protocol::{TurnTiming, TurnTimingToolCallSource};
+use codex_protocol::protocol::{
+    ToolLifecycleBoundary, TurnTiming, TurnTimingModelRequest, TurnTimingToolCall,
+    TurnTimingToolCallSource,
+};
+use serde_json::Value;
 use codex_protocol::timing::{
     TurnTimingDependencyGraph, TurnTimingDependencyNode as Node,
     TurnTimingDependencyNodeKind as Kind,
@@ -51,25 +55,233 @@ fn ns(ms: Option<u64>) -> Option<u64> {
     ms.and_then(|ms| ms.checked_mul(1_000_000))
 }
 
-// A stopped local sampling owner has an exact endpoint even when the provider
-// never completed. Keep that evidence reference; do not populate completedMs.
-pub(super) fn request_end(timing: &TurnTiming, request: &codex_protocol::protocol::TurnTimingModelRequest) -> Option<u64> {
-    if request.completed_ms.is_some() { return request.completed_ms; }
-    let packet = timing.measurement_evidence.as_ref()?.get("requestOwnerClosures")?;
-    if packet["complete"] != true || packet["schemaVersion"] != 1 { return None; }
+pub(super) type Span = (u64, u64);
+
+type Unique<'a, K, V> = HashMap<K, Option<&'a V>>;
+
+fn index_unique<'a, K: Eq + std::hash::Hash, V>(
+    index: &mut Unique<'a, K, V>, key: K, row: &'a V,
+) {
+    index.entry(key).and_modify(|match_| *match_ = None).or_insert(Some(row));
+}
+
+pub(super) struct Inputs<'a> {
+    nested: Unique<'a, (&'a str, &'a str), Value>,
+    parent_joins: Unique<'a, (&'a str, &'a str), Value>,
+    executions: Unique<'a, &'a str, TurnTimingToolCall>,
+    nested_calls: Unique<'a, (&'a str, &'a str), TurnTimingToolCall>,
+    legacy_parents: Unique<'a, &'a str, TurnTimingToolCall>,
+    requests: Unique<'a, &'a str, Value>,
+    tools: Unique<'a, &'a str, Value>,
+    attempts: Unique<'a, &'a str, Value>,
+    duplicate_attempt_ids: HashSet<&'a str>,
+}
+
+fn nested_key(call: &TurnTimingToolCall) -> Option<(&str, &str)> {
+    Some((call.parent_cell_id.as_deref()?, call.runtime_tool_call_id.as_deref()?))
+}
+
+fn closure_rows<'a>(timing: &'a TurnTiming, name: &str) -> Option<&'a [Value]> {
+    let packet = timing.measurement_evidence.as_ref()?.get(name)?;
     let rows = packet["rows"].as_array()?;
-    if packet["actualCount"].as_u64()? != rows.len() as u64 { return None; }
-    let matches = rows.iter().filter(|row| row["samplingRequestId"].as_str() == request.sampling_request_id.as_deref())
-        .collect::<Vec<_>>();
-    if matches.len() != 1 { return None; }
-    let row = matches[0];
-    if row["basis"] != "sampling_future_scope_exit" || row["providerCompleted"] != false
-        || row["dispatchMs"].as_u64() != request.dispatch_ms
-        || !row["physicalAttemptIds"].as_array().is_some_and(|ids| ids.iter()
-            .map(serde_json::Value::as_str)
-            .eq(request.physical_attempt_ids.iter().map(|id| Some(id.as_str()))))
-    { return None; }
-    row["ownerEndMs"].as_u64()
+    (packet["complete"] == true && packet["schemaVersion"] == 1
+        && packet["actualCount"].as_u64()? == rows.len() as u64).then_some(rows)
+}
+
+impl<'a> Inputs<'a> {
+    pub(super) fn new(timing: &'a TurnTiming) -> Self {
+        let mut indexing = Self {
+            nested: HashMap::new(), parent_joins: HashMap::new(), executions: HashMap::new(),
+            nested_calls: HashMap::new(), legacy_parents: HashMap::new(),
+            requests: HashMap::new(), tools: HashMap::new(), attempts: HashMap::new(),
+            duplicate_attempt_ids: HashSet::new(),
+        };
+        let mut seen_attempts = HashSet::new();
+        for attempt in timing.model_requests.iter().flat_map(|request| &request.physical_attempt_ids) {
+            if !seen_attempts.insert(attempt.as_str()) {
+                indexing.duplicate_attempt_ids.insert(attempt.as_str());
+            }
+        }
+        if let Some(rows) = timing.measurement_evidence.as_ref()
+            .and_then(|evidence| evidence["nestedDependencies"]["rows"].as_array())
+        {
+            for row in rows {
+                if let Some(key) = row["cellId"].as_str().zip(row["runtimeCallId"].as_str()) {
+                    index_unique(&mut indexing.nested, key, row);
+                }
+            }
+        }
+        for row in closure_rows(timing, "nestedParentJoins").into_iter().flatten() {
+            if let Some(key) = row["cellId"].as_str().zip(row["runtimeCallId"].as_str()) {
+                index_unique(&mut indexing.parent_joins, key, row);
+            }
+        }
+        for tool in &timing.tool_calls {
+            index_unique(&mut indexing.executions, tool.execution_id.0.as_str(), tool);
+            match tool.source {
+                TurnTimingToolCallSource::Direct => {
+                    index_unique(&mut indexing.legacy_parents, tool.call_id.as_str(), tool);
+                }
+                TurnTimingToolCallSource::CodeMode => {
+                    if let Some(key) = nested_key(tool) {
+                        index_unique(&mut indexing.nested_calls, key, tool);
+                    }
+                }
+            }
+        }
+        for row in closure_rows(timing, "requestOwnerClosures").into_iter().flatten() {
+            if let Some(id) = row["samplingRequestId"].as_str() {
+                index_unique(&mut indexing.requests, id, row);
+            }
+        }
+        for row in closure_rows(timing, "toolOwnerClosures").into_iter().flatten() {
+            if let Some(id) = row["executionId"].as_str() {
+                index_unique(&mut indexing.tools, id, row);
+            }
+        }
+        if let Some(rows) = timing.recovery_telemetry.as_ref()
+            .and_then(|telemetry| telemetry["attempts"].as_array())
+        {
+            for row in rows {
+                if let Some(attempt) = row["attempt_id"].as_str() {
+                    index_unique(&mut indexing.attempts, attempt, row);
+                }
+            }
+        }
+        indexing
+    }
+
+    pub(super) fn tool(&self, id: &str) -> Option<&'a TurnTimingToolCall> {
+        self.executions.get(id).copied().flatten()
+    }
+
+    fn nested_row(&self, call: &TurnTimingToolCall) -> Option<&'a Value> {
+        let key = nested_key(call)?;
+        if !self.nested_calls.get(&key).copied().flatten().is_some_and(|retained| std::ptr::eq(retained, call)) {
+            return None;
+        }
+        self.nested.get(&key).copied().flatten()
+    }
+
+    pub(super) fn nested_parent(
+        &self, call: &TurnTimingToolCall, allow_legacy: bool,
+    ) -> Option<&'a TurnTimingToolCall> {
+        let key = nested_key(call);
+        let call_id = call.parent_call_id.as_deref()?;
+        if key.is_some_and(|key| self.nested_calls.get(&key).is_some_and(Option::is_none)) {
+            return None;
+        }
+        // A duplicate row or a supplied native execution that fails to match
+        // must not silently fall back to a provider-visible ID.
+        let row = key.and_then(|key| self.nested.get(&key));
+        let parent = match row {
+            Some(Some(row)) if !row["parentExecutionId"].is_null() => {
+                self.tool(row["parentExecutionId"].as_str()?)?
+            }
+            Some(None) => return None,
+            _ if allow_legacy => {
+                let candidate = self.legacy_parents.get(call_id).copied().flatten()?;
+                self.tool(candidate.execution_id.0.as_str())
+                    .filter(|parent| std::ptr::eq(*parent, candidate))?
+            }
+            _ => return None,
+        };
+        (parent.source == TurnTimingToolCallSource::Direct && parent.call_id == call_id)
+            .then_some(parent)
+    }
+
+    pub(super) fn delivered_release(&self, call: &TurnTimingToolCall) -> Option<u64> {
+        if call.source == TurnTimingToolCallSource::Direct {
+            return call.delivered_at_ms;
+        }
+        self.nested_row(call)?.get("releasedAtMs")?.as_u64()
+    }
+
+    // A stopped local sampling owner supplies a typed cessation, not provider
+    // completion. Bind to both the sampling identity and its physical inventory.
+    pub(super) fn request_end(&self, request: &TurnTimingModelRequest) -> Option<u64> {
+        if request.completed_ms.is_some() { return request.completed_ms; }
+        let row = self.requests.get(request.sampling_request_id.as_deref()?).copied().flatten()?;
+        if row["basis"] != "sampling_future_scope_exit" || row["providerCompleted"] != false
+            || row["dispatchMs"].as_u64() != request.dispatch_ms
+            || !row["physicalAttemptIds"].as_array().is_some_and(|ids| ids.iter()
+                .map(Value::as_str)
+                .eq(request.physical_attempt_ids.iter().map(|id| Some(id.as_str()))))
+        { return None; }
+        row["ownerEndMs"].as_u64()
+    }
+
+    // A cancelled/interrupted dispatch owner can close its own work envelope;
+    // a cessation is never a result release or evidence of success.
+    pub(super) fn tool_owner_end(&self, call: &TurnTimingToolCall) -> Option<u64> {
+        let outcome = call.outcome.as_deref()?;
+        let typed_owner_cut = match call.source {
+            TurnTimingToolCallSource::Direct => matches!(outcome, "cancelled" | "interrupted"),
+            TurnTimingToolCallSource::CodeMode => outcome == "interrupted",
+        };
+        if !typed_owner_cut
+            || call.delivered_at_ms.is_some() || call.output_model_visible_at_ms.is_some()
+        { return None; }
+        let row = self.tools.get(call.execution_id.0.as_str()).copied().flatten()?;
+        if row["basis"] != "tool_dispatch_owner_exit" || row["deliveredAtOwnerExit"] != false
+            || row["acceptedMs"].as_u64() != call.accepted_at_ms
+            || row["outcome"].as_str() != Some(outcome)
+        { return None; }
+        row["ownerEndMs"].as_u64()
+    }
+
+    /// Model execution excludes transport retry gaps. Single older rows with
+    /// no matching transport evidence retain their historical endpoint basis.
+    pub(super) fn model_attempts(&self, request: &'a TurnTimingModelRequest) -> Option<Vec<Attempt<'a>>> {
+        let id = request.sampling_request_id.as_deref().unwrap_or_default();
+        let dispatch = ns(request.dispatch_ms)?;
+        let request_end = ns(self.request_end(request));
+        let legacy = || Some(vec![Attempt {
+            start: dispatch, end: request_end?, request: id,
+            owner_end: request.completed_ms.is_none(),
+        }]);
+        let ids = &request.physical_attempt_ids;
+        if ids.iter().any(|attempt| attempt.is_empty() || self.duplicate_attempt_ids.contains(attempt.as_str())) {
+            return None;
+        }
+        if ids.is_empty() || (ids.len() == 1 && !self.attempts.contains_key(ids[0].as_str())) {
+            return legacy();
+        }
+        let mut physical: Vec<Attempt<'_>> = Vec::with_capacity(ids.len());
+        for (index, physical_id) in ids.iter().enumerate() {
+            let row = self.attempts.get(physical_id.as_str()).copied().flatten()?;
+            if id.is_empty() || row["request_id"].as_str() != Some(id) {
+                return None;
+            }
+            let start = attempt_endpoint(&row["start_time"])?;
+            let (end, owner_end) = match attempt_endpoint(&row["end_time"]) {
+                Some(end) if row["retention_status"] == "complete"
+                    && matches!(row["outcome"].as_str(), Some("success" | "failed" | "cancelled")) => (end, false),
+                None if row["end_time"].is_null() && row["retention_status"] == "incomplete"
+                    && index + 1 == ids.len() && request.completed_ms.is_none() =>
+                    (request_end?, true),
+                _ => return None,
+            };
+            if (index == 0 && start != dispatch) || start > end
+                || physical.last().is_some_and(|prior| prior.end > start)
+            { return None; }
+            physical.push(Attempt { start, end, request: id, owner_end });
+        }
+        Some(physical)
+    }
+}
+
+fn attempt_endpoint(value: &Value) -> Option<u64> {
+    // MeasurementCapture emits these as millisecond offsets divided by 1000.
+    let seconds = value.as_f64().filter(|seconds| *seconds >= 0.0)?;
+    let ms = (seconds * 1000.0).round();
+    (0.0..=(u64::MAX / 1_000_000) as f64).contains(&ms).then(|| ms as u64 * 1_000_000)
+}
+
+struct ParentJoin<'a> {
+    child: &'a str,
+    suspended: u64,
+    resumed: u64,
 }
 
 struct Lane {
@@ -78,15 +290,17 @@ struct Lane {
     end: u64,
     request: Option<String>,
     cuts: BTreeSet<u64>,
-    prerequisites: Vec<String>,
-    joins: Vec<String>,
+    releases: BTreeSet<u64>,
+    prerequisites: BTreeSet<String>,
+    handler: Vec<Span>,
+    waits: Vec<Span>,
     /// The end is the tool owner's typed cessation, not a delivery/release.
     owner_end: bool,
 }
 
-struct Attempt<'a> {
-    start: u64,
-    end: u64,
+pub(super) struct Attempt<'a> {
+    pub(super) start: u64,
+    pub(super) end: u64,
     request: &'a str,
     owner_end: bool,
 }
@@ -101,6 +315,7 @@ fn retry_segments(
     let mut cuts = lane.cuts.iter().copied().peekable();
     let mut dispatches = attempts.iter().enumerate().peekable();
     let mut current = &attempts[0];
+    let mut active_request = lane.request.as_deref();
     let mut segments = 0;
     let mut push_work = |nodes: &mut RetainedNodes, previous: String,
                          start, end, attempt: &Attempt<'_>| {
@@ -120,7 +335,10 @@ fn retry_segments(
             if index != 0 {
                 let key = format!("{id}:attempt-{index}:dispatch");
                 let mut dispatch = node(key.clone(), Kind::Boundary, at, at, vec![previous]);
-                dispatch.sampling_request_id = Some(attempt.request.to_owned());
+                if active_request != Some(attempt.request) {
+                    dispatch.sampling_request_id = Some(attempt.request.to_owned());
+                    active_request = Some(attempt.request);
+                }
                 nodes.insert(dispatch)?;
                 previous = key;
             }
@@ -135,7 +353,8 @@ fn retry_segments(
             } else {
                 // Keep :at-{end} an instantaneous release; gap time belongs to
                 // a separate boundary span rather than the release itself.
-                let gap = format!("{id}:retry-handoff-{at}");
+                let gap_kind = if dispatches.peek().is_some() { "retry-handoff" } else { "model-handoff" };
+                let gap = format!("{id}:{gap_kind}-{at}");
                 nodes.insert(node(gap.clone(), Kind::Boundary, at, end, vec![previous]))?;
                 previous = gap;
             }
@@ -150,46 +369,62 @@ impl Lane {
     fn release(&mut self, id: &str, at: u64) -> Option<String> {
         if !(self.start..=self.end).contains(&at) { return None; }
         self.cuts.insert(at);
+        self.releases.insert(at);
         Some(format!("{id}:at-{at}"))
     }
 }
 
-fn delivered_release_ms(timing: &TurnTiming, call: &codex_protocol::protocol::TurnTimingToolCall) -> Option<u64> {
-    if call.source == TurnTimingToolCallSource::Direct { return call.delivered_at_ms; }
-    timing.measurement_evidence.as_ref()?.get("nestedDependencies")?.get("rows")?.as_array()?
-        .iter().find(|row| row["cellId"].as_str() == call.parent_cell_id.as_deref()
-            && row["runtimeCallId"].as_str() == call.runtime_tool_call_id.as_deref())?
-        .get("releasedAtMs")?.as_u64()
+/// Pair observed HandlerStart/HandlerReturn events. A legacy row without
+/// event history retains the scalar handler interval; a reentered row without
+/// matching pairs cannot stand for a continuous handler envelope.
+pub(super) fn handler_spans(call: &TurnTimingToolCall) -> Option<Vec<Span>> {
+    let mut work = Vec::new();
+    let mut open = None;
+    for event in &call.lifecycle_events {
+        match event.boundary {
+            ToolLifecycleBoundary::HandlerStart if open.is_none() => {
+                open = ns(Some(event.at_ms));
+            }
+            ToolLifecycleBoundary::HandlerReturn => {
+                let start = open.take()?;
+                let end = ns(Some(event.at_ms))?;
+                if start > end || work.last().is_some_and(|&(_, prior)| prior > start) {
+                    return None;
+                }
+                work.push((start, end));
+            }
+            ToolLifecycleBoundary::HandlerStart => return None,
+            _ => {}
+        }
+    }
+    if open.is_some() { return None; }
+    if !work.is_empty() {
+        return Some(work);
+    }
+    match (call.handler_entry_at_ms, call.handler_exit_at_ms) {
+        (None, None) => Some(work),
+        (Some(start), Some(end)) if start <= end && call.reentry_count == 0 =>
+            Some(vec![(ns(Some(start))?, ns(Some(end))?)]),
+        _ => None,
+    }
 }
 
-// A cancelled/interrupted tool whose dispatch owner exited without any
-// delivery/release boundary has an exact typed cessation. It never replaces a
-// recorded delivery or release, and it is not tool success or output delivery.
-pub(super) fn tool_owner_end(timing: &TurnTiming, call: &codex_protocol::protocol::TurnTimingToolCall) -> Option<u64> {
-    let outcome = call.outcome.as_deref()?;
-    let typed_owner_cut = match call.source {
-        TurnTimingToolCallSource::Direct => matches!(outcome, "cancelled" | "interrupted"),
-        // Code Mode cancellation can also come from a deadline or the
-        // transport. Only the explicit interrupted dispatch permits a cut.
-        TurnTimingToolCallSource::CodeMode => outcome == "interrupted",
-    };
-    if !typed_owner_cut
-        || call.delivered_at_ms.is_some() || call.output_model_visible_at_ms.is_some()
-    {
-        return None;
+fn merge_spans(mut spans: Vec<Span>) -> Vec<Span> {
+    spans.sort_unstable();
+    let mut merged: Vec<Span> = Vec::with_capacity(spans.len());
+    for span in spans {
+        if let Some(last) = merged.last_mut().filter(|last| span.0 <= last.1) {
+            last.1 = last.1.max(span.1);
+        } else {
+            merged.push(span);
+        }
     }
-    let packet = timing.measurement_evidence.as_ref()?.get("toolOwnerClosures")?;
-    if packet["complete"] != true || packet["schemaVersion"] != 1 { return None; }
-    let rows = packet["rows"].as_array()?;
-    if packet["actualCount"].as_u64()? != rows.len() as u64 { return None; }
-    let matches = rows.iter().filter(|row| row["executionId"].as_str() == Some(call.execution_id.0.as_str()))
-        .collect::<Vec<_>>();
-    if matches.len() != 1 { return None; }
-    let row = matches[0];
-    if row["basis"] != "tool_dispatch_owner_exit" || row["deliveredAtOwnerExit"] != false
-        || row["acceptedMs"].as_u64() != call.accepted_at_ms
-        || row["outcome"].as_str() != Some(outcome) { return None; }
-    row["ownerEndMs"].as_u64()
+    merged
+}
+
+fn covers(spans: &[Span], start: u64, end: u64) -> bool {
+    let index = spans.partition_point(|span| span.1 <= start);
+    spans.get(index).is_some_and(|span| span.0 <= start && end <= span.1)
 }
 
 #[derive(Default)]
@@ -200,7 +435,7 @@ struct LaneDependencies<'a> {
 }
 
 impl<'a> LaneDependencies<'a> {
-    fn retain_unique(&mut self, edges: &mut Vec<String>, edge: String) {
+    fn retain_unique(&mut self, edges: &mut BTreeSet<String>, edge: String) {
         // A raw observation can be duplicated or unbound. Count only distinct
         // inputs to each projected dispatch/end node. Native generation and
         // tool-execution IDs are disjoint and contain no colon suffixes, so
@@ -210,28 +445,21 @@ impl<'a> LaneDependencies<'a> {
             self.exceeded = true;
         } else {
             self.edge_count += 1;
-            edges.push(edge);
+            edges.insert(edge);
         }
     }
 
     fn bind(
         &mut self, lanes: &mut BTreeMap<String, Lane>, reasons: &mut BTreeSet<&'static str>,
         dependent: &'a str, prerequisite: &str, relation: &str,
+        fork_not_after: Option<u64>,
     ) {
         let release = match relation {
             "emitted_by" | "nested_emitted_by" => {
-                let at = lanes.get(dependent).map(|lane| lane.start);
+                let at = lanes.get(dependent).map(|lane| lane.start.min(fork_not_after.unwrap_or(u64::MAX)));
                 let point = at.and_then(|at| lanes.get_mut(prerequisite)
                     .and_then(|lane| lane.release(prerequisite, at)));
                 if point.is_none() { reasons.insert("missing_prefix_release_endpoint"); }
-                if relation == "nested_emitted_by" {
-                    let child_end = lanes.get(dependent).map(|lane| lane.end);
-                    if let Some(parent) = lanes.get_mut(prerequisite) {
-                        if child_end.is_some_and(|end| end <= parent.end) {
-                            self.retain_unique(&mut parent.joins, format!("{dependent}:end"));
-                        } else { reasons.insert("nested_work_outside_parent_envelope"); }
-                    }
-                }
                 self.emitted.insert(dependent);
                 point
             }
@@ -262,7 +490,8 @@ impl<'a> LaneDependencies<'a> {
 
 fn project_lanes(
     retained: &mut RetainedNodes, lanes: &mut BTreeMap<String, Lane>,
-    retry_attempts: &BTreeMap<String, Vec<Attempt<'_>>>, timing: &TurnTiming, duration: u64,
+    retry_attempts: &BTreeMap<String, Vec<Attempt<'_>>>,
+    parent_joins: &BTreeMap<&str, ParentJoin<'_>>, duration: u64,
 ) -> Option<()> {
     // Keep both endpoints even when only a prefix of the lanes can be retained.
     retained.insert(node("start".into(), Kind::Boundary, 0, 0, Vec::new()))?;
@@ -272,7 +501,7 @@ fn project_lanes(
     for (id, lane) in lanes {
         let mut previous = format!("{id}:at-{}", lane.start);
         let mut dispatch = node(previous.clone(), Kind::Boundary,
-            lane.start, lane.start, std::mem::take(&mut lane.prerequisites));
+            lane.start, lane.start, std::mem::take(&mut lane.prerequisites).into_iter().collect());
         dispatch.sampling_request_id = lane.request.clone();
         retained.insert(dispatch)?;
         if let Some(attempts) = retry_attempts.get(id) {
@@ -282,42 +511,67 @@ fn project_lanes(
             let zero_length = (lane.cuts.len() == 1).then_some(lane.start);
             let ends = zero_length.into_iter().chain(lane.cuts.iter().copied().skip(1));
             let mut start = lane.start;
+            let join = parent_joins.get(id.as_str());
             for (index, end) in ends.enumerate() {
+                if let Some(join) = join {
+                    if start == join.suspended {
+                        // The paused wrapper has no work edge through this
+                        // span. Resume from the child and the pre-wait lane.
+                        let boundary = format!("{id}:at-{}", join.resumed);
+                        let mut resume = node(boundary.clone(), Kind::Boundary,
+                            join.resumed, join.resumed, vec![format!("{}:end", join.child), previous]);
+                        resume.evidence_ref = Some(format!("nestedParentJoins:{}", join.child));
+                        retained.insert(resume)?;
+                        previous = boundary;
+                        start = join.resumed;
+                    }
+                    if end <= start {
+                        continue;
+                    }
+                }
                 let segment = if index == 0 { id.clone() } else { format!("{id}:segment-{index}") };
-                let mut work = node(segment.clone(), lane.kind, start, end, vec![previous.clone()]);
+                let kind = if lane.kind == Kind::Model {
+                    Kind::Model
+                } else if covers(&lane.waits, start, end) {
+                    Kind::Wait
+                } else if covers(&lane.handler, start, end) {
+                    Kind::Tool
+                } else {
+                    Kind::Boundary
+                };
+                let mut work = node(segment.clone(), kind, start, end, vec![previous.clone()]);
                 work.sampling_request_id = lane.request.clone();
-                if lane.kind == Kind::Model && timing.model_requests.iter().any(|request|
-                    request.sampling_request_id == lane.request && request.completed_ms.is_none()) {
+                if lane.kind == Kind::Model && lane.owner_end {
                     work.evidence_ref = lane.request.as_ref().map(|id| format!("requestOwnerClosures:{id}"));
                 }
                 if lane.kind == Kind::Tool && lane.owner_end {
                     work.evidence_ref = Some(format!("toolOwnerClosures:{id}"));
                 }
                 retained.insert(work)?;
-                let boundary = format!("{id}:at-{end}");
-                if boundary == previous {
-                    // A zero-length lane must not introduce a boundary/self cycle.
-                    previous = segment;
-                } else {
+                if end != start && (lane.kind == Kind::Model || lane.releases.contains(&end)) {
+                    let boundary = format!("{id}:at-{end}");
                     retained.insert(node(boundary.clone(), Kind::Boundary,
                         end, end, vec![segment]))?;
                     previous = boundary;
+                } else {
+                    // Internal tool composition cuts have no external edge.
+                    // Do not spend another graph node on a redundant anchor.
+                    previous = segment;
                 }
                 start = end;
             }
         }
-        let mut deps = vec![previous];
-        deps.append(&mut lane.joins);
-        deps.sort(); deps.dedup();
         let end = format!("{id}:end");
-        retained.insert(node(end, Kind::Boundary, lane.end, lane.end, deps))?;
+        retained.insert(node(end, Kind::Boundary, lane.end, lane.end, vec![previous]))?;
     }
     Some(())
 }
 
-fn insert_handoffs(retained: &mut RetainedNodes, reasons: &mut BTreeSet<&'static str>) -> Option<()> {
-    // Handoffs cover only measured elapsed gaps after explicit prerequisites.
-    // They never assert CPU time, resource ownership or an avoidable delay.
+fn insert_handoffs(
+    retained: &mut RetainedNodes, reasons: &mut BTreeSet<&'static str>, sampling_waits: &[Span],
+) -> Option<()> {
+    // Handoffs cover a measured elapsed gap after explicit prerequisites.
+    // Only a recorded sampling await or runtime-proven parent join is wait.
     for id in retained.nodes.keys().cloned().collect::<Vec<_>>() {
         if id == "start" { continue; }
         let row = &retained.nodes[&id];
@@ -329,17 +583,36 @@ fn insert_handoffs(retained: &mut RetainedNodes, reasons: &mut BTreeSet<&'static
             reasons.insert("missing_prerequisite_endpoint"); continue;
         };
         let start = row.start_ns.unwrap_or(0);
+        let nested_join = row.evidence_ref.as_deref()
+            .is_some_and(|reference| reference.starts_with("nestedParentJoins:"));
         if previous > start { reasons.insert("dependency_precedes_prerequisite_completion"); }
         if previous < start {
             let handoff = format!("{id}:handoff");
-            // The bridge takes over the incoming dependencies: only the
-            // edge from the original node to the bridge is new.
             if !retained.fits(&handoff, 1) { return None; }
-            let incoming = std::mem::replace(
+            let mut incoming = std::mem::replace(
                 &mut retained.nodes.get_mut(&id)?.depends_on, vec![handoff.clone()],
             );
             retained.edge_count = retained.edge_count - incoming.len() + 1;
-            retained.insert(node(handoff, Kind::Boundary, previous, start, incoming))?;
+            let mut through = previous;
+            // Sampling awaits belong only to a sampling transition, not a
+            // concurrent tool or to the turn-wide finishing boundary.
+            if id.starts_with("generation-") {
+                let first = sampling_waits.partition_point(|span| span.1 <= previous);
+                for &(a, b) in &sampling_waits[first..] {
+                    let wait_start = a.max(previous);
+                    let wait_end = b.min(start);
+                    if wait_start >= start { break; }
+                    for (end, kind) in [(wait_start, Kind::Boundary), (wait_end, Kind::Wait)] {
+                        if through >= end { continue; }
+                        let key = format!("{handoff}-{through}");
+                        retained.insert(node(key.clone(), kind, through, end, incoming))?;
+                        through = end;
+                        incoming = vec![key];
+                    }
+                }
+            }
+            let kind = if nested_join { Kind::Wait } else { Kind::Boundary };
+            retained.insert(node(handoff, kind, through, start, incoming))?;
         }
     }
     Some(())
@@ -370,6 +643,7 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
     let timeline = timing.activity_timeline.as_ref()?;
     if timeline.tail_unknown { return None; }
     let mut reasons = BTreeSet::new();
+    let inputs = Inputs::new(timing);
     if !timing.profile_valid || !timeline.coverage_complete || timeline.version != 1
         || timeline.duration_ns != timing.inclusive_duration_ns
         || timeline.clock_domain_id.is_none() || timeline.dropped_intervals != 0
@@ -407,46 +681,62 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
     let mut retry_attempts = BTreeMap::<String, Vec<Attempt<'_>>>::new();
     for (index, (generation, attempts)) in generations.iter().enumerate() {
         let id = format!("generation-{generation}");
-        let spans = attempts.iter().map(|attempt| Some((
-            ns(attempt.dispatch_ms)?, ns(request_end(timing, attempt))?
+        let bounds = attempts.iter().map(|request| Some((
+            ns(request.dispatch_ms)?, ns(inputs.request_end(request))?
         ))).collect::<Option<Vec<_>>>();
-        let Some(spans) = spans else {
+        let Some(bounds) = bounds else {
             reasons.insert("missing_request_endpoint");
+            continue;
+        };
+        let physical = attempts.iter().map(|request| inputs.model_attempts(request))
+            .collect::<Option<Vec<_>>>();
+        let Some(by_request) = physical else {
+            reasons.insert("missing_or_ambiguous_physical_attempt_span");
             continue;
         };
         if attempts.iter().any(|attempt| attempt.sampling_request_id.as_deref().is_none_or(str::is_empty)) {
             reasons.insert("missing_request_identity");
         }
-        if spans.iter().any(|&(start, end)| start > end || end > timeline.duration_ns)
-            || spans.windows(2).any(|pair| pair[0].1 > pair[1].0)
+        if bounds.iter().zip(&by_request).any(|(&(start, end), physical)|
+            start > end || end > timeline.duration_ns
+                || physical.last().is_none_or(|attempt| attempt.end > end))
+            || bounds.windows(2).any(|pair| pair[0].1 > pair[1].0)
         {
             reasons.insert("ambiguous_or_invalid_request_span");
             continue;
         }
-        let start = spans[0].0;
-        let end = spans[spans.len() - 1].1;
-        let cuts = spans.iter().flat_map(|&(start, end)| [start, end]).collect();
+        let start = bounds[0].0;
+        let end = bounds[bounds.len() - 1].1;
+        let physical = by_request.into_iter().flatten().collect::<Vec<_>>();
+        let cuts = physical.iter().flat_map(|attempt| [attempt.start, attempt.end])
+            .chain([start, end]).collect();
         let row = Lane {
             kind: Kind::Model, start, end, request: attempts[0].sampling_request_id.clone(),
-            cuts,
-            prerequisites: if index == 0 { vec!["start".into()] } else { Vec::new() },
-            joins: Vec::new(), owner_end: false,
+            cuts, releases: BTreeSet::new(),
+            prerequisites: if index == 0 { BTreeSet::from(["start".into()]) } else { BTreeSet::new() },
+            handler: Vec::new(), waits: Vec::new(),
+            owner_end: physical.len() == 1 && physical[0].owner_end,
         };
-        if attempts.len() > 1 {
-            let physical = spans.into_iter().zip(attempts).map(|((start, end), attempt)| Some(Attempt {
-                start, end, request: attempt.sampling_request_id.as_deref()?,
-                owner_end: attempt.completed_ms.is_none(),
-            })).collect::<Option<Vec<_>>>();
-            let Some(physical) = physical else { continue; };
+        if physical.len() > 1 || physical[0].end != end {
             retry_attempts.insert(id.clone(), physical);
         }
         if lanes.insert(id, row).is_some() {
             reasons.insert("ambiguous_or_invalid_request_span");
         }
     }
+    let mut waits = BTreeMap::<&str, Vec<Span>>::new();
+    if let Some(blocking) = &timeline.blocking {
+        for interval in &blocking.intervals {
+            // Do not turn a right-censored interval into a closed await.
+            if let Some(end) = interval.end_ns.filter(|end| interval.start_ns < *end) {
+                waits.entry(interval.dependent.as_str()).or_default().push((interval.start_ns, end));
+            }
+        }
+    }
+    let sampling_waits = merge_spans(waits.remove("sampling").unwrap_or_default());
     for call in &timing.tool_calls {
-        let release = delivered_release_ms(timing, call);
-        let endpoint = release.or_else(|| tool_owner_end(timing, call));
+        let release = inputs.delivered_release(call);
+        let endpoint = release.or_else(|| inputs.tool_owner_end(call));
         let (Some(start), Some(end)) = (ns(call.accepted_at_ms), ns(endpoint)) else {
             reasons.insert("missing_tool_endpoint");
             continue;
@@ -456,11 +746,71 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
             reasons.insert("ambiguous_or_invalid_tool_span");
             continue;
         }
+        let clip = |(a, b): Span| (a.max(start) < b.min(end)).then_some((a.max(start), b.min(end)));
+        let handler = match handler_spans(call) {
+            Some(spans) => spans.into_iter().filter_map(clip).collect::<Vec<_>>(),
+            None => {
+                reasons.insert("missing_or_ambiguous_tool_handler_span");
+                Vec::new()
+            }
+        };
+        let dispatch_wait = ns(call.first_poll_at_ms)
+            .filter(|&poll| ns(call.handler_entry_at_ms).is_none_or(|entry| poll <= entry))
+            .map(|poll| (start, poll));
+        let waits = merge_spans(waits.get(id.as_str()).into_iter().flatten().copied()
+            .chain(dispatch_wait).filter_map(clip).collect());
+        let cuts = handler.iter().chain(&waits).flat_map(|&(a, b)| [a, b])
+            .chain([start, end]).collect();
         if lanes.insert(id, Lane {
-            kind: Kind::Tool, start, end, request: None,
-            cuts: BTreeSet::from([start, end]), prerequisites: Vec::new(), joins: Vec::new(),
-            owner_end: release.is_none(),
+            kind: Kind::Tool, start, end, request: None, cuts, releases: BTreeSet::new(),
+            prerequisites: BTreeSet::new(), handler, waits, owner_end: release.is_none(),
         }).is_some() { reasons.insert("ambiguous_tool_identity"); }
+    }
+
+    let mut parent_joins = BTreeMap::new();
+    let mut joined_children = BTreeSet::new();
+    for child in timing.tool_calls.iter().filter(|call| call.source == TurnTimingToolCallSource::CodeMode) {
+        let Some(row) = nested_key(child).and_then(|key| inputs.parent_joins.get(&key).copied().flatten()) else {
+            continue;
+        };
+        let Some(parent) = inputs.nested_parent(child, false) else { continue; };
+        let Some((outer, inner)) = lanes.get(&parent.execution_id.0).zip(lanes.get(&child.execution_id.0)) else {
+            continue;
+        };
+        let (Some(suspended), Some(resumed)) =
+            (row["suspendedAtNs"].as_u64(), row["resumedAtNs"].as_u64())
+        else { continue; };
+        if row["basis"] != "runtime_top_level_promise_settled"
+            || row["parentExecutionId"].as_str() != Some(parent.execution_id.0.as_str())
+            || outer.owner_end || inner.owner_end
+            || !(outer.start <= suspended && suspended < resumed
+                 && inner.end <= resumed && resumed <= outer.end)
+        {
+            continue;
+        }
+        let parent_id = parent.execution_id.0.as_str();
+        let child_id = child.execution_id.0.as_str();
+        if parent_joins.insert(parent_id, ParentJoin { child: child_id, suspended, resumed }).is_some() {
+            reasons.insert("ambiguous_nested_parent_join");
+        }
+        joined_children.insert(child_id);
+    }
+    // Earlier children linked by exact runtime predecessor edges are also
+    // joined transitively. Parallel siblings without proof stay unqualified.
+    let mut pending = joined_children.iter().copied().collect::<Vec<_>>();
+    while let Some(child_id) = pending.pop() {
+        let Some(child) = inputs.tool(child_id) else { continue; };
+        let Some(cell) = child.parent_cell_id.as_deref() else { continue; };
+        let Some(predecessors) = inputs.nested_row(child).and_then(|row| row["predecessors"].as_array()) else {
+            continue;
+        };
+        for prior in predecessors.iter().filter_map(Value::as_str) {
+            if let Some(prior) = inputs.nested_calls.get(&(cell, prior)).copied().flatten()
+                && joined_children.insert(prior.execution_id.0.as_str())
+            {
+                pending.push(prior.execution_id.0.as_str());
+            }
+        }
     }
 
     let mut dependencies = LaneDependencies::default();
@@ -469,42 +819,43 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
             reasons.insert("dropped_dependency_evidence");
         }
         for edge in &blocking.dependencies {
-            dependencies.bind(&mut lanes, &mut reasons, &edge.dependent, &edge.prerequisite, &edge.relation);
+            dependencies.bind(&mut lanes, &mut reasons, &edge.dependent, &edge.prerequisite, &edge.relation, None);
         }
         let nested = timing.measurement_evidence.as_ref().map(|evidence| &evidence["nestedDependencies"]);
         if nested.is_some_and(|packet| packet["complete"] != true) {
             reasons.insert("nested_dependency_capture_dropped");
         }
         for call in timing.tool_calls.iter().filter(|call| call.source == TurnTimingToolCallSource::CodeMode) {
-            let row = nested.and_then(|packet| packet["rows"].as_array()).and_then(|rows| rows.iter().find(|row|
-                row["cellId"].as_str() == call.parent_cell_id.as_deref()
-                && row["runtimeCallId"].as_str() == call.runtime_tool_call_id.as_deref()));
-            let predecessors = row.and_then(|row| row["predecessors"].as_array());
-            let Some(predecessors) = predecessors else {
+            let row = inputs.nested_row(call);
+            let Some(predecessors) = row.and_then(|row| row["predecessors"].as_array()) else {
                 reasons.insert("nested_async_dependencies_not_recorded"); continue;
             };
             let child_lane = lanes.get(&call.execution_id.0);
-            let parent_execution = row.and_then(|row| row["parentExecutionId"].as_str());
-            let mut parents = timing.tool_calls.iter().filter(|parent|
-                parent.source == TurnTimingToolCallSource::Direct
-                && Some(parent.execution_id.0.as_str()) == parent_execution
-                && Some(parent.call_id.as_str()) == call.parent_call_id.as_deref()
-                && child_lane.zip(lanes.get(&parent.execution_id.0))
-                    .is_some_and(|(child, outer)| outer.start <= child.start && child.end <= outer.end));
-            let Some(parent) = parents.next().filter(|_| parents.next().is_none()) else {
+            let parent = inputs.nested_parent(call, false)
+                .filter(|parent| child_lane.zip(lanes.get(&parent.execution_id.0))
+                    .is_some_and(|(child, outer)| outer.start <= child.start && child.start <= outer.end));
+            let Some(parent) = parent else {
                 reasons.insert("nested_parent_execution_ambiguous_or_outside_envelope"); continue;
             };
+            // The cell cannot emit while its runtime is suspended. An
+            // invocation admitted by core during that interval was already
+            // emitted at the suspension, even if dispatch was queued.
+            let fork_not_after = parent_joins.get(parent.execution_id.0.as_str())
+                .filter(|join| child_lane.is_some_and(|child| child.start < join.resumed))
+                .map(|join| join.suspended);
             dependencies.bind(&mut lanes, &mut reasons, &call.execution_id.0,
-                &parent.execution_id.0, "nested_emitted_by");
+                &parent.execution_id.0, "nested_emitted_by", fork_not_after);
+            if !joined_children.contains(call.execution_id.0.as_str()) {
+                reasons.insert("nested_parent_join_not_recorded");
+            }
             for prior in predecessors {
-                let mut matches = timing.tool_calls.iter().filter(|other|
-                    other.parent_cell_id == call.parent_cell_id
-                    && other.runtime_tool_call_id.as_deref() == prior.as_str());
-                let Some(prior) = matches.next().filter(|_| matches.next().is_none()) else {
+                let prior = call.parent_cell_id.as_deref().zip(prior.as_str())
+                    .and_then(|key| inputs.nested_calls.get(&key)).copied().flatten();
+                let Some(prior) = prior else {
                     reasons.insert("nested_result_identity_not_retained"); continue;
                 };
                 dependencies.bind(&mut lanes, &mut reasons, &call.execution_id.0,
-                    &prior.execution_id.0, "nested_consumes_tool_result");
+                    &prior.execution_id.0, "nested_consumes_tool_result", None);
             }
         }
         for call in &timing.tool_calls {
@@ -525,10 +876,21 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
             if point.is_none() { reasons.insert("agent_spawn_execution_or_endpoint_not_retained"); }
         }
     }
+    parent_joins.retain(|id, join| {
+        let Some(lane) = lanes.get_mut(*id) else { return false; };
+        if lane.releases.iter().any(|at| join.suspended < *at && *at < join.resumed) {
+            reasons.insert("nested_parent_release_during_suspension");
+            return false;
+        }
+        lane.cuts.extend([join.suspended, join.resumed]);
+        lane.releases.insert(join.suspended);
+        true
+    });
     let mut retained = RetainedNodes::default();
-    let lanes_fit = project_lanes(&mut retained, &mut lanes, &retry_attempts, timing, timeline.duration_ns).is_some();
+    let lanes_fit = project_lanes(&mut retained, &mut lanes, &retry_attempts, &parent_joins,
+        timeline.duration_ns).is_some();
     // Do not derive handoffs or connectivity from a graph missing causal inputs.
-    if dependencies.exceeded || !lanes_fit || insert_handoffs(&mut retained, &mut reasons).is_none() {
+    if dependencies.exceeded || !lanes_fit || insert_handoffs(&mut retained, &mut reasons, &sampling_waits).is_none() {
         reasons.insert(RETENTION_EXCEEDED);
     } else {
         // Traversal may only draw conclusions from the untruncated graph.
@@ -541,7 +903,9 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
     if let Some(rows) = timing.measurement_evidence.as_ref()
         .and_then(|evidence| evidence["dependencyNodes"].as_array()) {
         let unsplit = |id: &str| !retry_attempts.contains_key(id)
-            && lanes.get(id).is_some_and(|lane| lane.cuts.len() <= 2);
+            && lanes.get(id).is_some_and(|lane| lane.cuts.len() <= 2
+                && (lane.kind == Kind::Model || covers(&lane.handler, lane.start, lane.end))
+                && lane.waits.is_empty());
         for annotation in rows {
             let Some(id) = annotation["id"].as_str() else { continue; };
             let repeat = annotation["repeatOf"].as_str();

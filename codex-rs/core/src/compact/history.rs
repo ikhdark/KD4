@@ -4,6 +4,7 @@
 //! and omission receipts. The parent module retains model execution, durable recovery,
 //! and installation of the replacement history.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::COMPACT_IMAGE_OMISSION_MARKER;
@@ -22,9 +23,9 @@ use codex_protocol::ResponseItemId;
 use codex_protocol::models::AgentMessageInputContent;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
-use codex_protocol::user_input::UserInput;
 use codex_utils_output_truncation::approx_token_count;
 use codex_utils_output_truncation::truncate_text_to_token_ceiling;
+use codex_utils_string::TokenCountEstimate;
 use serde::Serialize;
 
 pub(crate) use codex_conversation::compact::is_compaction_summary_item;
@@ -34,8 +35,9 @@ const COMPACT_USER_MESSAGE_MAX_TOKENS: usize = 16_000;
 const COMPACT_AGENT_MESSAGE_MAX_TOKENS: usize = 8_000;
 
 const COMPACT_TEXT_OMISSION_MARKER: &str = "codex_local_compaction_text_omission";
+pub(super) const COMPACT_TEXT_RECEIPT_MAX_TOKENS: usize = 1024;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Debug, Serialize)]
 struct CompactionTextOmissionReceiptV1 {
     version: u8,
     kind: &'static str,
@@ -123,7 +125,7 @@ pub fn content_items_to_text(content: &[ContentItem]) -> Option<String> {
     }
 }
 
-pub(crate) fn collect_user_messages(items: &[ResponseItem]) -> Vec<CompactedUserMessage> {
+pub(crate) fn collect_user_messages(items: &[ResponseItem]) -> Vec<CompactedUserMessage<'_>> {
     collect_user_messages_with_indices(items)
         .into_iter()
         .map(|(_, message)| message)
@@ -132,7 +134,7 @@ pub(crate) fn collect_user_messages(items: &[ResponseItem]) -> Vec<CompactedUser
 
 fn collect_user_messages_with_indices(
     items: &[ResponseItem],
-) -> Vec<(usize, CompactedUserMessage)> {
+) -> Vec<(usize, CompactedUserMessage<'_>)> {
     let mut seen_task_state = false;
     let mut messages = items
         .iter()
@@ -149,6 +151,7 @@ fn collect_user_messages_with_indices(
                 if is_compaction_summary_item(item)
                     || is_selected_skill_item(item)
                     || is_compaction_text_bookkeeping_item(item)
+                    || image_omission_count(item).is_some()
                     || (item.turn_id().is_none()
                         && content.iter().any(is_legacy_compaction_warning_fragment)
                         && crate::event_mapping::is_contextual_user_message(item))
@@ -173,16 +176,8 @@ fn collect_user_messages_with_indices(
                 // part of the image's model-visible source identity.
                 let content = retained
                     .into_iter()
-                    .filter_map(|part| match part {
-                        ContentItem::InputText { text } => Some(UserInput::Text {
-                            text: text.clone(),
-                            text_elements: Vec::new(),
-                        }),
-                        ContentItem::InputImage { image_url, detail } => Some(UserInput::Image {
-                            image_url: image_url.clone(),
-                            detail: *detail,
-                        }),
-                        ContentItem::OutputText { .. } | ContentItem::Refusal { .. } => None,
+                    .filter(|part| {
+                        matches!(part, ContentItem::InputText { .. } | ContentItem::InputImage { .. })
                     })
                     .collect();
                 Some((
@@ -327,10 +322,7 @@ pub(super) fn compaction_summary_items(items: &[ResponseItem]) -> Vec<ResponseIt
     // Expired advice is developer-only: it cannot change call pairing, model
     // boundaries, or summary identity. Select in the source index space before
     // cloning, then apply the history owner's exact advice-retention predicate.
-    let end = items
-        .iter()
-        .rposition(is_compaction_model_generated_item)
-        .map_or(0, |index| index + 1);
+    let end = compaction_tail_start(items);
     let pairs = crate::tool_occurrence::pairs(items);
     let ambiguous_calls = ambiguous_compaction_calls(items, &pairs, end);
     crate::context_manager::current_turn_advice_items(items)
@@ -347,20 +339,24 @@ pub(super) fn compaction_summary_items(items: &[ResponseItem]) -> Vec<ResponseIt
         .collect()
 }
 
-fn unresolved_compaction_start(items: &[ResponseItem]) -> usize {
-    let base_start = items
+fn compaction_tail_start(items: &[ResponseItem]) -> usize {
+    items
         .iter()
         .rposition(is_compaction_model_generated_item)
-        .map_or(0, |index| index.saturating_add(1));
+        .map_or(0, |index| index + 1)
+}
+
+fn compaction_tail_dependencies(items: &[ResponseItem], tail_start: usize) -> HashSet<usize> {
     let pairs = crate::tool_occurrence::pairs(items);
-    let ambiguous_calls = ambiguous_compaction_calls(items, &pairs, base_start);
-    pairs[base_start..]
-        .iter()
-        .filter_map(|paired| *paired)
-        .filter(|&index| index < base_start)
-        .chain(ambiguous_calls)
-        .min()
-        .unwrap_or(base_start)
+    let mut calls = ambiguous_compaction_calls(items, &pairs, tail_start);
+    calls.extend(
+        pairs[tail_start..]
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|&index| index < tail_start),
+    );
+    calls
 }
 
 pub(super) fn compaction_output_call_id(item: &ResponseItem) -> Option<&str> {
@@ -466,6 +462,34 @@ pub(super) fn compaction_image_omission_marker(count: usize) -> String {
     format!("{COMPACT_IMAGE_OMISSION_MARKER} Omitted image count: {count}.")
 }
 
+fn image_omission_count(item: &ResponseItem) -> Option<usize> {
+    let ResponseItem::Message { role, content, .. } = item else {
+        return None;
+    };
+    if role != "user" || !is_trusted_stable_context_item(item) {
+        return None;
+    }
+    let [ContentItem::InputText { text }] = content.as_slice() else {
+        return None;
+    };
+    parse_image_omission_count(text)
+}
+
+pub(super) fn parse_image_omission_count(text: &str) -> Option<usize> {
+    text.strip_prefix(COMPACT_IMAGE_OMISSION_MARKER)?
+        .strip_prefix(" Omitted image count: ")?
+        .strip_suffix('.')?
+        .parse()
+        .ok()
+}
+
+pub(super) fn inherited_image_omission_count(items: &[ResponseItem]) -> usize {
+    items
+        .iter()
+        .filter_map(image_omission_count)
+        .fold(0, usize::saturating_add)
+}
+
 /// Generated sidecars are context, not a new user turn that expires selected skills.
 pub(crate) fn compaction_context_message(text: String) -> ResponseItem {
     let mut item = ResponseItem::Message {
@@ -483,7 +507,8 @@ pub(crate) fn compaction_context_message(text: String) -> ResponseItem {
 /// assistant handoff as well as the unconsumed tail. A model-generated boundary
 /// means input was observed, not that the requested work was completed.
 pub(crate) fn task_compaction_items(items: &[ResponseItem]) -> Vec<ResponseItem> {
-    let unresolved_start = unresolved_compaction_start(items);
+    let tail_start = compaction_tail_start(items);
+    let tail_dependencies = compaction_tail_dependencies(items, tail_start);
     let latest_assistant = items.iter().rposition(
         |item| matches!(item, ResponseItem::Message { role, .. } if role == "assistant"),
     );
@@ -491,7 +516,11 @@ pub(crate) fn task_compaction_items(items: &[ResponseItem]) -> Vec<ResponseItem>
     let mut retained = strip_compaction_startup_envelopes(
         crate::context_manager::current_turn_advice_items(items)
             .filter(|(index, item)| {
-                *index >= unresolved_start
+                *index >= tail_start
+                    // Bring only prerequisite calls across the consumed boundary.
+                    // An interval starting at a late result's call can import unrelated
+                    // consumed results, even without their already-retired calls.
+                    || tail_dependencies.contains(index)
                     // Native messages keep their role and provenance and still
                     // pass through the bounded agent allocator and exact omission
                     // accounting. Consumed does not mean an instruction expired.
@@ -585,14 +614,17 @@ fn is_artifact_pin_text(text: &str) -> bool {
             .is_ok_and(|value| value["kind"] == "tool_history_artifact_pins")
 }
 
-pub(crate) fn build_task_input_checkpoint_with_details(
-    items: &[ResponseItem],
+pub(super) fn build_task_input_checkpoint_with_details(
+    task_items: &[ResponseItem],
+    has_source_observations: bool,
 ) -> TaskInputCheckpoint {
     let (mut history, retained_images, omitted_images, _, omitted_text, overflow_omissions) =
-        build_bounded_input_history(task_compaction_items(items), true);
-    if omitted_images > 0 {
+        build_bounded_input_history(task_items, true, has_source_observations);
+    let total_omitted_images =
+        inherited_image_omission_count(&task_items).saturating_add(omitted_images);
+    if total_omitted_images > 0 {
         history.push(compaction_context_message(
-            compaction_image_omission_marker(omitted_images),
+            compaction_image_omission_marker(total_omitted_images),
         ));
     }
     TaskInputCheckpoint {
@@ -607,6 +639,7 @@ pub(crate) fn build_task_input_checkpoint_with_details(
 pub(super) fn build_bounded_input_history(
     unresolved: impl AsRef<[ResponseItem]>,
     retain_handoff: bool,
+    has_source_observations: bool,
 ) -> (Vec<ResponseItem>, usize, usize, bool, bool, Vec<serde_json::Value>) {
     let unresolved = unresolved.as_ref();
     // Recovery stores only messages. Compute its indexes from the same input
@@ -638,21 +671,12 @@ pub(super) fn build_bounded_input_history(
         );
     let (agent_items, agent_source_indices) =
         append_bounded_agent_messages_with_indices(unresolved, COMPACT_AGENT_MESSAGE_MAX_TOKENS);
-    let selected_agent_items = agent_source_indices
-        .iter()
-        .copied()
-        .zip(agent_items.iter().cloned())
-        .collect::<Vec<_>>();
-
     let selected_user_source_indices = selected_user_indices
         .iter()
-        .map(|user_index| user_source_indices[*user_index])
-        .collect::<Vec<_>>();
+        .map(|user_index| user_source_indices[*user_index]);
     let mut indexed_items = selected_user_source_indices
-        .iter()
-        .copied()
         .zip(user_items)
-        .chain(selected_agent_items.iter().cloned())
+        .chain(agent_source_indices.into_iter().zip(agent_items))
         .collect::<Vec<_>>();
 
     let retained_tokens_by_index = indexed_items
@@ -664,15 +688,7 @@ pub(super) fn build_bounded_input_history(
             )
         })
         .collect::<std::collections::BTreeMap<_, _>>();
-    // Old selectors remain exact in the mandatory recovery archive. Budget their
-    // model-visible envelope together with new receipts, never outside the cap.
-    let mut omission_receipts = unresolved
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| is_compaction_text_bookkeeping_item(item))
-        .map(|(index, item)| (index, item.clone()))
-        .collect::<Vec<_>>();
-    let inherited_receipt_count = omission_receipts.len();
+    let mut new_receipts = Vec::new();
     // Preserve the runtime boundary in source order. Moving it after post-resume
     // command receipts could incorrectly invalidate a newly returned handle.
     indexed_items.extend(
@@ -725,7 +741,7 @@ pub(super) fn build_bounded_input_history(
         }
         indexed_items.push((source_index, retained));
         if bounded != text {
-            omission_receipts.push((
+            new_receipts.push((
                 source_index,
                 compaction_text_omission_receipt(
                     if role == "assistant" {
@@ -753,7 +769,7 @@ pub(super) fn build_bounded_input_history(
             .unwrap_or(0);
         if retained_tokens < original_tokens {
             omitted_user_text = true;
-            omission_receipts.push((
+            new_receipts.push((
                 source_index,
                 compaction_text_omission_receipt(
                     "user",
@@ -786,7 +802,7 @@ pub(super) fn build_bounded_input_history(
             .copied()
             .unwrap_or(0);
         if retained_tokens < original_tokens {
-            omission_receipts.push((
+            new_receipts.push((
                 source_index,
                 compaction_text_omission_receipt(
                     "agent",
@@ -803,47 +819,12 @@ pub(super) fn build_bounded_input_history(
         }
     }
 
-    // Detailed provenance is useful, but its envelope must also fit a fixed
-    // budget. Exact text remains recoverable from the mandatory sidecar.
-    let new_omissions = omission_receipts.len() > inherited_receipt_count;
-    let mut receipt_tokens = 0usize;
-    let mut overflow_omissions = Vec::new();
-    let mut first_omitted_index = None;
-    for (index, receipt) in omission_receipts {
-        let tokens = response_item_text_tokens(&receipt);
-        if receipt_tokens.saturating_add(tokens) <= 1024 {
-            receipt_tokens += tokens;
-            indexed_items.push((index, receipt));
-        } else {
-            // Only trusted prior bookkeeping and receipts created above enter
-            // this queue. Preserve inherited selectors and their original owner.
-            if let ResponseItem::Message { content, .. } = receipt
-                && let [ContentItem::InputText { text }] = content.as_slice()
-                && let Ok(value) = serde_json::from_str::<serde_json::Value>(text)
-            {
-                overflow_omissions.push(value);
-                first_omitted_index.get_or_insert(index);
-            }
-        }
-    }
-    // Evicted inherited metadata forces retention before either publication path
-    // replaces history. /items contains the prior sidecars and exact selectors.
-    let omitted_text = new_omissions || !overflow_omissions.is_empty();
-    if let Some(index) = first_omitted_index {
-        indexed_items.push((
-            index,
-            compaction_context_message(
-                serde_json::json!({
-                    "kind": COMPACT_TEXT_OMISSION_MARKER,
-                    "unresolved": true,
-                    "additional_omitted_messages": overflow_omissions.len(),
-                    "artifact_id": serde_json::Value::Null,
-                    "instruction": "Recover exact text from the compaction recovery artifact.",
-                })
-                .to_string(),
-            ),
-        ));
-    }
+    let (omitted_text, overflow_omissions) = retain_omission_receipts(
+        unresolved,
+        new_receipts,
+        has_source_observations || omitted_image_count > 0,
+        &mut indexed_items,
+    );
     let pairs = crate::tool_occurrence::pairs(unresolved);
     let ambiguous_calls = ambiguous_compaction_calls(unresolved, &pairs, 0);
     for (source_index, item) in unresolved.iter().enumerate() {
@@ -867,12 +848,12 @@ pub(super) fn build_bounded_input_history(
     )
 }
 
-fn compacted_user_message_text_tokens(message: &CompactedUserMessage) -> usize {
+fn compacted_user_message_text_tokens(message: &CompactedUserMessage<'_>) -> usize {
     message
         .content
         .iter()
-        .filter_map(|item| match item {
-            UserInput::Text { text, .. } => Some(approx_token_count(text)),
+        .filter_map(|&item| match item {
+            ContentItem::InputText { text } => Some(approx_token_count(text)),
             _ => None,
         })
         .fold(0usize, usize::saturating_add)
@@ -908,6 +889,135 @@ fn agent_message_text_tokens(item: &ResponseItem) -> usize {
         .fold(0usize, usize::saturating_add)
 }
 
+enum OmissionReceiptCandidate<'a> {
+    Inherited(&'a ResponseItem),
+    New(CompactionTextOmissionReceiptV1, String),
+}
+
+fn bound_omission_receipt_tokens(text: &str) -> usize {
+    // The native artifact ID is a canonical hyphenated UUID, whose JSON string
+    // replaces the four-byte null. Estimate after that same-length substitution.
+    TokenCountEstimate::from_byte_count(
+        text.len() + super::COMPACTION_RECOVERY_ARTIFACT_ID_ENVELOPE.len() + 2 - "null".len(),
+    )
+    .tokens()
+}
+
+fn retain_omission_receipts(
+    source: &[ResponseItem],
+    new_receipts: Vec<(usize, CompactionTextOmissionReceiptV1)>,
+    source_sidecar_required: bool,
+    retained: &mut Vec<(usize, ResponseItem)>,
+) -> (bool, Vec<serde_json::Value>) {
+    let new_omissions = !new_receipts.is_empty();
+    // Try inherited material before new reports, then restore source order when
+    // merging the retained items. Preserve old messages and IDs byte-for-byte.
+    let candidates = source
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| is_compaction_text_bookkeeping_item(item))
+        .map(|(index, item)| {
+            (
+                index,
+                response_item_text_tokens(item),
+                OmissionReceiptCandidate::Inherited(item),
+            )
+        })
+        .chain(new_receipts.into_iter().map(|(index, receipt)| {
+            let text = serde_json::to_string(&receipt)
+                .expect("compaction omission receipt must serialize");
+            (
+                index,
+                bound_omission_receipt_tokens(&text),
+                OmissionReceiptCandidate::New(receipt, text),
+            )
+        }))
+        .collect::<Vec<_>>();
+    let all_tokens = candidates
+        .iter()
+        .map(|(_, tokens, _)| *tokens)
+        .fold(0usize, usize::saturating_add);
+    let mut remaining = COMPACT_TEXT_RECEIPT_MAX_TOKENS;
+    // Do not reserve space on an unchanged rebuild whose existing envelope
+    // already fits: it owns its locators and needs no new recovery generation.
+    if source_sidecar_required || new_omissions || all_tokens > remaining {
+        remaining = remaining.saturating_sub(super::compaction_text_recovery_sidecar_token_reserve());
+    }
+    if all_tokens > remaining {
+        // A bounded count and the final fixed-width artifact ID make this a
+        // conservative reservation, including when overflow is inherited.
+        remaining =
+            remaining.saturating_sub(bound_omission_receipt_tokens(&omission_aggregate(usize::MAX)));
+    }
+
+    let mut overflow = Vec::new();
+    let mut first_omitted_index = None;
+    let mut omitted_messages = 0;
+    for (index, tokens, candidate) in candidates {
+        if tokens <= remaining {
+            remaining -= tokens;
+            let item = match candidate {
+                OmissionReceiptCandidate::Inherited(item) => item.clone(),
+                OmissionReceiptCandidate::New(_, text) => compaction_context_message(text),
+            };
+            retained.push((index, item));
+        } else {
+            match candidate {
+                OmissionReceiptCandidate::Inherited(ResponseItem::Message { content, .. }) => {
+                    // Every part passed recognition. Archive all parts in order,
+                    // keeping inherited artifact IDs and selectors as they were.
+                    overflow.extend(content.iter().map(|part| {
+                        let ContentItem::InputText { text } = part else {
+                            unreachable!("bookkeeping must contain only input text");
+                        };
+                        serde_json::from_str::<serde_json::Value>(text)
+                            .expect("recognized compaction bookkeeping must be valid JSON")
+                    }));
+                }
+                OmissionReceiptCandidate::Inherited(_) => {
+                    unreachable!("bookkeeping must be a message");
+                }
+                OmissionReceiptCandidate::New(receipt, _) => {
+                    // Fresh records already have structured selectors; serialize
+                    // them directly into the recovery archive, without reparsing.
+                    overflow.push(
+                        serde_json::to_value(receipt)
+                            .expect("compaction omission receipt must serialize"),
+                    );
+                }
+            }
+            first_omitted_index.get_or_insert(index);
+            omitted_messages += 1;
+        }
+    }
+    if let Some(index) = first_omitted_index {
+        retained.push((
+            index,
+            compaction_context_message(omission_aggregate(omitted_messages)),
+        ));
+    }
+    (new_omissions || !overflow.is_empty(), overflow)
+}
+
+fn omission_aggregate(omitted_messages: usize) -> String {
+    serde_json::json!({
+        "kind": COMPACT_TEXT_OMISSION_MARKER,
+        "unresolved": true,
+        "additional_omitted_messages": omitted_messages,
+        "artifact_id": serde_json::Value::Null,
+        "instruction": "Recover exact text from the compaction recovery artifact.",
+    })
+    .to_string()
+}
+
+pub(super) fn omission_receipt_envelope_tokens(items: &[ResponseItem]) -> usize {
+    items
+        .iter()
+        .filter(|item| is_compaction_text_bookkeeping_item(item))
+        .map(response_item_text_tokens)
+        .fold(0usize, usize::saturating_add)
+}
+
 fn compaction_text_omission_receipt(
     role: &'static str,
     source_item_id: Option<String>,
@@ -916,8 +1026,8 @@ fn compaction_text_omission_receipt(
     turn_id: Option<String>,
     original_tokens: usize,
     retained_tokens: usize,
-) -> ResponseItem {
-    let receipt = CompactionTextOmissionReceiptV1 {
+) -> CompactionTextOmissionReceiptV1 {
+    CompactionTextOmissionReceiptV1 {
         version: 1,
         kind: COMPACT_TEXT_OMISSION_MARKER,
         role,
@@ -930,11 +1040,7 @@ fn compaction_text_omission_receipt(
         omitted_tokens: original_tokens.saturating_sub(retained_tokens),
         unresolved: true,
         artifact_id: None,
-    };
-    compaction_context_message(match serde_json::to_string(&receipt) {
-        Ok(text) => text,
-        Err(error) => unreachable!("compaction omission receipt must serialize: {error}"),
-    })
+    }
 }
 
 fn compaction_summary_item(summary_text: String) -> ResponseItem {
@@ -976,8 +1082,8 @@ fn history_after_latest_summary_has_no_model_output(items: &[ResponseItem]) -> b
         .any(is_compaction_model_generated_item)
 }
 
-pub(super) fn can_reuse_previous_summary(items: &[ResponseItem], omitted_user_text: bool) -> bool {
-    !omitted_user_text && history_after_latest_summary_has_no_model_output(items)
+pub(super) fn can_reuse_previous_summary(items: &[ResponseItem]) -> bool {
+    history_after_latest_summary_has_no_model_output(items)
 }
 
 pub(crate) fn has_authoritative_task_state_context(items: &[ResponseItem]) -> bool {
@@ -1024,7 +1130,7 @@ pub(crate) fn insert_compaction_initial_context(
 
 pub(crate) fn build_compacted_history(
     initial_context: Vec<ResponseItem>,
-    user_messages: &[CompactedUserMessage],
+    user_messages: &[CompactedUserMessage<'_>],
     summary_text: &str,
 ) -> Vec<ResponseItem> {
     let initial_len = initial_context.len();
@@ -1047,13 +1153,20 @@ pub(crate) fn build_compacted_history(
         summary_text.push_str(&compaction_image_omission_marker(omitted_image_count));
     }
 
-    let retained = &history[initial_len..];
+    let mut selected = selected_indices
+        .into_iter()
+        .zip(&history[initial_len..])
+        .peekable();
     let incomplete = user_messages.iter().enumerate().filter(|(index, original)| {
-        let selected = selected_indices.iter().position(|selected| selected == index);
-        let original_text = original.content.iter().filter_map(|part| match part {
-            UserInput::Text { text, .. } => Some(text.as_str()), _ => None,
+        let retained = if selected.peek().is_some_and(|(selected, _)| selected == index) {
+            selected.next().map(|(_, item)| item)
+        } else {
+            None
+        };
+        let original_text = original.content.iter().filter_map(|&part| match part {
+            ContentItem::InputText { text } => Some(text.as_str()), _ => None,
         });
-        let selected_text = selected.and_then(|selected| retained.get(selected))
+        let selected_text = retained
             .into_iter().flat_map(|item| match item {
                 ResponseItem::Message { content, .. } => content.as_slice(), _ => &[],
             }).filter_map(|part| match part {
@@ -1074,286 +1187,228 @@ pub(crate) fn build_compacted_history(
     history
 }
 
+const USER_TEXT_ANCHOR_TOKENS: usize = 512;
+
+struct UserImageGroup {
+    parts: std::ops::Range<usize>,
+    binding_tokens: usize,
+    bytes: usize,
+    retained: bool,
+}
+
+struct UserMessageCosts {
+    text: usize,
+    short_text: usize,
+    images: Vec<UserImageGroup>,
+}
+
+impl UserMessageCosts {
+    fn from_parts(content: &[&ContentItem]) -> Self {
+        let mut images = Vec::new();
+        let mut text: usize = 0;
+        let mut short_text: usize = 0;
+        let mut ordinary_start = 0;
+        for (index, part) in content.iter().enumerate() {
+            if let ContentItem::InputImage { image_url, .. } = part {
+                let wrapped = has_compacted_image_binding(content, index);
+                let start = index - usize::from(wrapped);
+                let notice_index = index + 1 + usize::from(wrapped);
+                let end = notice_index + usize::from(matches!(
+                    content.get(notice_index),
+                    Some(ContentItem::InputText { text })
+                        if crate::image_preparation::is_image_preparation_notice(text)
+                ));
+                let mut binding_tokens: usize = 0;
+                let mut bytes = image_url.len();
+                for part in &content[start..end] {
+                    if let ContentItem::InputText { text } = part {
+                        binding_tokens = binding_tokens.saturating_add(approx_token_count(text));
+                        bytes = bytes.saturating_add(text.len());
+                    }
+                }
+                images.push(UserImageGroup {
+                    parts: start..end,
+                    binding_tokens,
+                    bytes,
+                    retained: false,
+                });
+            }
+        }
+        // Count unbound text only. Image metadata is charged separately, and
+        // only once the whole group has passed all three retention limits.
+        for boundary in images
+            .iter()
+            .map(|image| image.parts.clone())
+            .chain(std::iter::once(content.len()..content.len()))
+        {
+            for part in &content[ordinary_start..boundary.start] {
+                if let ContentItem::InputText { text: part } = part {
+                    let cost = approx_token_count(part);
+                    text = text.saturating_add(cost);
+                    if cost <= USER_TEXT_ANCHOR_TOKENS {
+                        short_text = short_text.saturating_add(cost);
+                    }
+                }
+            }
+            ordinary_start = boundary.end;
+        }
+        Self {
+            text,
+            short_text,
+            images,
+        }
+    }
+}
+
 fn append_bounded_user_messages(
     mut history: Vec<ResponseItem>,
-    user_messages: &[CompactedUserMessage],
+    user_messages: &[CompactedUserMessage<'_>],
     max_tokens: usize,
     max_images: usize,
     max_image_bytes: usize,
 ) -> (Vec<ResponseItem>, usize, usize, Vec<usize>) {
-    let mut selected_messages: Vec<(usize, CompactedUserMessage)> = Vec::new();
+    let mut costs: Vec<_> = user_messages
+        .iter()
+        .map(|message| UserMessageCosts::from_parts(&message.content))
+        .collect();
+    let mut budgets = vec![0; costs.len()];
     let mut remaining = max_tokens;
-    // Reserve bounded exact request/correction anchors before bulk payloads.
-    // Allocation is not semantic classification: no keywords, summary call,
-    // or assumption that the newest message supersedes earlier constraints.
-    let costs: Vec<(usize, usize)> = user_messages
-        .iter()
-        .map(|message| {
-            message
-                .content
-                .iter()
-                .fold((0usize, 0usize), |(total, short), item| {
-                    let UserInput::Text { text, .. } = item else {
-                        return (total, short);
-                    };
-                    let cost = approx_token_count(text);
-                    (
-                        total.saturating_add(cost),
-                        short.saturating_add(if cost <= 512 { cost } else { 0 }),
-                    )
-                })
-        })
-        .collect();
-    let fits = costs
-        .iter()
-        .fold(0usize, |sum, (cost, _)| sum.saturating_add(*cost))
-        <= max_tokens;
-    let mut budgets: Vec<usize> = costs
-        .iter()
-        .map(|(cost, _)| if fits { *cost } else { 0 })
-        .collect();
-    if !fits {
-        // Preserve early anchors, but do not let saturated older notes consume
-        // the share reserved for recent short corrections.
-        let mut anchors = max_tokens / 2;
-        // Always reserve the original request before later short corrections.
-        if let Some((cost, _)) = costs.first() {
-            let budget = (*cost).min(512).min(anchors);
-            budgets[0] = budget;
-            anchors -= budget;
-            remaining -= budget;
-        }
-        // The latest text input must not disappear when it crosses the short
-        // part threshold. Reserve its bounded anchor before older short parts
-        // spend the remaining allowance; trailing image-only inputs do not
-        // displace it. This stays within the existing anchor and total budgets.
-        if let Some(index) = costs
-            .iter()
-            .rposition(|(cost, _)| *cost > 0)
-            .filter(|index| *index != 0)
-        {
-            let budget = costs[index].0.min(512).min(anchors);
-            budgets[index] = budget;
-            anchors -= budget;
-            remaining -= budget;
-        }
-        // Short exact requests/corrections take priority over excerpts of bulk
-        // payloads. Keep allocation deterministic and independent of prose.
-        let anchor_order = costs
-            .iter()
-            .enumerate()
-            .skip(1)
-            .filter(|(_, (cost, _))| *cost <= 512)
-            .chain(
-                costs
-                    .iter()
-                    .enumerate()
-                    .skip(1)
-                    .filter(|(_, (cost, _))| *cost > 512),
-            );
-        for (index, (cost, _)) in anchor_order {
-            let budget = (*cost).min(512).saturating_sub(budgets[index]).min(anchors);
-            budgets[index] += budget;
-            anchors -= budget;
-            remaining -= budget;
-        }
-        for (index, (_, demand)) in costs.iter().enumerate().rev() {
-            let extra = demand.saturating_sub(budgets[index]).min(remaining);
-            budgets[index] += extra;
-            remaining -= extra;
-        }
-        for (index, (cost, _)) in costs.iter().enumerate().rev() {
-            let extra = cost.saturating_sub(budgets[index]).min(remaining);
-            budgets[index] += extra;
-            remaining -= extra;
+    // Keep the original request and latest actual text request ahead of
+    // the other anchors, as before. Wrapped image-only input cannot take
+    // their place, and a literal unbound tag is still ordinary text.
+    let mut anchors = max_tokens / 2;
+    let first = costs.iter().position(|cost| cost.text > 0);
+    let latest = costs.iter().rposition(|cost| cost.text > 0);
+    let indices = costs.iter().enumerate();
+    let anchor_order = first
+        .into_iter()
+        .chain(latest.filter(|latest| Some(*latest) != first))
+        .chain(
+            indices.clone()
+                .filter(|(_, cost)| cost.text <= USER_TEXT_ANCHOR_TOKENS)
+                .map(|(index, _)| index),
+        )
+        .chain(
+            indices
+                .filter(|(_, cost)| cost.text > USER_TEXT_ANCHOR_TOKENS)
+                .map(|(index, _)| index),
+        );
+    for index in anchor_order {
+        let budget = costs[index]
+            .text
+            .min(USER_TEXT_ANCHOR_TOKENS)
+            .saturating_sub(budgets[index])
+            .min(anchors);
+        budgets[index] += budget;
+        anchors -= budget;
+        remaining -= budget;
+    }
+    for (index, cost) in costs.iter().enumerate().rev() {
+        let extra = cost.short_text.saturating_sub(budgets[index]).min(remaining);
+        budgets[index] += extra;
+        remaining -= extra;
+    }
+
+    // Admit atomic image groups newest-message first, in each message's
+    // source order. A rejected group never ties up text quota or image bytes.
+    let mut retained_image_count = 0;
+    let mut retained_image_bytes: usize = 0;
+    let mut omitted_image_count = 0;
+    for cost in costs.iter_mut().rev() {
+        for image in &mut cost.images {
+            let next_bytes = retained_image_bytes.saturating_add(image.bytes);
+            if retained_image_count < max_images
+                && next_bytes <= max_image_bytes
+                && image.binding_tokens <= remaining
+            {
+                image.retained = true;
+                retained_image_count += 1;
+                retained_image_bytes = next_bytes;
+                remaining -= image.binding_tokens;
+            } else {
+                omitted_image_count += 1;
+            }
         }
     }
-    let mut retained_image_count = 0usize;
-    let mut retained_image_bytes = 0usize;
-    let mut omitted_image_count = 0usize;
-    for (index, message) in user_messages.iter().enumerate().rev() {
+    for (index, cost) in costs.iter().enumerate().rev() {
+        let extra = cost.text.saturating_sub(budgets[index]).min(remaining);
+        budgets[index] += extra;
+        remaining -= extra;
+    }
+
+    let mut selected_indices = Vec::new();
+    for (index, message) in user_messages.iter().enumerate() {
+        let cost = &costs[index];
+        let mut groups = cost.images.iter().peekable();
+        let mut part_index = 0;
         let mut remaining = budgets[index];
-        let mut short_remaining = costs[index].1;
+        let mut short_remaining = cost.short_text;
         let mut content = Vec::new();
-        for (part_index, item) in message.content.iter().enumerate() {
-            if compacted_image_notice_index(&message.content, part_index).is_some() {
+        while let Some(&part) = message.content.get(part_index) {
+            if groups.peek().is_some_and(|group| group.parts.start == part_index) {
+                let image = groups.next().expect("peeked image group");
+                if image.retained {
+                    content.extend(message.content[image.parts.clone()].iter().map(|&part| part.clone()));
+                }
+                part_index = image.parts.end;
                 continue;
             }
-            // Keep recognized wrappers atomic with their image. Literal,
-            // unbound image-like user text still follows normal text policy.
-            if (part_index + 1 < message.content.len()
-                && compacted_image_binding(&message.content, part_index + 1).is_some())
-                || (part_index > 0
-                    && compacted_image_binding(&message.content, part_index - 1).is_some())
-            {
+            part_index += 1;
+            let ContentItem::InputText { text } = part else {
+                continue;
+            };
+            if text.is_empty() || remaining == 0 {
                 continue;
             }
-            match item {
-                UserInput::Text { text, .. } if remaining > 0 && !text.is_empty() => {
-                    let tokens = approx_token_count(text);
-                    let allowance = if tokens <= 512 {
-                        short_remaining = short_remaining.saturating_sub(tokens);
-                        remaining
-                    } else {
-                        remaining.saturating_sub(short_remaining)
-                    };
-                    if allowance == 0 {
-                        continue;
-                    }
-                    if tokens <= allowance {
-                        content.push(UserInput::Text {
-                            text: text.clone(),
-                            text_elements: Vec::new(),
-                        });
-                        remaining = remaining.saturating_sub(tokens);
-                    } else {
-                        let truncated = truncate_text_to_token_ceiling(text, allowance);
-                        if !truncated.is_empty() {
-                            content.push(UserInput::Text {
-                                text: truncated,
-                                text_elements: Vec::new(),
-                            });
-                        }
-                        remaining -= allowance;
-                    }
+            let tokens = approx_token_count(text);
+            let allowance = if tokens <= USER_TEXT_ANCHOR_TOKENS {
+                short_remaining = short_remaining.saturating_sub(tokens);
+                remaining
+            } else {
+                remaining.saturating_sub(short_remaining)
+            };
+            if allowance == 0 {
+                continue;
+            }
+            if tokens <= allowance {
+                content.push(part.clone());
+                remaining -= tokens;
+            } else {
+                let text = truncate_text_to_token_ceiling(text, allowance);
+                if !text.is_empty() {
+                    content.push(ContentItem::InputText { text });
                 }
-                UserInput::Image { image_url, detail } => {
-                    let binding = compacted_image_binding(&message.content, part_index);
-                    let notice_index = part_index + if binding.is_some() { 2 } else { 1 };
-                    let notice = message
-                        .content
-                        .get(notice_index)
-                        .and_then(|item| match item {
-                            UserInput::Text { text, .. }
-                                if crate::image_preparation::is_image_preparation_notice(text) =>
-                            {
-                                Some(text)
-                            }
-                            _ => None,
-                        });
-                    let binding_tokens = binding
-                        .map_or(0, |(open, close)| {
-                            approx_token_count(open).saturating_add(approx_token_count(close))
-                        })
-                        .saturating_add(notice.map_or(0, |text| approx_token_count(text)));
-                    let binding_bytes = binding
-                        .map_or(0, |(open, close)| open.len().saturating_add(close.len()))
-                        .saturating_add(notice.map_or(0, String::len));
-                    let next_bytes = retained_image_bytes
-                        .saturating_add(image_url.len())
-                        .saturating_add(binding_bytes);
-                    if retained_image_count < max_images
-                        && next_bytes <= max_image_bytes
-                        && binding_tokens <= remaining
-                    {
-                        if let Some((open, _)) = binding {
-                            content.push(UserInput::Text {
-                                text: open.to_string(),
-                                text_elements: Vec::new(),
-                            });
-                        }
-                        content.push(UserInput::Image {
-                            image_url: image_url.clone(),
-                            detail: *detail,
-                        });
-                        if let Some((_, close)) = binding {
-                            content.push(UserInput::Text {
-                                text: close.to_string(),
-                                text_elements: Vec::new(),
-                            });
-                        }
-                        if let Some(text) = notice {
-                            content.push(UserInput::Text {
-                                text: text.clone(),
-                                text_elements: Vec::new(),
-                            });
-                        }
-                        remaining -= binding_tokens;
-                        retained_image_count = retained_image_count.saturating_add(1);
-                        retained_image_bytes = next_bytes;
-                    } else {
-                        omitted_image_count += 1;
-                    }
-                }
-                _ => {}
+                remaining -= allowance;
             }
         }
         if !content.is_empty() {
-            selected_messages.push((
-                index,
-                CompactedUserMessage {
-                    source_item_id: message.source_item_id.clone(),
-                    content,
-                    internal_chat_message_metadata_passthrough: message
-                        .internal_chat_message_metadata_passthrough
-                        .clone(),
-                },
-            ));
+            selected_indices.push(index);
+            history.push(ResponseItem::Message {
+                id: message.source_item_id.clone().map(ResponseItemId::from_server),
+                role: "user".to_string(),
+                content,
+                phase: None,
+                internal_chat_message_metadata_passthrough: message
+                    .internal_chat_message_metadata_passthrough.clone(),
+            });
         }
     }
-    selected_messages.reverse();
 
-    let mut selected_indices = Vec::with_capacity(selected_messages.len());
-    for (index, message) in selected_messages {
-        selected_indices.push(index);
-        let content = message
-            .content
-            .into_iter()
-            .filter_map(|item| match item {
-                UserInput::Text { text, .. } => Some(ContentItem::InputText { text }),
-                UserInput::Image { image_url, detail } => {
-                    Some(ContentItem::InputImage { image_url, detail })
-                }
-                _ => None,
-            })
-            .collect();
-        history.push(ResponseItem::Message {
-            id: message
-                .source_item_id
-                .map(codex_protocol::ResponseItemId::from_server),
-            role: "user".to_string(),
-            content,
-            phase: None,
-            internal_chat_message_metadata_passthrough: message
-                .internal_chat_message_metadata_passthrough,
-        });
-    }
-
-    (
-        history,
-        retained_image_count,
-        omitted_image_count,
-        selected_indices,
-    )
+    (history, retained_image_count, omitted_image_count, selected_indices)
 }
 
-fn compacted_image_binding(content: &[UserInput], index: usize) -> Option<(&str, &str)> {
+fn has_compacted_image_binding(content: &[&ContentItem], index: usize) -> bool {
     use codex_protocol::models::is_image_close_tag_text;
     use codex_protocol::models::is_image_open_tag_text;
     use codex_protocol::models::is_local_image_open_tag_text;
-    if !matches!(content.get(index), Some(UserInput::Image { .. })) {
-        return None;
-    }
-    let UserInput::Text { text: open, .. } = content.get(index.checked_sub(1)?)? else {
-        return None;
+    let Some(ContentItem::InputText { text: open }) =
+        index.checked_sub(1).and_then(|index| content.get(index))
+    else {
+        return false;
     };
-    let UserInput::Text { text: close, .. } = content.get(index + 1)? else {
-        return None;
+    let Some(ContentItem::InputText { text: close }) = content.get(index + 1) else {
+        return false;
     };
-    ((is_local_image_open_tag_text(open) || is_image_open_tag_text(open))
-        && is_image_close_tag_text(close))
-    .then_some((open.as_str(), close.as_str()))
-}
-
-fn compacted_image_notice_index(content: &[UserInput], index: usize) -> Option<usize> {
-    let UserInput::Text { text, .. } = content.get(index)? else {
-        return None;
-    };
-    if !crate::image_preparation::is_image_preparation_notice(text) {
-        return None;
-    }
-    if index > 0 && matches!(content[index - 1], UserInput::Image { .. }) {
-        return Some(index - 1);
-    }
-    (index > 1 && compacted_image_binding(content, index - 2).is_some()).then(|| index - 2)
+    (is_local_image_open_tag_text(open) || is_image_open_tag_text(open))
+        && is_image_close_tag_text(close)
 }

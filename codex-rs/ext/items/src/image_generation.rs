@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use codex_utils_absolute_path::AbsolutePathBuf;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -14,10 +16,13 @@ pub struct ImageGenerationItem {
     pub id: String,
     pub status: String,
     pub revised_prompt: Option<String>,
-    pub result: Option<String>,
+    /// Inline image data as base64, including when the consumer cannot open the saved path.
+    // Share the base64 allocation with the tool output and legacy event.
+    pub result: Option<Arc<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub error: Option<serde_json::Value>,
+    /// Path on the Codex host, which remote consumers may not be able to open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub saved_path: Option<AbsolutePathBuf>,
@@ -34,6 +39,8 @@ pub struct ImageGenerationUsage {
     pub model: Option<String>,
     /// False means a response was observed but supplied no usable usage object.
     pub reported: bool,
+    /// Total image-model input tokens, not an uncached count.
+    /// The cached/uncached split is unknown.
     #[ts(type = "number | null")]
     pub input_tokens: Option<u64>,
     #[ts(type = "number | null")]

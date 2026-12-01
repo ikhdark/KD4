@@ -32,6 +32,7 @@ use crate::ThreadStore;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 use crate::UpdateThreadMetadataParams;
+use crate::thread_metadata_sync::PendingThreadMetadataPatch;
 use crate::thread_metadata_sync::ThreadMetadataSync;
 use crate::types::ThreadGitInfoOrigin;
 
@@ -88,6 +89,8 @@ struct TerminalEventData {
     by_turn_id: HashMap<String, Arc<EventMsg>>,
     input_turn_ids: HashSet<String>,
     current_turn_id: Option<String>,
+    seen_input_owners: HashSet<String>,
+    fresh_input_owners: HashSet<String>,
     inputs_trusted: bool,
 }
 
@@ -97,6 +100,8 @@ impl TerminalEventData {
             by_turn_id: HashMap::new(),
             input_turn_ids: HashSet::new(),
             current_turn_id: None,
+            seen_input_owners: HashSet::new(),
+            fresh_input_owners: HashSet::new(),
             inputs_trusted: true,
         }
     }
@@ -114,22 +119,41 @@ impl TerminalEventData {
             };
             match event {
                 EventMsg::TurnStarted(event) => {
+                    if self.seen_input_owners.insert(event.turn_id.clone()) && !self.inputs_trusted {
+                        self.fresh_input_owners.insert(event.turn_id.clone());
+                    }
                     self.current_turn_id = Some(event.turn_id.clone());
                 }
+                EventMsg::TurnComplete(event) | EventMsg::ImportedTurnClosed(event)
+                    if self.current_turn_id.as_deref() == Some(event.turn_id.as_str()) =>
+                {
+                    self.current_turn_id = None;
+                }
+                EventMsg::TurnAborted(event)
+                    if event.turn_id.is_none() || event.turn_id == self.current_turn_id =>
+                {
+                    self.current_turn_id = None;
+                }
                 EventMsg::UserMessage(_) => {
-                    if let Some(turn_id) = &self.current_turn_id {
+                    if let Some(turn_id) = &self.current_turn_id
+                        && (self.inputs_trusted || self.fresh_input_owners.contains(turn_id))
+                    {
                         self.input_turn_ids.insert(turn_id.clone());
                     }
                 }
                 EventMsg::ItemCompleted(event)
                     if matches!(&event.item, codex_protocol::items::TurnItem::UserMessage(_)) =>
                 {
-                    self.input_turn_ids.insert(event.turn_id.clone());
+                    self.seen_input_owners.insert(event.turn_id.clone());
+                    if self.inputs_trusted || self.fresh_input_owners.contains(&event.turn_id) {
+                        self.input_turn_ids.insert(event.turn_id.clone());
+                    }
                 }
                 EventMsg::ThreadRolledBack(_) => {
                     // A receipt from a removed prefix is not custody evidence.
                     // Leave historical rollback reconstruction to the fallback.
                     self.input_turn_ids.clear();
+                    self.fresh_input_owners.clear();
                     self.current_turn_id = None;
                     self.inputs_trusted = false;
                 }
@@ -138,6 +162,7 @@ impl TerminalEventData {
             let Some(turn_id) = terminal_event_turn_id(event) else {
                 continue;
             };
+            self.seen_input_owners.insert(turn_id.to_string());
             self.by_turn_id
                 .entry(turn_id.to_string())
                 .or_insert_with(|| Arc::new(event.clone()));
@@ -155,7 +180,7 @@ impl TerminalAppendGuard {
     fn new(index: Arc<StdMutex<TerminalEventIndex>>, items: &[RolloutItem]) -> Self {
         let active = items.iter().any(|item| {
             matches!(item, RolloutItem::EventMsg(event) if terminal_event_turn_id(event).is_some()
-                || matches!(event, EventMsg::TurnStarted(_) | EventMsg::UserMessage(_) | EventMsg::ThreadRolledBack(_))
+                || matches!(event, EventMsg::TurnStarted(_) | EventMsg::UserMessage(_) | EventMsg::ThreadRolledBack(_) | EventMsg::ImportedTurnClosed(_) | EventMsg::TurnAborted(_))
                 || matches!(event, EventMsg::ItemCompleted(event) if matches!(&event.item, codex_protocol::items::TurnItem::UserMessage(_))))
         });
         let data = if active {
@@ -471,10 +496,7 @@ impl LiveThread {
         let observation_was_uncertain = metadata_sync.history_observation_uncertain;
         // Invalidate before submitting: cancellation or an uncertain append
         // must never leave a reusable snapshot of an older accepted prefix.
-        *self
-            .fork_history
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Weak::new();
+        self.invalidate_fork_history();
         if metadata_sync.append_ordering_uncertain {
             // Settle any previously admitted write before submitting a successor,
             // even when rebuilding its metadata projection is unavailable.
@@ -499,27 +521,21 @@ impl LiveThread {
                 .record_batch(raw_items, measurement);
         }
         terminal_append.commit(items.as_slice());
-        let update = if observation_was_uncertain {
+        if observation_was_uncertain {
             if git_origin == ThreadGitInfoOrigin::LiveObservation {
                 metadata_sync.record_accepted_git_observation(items.as_slice());
             }
-            if !durable {
-                // Ordered appends defer projection repair to the next barrier.
-                return Ok(());
-            }
-            self.recover_uncertain_metadata(&mut metadata_sync).await?;
-            metadata_sync.take_pending_update_for_existing_history()
         } else {
-            let update = metadata_sync.observe_appended_items(items.as_slice(), git_origin);
+            metadata_sync.observe_appended_items(items.as_slice(), git_origin);
             metadata_sync.history_observation_uncertain = false;
-            update
-        };
-        // Acceptance and durability are separate: a failed barrier must retain the
-        // observed metadata for flush recovery, without resubmitting the history.
-        if durable {
-            self.thread_store.flush_thread(self.thread_id).await?;
         }
         if durable {
+            // Acceptance and durability are separate: a failed barrier retains
+            // observations for recovery without resubmitting the batch.
+            self.thread_store.flush_thread(self.thread_id).await?;
+            self.settle_uncertain_history_after_barrier(&mut metadata_sync)
+                .await?;
+            let update = metadata_sync.take_due_pending_update_for_existing_history();
             self.apply_pending_metadata_update(&mut metadata_sync, update)
                 .await?;
         }
@@ -533,8 +549,9 @@ impl LiveThread {
     pub async fn persist(&self) -> ThreadStoreResult<()> {
         let mut metadata_sync = self.metadata_sync.lock().await;
         self.thread_store.persist_thread(self.thread_id).await?;
-        self.recover_uncertain_metadata(&mut metadata_sync).await?;
-        let update = metadata_sync.take_pending_update();
+        self.settle_uncertain_history_after_barrier(&mut metadata_sync)
+            .await?;
+        let update = metadata_sync.take_due_pending_update();
         self.apply_pending_metadata_update(&mut metadata_sync, update)
             .await
     }
@@ -554,8 +571,9 @@ impl LiveThread {
         let mut metadata_sync = self.metadata_sync.lock().await;
         self.thread_store.flush_thread(self.thread_id).await?;
         let metadata_result = async {
-            self.recover_uncertain_metadata(&mut metadata_sync).await?;
-            let update = metadata_sync.take_pending_update_for_existing_history();
+            self.settle_uncertain_history_after_barrier(&mut metadata_sync)
+                .await?;
+            let update = metadata_sync.take_due_pending_update_for_existing_history();
             self.apply_pending_metadata_update(&mut metadata_sync, update)
                 .await
         }
@@ -573,8 +591,9 @@ impl LiveThread {
         self.thread_store
             .flush_thread_durable(self.thread_id)
             .await?;
-        self.recover_uncertain_metadata(&mut metadata_sync).await?;
-        let update = metadata_sync.take_pending_update_for_existing_history();
+        self.settle_uncertain_history_after_barrier(&mut metadata_sync)
+            .await?;
+        let update = metadata_sync.take_due_pending_update_for_existing_history();
         self.apply_pending_metadata_update(&mut metadata_sync, update)
             .await
     }
@@ -593,11 +612,29 @@ impl LiveThread {
     )]
     async fn shutdown_owned(&self) -> ThreadStoreResult<()> {
         let mut metadata_sync = self.metadata_sync.lock().await;
-        self.recover_uncertain_metadata(&mut metadata_sync).await?;
-        if !self.writer_retired.load(std::sync::atomic::Ordering::Acquire) {
-            self.thread_store.shutdown_thread(self.thread_id).await?;
-            self.writer_retired.store(true, std::sync::atomic::Ordering::Release);
+        self.invalidate_fork_history();
+        let recovery = self.recover_uncertain_metadata(&mut metadata_sync).await;
+        let retirement = if self.writer_retired.load(std::sync::atomic::Ordering::Acquire) {
+            Ok(())
+        } else {
+            let result = self.thread_store.shutdown_thread(self.thread_id).await;
+            if result.is_ok() {
+                self.writer_retired.store(true, std::sync::atomic::Ordering::Release);
+                metadata_sync.append_ordering_uncertain = false;
+            }
+            result
+        };
+        if let Err(error) = recovery {
+            if let Err(retirement_error) = retirement {
+                warn!(
+                    thread_id = %self.thread_id,
+                    %retirement_error,
+                    "writer retirement also failed during metadata recovery"
+                );
+            }
+            return Err(error);
         }
+        retirement?;
         let update = metadata_sync.take_pending_update_for_existing_history();
         self.apply_pending_metadata_update(&mut metadata_sync, update)
             .await
@@ -609,6 +646,7 @@ impl LiveThread {
     )]
     pub async fn discard(&self) -> ThreadStoreResult<()> {
         let _metadata_sync = self.metadata_sync.lock().await;
+        self.invalidate_fork_history();
         self.thread_store.discard_thread(self.thread_id).await
     }
 
@@ -634,8 +672,9 @@ impl LiveThread {
     pub async fn durable_input_recorded(&self, turn_id: &str) -> ThreadStoreResult<Option<bool>> {
         let mut metadata_sync = self.metadata_sync.lock().await;
         self.thread_store.flush_thread(self.thread_id).await?;
-        self.recover_uncertain_metadata(&mut metadata_sync).await?;
-        let update = metadata_sync.take_pending_update_for_existing_history();
+        self.settle_uncertain_history_after_barrier(&mut metadata_sync)
+            .await?;
+        let update = metadata_sync.take_due_pending_update_for_existing_history();
         self.apply_pending_metadata_update(&mut metadata_sync, update).await?;
         let index = self
             .terminal_events
@@ -645,7 +684,10 @@ impl LiveThread {
             return Ok(None);
         };
         let recorded = data.input_turn_ids.contains(turn_id);
-        Ok((data.inputs_trusted || recorded).then_some(recorded))
+        // An exact new turn witnessed after the last rollback has no
+        // ambiguous earlier prefix. Old owners, including late scoped input
+        // for a removed turn, must still use rollback-aware reconstruction.
+        Ok((data.inputs_trusted || data.fresh_input_owners.contains(turn_id)).then_some(recorded))
     }
 
     /// Returns the first terminal event accepted into the canonical stream for `turn_id`.
@@ -662,49 +704,39 @@ impl LiveThread {
         turn_id: &str,
         include_archived: bool,
     ) -> ThreadStoreResult<Option<EventMsg>> {
-        let snapshot = self
-            .terminal_events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .trusted_event(turn_id);
-        if let Some(event) = snapshot {
+        if let Some(event) = self.trusted_terminal_event(turn_id) {
             return Ok(event.as_deref().cloned());
         }
 
-        let _metadata_sync = self.metadata_sync.lock().await;
-        let (snapshot, revision) = {
-            let terminal_events = self
-                .terminal_events
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut metadata_sync = self.metadata_sync.lock().await;
+        if let Some(event) = self.trusted_terminal_event(turn_id) {
             // An append or another recovery may have repaired the index while we waited.
-            (terminal_events.trusted_event(turn_id), terminal_events.revision)
-        };
-        if let Some(event) = snapshot {
             return Ok(event.as_deref().cloned());
         }
-        // Recovery reads must include accepted ordered appends, even in a lazy writer.
-        // The normal trusted lookup above never forces persistence.
-        self.thread_store.persist_thread(self.thread_id).await?;
-        let history = self.load_history(include_archived).await?;
-        let data = TerminalEventData::from_items(&history.items);
-        let loaded_event = data.by_turn_id.get(turn_id).cloned();
-        let mut replacement = Some(data);
-        let event = {
-            let mut terminal_events = self
-                .terminal_events
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if terminal_events.revision == revision && terminal_events.pending_terminal_appends == 0 {
-                std::mem::swap(&mut terminal_events.data, &mut replacement);
-                terminal_events.trusted = true;
-                loaded_event
-            } else {
-                terminal_events.trusted_event(turn_id).unwrap_or(loaded_event)
+        // Persist lazy writers on this cold path; a trusted lookup never
+        // forces persistence. Successful retirement already flushed the prefix.
+        if !self.writer_retired.load(std::sync::atomic::Ordering::Acquire) {
+            self.thread_store.persist_thread(self.thread_id).await?;
+        }
+        self.recover_uncertain_history_after_barrier(
+            &mut metadata_sync,
+            include_archived,
+            /*require_history*/ true,
+        )
+        .await?;
+        let event = self.trusted_terminal_event(turn_id).ok_or_else(|| {
+            ThreadStoreError::Internal {
+                message: format!("terminal index did not settle for thread {}", self.thread_id),
             }
-        };
-        drop(replacement);
+        })?;
         Ok(event.as_deref().cloned())
+    }
+
+    fn trusted_terminal_event(&self, turn_id: &str) -> Option<Option<Arc<EventMsg>>> {
+        self.terminal_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .trusted_event(turn_id)
     }
 
     pub async fn read_thread(
@@ -731,30 +763,64 @@ impl LiveThread {
     )]
     pub async fn fork_history_snapshot(&self) -> ThreadStoreResult<Arc<StoredThreadHistory>> {
         let mut metadata_sync = self.metadata_sync.lock().await;
-        self.thread_store.flush_thread(self.thread_id).await?;
-        self.recover_uncertain_metadata(&mut metadata_sync).await?;
-        let update = metadata_sync.take_pending_update();
-        self.apply_pending_metadata_update(&mut metadata_sync, update)
-            .await?;
-        if let Some(history) = self
-            .fork_history
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .upgrade()
+        if !metadata_sync.history_observation_uncertain
+            && !metadata_sync.append_ordering_uncertain
+            && !metadata_sync.has_pending_update()
+            && let Some(history) = self.cached_fork_history()
         {
             return Ok(history);
         }
-        let history = self.read_thread(true, true).await?.history.ok_or_else(|| {
-            crate::ThreadStoreError::Internal {
-                message: format!("thread history unavailable for fork: {}", self.thread_id),
-            }
-        })?;
+
+        self.thread_store.flush_thread(self.thread_id).await?;
+        let recovered = self
+            .recover_uncertain_history_after_barrier(
+                &mut metadata_sync,
+                /*include_archived*/ true,
+                /*require_history*/ false,
+            )
+            .await?;
+        let update = metadata_sync.take_pending_update();
+        // Local append-derived metadata doesn't change canonical history. For
+        // other stores, refresh the read after submitting a pending patch.
+        let can_reuse_recovered = update.is_none() || self.is_local_store();
+        self.apply_pending_metadata_update(&mut metadata_sync, update)
+            .await?;
+        if let Some(history) = self.cached_fork_history() {
+            return Ok(history);
+        }
+        let history = if let Some(history) = recovered.filter(|_| can_reuse_recovered) {
+            history
+        } else {
+            self.read_thread(true, true).await?.history.ok_or_else(|| {
+                ThreadStoreError::Internal {
+                    message: format!("thread history unavailable for fork: {}", self.thread_id),
+                }
+            })?
+        };
         let history = Arc::new(history);
         *self
             .fork_history
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(&history);
         Ok(history)
+    }
+
+    fn cached_fork_history(&self) -> Option<Arc<StoredThreadHistory>> {
+        self.fork_history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .upgrade()
+    }
+
+    fn invalidate_fork_history(&self) {
+        *self
+            .fork_history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Weak::new();
+    }
+
+    fn is_local_store(&self) -> bool {
+        self.thread_store.as_any().is::<LocalThreadStore>()
     }
 
     pub async fn update_metadata(
@@ -789,11 +855,17 @@ impl LiveThread {
                         }
                         err => err,
                     })?;
+                // Local name edits publish a separate index, and other
+                // non-Git, non-path fields only update the metadata row.
+                // Git compatibility may append to the rollout even if the
+                // final acknowledgement fails. Other stores are conservative.
+                if !live_thread.is_local_store()
+                    || patch.rollout_path.is_some()
+                    || patch.git_info.is_some()
+                {
+                    live_thread.invalidate_fork_history();
+                }
                 let explicit_patch = patch.clone();
-                *live_thread
-                    .fork_history
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Weak::new();
                 let result = live_thread
                     .thread_store
                     .update_thread_metadata(UpdateThreadMetadataParams {
@@ -839,50 +911,104 @@ impl LiveThread {
             .map(Some)
     }
 
-    async fn recover_uncertain_metadata(
+    async fn recover_uncertain_metadata(&self, sync: &mut ThreadMetadataSync) -> ThreadStoreResult<()> {
+        if !sync.history_observation_uncertain {
+            return Ok(());
+        }
+        if !self.writer_retired.load(std::sync::atomic::Ordering::Acquire) {
+            self.thread_store.flush_thread(self.thread_id).await?;
+        }
+        self.settle_uncertain_history_after_barrier(sync).await
+    }
+
+    async fn settle_uncertain_history_after_barrier(
         &self,
         sync: &mut ThreadMetadataSync,
     ) -> ThreadStoreResult<()> {
-        if sync.history_observation_uncertain {
-            self.thread_store.flush_thread(self.thread_id).await?;
-            sync.append_ordering_uncertain = false;
-            // Never replay an uncertain write. The store's authoritative history
-            // barrier waits for its admitted projection worker as well.
-            let history = self
-                .thread_store
-                .load_history(LoadThreadHistoryParams {
-                    thread_id: self.thread_id,
-                    include_archived: true,
-                })
-                .await;
-            match history {
-                Ok(history) => {
-                    sync.observe_recovered_history(&history.items);
-                }
-                // A barrier with no accepted items leaves a genuinely lazy local
-                // thread pathless; do not invent observed facts for that case.
-                Err(crate::ThreadStoreError::RolloutNotMaterialized { path, .. })
-                    if matches!(tokio::fs::try_exists(&path).await, Ok(false)) => {}
-                Err(error) => return Err(error),
-            }
-            sync.history_observation_uncertain = false;
+        self.recover_uncertain_history_after_barrier(
+            sync,
+            /*include_archived*/ true,
+            /*require_history*/ false,
+        )
+        .await
+        .map(drop)
+    }
+
+    // Called by the canonical append owner only after the store made the
+    // accepted prefix readable. Recover both projections from the same read;
+    // never replay the ambiguous batch or issue a second writer barrier here.
+    async fn recover_uncertain_history_after_barrier(
+        &self,
+        sync: &mut ThreadMetadataSync,
+        include_archived: bool,
+        require_history: bool,
+    ) -> ThreadStoreResult<Option<StoredThreadHistory>> {
+        sync.append_ordering_uncertain = false;
+        if !sync.history_observation_uncertain && !require_history {
+            return Ok(None);
         }
-        Ok(())
+
+        let history = match self.load_history(include_archived).await {
+            Ok(history) => history,
+            // A flush with no accepted items can leave a lazy rollout without
+            // a file. Preserve metadata deferral, but don't publish a terminal
+            // result without the authoritative history.
+            Err(ThreadStoreError::RolloutNotMaterialized { path, .. })
+                if !require_history && matches!(tokio::fs::try_exists(&path).await, Ok(false)) =>
+            {
+                sync.history_observation_uncertain = false;
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+
+        if sync.history_observation_uncertain {
+            sync.observe_recovered_history(&history.items);
+        }
+        self.recover_terminal_index(&history.items);
+        sync.history_observation_uncertain = false;
+        Ok(Some(history))
+    }
+
+    fn recover_terminal_index(&self, items: &[RolloutItem]) {
+        let revision = {
+            let index = self
+                .terminal_events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if index.trusted_data().is_some() {
+                return;
+            }
+            index.revision
+        };
+        let mut replacement = Some(TerminalEventData::from_items(items));
+        {
+            let mut index = self
+                .terminal_events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if index.revision == revision && index.pending_terminal_appends == 0 {
+                std::mem::swap(&mut index.data, &mut replacement);
+                index.trusted = true;
+            }
+        }
+        // Construction and destruction of the full reducer stay off the index mutex.
+        drop(replacement);
     }
 
     async fn apply_pending_metadata_update(
         &self,
         metadata_sync: &mut ThreadMetadataSync,
-        update: Option<crate::thread_metadata_sync::PendingThreadMetadataPatch>,
+        update: Option<PendingThreadMetadataPatch>,
     ) -> ThreadStoreResult<()> {
-        let Some(update) = update else {
+        let Some(PendingThreadMetadataPatch { patch, receipt }) = update else {
             return Ok(());
         };
         let applied = self
             .thread_store
             .update_thread_metadata_applied(UpdateThreadMetadataParams {
                 thread_id: self.thread_id,
-                patch: update.patch.clone(),
+                patch,
                 include_archived: true,
             })
             .await;
@@ -891,7 +1017,7 @@ impl LiveThread {
             Ok(true) | Err(ThreadStoreError::GitCompatibilityPending { .. })
         ) {
             // Once SQLite commits, the store owns recovery; never replay this patch.
-            metadata_sync.mark_pending_update_applied(&update);
+            metadata_sync.mark_pending_update_applied(receipt);
         }
         applied.map(|_| ())
     }

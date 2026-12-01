@@ -166,7 +166,7 @@ fn render_tool_types(definition: &ToolDefinition) -> RenderedToolTypes {
 }
 
 fn render_code_mode_sample_for_definition(definition: &ToolDefinition) -> String {
-    let prose = sanitize_contract_text(definition.description.trim());
+    let mut prose = sanitize_contract_text(definition.description.trim());
     let guidance = definition.namespace_description.as_deref().map(str::trim).filter(|text| !text.is_empty());
     let mut description = prose.to_string();
     if let Some(guidance) = guidance {
@@ -260,6 +260,13 @@ fn render_code_mode_sample_for_definition(definition: &ToolDefinition) -> String
             .find(|paragraph| paragraph.starts_with("For raw binary inspection "))
     {
         schemas.push(("raw_byte_ranges", raw_bytes.to_owned()));
+        // Keep the reference at the end of the overview paragraph so it
+        // stays in details instead of fitting separately into the compact core.
+        prose = prose.replacen(
+            &format!("\n\n{raw_bytes}"),
+            " For original-byte reads, see `section(\"raw_byte_ranges\")`.",
+            1,
+        ).into();
     }
     if definition.tool_name.namespace.is_none() {
         add_focused_contracts(definition, &mut schemas);

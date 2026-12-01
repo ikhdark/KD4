@@ -28,19 +28,68 @@ pub struct VerifiedPlanWorkerProof {
 }
 
 impl LocalAgentTaskStore {
-    /// Hold the task-store write reservation through the caller's durable plan
-    /// publication so an amendment or verdict cannot supersede the proof.
-    /// The caller takes its publication gate first and must not perform task
-    /// mutations while holding the returned read-only transaction.
+    pub const MAX_PLAN_WORKER_PROOFS: usize = 8;
+
+    /// Guard a single proof for a caller publishing one plan update.
     pub async fn guard_plan_worker_proof(
         &self,
         root_session_id: &str,
         repository_root: &Path,
         target: &PlanWorkerProofTarget,
     ) -> StoreResult<(VerifiedPlanWorkerProof, sqlx::Transaction<'static, sqlx::Sqlite>)> {
+        let (mut proofs, transaction) = self
+            .guard_plan_worker_proofs(
+                root_session_id,
+                repository_root,
+                std::slice::from_ref(target),
+            )
+            .await?;
+        let proof = proofs.pop().ok_or_else(|| {
+            StoreError::CorruptData("missing verified single plan worker proof".into())
+        })?;
+        Ok((proof, transaction))
+    }
+
+    /// Verify every citation in one task-store write reservation. Keep that
+    /// reservation through the caller's durable plan publication so an amendment
+    /// or verdict cannot supersede any proof. The caller takes its publication
+    /// gate first and must not mutate task state while holding the transaction.
+    pub async fn guard_plan_worker_proofs(
+        &self,
+        root_session_id: &str,
+        repository_root: &Path,
+        targets: &[PlanWorkerProofTarget],
+    ) -> StoreResult<(Vec<VerifiedPlanWorkerProof>, sqlx::Transaction<'static, sqlx::Sqlite>)> {
+        if targets.is_empty() || targets.len() > Self::MAX_PLAN_WORKER_PROOFS {
+            return Err(StoreError::InvalidAssignment(format!(
+                "plan worker proof batch requires 1–{} citations",
+                Self::MAX_PLAN_WORKER_PROOFS,
+            )));
+        }
         let repository = repository_identity_async(repository_root).await?;
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let assignment = load_assignment_tx(&mut transaction, target.assignment_id).await?;
+        let mut proofs = Vec::with_capacity(targets.len());
+        for target in targets {
+            proofs.push(
+                Self::verify_plan_worker_proof_tx(
+                    &mut transaction,
+                    root_session_id,
+                    &repository,
+                    target,
+                )
+                .await?,
+            );
+        }
+        Ok((proofs, transaction))
+    }
+
+    async fn verify_plan_worker_proof_tx(
+        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        root_session_id: &str,
+        repository: &RepositoryIdentity,
+        target: &PlanWorkerProofTarget,
+    ) -> StoreResult<VerifiedPlanWorkerProof> {
+        let assignment = load_assignment_tx(transaction, target.assignment_id).await?;
         if assignment.root_session_id != root_session_id {
             return Err(StoreError::RootSessionMismatch {
                 expected: root_session_id.to_owned(),
@@ -56,7 +105,7 @@ impl LocalAgentTaskStore {
             "SELECT canonical_root FROM assignment_repositories WHERE assignment_id = ?",
         )
         .bind(target.assignment_id.to_string())
-        .fetch_optional(&mut *transaction)
+        .fetch_optional(&mut **transaction)
         .await?
         .ok_or(StoreError::RepositoryBindingMissing(target.assignment_id))?;
         if Path::new(&root) != repository.canonical_root.as_path()
@@ -66,7 +115,7 @@ impl LocalAgentTaskStore {
             return Err(StoreError::RepositoryMismatch(target.assignment_id));
         }
 
-        let attempt = load_current_attempt_tx(&mut transaction, target.assignment_id).await?;
+        let attempt = load_current_attempt_tx(transaction, target.assignment_id).await?;
         if attempt.attempt_id != target.attempt_id {
             return Err(StoreError::AttemptNotActive(target.attempt_id));
         }
@@ -75,7 +124,7 @@ impl LocalAgentTaskStore {
                 "plan worker proof requires a completed current attempt".into(),
             ));
         }
-        let (receipt, receipt_body) = load_receipt_tx(&mut transaction, &attempt)
+        let (receipt, receipt_body) = load_receipt_tx(transaction, &attempt)
             .await?
             .filter(|(receipt, _)| receipt.status.is_success())
             .ok_or_else(|| {
@@ -84,8 +133,8 @@ impl LocalAgentTaskStore {
                 )
             })?;
 
-        let admissions = load_dependency_admissions_tx(&mut transaction, assignment.assignment_id).await?;
-        let blockers = dependency_authority_blockers_tx(&mut transaction, &assignment, &admissions).await?;
+        let admissions = load_dependency_admissions_tx(transaction, assignment.assignment_id).await?;
+        let blockers = dependency_authority_blockers_tx(transaction, &assignment, &admissions).await?;
         if !blockers.is_empty() {
             return Err(StoreError::DependencyBlocked { blockers });
         }
@@ -133,14 +182,14 @@ impl LocalAgentTaskStore {
         .bind(&reference.call_id)
         .bind(attempt.attempt_id.to_string())
         .bind(encode(&ValidationCallStatus::Succeeded)?)
-        .fetch_optional(&mut *transaction)
+        .fetch_optional(&mut **transaction)
         .await?
         .ok_or_else(|| invalid("citation does not name a successful call owned by this attempt"))?;
         let call: ValidationCall = decode(&call_body)?;
         // Supply only the selected result and call: unrelated criteria cannot
         // select an uncited call or force extra live-source checks.
         let (assessments, _) = source_inspection::assess_with_calls_tx(
-            &mut transaction,
+            transaction,
             &assignment,
             &attempt,
             std::slice::from_ref(result),
@@ -167,17 +216,14 @@ impl LocalAgentTaskStore {
         if tokio::fs::canonicalize(&expected_path).await.as_ref().ok() != Some(&expected_path) {
             return Err(invalid("captured source path is no longer canonical in the bound repository"));
         }
-        Ok((
-            VerifiedPlanWorkerProof {
-                target: target.clone(),
-                requirement: requirement.clone(),
-                receipt_sha256: hash_bytes(receipt_body.as_bytes()),
-                evidence_ref: reference.clone(),
-                source_sha256: inspection.source_sha256,
-                source_bytes: inspection.bytes,
-            },
-            transaction,
-        ))
+        Ok(VerifiedPlanWorkerProof {
+            target: target.clone(),
+            requirement: requirement.clone(),
+            receipt_sha256: hash_bytes(receipt_body.as_bytes()),
+            evidence_ref: reference.clone(),
+            source_sha256: inspection.source_sha256,
+            source_bytes: inspection.bytes,
+        })
     }
 }
 

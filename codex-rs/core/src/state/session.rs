@@ -327,10 +327,14 @@ impl SessionState {
     pub(crate) fn mark_tool_history_consumed_with_delta(
         &mut self,
         input: &[ResponseItem],
+        provider_history: &[ResponseItem],
         generation: ModelGenerationId,
-    ) -> std::collections::BTreeSet<String> {
+    ) -> (
+        std::collections::BTreeSet<String>,
+        std::collections::BTreeMap<String, crate::tool_history::RetiredFailurePin>,
+    ) {
         self.history
-            .mark_tool_history_consumed_with_delta(input, generation)
+            .mark_tool_history_consumed_with_delta(input, provider_history, generation)
     }
 
     pub(crate) fn replace_history(

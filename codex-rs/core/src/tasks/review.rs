@@ -1,15 +1,20 @@
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::Mutex;
 
-use codex_prompts::render_review_exit_interrupted;
+use codex_prompts::IncompleteReviewStatus;
+use codex_prompts::render_review_exit_incomplete;
 use codex_prompts::render_review_exit_success;
 use codex_protocol::ResponseItemId;
+use codex_protocol::error::CodexErr;
 use codex_protocol::items::EnteredReviewModeItem;
 use codex_protocol::items::ExitedReviewModeItem;
 use codex_protocol::items::TurnItem;
 use codex_protocol::models::ContentItem;
+use codex_protocol::models::MessagePhase;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::AgentMessageContentDeltaEvent;
+use codex_protocol::protocol::ErrorEvent;
 use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ItemCompletedEvent;
@@ -18,6 +23,7 @@ use codex_protocol::protocol::ReviewFinding;
 use codex_protocol::protocol::ReviewLineRange;
 use codex_protocol::protocol::ReviewOutputEvent;
 use codex_protocol::protocol::SubAgentSource;
+use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::protocol::TurnStartedEvent;
 use codex_protocol::review_format::render_review_output_text;
 use futures::future::BoxFuture;
@@ -83,7 +89,7 @@ where
         .map(|findings| findings.into_iter().map(|ExactFinding(finding)| finding).collect())
 }
 
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BlockedReviewResponse {
     status: String,
@@ -92,10 +98,133 @@ struct BlockedReviewResponse {
     required_action: String,
 }
 
-#[derive(Clone)]
+enum ReviewOutcome {
+    Completed(ReviewOutputEvent),
+    Blocked(BlockedReviewResponse),
+    Incomplete {
+        status: IncompleteReviewStatus,
+        reason: String,
+        required_action: &'static str,
+        emit_diagnostic: bool,
+    },
+}
+
+impl ReviewOutcome {
+    fn after_abort(reason: &TurnAbortReason, parent_abort: bool) -> Self {
+        let (status, reason, required_action) = match reason {
+            TurnAbortReason::Interrupted if parent_abort => (
+                IncompleteReviewStatus::Cancelled,
+                "The parent review turn received an interrupt request.",
+                "Wait for a new request before restarting the review.",
+            ),
+            TurnAbortReason::Interrupted => (
+                IncompleteReviewStatus::Interrupted,
+                "The reviewer turn was interrupted before producing an accepted result.",
+                "If review is still requested, use available evidence and resume or re-run the review.",
+            ),
+            TurnAbortReason::Replaced => (
+                IncompleteReviewStatus::Interrupted,
+                "Another turn replaced the review.",
+                "Continuation requires a new review request.",
+            ),
+            TurnAbortReason::ReviewEnded => (
+                IncompleteReviewStatus::Interrupted,
+                "The review ended before producing an accepted result.",
+                "If review is still requested, use available evidence and resume or re-run the review.",
+            ),
+            TurnAbortReason::BudgetLimited => (
+                IncompleteReviewStatus::Interrupted,
+                "The reviewer hit its execution budget.",
+                "Resolve the budget limit before resuming the remaining review.",
+            ),
+            TurnAbortReason::InternalError => (
+                IncompleteReviewStatus::Failed,
+                "The review worker stopped because of an internal error.",
+                "Check the reported worker error before resuming the review.",
+            ),
+            TurnAbortReason::ProcessLost => (
+                IncompleteReviewStatus::Interrupted,
+                "The review process was lost.",
+                "Recover available evidence before resuming the review.",
+            ),
+            TurnAbortReason::SessionShutdown => (
+                IncompleteReviewStatus::Interrupted,
+                "The session shut down before the review produced an accepted result.",
+                "If review is still requested, resume it after reopening the session.",
+            ),
+        };
+        Self::Incomplete {
+            status,
+            reason: reason.to_owned(),
+            required_action,
+            emit_diagnostic: !parent_abort,
+        }
+    }
+}
+
+// Preserve observed text, not inferred coverage. Only commentary and
+// unvalidated output are copied; delegate reasoning stays on its original path.
+#[derive(Default)]
+struct ReviewProgress {
+    update: Option<String>,
+    unvalidated_output: Option<String>,
+}
+
+impl ReviewProgress {
+    fn record_message(&mut self, message: &codex_protocol::protocol::AgentMessageEvent) {
+        if let Some(excerpt) = review_recovery_excerpt(&message.message) {
+            if message.phase == Some(MessagePhase::Commentary) {
+                self.update = Some(excerpt);
+            } else {
+                self.unvalidated_output = Some(excerpt);
+            }
+        }
+    }
+
+    fn append_to(self, message: &mut String) {
+        // JSON quoting keeps excerpts separated from the host's reason and action.
+        if self.update != self.unvalidated_output
+            && let Some(update) = self.update
+        {
+            message.push_str(&format!(
+                "\n\nLast reviewer update (unverified): {}",
+                serde_json::Value::String(update)
+            ));
+        }
+        if let Some(output) = self.unvalidated_output {
+            message.push_str(&format!(
+                "\n\nUnvalidated reviewer output (not a verdict): {}",
+                serde_json::Value::String(output)
+            ));
+        }
+    }
+}
+
+fn review_recovery_excerpt(text: &str) -> Option<String> {
+    const MAX_BYTES: usize = 2048;
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if text.len() <= MAX_BYTES {
+        return Some(text.to_owned());
+    }
+    Some(format!(
+        "{} … [excerpt truncated]",
+        &text[..text.floor_char_boundary(MAX_BYTES)]
+    ))
+}
+
+#[derive(Default)]
+struct ReviewTaskState {
+    outcome: Option<ReviewOutcome>,
+    progress: ReviewProgress,
+}
+
 pub(crate) struct ReviewTask {
     entered_review_mode: EnteredReviewModeItem,
     source_scope: Option<codex_git_utils::ReviewSourceScope>,
+    state: Mutex<ReviewTaskState>,
 }
 
 impl ReviewTask {
@@ -103,12 +232,19 @@ impl ReviewTask {
         Self {
             entered_review_mode,
             source_scope: None,
+            state: Mutex::default(),
         }
     }
 
     pub(crate) fn with_source_scope(mut self, scope: codex_git_utils::ReviewSourceScope) -> Self {
         self.source_scope = Some(scope);
         self
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, ReviewTaskState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -161,58 +297,101 @@ impl SessionTask for ReviewTask {
 
             // Start sub-codex conversation and get the receiver for events.
             let standalone_work_guard = ctx.turn_timing_state.begin_standalone_work();
-            let mut output = match start_review_conversation(
+            let delegate = start_review_conversation(
                 session.clone(),
                 ctx.clone(),
                 user_input,
                 cancellation_token.clone(),
             )
-            .await
-            {
-                Ok(receiver) => process_review_events(session.clone(), ctx.clone(), receiver).await,
+            .await;
+            let outcome = match delegate {
+                Ok(receiver) => {
+                    let Some(outcome) = process_review_events(
+                        &session,
+                        &ctx,
+                        receiver,
+                        &self,
+                        &cancellation_token,
+                    )
+                    .await
+                    else {
+                        return Ok(super::TurnTaskResult::default());
+                    };
+                    outcome
+                }
                 Err(err) => {
-                    if !cancellation_token.is_cancelled() {
-                        let item = TurnItem::ExitedReviewMode(ExitedReviewModeItem {
-                            id: uuid::Uuid::now_v7().to_string(),
-                            review_output: None,
-                        });
-                        session.emit_turn_item_started(ctx.as_ref(), &item).await;
-                        session.emit_turn_item_completed(ctx.as_ref(), item).await;
-                    }
+                    self.state().outcome = Some(ReviewOutcome::Incomplete {
+                        status: if matches!(err, CodexErr::TurnAborted) {
+                            IncompleteReviewStatus::Interrupted
+                        } else {
+                            IncompleteReviewStatus::Failed
+                        },
+                        reason: format!("The reviewer could not start: {err}"),
+                        required_action: "If review is still requested, check the startup error before starting it again.",
+                        emit_diagnostic: false, // The returned error owns terminal diagnostics.
+                    });
                     return Err(err);
                 }
             };
             drop(standalone_work_guard);
-            if let Some(scope) = self.source_scope.clone()
-                && let Some(review) = output.take()
-            {
-                let result = tokio::select! {
-                    biased;
-                    () = cancellation_token.cancelled() => return Ok(super::TurnTaskResult::default()),
-                    result = scope.validate_async(review) => result,
-                };
-                if cancellation_token.is_cancelled() {
-                    return Ok(super::TurnTaskResult::default());
-                }
-                match result {
-                    Ok(review) => output = Some(review),
-                    Err(reason) => {
-                        reject_review_source_validation(&session, &ctx, &reason, &cancellation_token)
-                            .await;
+            let outcome = match (&self.source_scope, outcome) {
+                (Some(scope), ReviewOutcome::Completed(review)) => {
+                    let result = tokio::select! {
+                        biased;
+                        () = cancellation_token.cancelled() => return Ok(super::TurnTaskResult::default()),
+                        result = scope.clone().validate_async(review) => result,
+                    };
+                    match result {
+                        Ok(review) => ReviewOutcome::Completed(review),
+                        Err(reason) => {
+                            // Rejected findings are not reusable against the wrong source.
+                            self.state().progress.unvalidated_output = None;
+                            ReviewOutcome::Incomplete {
+                                status: IncompleteReviewStatus::Failed,
+                                reason: format!("Review source validation failed: {reason}"),
+                                required_action: "Re-establish the requested source comparison and resolve the rejection before re-running /review.",
+                                emit_diagnostic: true,
+                            }
+                        }
                     }
                 }
-            }
-            if !cancellation_token.is_cancelled() {
-                exit_review_mode(Arc::clone(&session), output, ctx.clone()).await;
-            }
+                (_, outcome) => outcome,
+            };
+            self.state().outcome = Some(outcome);
             Ok(super::TurnTaskResult::default())
         })
     }
 
-    fn abort<'a>(&'a self, session: Arc<Session>, ctx: Arc<TurnContext>) -> BoxFuture<'a, ()> {
-        Box::pin(async move {
-            exit_review_mode(session, /*review_output*/ None, ctx).await;
-        })
+    fn finalize<'a>(
+        &'a self,
+        session: &'a Session,
+        ctx: &'a TurnContext,
+        abort_reason: Option<&'a TurnAbortReason>,
+    ) -> Option<BoxFuture<'a, ()>> {
+        Some(Box::pin(async move {
+            let ReviewTaskState { outcome, mut progress } = std::mem::take(&mut *self.state());
+            let outcome = if let Some(reason) = abort_reason {
+                // An abort owns this review's exit. An unvalidated candidate may
+                // be the withdrawn verdict, so preserve only commentary here.
+                progress.unvalidated_output = None;
+                ReviewOutcome::after_abort(reason, /*parent_abort*/ true)
+            } else {
+                outcome.unwrap_or_else(|| ReviewOutcome::Incomplete {
+                    status: IncompleteReviewStatus::Interrupted,
+                    reason: "The review stopped before producing an accepted result.".to_owned(),
+                    required_action: "If review is still requested, use available evidence and resume or re-run the review.",
+                    emit_diagnostic: true,
+                })
+            };
+            exit_review_mode(
+                session,
+                ctx,
+                outcome,
+                progress,
+                &self.entered_review_mode.user_facing_hint,
+            )
+            .await;
+        }))
     }
 }
 
@@ -248,60 +427,13 @@ async fn start_review_conversation(
     .map(|io| io.rx_event)
 }
 
-async fn reject_review_source_validation(
+async fn process_review_events(
     session: &Session,
     ctx: &TurnContext,
-    reason: &str,
-    cancellation_token: &CancellationToken,
-) {
-    if cancellation_token.is_cancelled() {
-        return;
-    }
-    let message = format!("Review source validation failed: {reason}");
-    // Error events are UI-only on replay. Retain this host rejection as
-    // non-verdict history so a resumed review knows why no result was accepted.
-    let item = ResponseItem::Message {
-        id: Some(ResponseItemId::new("review-source-rejected")),
-        role: "assistant".to_string(),
-        content: vec![ContentItem::OutputText {
-            text: format!(
-                "Review source validation rejected the result; no completed verdict.\n{message}\nRe-establish the requested source comparison and resolve the rejection before re-running /review."
-            ),
-        }],
-        phase: None,
-        internal_chat_message_metadata_passthrough: None,
-    };
-    if let Err(error) = session.record_conversation_items(ctx, &[item]).await
-        && !cancellation_token.is_cancelled()
-    {
-        session
-            .send_event(
-                ctx,
-                EventMsg::Error(codex_protocol::protocol::ErrorEvent {
-                    message: format!("Could not retain review source rejection: {error}"),
-                    codex_error_info: None,
-                }),
-            )
-            .await;
-    }
-    if !cancellation_token.is_cancelled() {
-        session
-            .send_event(
-                ctx,
-                EventMsg::Error(codex_protocol::protocol::ErrorEvent {
-                    message,
-                    codex_error_info: None,
-                }),
-            )
-            .await;
-    }
-}
-
-async fn process_review_events(
-    session: Arc<Session>,
-    ctx: Arc<TurnContext>,
     receiver: async_channel::Receiver<Event>,
-) -> Option<ReviewOutputEvent> {
+    task: &ReviewTask,
+    cancellation_token: &CancellationToken,
+) -> Option<ReviewOutcome> {
     let mut prev_agent_message: Option<codex_protocol::protocol::AgentMessageEvent> = None;
     let mut mirrored_web_search_starts = HashSet::new();
     let mut mirrored_web_search_ends = HashSet::new();
@@ -309,7 +441,15 @@ async fn process_review_events(
     let mut mirrored_patch_apply_ends = HashSet::new();
     let mut pending_completion_mirrors = Vec::<(String, serde_json::Value)>::new();
     let mut forwarded_terminal_error = None;
-    while let Ok(event) = receiver.recv().await {
+    loop {
+        let event = tokio::select! {
+            biased;
+            () = cancellation_token.cancelled() => return None,
+            result = receiver.recv() => match result {
+                Ok(event) => event,
+                Err(_) => break,
+            },
+        };
         if is_review_completion_mirror(&event.msg)
             && let Ok(payload) = serde_json::to_value(&event.msg)
             && let Some(index) = pending_completion_mirrors
@@ -321,6 +461,18 @@ async fn process_review_events(
         }
         match event.msg {
             EventMsg::AgentMessage(message) => {
+                {
+                    let mut state = task.state();
+                    // A preceding message was not the final result even for
+                    // legacy delegates that do not label commentary.
+                    if let Some(update) = prev_agent_message
+                        .as_ref()
+                        .and_then(|previous| review_recovery_excerpt(&previous.message))
+                    {
+                        state.progress.update = Some(update);
+                    }
+                    state.progress.record_message(&message);
+                }
                 if let Some(message) = prev_agent_message.take() {
                     let item = TurnItem::AgentMessage(codex_protocol::items::AgentMessageItem {
                         id: uuid::Uuid::now_v7().to_string(),
@@ -330,8 +482,8 @@ async fn process_review_events(
                         phase: message.phase,
                         interruption: None,
                     });
-                    session.emit_turn_item_started(&ctx, &item).await;
-                    session.emit_turn_item_completed(&ctx, item).await;
+                    session.emit_turn_item_started(ctx, &item).await;
+                    session.emit_turn_item_completed(ctx, item).await;
                 }
                 prev_agent_message = Some(message);
             }
@@ -357,78 +509,53 @@ async fn process_review_events(
                 if error.affects_turn_status() {
                     forwarded_terminal_error = Some(error.clone());
                 }
-                session
-                    .send_event(ctx.as_ref(), EventMsg::Error(error))
-                    .await;
+                session.send_event(ctx, EventMsg::Error(error)).await;
             }
             EventMsg::TurnComplete(task_complete) => {
+                let candidate = task_complete.last_agent_message.as_deref();
                 if let Some(error) = task_complete.error {
-                    // The delegate terminal can carry the exact fatal error
-                    // already dispatched live. Terminal-only errors still surface.
+                    if let Some(excerpt) = candidate.and_then(review_recovery_excerpt) {
+                        task.state().progress.unvalidated_output = Some(excerpt);
+                    }
+                    let reason = error.message.clone();
+                    // Keep forwarding the original, typed error once.
                     if forwarded_terminal_error.as_ref() != Some(&error) {
-                        session
-                            .send_event(ctx.as_ref(), EventMsg::Error(error))
-                            .await;
+                        session.send_event(ctx, EventMsg::Error(error)).await;
                     }
-                    return None;
+                    return Some(review_failed(reason, /*emit_diagnostic*/ false));
                 }
-                let blocked = match task_complete
-                    .last_agent_message
-                    .as_deref()
-                    .map(parse_model_review_response)
-                {
-                    Some(ModelReviewResponse::Completed(output)) => return Some(output),
+                let outcome = match candidate.map(parse_model_review_response) {
+                    Some(ModelReviewResponse::Completed(output)) => ReviewOutcome::Completed(output),
                     Some(ModelReviewResponse::Blocked(output)) => {
-                        serde_json::to_string(&output).ok()
+                        task.state().progress.unvalidated_output = None;
+                        ReviewOutcome::Blocked(output)
                     }
-                    Some(ModelReviewResponse::Invalid) | None => None,
+                    Some(ModelReviewResponse::Invalid) | None => {
+                        if let Some(excerpt) = candidate.and_then(review_recovery_excerpt) {
+                            task.state().progress.unvalidated_output = Some(excerpt);
+                        }
+                        let reason = if candidate.is_some_and(|text| !text.trim().is_empty()) {
+                            "The reviewer returned text that did not match the review result schema."
+                        } else {
+                            "The reviewer did not return a structured result."
+                        };
+                        ReviewOutcome::Incomplete {
+                            status: IncompleteReviewStatus::Invalid,
+                            reason: reason.to_owned(),
+                            required_action: "Check any retained excerpts against the requested source and obtain a valid result for the unresolved review.",
+                            emit_diagnostic: true,
+                        }
+                    }
                 };
-                // A blocked result retains machine-readable recovery context;
-                // neither blocked nor invalid results are a completed verdict.
-                if let Some(blocked) = &blocked {
-                    // Error events reach the UI but are not replayed as model
-                    // input. Retain the exact recovery scope for follow-up and
-                    // resume without inventing a completed review verdict.
-                    let item = ResponseItem::Message {
-                        id: Some(ResponseItemId::new("review-blocked")),
-                        role: "assistant".to_string(),
-                        content: vec![ContentItem::OutputText {
-                            text: format!("Review blocked; no completed verdict.\n{blocked}"),
-                        }],
-                        phase: None,
-                        internal_chat_message_metadata_passthrough: None,
-                    };
-                    if let Err(error) = session.record_conversation_items(&ctx, &[item]).await {
-                        session
-                            .send_event(
-                                ctx.as_ref(),
-                                EventMsg::Error(codex_protocol::protocol::ErrorEvent {
-                                    message: format!(
-                                        "Could not retain blocked-review recovery context: {error}"
-                                    ),
-                                    codex_error_info: None,
-                                }),
-                            )
-                            .await;
-                    }
-                }
-                let message = blocked.unwrap_or_else(|| {
-                    "Review did not return a valid structured result. Re-run /review; this is not a clean review verdict.".to_string()
-                });
-                session
-                    .send_event(
-                        ctx.as_ref(),
-                        EventMsg::Error(codex_protocol::protocol::ErrorEvent {
-                            message,
-                            codex_error_info: None,
-                        }),
-                    )
-                    .await;
-                return None;
+                return Some(outcome);
             }
-            EventMsg::TurnAborted(_) => {
-                // Cancellation or abort: consumer will finalize with None.
-                return None;
+            EventMsg::TurnAborted(aborted) => {
+                // A delegate interruption is not a parent/user cancellation.
+                let outcome = forwarded_terminal_error.map_or_else(
+                    || ReviewOutcome::after_abort(&aborted.reason, /*parent_abort*/ false),
+                    |error| review_failed(error.message, /*emit_diagnostic*/ false),
+                );
+                return Some(outcome);
             }
             // Parent dispatch generates a legacy mirror from each canonical
             // item. Do not also forward the delegate's pre-namespace mirror.
@@ -492,13 +619,29 @@ async fn process_review_events(
                         })
                         .await;
                 } else {
-                    session.send_event(ctx.as_ref(), other).await;
+                    session.send_event(ctx, other).await;
                 }
             }
         }
     }
-    // Channel closed without TurnComplete: treat as interrupted.
-    None
+    Some(match forwarded_terminal_error {
+        Some(error) => review_failed(error.message, /*emit_diagnostic*/ false),
+        None => ReviewOutcome::Incomplete {
+            status: IncompleteReviewStatus::Interrupted,
+            reason: "The reviewer event stream closed without a terminal result.".to_owned(),
+            required_action: "Check for a reviewer disconnect or failure before resuming the remaining review.",
+            emit_diagnostic: true,
+        },
+    })
+}
+
+fn review_failed(reason: String, emit_diagnostic: bool) -> ReviewOutcome {
+    ReviewOutcome::Incomplete {
+        status: IncompleteReviewStatus::Failed,
+        reason,
+        required_action: "Resolve the reported reviewer error before resuming the remaining review.",
+        emit_diagnostic,
+    }
 }
 
 fn is_review_completion_mirror(event: &EventMsg) -> bool {
@@ -733,30 +876,80 @@ fn parse_blocked_review_response(json: &str) -> Option<BlockedReviewResponse> {
     .then_some(output)
 }
 
-/// Emits ExitedReviewMode item lifecycle with optional ReviewOutput,
-/// and records the review output back into conversation history.
-pub(crate) async fn exit_review_mode(
-    session: Arc<Session>,
-    review_output: Option<ReviewOutputEvent>,
-    ctx: Arc<TurnContext>,
+/// Publish the single exit selected by the parent terminal owner. Only a
+/// completed, source-validated review receives the protocol's verdict payload.
+async fn exit_review_mode(
+    session: &Session,
+    ctx: &TurnContext,
+    outcome: ReviewOutcome,
+    progress: ReviewProgress,
+    scope_hint: &str,
 ) {
-    let (user_message, assistant_message) = if let Some(out) = review_output.as_ref() {
-        let rendered = render_review_exit_success(
-            "The review explanation and findings are in the following assistant message.",
-        );
-        let assistant_message = render_review_output_text(out);
-        (rendered, assistant_message)
-    } else {
-        let rendered = render_review_exit_interrupted();
-        let assistant_message =
-            "The review produced no result (blocked, interrupted, failed, or invalid output). Resolve any reported blocker before re-running /review."
-                .to_string();
-        (rendered, assistant_message)
+    let (review_output, user_message, assistant_message, diagnostic) = match outcome {
+        ReviewOutcome::Completed(out) => {
+            let rendered = render_review_exit_success(
+                "The review explanation and findings are in the following assistant message.",
+            );
+            let assistant_message = render_review_output_text(&out);
+            (Some(out), rendered, assistant_message, None)
+        }
+        ReviewOutcome::Blocked(blocked) => {
+            // Keep the existing exact field names and typed scope for recovery
+            // and for clients that read the blocked diagnostic.
+            let blocked = serde_json::json!({
+                "status": blocked.status,
+                "reason": blocked.reason,
+                "unreviewed_scope": blocked.unreviewed_scope,
+                "required_action": blocked.required_action,
+            })
+            .to_string();
+            let mut message = format!("Review blocked; no completed verdict.\n{blocked}");
+            progress.append_to(&mut message);
+            (
+                None,
+                render_review_exit_incomplete(IncompleteReviewStatus::Blocked),
+                message,
+                Some(blocked),
+            )
+        }
+        ReviewOutcome::Incomplete {
+            status,
+            reason,
+            required_action,
+            emit_diagnostic,
+        } => {
+            let mut message = format!(
+                "{}; no completed verdict.\n\nReason: {reason}\nRemaining scope: not reported by the reviewer.\nNext action: {required_action}",
+                status.summary(),
+            );
+            if let Some(scope_hint) = review_recovery_excerpt(scope_hint) {
+                message.push_str(&format!("\nRequested review: {scope_hint}"));
+            }
+            progress.append_to(&mut message);
+            (
+                None,
+                render_review_exit_incomplete(status),
+                message,
+                emit_diagnostic.then(|| format!("{reason} {required_action}")),
+            )
+        }
     };
+
+    if let Some(message) = diagnostic {
+        session
+            .send_event(
+                ctx,
+                EventMsg::Error(ErrorEvent {
+                    message,
+                    codex_error_info: None,
+                }),
+            )
+            .await;
+    }
 
     if let Err(error) = session
         .record_conversation_items(
-            &ctx,
+            ctx,
             &[ResponseItem::Message {
                 id: Some(ResponseItemId::new("msg")),
                 role: "user".to_string(),
@@ -769,8 +962,8 @@ pub(crate) async fn exit_review_mode(
     {
         session
             .send_event(
-                &ctx,
-                EventMsg::Error(codex_protocol::protocol::ErrorEvent {
+                ctx,
+                EventMsg::Error(ErrorEvent {
                     message: format!("Could not record review output: {error}"),
                     codex_error_info: None,
                 }),
@@ -785,11 +978,11 @@ pub(crate) async fn exit_review_mode(
         id: exit_id,
         review_output,
     });
-    session.emit_turn_item_started(ctx.as_ref(), &item).await;
-    session.emit_turn_item_completed(ctx.as_ref(), item).await;
+    session.emit_turn_item_started(ctx, &item).await;
+    session.emit_turn_item_completed(ctx, item).await;
     if let Err(error) = session
         .record_response_item_and_emit_turn_item(
-            ctx.as_ref(),
+            ctx,
             ResponseItem::Message {
                 id: Some(mirror_id),
                 role: "assistant".to_string(),
@@ -804,8 +997,8 @@ pub(crate) async fn exit_review_mode(
     {
         session
             .send_event(
-                &ctx,
-                EventMsg::Error(codex_protocol::protocol::ErrorEvent {
+                ctx,
+                EventMsg::Error(ErrorEvent {
                     message: format!("Could not record review assistant output: {error}"),
                     codex_error_info: None,
                 }),

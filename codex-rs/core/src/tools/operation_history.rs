@@ -2,7 +2,9 @@
 use crate::FunctionCallError;
 use crate::tools::context::{ToolCallSource, ToolInvocation};
 use crate::tools::registry::AnyToolResult;
-pub(crate) use codex_conversation::operation_history::{OperationAttempt, annotate_failure};
+pub(crate) use codex_conversation::operation_history::{
+    OperationAttempt, annotate_failure, retry_advice_for_delivery,
+};
 use codex_conversation::operation_history::{OperationAttemptInput, digest};
 
 pub(crate) async fn capture(

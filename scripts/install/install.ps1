@@ -239,7 +239,7 @@ function Get-PackageArchiveDigest {
 
     $escapedAssetName = [regex]::Escape($AssetName)
     foreach ($line in Get-Content -LiteralPath $ManifestPath) {
-        $match = [regex]::Match($line, "^\s*([0-9a-fA-F]{64})\s+$escapedAssetName\s*$")
+        $match = [regex]::Match($line, "\A([0-9a-fA-F]{64})  ${escapedAssetName}\z")
         if ($match.Success) {
             return $match.Groups[1].Value.ToLowerInvariant()
         }

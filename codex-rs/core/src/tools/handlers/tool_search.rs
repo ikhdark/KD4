@@ -835,7 +835,13 @@ impl ToolSearchHandler {
             names.sort();
         }
         let namespace_member_indexes = search_infos.iter().enumerate().filter_map(|(id, info)| {
-            let LoadableToolSpec::Namespace(namespace) = info.entry.output.as_ref() else { return None; };
+            let LoadableToolSpec::Namespace(namespace) = info.entry.output.as_ref() else {
+                return None;
+            };
+            // Single-callable namespaces never enter the member-ranking branch.
+            if namespace.tools.len() <= 1 {
+                return None;
+            }
             let members = namespace.tools.iter().map(|member| {
                 let ResponsesApiNamespaceTool::Function(tool) = member;
                 let mut member = info.clone();

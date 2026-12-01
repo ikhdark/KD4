@@ -4,7 +4,6 @@ use std::collections::VecDeque;
 use std::collections::btree_map::Entry;
 use std::fmt;
 use std::fmt::Write as _;
-use std::fs;
 use std::io::Read;
 use std::io::Write;
 use std::io::{self};
@@ -43,6 +42,7 @@ pub const DOCTOR_REPORT_ATTACHMENT_FILENAME: &str = "codex-doctor-report.json";
 /// Filename used for the Windows sandbox log feedback attachment.
 pub const WINDOWS_SANDBOX_LOG_ATTACHMENT_FILENAME: &str = "windows-sandbox.log";
 const DEFAULT_MAX_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
+const TRUNCATION_MARKER_MAX_BYTES: usize = 96;
 const SENTRY_DSN: &str =
     "https://ae32ed50620d7a7792c1ce5df38b3e3e@o33249.ingest.us.sentry.io/4510195390611458";
 /// Allowance for connecting and for Sentry to acknowledge the envelope.
@@ -51,6 +51,11 @@ const UPLOAD_BASE_TIMEOUT: Duration = Duration::from_secs(10);
 const UPLOAD_MIN_BYTES_PER_SEC: u64 = 256 * 1024;
 /// Envelope headers and the event item, beyond the attachment payloads.
 const ENVELOPE_OVERHEAD_BYTES: usize = 64 * 1024;
+const MAX_ENVELOPE_BYTES: usize = MAX_TOTAL_ATTACHMENT_BYTES + 2 * 1024 * 1024;
+const MAX_FEEDBACK_TAG_KEY_BYTES: usize = 128;
+const MAX_FEEDBACK_REASON_BYTES: usize = 4096;
+const MAX_ATTACHMENT_FILENAME_BYTES: usize = 1024;
+const MAX_ATTACHMENT_CONTENT_TYPE_BYTES: usize = 256;
 const FEEDBACK_TAGS_TARGET: &str = "feedback_tags";
 const MAX_FEEDBACK_TAGS: usize = 64;
 const MAX_FEEDBACK_TAG_VALUE_BYTES: usize = 1024;
@@ -100,22 +105,22 @@ struct FeedbackRequestSnapshot<'a> {
 impl<'a> FeedbackRequestSnapshot<'a> {
     fn from_tags(tags: &'a FeedbackRequestTags<'a>) -> Self {
         Self {
-            endpoint: tags.endpoint,
+            endpoint: bounded_feedback_tag(tags.endpoint),
             auth_header_attached: tags.auth_header_attached,
-            auth_header_name: tags.auth_header_name.unwrap_or(""),
-            auth_mode: tags.auth_mode.unwrap_or(""),
+            auth_header_name: bounded_feedback_tag(tags.auth_header_name.unwrap_or("")),
+            auth_mode: bounded_feedback_tag(tags.auth_mode.unwrap_or("")),
             auth_retry_after_unauthorized: tags
                 .auth_retry_after_unauthorized
                 .map_or_else(String::new, |value| value.to_string()),
-            auth_recovery_mode: tags.auth_recovery_mode.unwrap_or(""),
-            auth_recovery_phase: tags.auth_recovery_phase.unwrap_or(""),
+            auth_recovery_mode: bounded_feedback_tag(tags.auth_recovery_mode.unwrap_or("")),
+            auth_recovery_phase: bounded_feedback_tag(tags.auth_recovery_phase.unwrap_or("")),
             auth_connection_reused: tags
                 .auth_connection_reused
                 .map_or_else(String::new, |value| value.to_string()),
-            auth_request_id: tags.auth_request_id.unwrap_or(""),
-            auth_cf_ray: tags.auth_cf_ray.unwrap_or(""),
-            auth_error: tags.auth_error.unwrap_or(""),
-            auth_error_code: tags.auth_error_code.unwrap_or(""),
+            auth_request_id: bounded_feedback_tag(tags.auth_request_id.unwrap_or("")),
+            auth_cf_ray: bounded_feedback_tag(tags.auth_cf_ray.unwrap_or("")),
+            auth_error: bounded_feedback_tag(tags.auth_error.unwrap_or("")),
+            auth_error_code: bounded_feedback_tag(tags.auth_error_code.unwrap_or("")),
             auth_recovery_followup_success: tags
                 .auth_recovery_followup_success
                 .map_or_else(String::new, |value| value.to_string()),
@@ -172,7 +177,7 @@ pub fn emit_feedback_request_tags_with_auth_env(
         auth_env_codex_api_key_present = auth_env.codex_api_key_env_present,
         auth_env_codex_api_key_enabled = auth_env.codex_api_key_env_enabled,
         // Custom provider `env_key` is arbitrary config text, so emit only a safe bucket.
-        auth_env_provider_key_name = auth_env.provider_env_key_name.as_deref().unwrap_or(""),
+        auth_env_provider_key_name = bounded_feedback_tag(auth_env.provider_env_key_name.as_deref().unwrap_or("")),
         auth_env_provider_key_present = auth_env.provider_env_key_present.map_or_else(String::new, |value| value.to_string()),
         auth_env_refresh_token_url_override_present = auth_env.refresh_token_url_override_present,
     );
@@ -245,10 +250,27 @@ impl CodexFeedback {
     }
 
     pub fn snapshot(&self, session_id: Option<ThreadId>) -> FeedbackSnapshot {
-        let bytes = {
+        self.snapshot_with_logs(session_id, /*include_logs*/ true)
+    }
+
+    /// Capture feedback metadata, collecting built-in attachments only when requested.
+    pub fn snapshot_with_logs(
+        &self,
+        session_id: Option<ThreadId>,
+        include_logs: bool,
+    ) -> FeedbackSnapshot {
+        let bytes = if include_logs {
+            // Allocate before locking; only the retained byte copy needs the ring.
+            let mut bytes = Vec::with_capacity(DEFAULT_MAX_BYTES + TRUNCATION_MARKER_MAX_BYTES);
             #[allow(clippy::expect_used)]
-            let guard = self.inner.ring.lock().expect("mutex poisoned");
-            guard.snapshot_bytes()
+            self.inner
+                .ring
+                .lock()
+                .expect("mutex poisoned")
+                .copy_snapshot_to(&mut bytes);
+            bytes
+        } else {
+            Vec::new()
         };
         let tags = {
             #[allow(clippy::expect_used)]
@@ -258,7 +280,11 @@ impl CodexFeedback {
         FeedbackSnapshot {
             bytes,
             tags,
-            feedback_diagnostics: FeedbackDiagnostics::collect_from_env(),
+            feedback_diagnostics: if include_logs {
+                FeedbackDiagnostics::collect_from_env()
+            } else {
+                FeedbackDiagnostics::default()
+            },
             thread_id: session_id
                 .map(|id| id.to_string())
                 .unwrap_or_else(|| format!("no-active-thread-{}", ThreadId::new())),
@@ -356,19 +382,18 @@ impl RingBuffer {
         self.buf.extend(data.iter().copied());
     }
 
-    fn snapshot_bytes(&self) -> Vec<u8> {
-        if self.dropped_bytes == 0 {
-            return self.buf.iter().copied().collect();
+    fn copy_snapshot_to(&self, bytes: &mut Vec<u8>) {
+        if self.dropped_bytes != 0 {
+            // The marker is outside the ring so it cannot evict useful bytes.
+            let _ = writeln!(
+                bytes,
+                "[codex-feedback: log truncated; {} earlier bytes discarded]",
+                self.dropped_bytes
+            );
         }
-        // Add the marker only at capture time so it cannot evict useful log bytes.
-        let mut bytes = format!(
-            "[codex-feedback: log truncated; {} earlier bytes discarded]\n",
-            self.dropped_bytes
-        )
-        .into_bytes();
-        bytes.reserve(self.buf.len());
-        bytes.extend(self.buf.iter().copied());
-        bytes
+        let (head, tail) = self.buf.as_slices();
+        bytes.extend_from_slice(head);
+        bytes.extend_from_slice(tail);
     }
 }
 
@@ -437,7 +462,10 @@ impl FeedbackUploadAttachment<'_> {
 /// what to upload once that decision has been made.
 pub struct FeedbackUploadOptions<'a> {
     pub classification: &'a str,
+    /// Bounded before being included in the event and its searchable reason tag.
     pub reason: Option<&'a str>,
+    /// At most 64 non-reserved entries are examined, in key order. Long keys
+    /// are omitted and values are capped at a UTF-8 boundary.
     pub tags: Option<&'a BTreeMap<String, String>>,
     pub include_logs: bool,
     /// Generated attachments that are already buffered and safe to upload.
@@ -454,12 +482,14 @@ pub struct FeedbackUploadOptions<'a> {
 impl FeedbackSnapshot {
     /// Refresh log bytes without changing the captured metadata or thread identity.
     pub fn refresh_logs(&mut self, feedback: &CodexFeedback) {
-        self.bytes = feedback
+        self.bytes.clear();
+        self.bytes.reserve(DEFAULT_MAX_BYTES + TRUNCATION_MARKER_MAX_BYTES);
+        feedback
             .inner
             .ring
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .snapshot_bytes();
+            .copy_snapshot_to(&mut self.bytes);
     }
 
     pub(crate) fn as_bytes(&self) -> &[u8] {
@@ -497,9 +527,9 @@ impl FeedbackSnapshot {
 
     /// Uploads feedback to Sentry and returns once Sentry has accepted it.
     ///
-    /// Blocks the calling thread until the envelope is accepted, rejected, or the size-scaled
-    /// upload deadline expires; async callers must run it on a blocking thread. An error means
-    /// the report was not accepted.
+    /// Prepares attachments synchronously, then sends the envelope with a size-scaled HTTP
+    /// timeout. The timeout does not cover local filesystem operations. Async callers must
+    /// run this on a blocking thread. An error means acceptance was not confirmed.
     pub fn upload_feedback(&self, options: FeedbackUploadOptions<'_>) -> Result<()> {
         self.upload_feedback_with_unexamined_candidates(options, 0)
     }
@@ -533,7 +563,9 @@ impl FeedbackSnapshot {
         use sentry::protocol::Level;
         use sentry::protocol::Value;
 
+        let thread_id = bounded_str(&self.thread_id, MAX_FEEDBACK_TAG_VALUE_BYTES);
         let tags = self.upload_tags(
+            thread_id,
             options.classification,
             options.reason,
             options.tags,
@@ -549,7 +581,7 @@ impl FeedbackSnapshot {
         let title = format!(
             "[{}]: Codex session {}",
             display_classification(options.classification),
-            self.thread_id
+            thread_id
         );
 
         let mut event = Event {
@@ -564,7 +596,7 @@ impl FeedbackSnapshot {
 
             event.exception = Values::from(vec![Exception {
                 ty: title,
-                value: Some(r.to_string()),
+                value: Some(bounded_str(r, MAX_FEEDBACK_REASON_BYTES).to_owned()),
                 ..Default::default()
             }]);
         }
@@ -603,12 +635,13 @@ impl FeedbackSnapshot {
                 .map(|attachment| attachment.buffer.len())
                 .sum::<usize>();
         let mut body = Vec::with_capacity(body_capacity);
+        let mut writer = BoundedEnvelopeWriter(&mut body);
         envelope
-            .to_writer(&mut body)
+            .to_writer(&mut writer)
             .map_err(|err| anyhow!("failed to encode feedback envelope: {err}"))?;
         for attachment in attachments {
             attachment
-                .to_writer(&mut body)
+                .to_writer(&mut writer)
                 .map_err(|err| anyhow!("failed to encode feedback envelope: {err}"))?;
         }
         Ok(body)
@@ -616,6 +649,7 @@ impl FeedbackSnapshot {
 
     fn upload_tags(
         &self,
+        thread_id: &str,
         classification: &str,
         reason: Option<&str>,
         client_tags: Option<&BTreeMap<String, String>>,
@@ -623,15 +657,23 @@ impl FeedbackSnapshot {
     ) -> BTreeMap<String, String> {
         let cli_version = env!("CARGO_PKG_VERSION");
         let mut tags = BTreeMap::from([
-            (String::from("thread_id"), self.thread_id.to_string()),
-            (String::from("classification"), classification.to_string()),
+            (String::from("thread_id"), thread_id.to_owned()),
+            (
+                String::from("classification"),
+                bounded_str(classification, MAX_FEEDBACK_TAG_VALUE_BYTES).to_owned(),
+            ),
             (String::from("cli_version"), cli_version.to_string()),
         ]);
         if let Some(source) = session_source {
-            tags.insert(String::from("session_source"), source.to_string());
+            let mut value = BoundedText::new(MAX_FEEDBACK_TAG_VALUE_BYTES);
+            let _ = write!(value, "{source}");
+            tags.insert(String::from("session_source"), value.into_string());
         }
         if let Some(r) = reason {
-            tags.insert(String::from("reason"), r.to_string());
+            tags.insert(
+                String::from("reason"),
+                bounded_str(r, MAX_FEEDBACK_TAG_VALUE_BYTES).to_owned(),
+            );
         }
 
         let reserved = [
@@ -642,17 +684,22 @@ impl FeedbackSnapshot {
             "reason",
         ];
         if let Some(client_tags) = client_tags {
-            for (key, value) in client_tags {
-                if reserved.contains(&key.as_str()) {
-                    continue;
-                }
-                if let Entry::Vacant(entry) = tags.entry(key.clone()) {
-                    entry.insert(value.clone());
+            for (key, value) in client_tags
+                .iter()
+                .filter(|(key, _)| !reserved.contains(&key.as_str()))
+                .take(MAX_FEEDBACK_TAGS)
+            {
+                // Do not truncate keys: two distinct keys could collide.
+                if key.len() <= MAX_FEEDBACK_TAG_KEY_BYTES {
+                    tags.insert(
+                        key.clone(),
+                        bounded_str(value, MAX_FEEDBACK_TAG_VALUE_BYTES).to_owned(),
+                    );
                 }
             }
         }
         for (key, value) in &self.tags {
-            if reserved.contains(&key.as_str()) {
+            if reserved.contains(&key.as_str()) || key.len() > MAX_FEEDBACK_TAG_KEY_BYTES {
                 continue;
             }
             if let Entry::Vacant(entry) = tags.entry(key.clone()) {
@@ -707,7 +754,7 @@ impl FeedbackSnapshot {
                 .iter()
                 .filter(|attachment| {
                     reserve_attachment_bytes(
-                        &attachment.filename,
+                        bounded_str(&attachment.filename, MAX_ATTACHMENT_FILENAME_BYTES),
                         attachment.buffer.len(),
                         &mut remaining,
                         &mut omitted,
@@ -715,57 +762,68 @@ impl FeedbackSnapshot {
                 })
                 .map(|attachment| FeedbackUploadAttachment {
                     buffer: Cow::Borrowed(attachment.buffer.as_slice()),
-                    filename: Cow::Borrowed(attachment.filename.as_str()),
-                    content_type: attachment.content_type.as_deref().map(Cow::Borrowed),
+                    filename: Cow::Borrowed(bounded_str(
+                        &attachment.filename,
+                        MAX_ATTACHMENT_FILENAME_BYTES,
+                    )),
+                    content_type: attachment
+                        .content_type
+                        .as_deref()
+                        .filter(|value| value.len() <= MAX_ATTACHMENT_CONTENT_TYPE_BYTES)
+                        .map(Cow::Borrowed),
                 }),
         );
 
-        if let Some(text) = self.feedback_diagnostics_attachment_text(include_logs)
-            && reserve_attachment_bytes(
-                FEEDBACK_DIAGNOSTICS_ATTACHMENT_FILENAME,
-                text.len(),
-                &mut remaining,
-                &mut omitted,
-            )
-        {
-            attachments.push(FeedbackUploadAttachment {
-                buffer: Cow::Owned(text.into_bytes()),
-                filename: Cow::Borrowed(FEEDBACK_DIAGNOSTICS_ATTACHMENT_FILENAME),
-                content_type: Some(Cow::Borrowed("text/plain")),
-            });
+        if include_logs && !self.feedback_diagnostics.is_empty() {
+            let limit = remaining.min(MAX_ATTACHMENT_BYTES);
+            match self.feedback_diagnostics.attachment_text_bounded(limit) {
+                Ok(Some(text)) => {
+                    remaining -= text.len();
+                    attachments.push(FeedbackUploadAttachment {
+                        buffer: Cow::Owned(text.into_bytes()),
+                        filename: Cow::Borrowed(FEEDBACK_DIAGNOSTICS_ATTACHMENT_FILENAME),
+                        content_type: Some(Cow::Borrowed("text/plain")),
+                    });
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    reserve_attachment_bytes(
+                        FEEDBACK_DIAGNOSTICS_ATTACHMENT_FILENAME,
+                        limit + 1,
+                        &mut remaining,
+                        &mut omitted,
+                    );
+                }
+            }
         }
 
         for attachment_path in extra_attachment_paths {
             let filename = attachment_path
                 .attachment_filename_override
-                .clone()
-                .unwrap_or_else(|| {
-                    attachment_path
-                        .path
-                        .file_name()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "extra-log.log".to_string())
-                });
+                .as_deref()
+                .map(Cow::Borrowed)
+                .or_else(|| attachment_path.path.file_name().map(|s| s.to_string_lossy()))
+                .unwrap_or(Cow::Borrowed("extra-log.log"));
             let filename = if attachment_path.hydrate_rollout {
-                filename
-                    .strip_suffix(".zst")
-                    .unwrap_or(&filename)
-                    .to_string()
+                filename.strip_suffix(".zst").unwrap_or(&filename)
             } else {
-                filename
+                &filename
             };
+            let filename = bounded_str(filename, MAX_ATTACHMENT_FILENAME_BYTES);
             let limit = remaining.min(MAX_ATTACHMENT_BYTES);
-            let read = if attachment_path.hydrate_rollout {
-                codex_rollout::read_rollout_for_feedback(&attachment_path.path, limit)
+            let read = if limit == 0 {
+                Ok(None)
+            } else if attachment_path.hydrate_rollout {
+                codex_rollout::read_rollout_for_feedback(&attachment_path.path, limit).map(Some)
             } else {
-                fs::File::open(&attachment_path.path).and_then(|file| {
-                    let mut data = Vec::new();
-                    file.take(limit as u64 + 1).read_to_end(&mut data)?;
-                    Ok(data)
-                })
+                read_file_attachment(&attachment_path.path, limit)
             };
             let data = match read {
-                Ok(data) => data,
+                Ok(Some(data)) => data,
+                Ok(None) => {
+                    reserve_attachment_bytes(filename, limit + 1, &mut remaining, &mut omitted);
+                    continue;
+                }
                 Err(err) => {
                     tracing::warn!(
                         path = %attachment_path.path.display(),
@@ -776,29 +834,88 @@ impl FeedbackSnapshot {
                     continue;
                 }
             };
-            if !reserve_attachment_bytes(&filename, data.len(), &mut remaining, &mut omitted) {
+            if !reserve_attachment_bytes(filename, data.len(), &mut remaining, &mut omitted) {
                 continue;
             }
-            let content_type = match Path::new(&filename)
+            let content_type = match Path::new(filename)
                 .extension()
                 .and_then(|extension| extension.to_str())
             {
                 Some(extension) if extension.eq_ignore_ascii_case("jsonl") => {
                     "text/plain".to_string()
                 }
-                _ => mime_guess::from_path(&filename)
+                _ => mime_guess::from_path(filename)
                     .first_or_octet_stream()
                     .essence_str()
                     .to_string(),
             };
             attachments.push(FeedbackUploadAttachment {
                 buffer: Cow::Owned(data),
-                filename: Cow::Owned(filename),
+                filename: Cow::Owned(filename.to_owned()),
                 content_type: Some(Cow::Owned(content_type)),
             });
         }
 
         (attachments, omitted)
+    }
+}
+
+/// Bounds a structured feedback tag before it reaches any tracing formatter.
+pub fn bounded_feedback_tag(value: &str) -> &str {
+    bounded_str(value, MAX_FEEDBACK_TAG_VALUE_BYTES)
+}
+
+#[doc(hidden)]
+pub fn bounded_feedback_tag_debug(value: &dyn fmt::Debug) -> impl fmt::Debug + '_ {
+    struct TagDebug<'a>(&'a dyn fmt::Debug);
+
+    impl fmt::Debug for TagDebug<'_> {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let mut writer = BoundedTextWriter::with_limit(formatter, MAX_FEEDBACK_TAG_VALUE_BYTES);
+            let result = write!(writer, "{:?}", self.0);
+            if writer.truncated { Ok(()) } else { result }
+        }
+    }
+
+    TagDebug(value)
+}
+
+fn bounded_str(value: &str, max_bytes: usize) -> &str {
+    &value[..value.floor_char_boundary(max_bytes)]
+}
+
+fn read_file_attachment(path: &Path, limit: usize) -> io::Result<Option<Vec<u8>>> {
+    let (file, metadata) = codex_file_system::open_regular_file_for_read(path)?;
+    if metadata.len() > limit as u64 {
+        return Ok(None);
+    }
+
+    // Check the same handle, then keep the bounded read in case it grows.
+    let mut data = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut data)?;
+    Ok(Some(data))
+}
+
+struct BoundedEnvelopeWriter<'a>(&'a mut Vec<u8>);
+
+impl Write for BoundedEnvelopeWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_ENVELOPE_BYTES - self.0.len() {
+            return Err(io::Error::other(
+                "feedback envelope exceeds its encoded byte limit",
+            ));
+        }
+        if bytes.len() > self.0.capacity() - self.0.len()
+            && self.0.capacity() > MAX_ENVELOPE_BYTES / 2
+        {
+            // Avoid doubling a nearly full envelope just to fit its headers.
+            self.0.reserve_exact(MAX_ENVELOPE_BYTES - self.0.len());
+        }
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -815,30 +932,60 @@ impl AttachmentOmissions {
             self.unrecorded_details += 1;
             return;
         }
-        let mut detail = BoundedOmissionDetail(String::new());
+        let mut detail = BoundedText::new(MAX_OMISSION_DETAIL_BYTES);
         if detail.write_fmt(message).is_err() {
             const ELLIPSIS: &str = "…";
             let end = detail
-                .0
+                .output
                 .floor_char_boundary(MAX_OMISSION_DETAIL_BYTES - ELLIPSIS.len());
-            detail.0.truncate(end);
-            detail.0.push_str(ELLIPSIS);
+            detail.output.truncate(end);
+            detail.output.push_str(ELLIPSIS);
         }
-        self.details.push(detail.0);
+        self.details.push(detail.into_string());
     }
 }
 
-// Limit formatting as it writes, rather than allocating an entire filename/error message first.
-struct BoundedOmissionDetail(String);
+// Bound formatted text as it is written, before allocating or copying the rest.
+struct BoundedTextWriter<W> {
+    output: W,
+    remaining: usize,
+    truncated: bool,
+}
 
-impl fmt::Write for BoundedOmissionDetail {
+type BoundedText = BoundedTextWriter<String>;
+
+impl BoundedText {
+    fn new(limit: usize) -> Self {
+        Self::with_limit(String::new(), limit)
+    }
+
+    fn into_string(self) -> String {
+        self.output
+    }
+}
+
+impl<W> BoundedTextWriter<W> {
+    fn with_limit(output: W, remaining: usize) -> Self {
+        Self {
+            output,
+            remaining,
+            truncated: false,
+        }
+    }
+}
+
+impl<W: fmt::Write> fmt::Write for BoundedTextWriter<W> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        let remaining = MAX_OMISSION_DETAIL_BYTES - self.0.len();
-        if text.len() <= remaining {
-            self.0.push_str(text);
+        if self.truncated {
+            return Err(fmt::Error);
+        }
+        let prefix = bounded_str(text, self.remaining);
+        self.output.write_str(prefix)?;
+        self.remaining -= prefix.len();
+        if prefix.len() == text.len() {
             Ok(())
         } else {
-            self.0.push_str(&text[..text.floor_char_boundary(remaining)]);
+            self.truncated = true;
             Err(fmt::Error)
         }
     }
@@ -998,30 +1145,16 @@ impl Visit for FeedbackTagsVisitor {
     fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
         self.tags.insert(
             field.name().to_string(),
-            value[..value.floor_char_boundary(MAX_FEEDBACK_TAG_VALUE_BYTES)].to_string(),
+            bounded_str(value, MAX_FEEDBACK_TAG_VALUE_BYTES).to_owned(),
         );
     }
 
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
         use std::fmt::Write;
-        let mut formatted = BoundedTagValue(String::new());
+        let mut formatted = BoundedText::new(MAX_FEEDBACK_TAG_VALUE_BYTES);
         let _ = write!(formatted, "{value:?}");
-        self.tags.insert(field.name().to_string(), formatted.0);
-    }
-}
-
-struct BoundedTagValue(String);
-
-impl std::fmt::Write for BoundedTagValue {
-    fn write_str(&mut self, value: &str) -> std::fmt::Result {
-        let available = MAX_FEEDBACK_TAG_VALUE_BYTES - self.0.len();
-        let end = value.floor_char_boundary(available);
-        self.0.push_str(&value[..end]);
-        if end < value.len() {
-            Err(std::fmt::Error)
-        } else {
-            Ok(())
-        }
+        self.tags
+            .insert(field.name().to_string(), formatted.into_string());
     }
 }
 

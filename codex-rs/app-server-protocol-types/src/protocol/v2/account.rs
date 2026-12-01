@@ -223,6 +223,7 @@ pub struct GetAccountRateLimitsResponse {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct RateLimitResetCreditsSummary {
+    #[schemars(range(min = 0))]
     pub available_count: i64,
     /// Detail rows for available reset credits, when the backend provides them.
     ///
@@ -310,6 +311,7 @@ pub enum ConsumeAccountRateLimitResetCreditOutcome {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct GetAccountTokenUsageResponse {
+    /// Aggregate account statistics, not request-level input, cached input, or output usage.
     pub summary: AccountTokenUsageSummary,
     pub daily_usage_buckets: Option<Vec<AccountTokenUsageDailyBucket>>,
 }
@@ -353,10 +355,16 @@ pub enum WorkspaceMessageType {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct AccountTokenUsageSummary {
+    #[schemars(range(min = 0))]
     pub lifetime_tokens: Option<i64>,
+    #[schemars(range(min = 0))]
     pub peak_daily_tokens: Option<i64>,
+    /// Historical maximum, not a typical latency or a timing breakdown.
+    #[schemars(range(min = 0))]
     pub longest_running_turn_sec: Option<i64>,
+    #[schemars(range(min = 0))]
     pub current_streak_days: Option<i64>,
+    #[schemars(range(min = 0))]
     pub longest_streak_days: Option<i64>,
 }
 
@@ -365,6 +373,7 @@ pub struct AccountTokenUsageSummary {
 #[ts(export_to = "v2/")]
 pub struct AccountTokenUsageDailyBucket {
     pub start_date: String,
+    #[schemars(range(min = 0))]
     pub tokens: i64,
 }
 
@@ -460,17 +469,104 @@ pub enum GatewayOAuthStatus {
     Failed,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase", try_from = "GatewayOAuthReadWire")]
 #[ts(export_to = "v2/")]
 pub struct GatewayOAuthReadResponse {
     pub provider_id: String,
     pub provider_name: String,
     /// Whether the selected provider uses gateway OAuth, even when already signed in.
     pub required: bool,
-    /// Null when the effective provider does not use gateway OAuth.
+    /// Null exactly when the effective provider does not use gateway OAuth.
     pub status: Option<GatewayOAuthStatus>,
     pub error: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(rename = "GatewayOAuthReadResponse")]
+struct GatewayOAuthReadWire {
+    provider_id: String,
+    provider_name: String,
+    /// Whether the selected provider uses gateway OAuth, even when already signed in.
+    required: bool,
+    /// Null exactly when the effective provider does not use gateway OAuth.
+    #[serde(deserialize_with = "deserialize_gateway_oauth_status")]
+    #[schemars(required, schema_with = "nullable_gateway_oauth_status_schema")]
+    status: Option<GatewayOAuthStatus>,
+    error: Option<String>,
+}
+
+fn deserialize_gateway_oauth_status<'de, D>(
+    deserializer: D,
+) -> Result<Option<GatewayOAuthStatus>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<GatewayOAuthStatus>::deserialize(deserializer)
+}
+
+fn nullable_gateway_oauth_status_schema(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    generator.subschema_for::<Option<GatewayOAuthStatus>>()
+}
+
+impl TryFrom<GatewayOAuthReadWire> for GatewayOAuthReadResponse {
+    type Error = &'static str;
+
+    fn try_from(wire: GatewayOAuthReadWire) -> Result<Self, Self::Error> {
+        if wire.required != wire.status.is_some() {
+            return Err("gateway OAuth status must be present exactly when OAuth is required");
+        }
+        Ok(Self {
+            provider_id: wire.provider_id,
+            provider_name: wire.provider_name,
+            required: wire.required,
+            status: wire.status,
+            error: wire.error,
+        })
+    }
+}
+
+impl JsonSchema for GatewayOAuthReadResponse {
+    fn schema_name() -> String {
+        GatewayOAuthReadWire::schema_name()
+    }
+
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        GatewayOAuthReadWire::schema_id()
+    }
+
+    fn json_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+        use schemars::schema::Schema;
+        use schemars::schema::SchemaObject;
+
+        let property = |name: &str, predicate: Schema| -> Schema {
+            let mut schema = SchemaObject::default();
+            let object = schema.object();
+            object.required.insert(name.to_owned());
+            object.properties.insert(name.to_owned(), predicate);
+            schema.into()
+        };
+        let required_true = SchemaObject {
+            const_value: Some(serde_json::Value::Bool(true)),
+            ..Default::default()
+        };
+        let null = SchemaObject {
+            const_value: Some(serde_json::Value::Null),
+            ..Default::default()
+        };
+        let mut schema = GatewayOAuthReadWire::json_schema(generator).into_object();
+        let subschemas = schema.subschemas();
+        subschemas.if_schema = Some(Box::new(property("required", required_true.into())));
+        subschemas.then_schema = Some(Box::new(property(
+            "status",
+            generator.subschema_for::<GatewayOAuthStatus>(),
+        )));
+        subschemas.else_schema = Some(Box::new(property("status", null.into())));
+        schema.into()
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -575,8 +671,10 @@ impl From<RateLimitReachedType> for CoreRateLimitReachedType {
 #[ts(export_to = "v2/")]
 pub struct RateLimitWindow {
     pub used_percent: i32,
+    #[schemars(range(min = 0))]
     #[ts(type = "number | null")]
     pub window_duration_mins: Option<i64>,
+    /// Reset time as seconds since the Unix epoch, or null when unavailable.
     #[ts(type = "number | null")]
     pub resets_at: Option<i64>,
 }
@@ -585,7 +683,7 @@ impl From<CoreRateLimitWindow> for RateLimitWindow {
     fn from(value: CoreRateLimitWindow) -> Self {
         Self {
             used_percent: value.used_percent.round() as i32,
-            window_duration_mins: value.window_minutes,
+            window_duration_mins: value.window_minutes.filter(|minutes| *minutes >= 0),
             resets_at: value.resets_at,
         }
     }
@@ -617,6 +715,7 @@ pub struct SpendControlLimitSnapshot {
     pub limit: String,
     pub used: String,
     pub remaining_percent: i32,
+    /// Reset time as seconds since the Unix epoch.
     #[ts(type = "number")]
     pub resets_at: i64,
 }

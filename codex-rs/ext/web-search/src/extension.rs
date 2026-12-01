@@ -1,4 +1,6 @@
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 
 use codex_api::AllowedCaller;
 use codex_api::ApproximateLocation;
@@ -32,15 +34,15 @@ struct WebSearchExtension {
     auth_manager: Arc<AuthManager>,
 }
 
-#[derive(Clone)]
-struct WebSearchExtensionConfig {
+#[derive(Clone, PartialEq)]
+struct WebSearchSettings {
     available: bool,
     provider: ModelProviderInfo,
-    settings: SearchSettings,
-    http_clients: RouteAwareClientPool,
+    request_settings: SearchSettings,
+    http_client_factory: HttpClientFactory,
 }
 
-impl From<&Config> for WebSearchExtensionConfig {
+impl From<&Config> for WebSearchSettings {
     fn from(config: &Config) -> Self {
         let web_search_mode = config.web_search_mode.value();
         Self {
@@ -49,14 +51,67 @@ impl From<&Config> for WebSearchExtensionConfig {
                 || config.model_provider.uses_openai_actor_authorization())
                 && web_search_mode != WebSearchMode::Disabled,
             provider: config.model_provider.clone(),
-            settings: search_settings(config, web_search_mode),
-            http_clients: web_search_http_clients(config.http_client_factory()),
+            request_settings: search_settings(config, web_search_mode),
+            http_client_factory: config.http_client_factory(),
         }
     }
 }
 
-fn web_search_http_clients(http_client_factory: HttpClientFactory) -> RouteAwareClientPool {
-    RouteAwareClientPool::new(http_client_factory, ClientRouteClass::Api)
+struct WebSearchExtensionConfig {
+    settings: WebSearchSettings,
+    http_clients: RouteAwareClientPool,
+    mutable_tls_roots: bool,
+}
+
+#[derive(Default)]
+struct WebSearchThreadState(Mutex<Option<Arc<WebSearchExtensionConfig>>>);
+
+impl WebSearchThreadState {
+    fn refresh(thread_store: &ExtensionData, previous_config: Option<&Config>, config: &Config) {
+        let settings = WebSearchSettings::from(config);
+        let settings_changed =
+            previous_config.is_none_or(|previous| settings != WebSearchSettings::from(previous));
+        let mutable_tls_roots = ["CODEX_CA_CERTIFICATE", "SSL_CERT_FILE", "SSL_CERT_DIR"]
+            .into_iter()
+            .any(|name| std::env::var_os(name).is_some());
+        let state = thread_store.get_or_init(Self::default);
+        let mut current = state.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (settings, reused_pool) = if let Some(previous) = current.as_ref() {
+            // Unrelated callbacks can run after a newer web config was already published.
+            let same_settings = !settings_changed || previous.settings == settings;
+            let settings = if same_settings { &previous.settings } else { &settings };
+            // Keep caches scoped to the effective provider and transport. An
+            // existing client retains its TLS roots, so process trust overrides
+            // still trigger refreshes, including in-place certificate rotation.
+            let reuse = !previous.mutable_tls_roots
+                && !mutable_tls_roots
+                && previous.settings.provider == settings.provider
+                && previous.settings.http_client_factory == settings.http_client_factory;
+            if same_settings && reuse {
+                return;
+            }
+            (
+                settings.clone(),
+                reuse.then(|| previous.http_clients.clone()),
+            )
+        } else {
+            (settings, None)
+        };
+        let http_clients = reused_pool.unwrap_or_else(|| {
+            RouteAwareClientPool::new(settings.http_client_factory.clone(), ClientRouteClass::Api)
+        });
+        *current = Some(Arc::new(WebSearchExtensionConfig {
+            settings,
+            http_clients,
+            mutable_tls_roots,
+        }));
+    }
+
+    fn snapshot(thread_store: &ExtensionData) -> Option<Arc<WebSearchExtensionConfig>> {
+        let state = thread_store.get::<Self>()?;
+        let config = state.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        config
+    }
 }
 
 fn search_settings(config: &Config, web_search_mode: WebSearchMode) -> SearchSettings {
@@ -104,9 +159,7 @@ impl ThreadLifecycleContributor<Config> for WebSearchExtension {
         input: ThreadStartInput<'a, Config>,
     ) -> ExtensionFuture<'a, ()> {
         Box::pin(async move {
-            input
-                .thread_store
-                .insert(WebSearchExtensionConfig::from(input.config));
+            WebSearchThreadState::refresh(input.thread_store, None, input.config);
         })
     }
 }
@@ -116,10 +169,10 @@ impl ConfigContributor<Config> for WebSearchExtension {
         &self,
         _session_store: &ExtensionData,
         thread_store: &ExtensionData,
-        _previous_config: &Config,
+        previous_config: &Config,
         new_config: &Config,
     ) {
-        thread_store.insert(WebSearchExtensionConfig::from(new_config));
+        WebSearchThreadState::refresh(thread_store, Some(previous_config), new_config);
     }
 }
 
@@ -129,20 +182,20 @@ impl ToolContributor for WebSearchExtension {
         session_store: &ExtensionData,
         thread_store: &ExtensionData,
     ) -> Vec<Arc<dyn codex_extension_api::ToolExecutor<codex_extension_api::ToolCall>>> {
-        let Some(config) = thread_store.get::<WebSearchExtensionConfig>() else {
+        let Some(config) = WebSearchThreadState::snapshot(thread_store) else {
             return Vec::new();
         };
-        if !config.available {
+        if !config.settings.available {
             return Vec::new();
         }
 
         vec![Arc::new(WebSearchTool {
             session_id: session_store.level_id().to_string(),
             provider: create_model_provider(
-                config.provider.clone(),
+                config.settings.provider.clone(),
                 Some(self.auth_manager.clone()),
             ),
-            settings: config.settings.clone(),
+            settings: config.settings.request_settings.clone(),
             http_clients: config.http_clients.clone(),
         })]
     }

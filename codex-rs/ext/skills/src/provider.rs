@@ -14,12 +14,15 @@ use codex_protocol::capabilities::SelectedCapabilityRoot;
 use crate::catalog::SkillAuthority;
 use crate::catalog::SkillCatalog;
 use crate::catalog::SkillPackageId;
+use crate::catalog::SkillProviderError;
+use crate::catalog::SkillProviderErrorKind;
 use crate::catalog::SkillProviderResult;
 use crate::catalog::SkillReadResult;
 use crate::catalog::SkillResourceId;
 
 pub use executor::ExecutorSkillProvider;
 pub use host::HostSkillProvider;
+pub(crate) use orchestrator::OrchestratorResourcePage;
 pub use orchestrator::OrchestratorSkillProvider;
 
 #[derive(Clone, Debug)]
@@ -70,6 +73,25 @@ pub trait SkillProvider: Send + Sync {
 
     fn list_shared(&self, query: SkillListQuery) -> SkillProviderFuture<'_, Arc<SkillCatalog>> {
         Box::pin(async move { self.list(query).await.map(Arc::new) })
+    }
+
+    /// Observe discovery within one absolute deadline. Providers with resumable discovery
+    /// should settle and return their accumulated catalog and continuation at the cutoff.
+    fn list_shared_until(
+        &self,
+        query: SkillListQuery,
+        deadline: tokio::time::Instant,
+    ) -> SkillProviderFuture<'_, Arc<SkillCatalog>> {
+        Box::pin(async move {
+            tokio::time::timeout_at(deadline, self.list_shared(query))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(SkillProviderError::new(
+                        "Skill discovery timed out; retry discovery to try again.",
+                    )
+                    .with_kind(SkillProviderErrorKind::Timeout))
+                })
+        })
     }
 
     fn read(&self, request: SkillReadRequest) -> SkillProviderFuture<'_, SkillReadResult>;

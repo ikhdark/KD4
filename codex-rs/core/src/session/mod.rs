@@ -140,12 +140,12 @@ use codex_protocol::request_permissions::RequestPermissionsEvent;
 use codex_protocol::request_permissions::RequestPermissionsResponse;
 use codex_protocol::request_permissions::UriAdditionalPermissionProfile;
 use codex_protocol::request_user_input::RequestUserInputArgs;
+use codex_protocol::request_user_input::RequestUserInputDisposition;
 use codex_protocol::request_user_input::RequestUserInputResponse;
 use codex_rmcp_client::ElicitationResponse;
 use codex_rollout::state_integration;
 use codex_sandboxing::policy_transforms::intersect_uri_permission_profiles;
 use codex_sandboxing::policy_transforms::merge_uri_permission_profiles;
-use codex_shell_command::parse_command::parse_command;
 use codex_terminal_detection::user_agent;
 use codex_thread_store::CreateThreadParams;
 use codex_thread_store::LiveThread;
@@ -211,7 +211,6 @@ use crate::config::Config;
 use crate::config::Constrained;
 use crate::config::ConstraintResult;
 use crate::config::PermissionProfileState;
-use crate::config::resolve_web_search_mode_for_turn;
 use crate::context_manager::ContextManager;
 use crate::context_manager::missing_call_outputs;
 use crate::thread_rollout_truncation::PriorUserTurnTracker;
@@ -532,6 +531,7 @@ use codex_protocol::protocol::SandboxPolicy;
 use codex_protocol::protocol::SessionConfiguredEvent;
 use codex_protocol::protocol::StreamErrorEvent;
 use codex_protocol::protocol::Submission;
+use codex_protocol::protocol::SamplingAttemptUsageReceipt;
 use codex_protocol::protocol::TokenCountEvent;
 use codex_protocol::protocol::TokenUsage;
 use codex_protocol::protocol::TokenUsageInfo;
@@ -827,7 +827,11 @@ impl Codex {
             requested_history_mode.unwrap_or_else(|| thread_store.default_history_mode()),
         );
         config
-            .validate_multi_agent_v2_config()
+            .validate_multi_agent_v2_config(
+                multi_agent_version
+                    .or(model_info.multi_agent_version)
+                    .unwrap_or_else(|| config.multi_agent_version_from_features()),
+            )
             .map_err(|err| CodexErr::InvalidRequest(err.to_string()))?;
         let base_instructions = model_info.base_instructions.clone();
 
@@ -1467,6 +1471,24 @@ fn context_contribution_index(producer: usize, fragment: usize, thread: bool) ->
         .expect("context source identity fits usize")
 }
 
+fn rendered_context_contribution_bytes(slot: PromptSlot, text: String, turn_id: &str) -> usize {
+    // Each fragment is charged for its own message and turn ID. Grouping
+    // fragments later can only reduce this conservative charge.
+    let mut items =
+        Session::build_context_contribution_items_from_rendered_fragments(vec![(slot, text)]);
+    items.iter_mut().fold(0usize, |total, item| {
+        item.set_turn_id_if_missing(turn_id);
+        let token_bytes = codex_utils_string::approx_bytes_for_tokens(
+            usize::try_from(crate::context_manager::estimate_item_token_count(item).max(1))
+                .unwrap_or(usize::MAX),
+        );
+        let serialized_bytes = serde_json::to_vec(item)
+            .map(|bytes| bytes.len())
+            .unwrap_or(usize::MAX);
+        total.saturating_add(token_bytes.max(serialized_bytes))
+    })
+}
+
 fn take_prompt_fragment_with_identity(
     fragment: PromptFragment,
     budget: &mut ModelContextBudget,
@@ -1486,23 +1508,8 @@ fn take_prompt_fragment_with_identity(
             |index| crate::stable_context::turn_contribution_text(index, text),
         )
     };
-    let message_bytes = |text: &str| {
-        let mut items = Session::build_context_contribution_items_from_rendered_fragments(vec![(
-            slot,
-            identify(text),
-        )]);
-        items.iter_mut().fold(0usize, |total, item| {
-            item.set_turn_id_if_missing(turn_id);
-            let token_bytes = codex_utils_string::approx_bytes_for_tokens(
-                usize::try_from(crate::context_manager::estimate_item_token_count(item).max(1))
-                    .unwrap_or(usize::MAX),
-            );
-            let serialized_bytes = serde_json::to_vec(item)
-                .map(|bytes| bytes.len())
-                .unwrap_or(usize::MAX);
-            total.saturating_add(token_bytes.max(serialized_bytes))
-        })
-    };
+    let message_bytes =
+        |text: &str| rendered_context_contribution_bytes(slot, identify(text), turn_id);
     if slot == PromptSlot::DeveloperPolicy {
         return budget
             .try_take_bytes(message_bytes(&rendered))
@@ -1673,14 +1680,11 @@ fn unfinished_turn_boundary_items(
     rollout_items: &[RolloutItem],
     turn_context: &TurnContext,
 ) -> Vec<RolloutItem> {
-    let Some(turn_id) = crate::thread_manager::resumed_rollout_unfinished_turn(rollout_items)
+    let Some((turn_id, start)) =
+        crate::thread_manager::resumed_rollout_unfinished_turn(rollout_items)
     else {
         return Vec::new();
     };
-    let start = rollout_items
-        .iter()
-        .rposition(|item| matches!(item, RolloutItem::EventMsg(EventMsg::TurnStarted(_))))
-        .unwrap_or(0);
     let mut calls = std::collections::HashSet::new();
     let mut results = std::collections::HashSet::new();
     for item in &rollout_items[start..] {
@@ -1691,16 +1695,14 @@ fn unfinished_turn_boundary_items(
             ) => {
                 calls.insert(call_id);
             }
-            RolloutItem::ResponseItem(
-                ResponseItem::LocalShellCall {
-                    call_id: Some(call_id),
-                    ..
-                }
-                | ResponseItem::ToolSearchCall {
-                    call_id: Some(call_id),
-                    ..
-                },
-            ) => {
+            RolloutItem::ResponseItem(ResponseItem::LocalShellCall { id, call_id, .. }) => {
+                // Match the persisted legacy output key without admitting a new call.
+                calls.extend(call_id.as_ref().or(id.as_ref()));
+            }
+            RolloutItem::ResponseItem(ResponseItem::ToolSearchCall {
+                call_id: Some(call_id),
+                ..
+            }) => {
                 calls.insert(call_id);
             }
             RolloutItem::ResponseItem(
@@ -1716,7 +1718,7 @@ fn unfinished_turn_boundary_items(
             _ => {}
         }
     }
-    let (recovery, mut timing) = crate::context::lost_turn_recovery(rollout_items);
+    let (recovery, mut timing) = crate::context::lost_turn_recovery(rollout_items, start);
     timing.counters.tool_call_count = calls.len() as u32;
     let mut items = Vec::new();
     if let Some(mut marker) = crate::tasks::unfinished_turn_history_marker(
@@ -2177,17 +2179,26 @@ impl Session {
                 // interruption is recorded. Append the same boundary the live
                 // interrupt path persists, so the model does not treat that
                 // request as worked on when the user continues.
-                let unfinished_turn_boundary =
+                let mut unfinished_turn_boundary =
                     unfinished_turn_boundary_items(&rollout_items, &turn_context);
+                let marker_index = rollout_items.len();
                 rollout_items.extend(unfinished_turn_boundary.iter().cloned());
+                let recovery_marker = match unfinished_turn_boundary.first_mut() {
+                    Some(RolloutItem::ResponseItem(marker)) => Some((marker_index, marker)),
+                    _ => None,
+                };
                 let previous_turn_settings = self
                     .apply_rollout_reconstruction_with_provider(
                         &turn_context,
                         &rollout_items,
                         /*invalidate_unified_exec_sessions*/ true,
                         reconstructed_provider_id.as_deref(),
+                        recovery_marker,
                     )
                     .await;
+                if let Some(marker @ RolloutItem::ResponseItem(_)) = unfinished_turn_boundary.first() {
+                    rollout_items[marker_index] = marker.clone();
+                }
                 if !unfinished_turn_boundary.is_empty() {
                     self.persist_rollout_items(&unfinished_turn_boundary).await;
                 }
@@ -2260,6 +2271,7 @@ impl Session {
                     // process/control ownership. Reuse cold-resume invalidation.
                     /*invalidate_unified_exec_sessions*/ true,
                     reconstructed_provider_id.as_deref(),
+                    /*recovery_marker*/ None,
                 )
                 .await;
                 // Parent usage informs inherited context pressure, never child cost.
@@ -2324,6 +2336,7 @@ impl Session {
             rollout_items,
             invalidate_unified_exec_sessions,
             reconstructed_provider_id.as_deref(),
+            /*recovery_marker*/ None,
         )
         .await
     }
@@ -2334,6 +2347,7 @@ impl Session {
         rollout_items: &[RolloutItem],
         invalidate_unified_exec_sessions: bool,
         reconstructed_provider_id: Option<&str>,
+        recovery_marker: Option<(usize, &mut ResponseItem)>,
     ) -> Option<PreviousTurnSettings> {
         let rollout_reconstruction::RolloutReconstruction {
             mut history,
@@ -2349,7 +2363,7 @@ impl Session {
             previous_window_id,
             window_id,
         } = self
-            .reconstruct_history_from_rollout(turn_context, rollout_items)
+            .reconstruct_history_from_rollout(turn_context, rollout_items, recovery_marker)
             .await;
         // A prior model slug is meaningful only with the provider catalog that selected it.
         // Preserve the old compaction hash so an incompatibility still compacts, but make that
@@ -2397,7 +2411,7 @@ impl Session {
         prepare_response_items(&mut history);
         self.services
             .plan_store
-            .restore_reconstructed(plan, plan_lineage, &history)
+            .restore_reconstructed(plan, plan_lineage)
             .await;
         let prefix_tokens = if matches!(
             turn_context.config.model_auto_compact_token_limit_scope,
@@ -2968,6 +2982,7 @@ impl Session {
         &self,
         reference_context_item: Option<&TurnContextItem>,
         current_context: &TurnContext,
+        rendered_settings_already_represented: bool,
     ) -> Vec<ResponseItem> {
         // TODO: Make context updates a pure diff of persisted previous/current TurnContextItem
         // state so replay/backtracking is deterministic. Runtime inputs that affect model-visible
@@ -2984,6 +2999,8 @@ impl Session {
             current_context,
             exec_policy.as_ref(),
             self.features.enabled(Feature::Personality),
+            rendered_settings_already_represented,
+            rendered_settings_already_represented,
         )
     }
 
@@ -3376,8 +3393,26 @@ impl Session {
             && let Some(binding) = turn_context.agent_task_binding.get().and_then(Option::as_ref)
             && let Some((status, _)) = self.terminal_dispatch_status(turn_context, event).await
         {
-            self.services.agent_control.task_coordinator()
-                .park_terminal_dispatch(binding, &turn_context.sub_id, status, event.clone());
+            let coordinator = self.services.agent_control.task_coordinator();
+            coordinator.park_terminal_dispatch(binding, &turn_context.sub_id, status, event.clone());
+            // A live wait or a later initialization may not run maintenance
+            // after this turn ends. Hand the existing recovery owner one
+            // bounded opportunity to persist this parked outcome. The in-memory
+            // entry or durable pending row remains authoritative on timeout.
+            let coordinator = coordinator.clone();
+            self.terminal_tasks.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    coordinator.reconcile_pending_terminal_outcomes(),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => warn!(%error, "parked terminal dispatch remains pending"),
+                    Err(_) => warn!("parked terminal dispatch recovery exceeded its deadline"),
+                }
+            });
         }
     }
 
@@ -4152,7 +4187,6 @@ impl Session {
         }
         drop(prev_entry);
 
-        let parsed_cmd = parse_command(&command);
         let proposed_network_policy_amendments = network_approval_context.as_ref().map(|context| {
             vec![
                 NetworkPolicyAmendment {
@@ -4174,6 +4208,7 @@ impl Session {
             )
         });
         let cwd_uri = cwd.into();
+        let parsed_cmd = crate::tools::events::parse_command_for_path_uri(&command, &cwd_uri);
         let cwd = cwd_uri
             .to_abs_path()
             .unwrap_or_else(|_| turn_context.cwd().clone());
@@ -4514,6 +4549,7 @@ impl Session {
         let _cleanup_on_drop = cleanup.clone().drop_guard();
         let (tx_response, rx_response) = oneshot::channel();
         let event_id = sub_id.clone();
+        let response_key = format!("user-input:{}", uuid::Uuid::now_v7());
         let (originating_turn_state, prev_entry) = {
             let mut active = self.active_turn.lock().await;
             let Some(at) = active.as_mut() else {
@@ -4542,6 +4578,7 @@ impl Session {
                 sub_id,
                 PendingUserInput {
                     call_id: call_id.clone(),
+                    response_key: response_key.clone(),
                     args,
                     dismissal,
                     tx_response,
@@ -4572,6 +4609,7 @@ impl Session {
             artifact_picker_timeout_ms: auto_resolution_ms.filter(|_| allow_dismissal),
             call_id,
             turn_id: turn_context.sub_id.clone(),
+            response_key: Some(response_key),
             questions: displayed_questions,
             auto_resolution_ms,
         });
@@ -4596,7 +4634,7 @@ impl Session {
         self: &Arc<Self>,
         sub_id: &str,
         call_id: Option<&str>,
-        response: RequestUserInputResponse,
+        mut response: RequestUserInputResponse,
     ) {
         let (pending, terminal, turn_context, in_flight) = {
             let active = self.active_turn.lock().await;
@@ -4613,8 +4651,7 @@ impl Session {
                 task.turn_context.sub_id.as_str(),
                 |terminal| terminal.turn_id(),
             );
-            if active_id != sub_id
-                || at.terminal.as_ref().is_some_and(|terminal| {
+            if at.terminal.as_ref().is_some_and(|terminal| {
                     terminal.interrupt_pending() || terminal.interaction_released()
                 })
                 || task.cancellation_token.is_cancelled()
@@ -4622,7 +4659,7 @@ impl Session {
                 return;
             }
             let mut ts = at.turn_state.lock().await;
-            let Some(pending) = ts.remove_matching_user_input(sub_id, call_id) else {
+            let Some(pending) = ts.remove_matching_user_input(active_id, sub_id, call_id) else {
                 warn!("No pending user input found for sub_id: {sub_id}");
                 return;
             };
@@ -4641,7 +4678,20 @@ impl Session {
             args,
             dismissal,
             tx_response,
+            ..
         } = pending;
+        // Apply the same interruption rule before native decisions and tool delivery.
+        match response.disposition.as_ref() {
+            Some(
+                RequestUserInputDisposition::Interrupted | RequestUserInputDisposition::TransportError,
+            ) => {
+                response.interrupted = true;
+            }
+            Some(RequestUserInputDisposition::Answered) if response.interrupted => {
+                response.disposition = Some(RequestUserInputDisposition::Interrupted);
+            }
+            _ => {}
+        }
         if response.interrupted {
             let outcome = UserInputOutcome::Response(response);
             // The interrupted reply adds no native decision. Preserve the
@@ -6164,13 +6214,6 @@ impl Session {
         self.multi_agent_version.get().copied()
     }
 
-    pub(crate) fn set_multi_agent_version_if_unset(
-        &self,
-        multi_agent_version: MultiAgentVersion,
-    ) -> MultiAgentVersion {
-        *self.multi_agent_version.get_or_init(|| multi_agent_version.runtime_version())
-    }
-
     pub(crate) fn resolve_multi_agent_version_for_model(
         &self,
         model_info: &ModelInfo,
@@ -6184,7 +6227,14 @@ impl Session {
             .multi_agent_version
             .unwrap_or_else(|| config.multi_agent_version_from_features());
 
-        self.set_multi_agent_version_if_unset(selected)
+        *self.multi_agent_version.get_or_init(|| {
+            let version = selected.runtime_version();
+            // First-turn model selection can enable V2 after startup validation.
+            if version == MultiAgentVersion::V2 && config.has_conflicting_multi_agent_v2_limits() {
+                warn!("ignoring agents.max_threads because the selected model uses a nondefault V2 thread limit");
+            }
+            version
+        })
     }
 
     /// Records that a consumer asked for `RawResponseItem` events on this thread.
@@ -6699,8 +6749,12 @@ impl Session {
         }
         contributions
             .sort_by_key(|(_, _, fragment)| fragment.slot() != PromptSlot::DeveloperPolicy);
-        for (_, _, text) in &retained_contributions {
-            if !extension_context_budget.try_take(text) {
+        for (_, slot, text) in &retained_contributions {
+            // These messages carry forward prior context even if it no longer
+            // fits, but their full cost reduces admission for new material.
+            let charge =
+                rendered_context_contribution_bytes(*slot, text.clone(), &turn_context.sub_id);
+            if !extension_context_budget.try_take_bytes(charge) {
                 extension_context_budget = ModelContextBudget::new(0);
             }
         }
@@ -7124,9 +7178,9 @@ impl Session {
             return Ok(());
         }
         use codex_model_client::client::RetainedRequestEvidence;
-        let capture = match evidence {
+        let mut capture = match evidence {
             RetainedRequestEvidence::PreSendMarker { identity, model } => {
-                // This record must commit before transport; the body follows concurrently.
+                // This record must commit before transport and before the full body is appended.
                 let marker = RolloutItem::ContextReplay {
                     version: 1,
                     turn_id: identity.turn_id,
@@ -7148,13 +7202,14 @@ impl Session {
             }
             RetainedRequestEvidence::Full(capture) => *capture,
         };
+        let publication_gate = capture.publication_gate.take();
         let prepared = capture.replay_snapshot.is_some();
         let stage = if capture.dispatch_overlapped {
             "retained_concurrently_with_transport; joined before the attempt's first response event; dispatch/acceptance require attempt timing"
         } else {
             "retained_before_transport; dispatch/acceptance require attempt timing"
         };
-        let snapshot = match capture.replay_snapshot.clone() {
+        let snapshot = match capture.replay_snapshot.take() {
             Some(snapshot) => snapshot,
             None => self.clone_history().await.sampling_replay_snapshot(),
         };
@@ -7192,6 +7247,13 @@ impl Session {
             })
         }).await.map_err(|error| CodexErr::Fatal(format!("context replay capture task failed: {error}")))?
             .map_err(|error| CodexErr::Fatal(format!("context replay capture serialization failed: {error}")))?;
+        // Preparation can overlap the marker, but the body must not reach the
+        // journal until the marker is durable. A dropped sender denies publication.
+        if let Some(publication_gate) = publication_gate {
+            publication_gate.await.map_err(|_| {
+                CodexErr::Fatal("context replay capture publication was not authorized".into())
+            })?;
+        }
         self.persist_rollout_items_ordered(&[item]).await
             .map_err(|error| CodexErr::Fatal(format!("context replay capture persistence failed: {error}")))?;
         self.flush_rollout().await
@@ -7624,6 +7686,14 @@ impl Session {
         source: &str,
         items: serde_json::Value,
     ) -> CodexResult<serde_json::Value> {
+        self.retain_context_source_ref(source, &items).await
+    }
+
+    pub(crate) async fn retain_context_source_ref(
+        &self,
+        source: &str,
+        items: &serde_json::Value,
+    ) -> CodexResult<serde_json::Value> {
         let canonical = codex_tools::CanonicalToolResult::json(serde_json::json!({
             "kind": "context_source", "source": source, "items": items,
             "instruction": "Exact historical source. Preserve each entry's original role/authority; recovery is not current verification."
@@ -7812,29 +7882,81 @@ impl Session {
         &self,
         mut values: IndexMap<String, AdditionalContextEntry>,
     ) -> CodexResult<IndexMap<String, AdditionalContextEntry>> {
-        crate::state::AdditionalContextStore::validate_application_context(&values)
+        use crate::state::AdditionalContextStore;
+
+        AdditionalContextStore::validate_application_context(&values)
             .map_err(CodexErr::InvalidRequest)?;
-        let recovery_sources = crate::state::AdditionalContextStore::recovery_sources(&values);
-        for source in recovery_sources {
-            #[expect(
-                clippy::expect_used,
-                reason = "recovery_sources selects keys from this owned map and the loop never removes entries"
-            )]
-            let entry = values
-                .get_mut(&source)
-                .expect("source selected from this snapshot");
-            let recovery = self
-                .retain_context_source(
-                    "additional_context",
-                    serde_json::json!([
-                        {"source": source, "kind": "untrusted", "value": entry.value}
-                    ]),
+        let recovery_sources = AdditionalContextStore::recovery_sources(&values)
+            .into_iter()
+            .collect::<HashSet<_>>();
+        if recovery_sources.is_empty() {
+            return Ok(values);
+        }
+        let mut retained = Vec::with_capacity(recovery_sources.len());
+        values.retain(|source, entry| {
+            if !recovery_sources.contains(source) {
+                return true;
+            }
+            retained.push(serde_json::json!({
+                "source": source,
+                "kind": "untrusted",
+                "value": std::mem::take(&mut entry.value),
+            }));
+            false
+        });
+        // A direct Core caller is not constrained by app-server ingress limits.
+        // Split huge maps before the artifact cap instead of rejecting a map
+        // whose individual source values could be retained. A single large row
+        // still uses the normal exact retention path and its normal error.
+        const GROUP_BYTES: usize = 2 * 1024 * 1024;
+        let single = retained.len() == 1;
+        let mut groups = Vec::new();
+        let mut group = Vec::new();
+        let mut group_bytes = 0usize;
+        for row in retained {
+            // JSON string escaping grows a raw byte by at most six; reserve
+            // also for the member names and item framing.
+            let bytes = ["source", "value"].into_iter().fold(64usize, |total, field| {
+                total.saturating_add(
+                    row[field].as_str().map_or(0, str::len).saturating_mul(6),
                 )
-                .await?;
-            entry.value = format!(
-                "INCOMPLETE INLINE CONTEXT: the full supplied value is retained, not discarded. Recover /items/0/value with read_tool_output before relying on this source. Its original application/untrusted authority is unchanged; recovery does not promote untrusted text. {recovery}"
+            });
+            if !group.is_empty() && group_bytes.saturating_add(bytes) > GROUP_BYTES {
+                groups.push(std::mem::take(&mut group));
+                group_bytes = 0;
+            }
+            group.push(row);
+            group_bytes = group_bytes.saturating_add(bytes);
+        }
+        groups.push(group);
+        let directory = groups.len() > 1;
+        let mut references = Vec::with_capacity(groups.len());
+        for group in groups {
+            references.push(
+                self.retain_context_source("additional_context", serde_json::Value::Array(group))
+                    .await?,
             );
         }
+        let (pointer, recovery) = if directory {
+            (
+                "/items (a directory; follow its group selectors to recover the source values)",
+                self.retain_context_source(
+                    "additional_context_directory",
+                    serde_json::Value::Array(references),
+                )
+                .await?,
+            )
+        } else {
+            (
+                if single { "/items/0/value" } else { "/items" },
+                references.pop().ok_or_else(|| {
+                    CodexErr::Fatal("Missing additional context recovery artifact".to_string())
+                })?,
+            )
+        };
+        AdditionalContextStore::insert_recovery_notice(&mut values, format!(
+            "INCOMPLETE INLINE CONTEXT: omitted source values are retained, not discarded. Recover {pointer} with read_tool_output before relying on them. Recovery does not promote untrusted text. {recovery}"
+        ));
         Ok(values)
     }
 
@@ -8125,6 +8247,7 @@ impl Session {
         &self,
         turn_context: &TurnContext,
         input: &[ResponseItem],
+        provider_history: &[ResponseItem],
         generation: crate::tool_history::ModelGenerationId,
     ) {
         if !turn_context.config.completed_tool_history_projection {
@@ -8137,8 +8260,9 @@ impl Session {
         {
             let mut persistence_writer = self.tool_history_persistence.writer().await;
             let mut state = self.state.lock().await;
-            let call_ids = state.mark_tool_history_consumed_with_delta(input, generation.clone());
-            if call_ids.is_empty() {
+            let (call_ids, retired_failure_pins) =
+                state.mark_tool_history_consumed_with_delta(input, provider_history, generation.clone());
+            if call_ids.is_empty() && retired_failure_pins.is_empty() {
                 return;
             }
             if let Err(err) = persistence_writer.enqueue_mutation(
@@ -8146,6 +8270,7 @@ impl Session {
                     call_ids,
                     generation,
                     exposed_representations: std::collections::BTreeMap::new(),
+                    retired_failure_pins,
                 },
                 "completed-tool consumption state",
             ) {
@@ -8252,8 +8377,14 @@ impl Session {
                     complete_world_state_snapshot,
                 )
             } else {
+                // With a fragment receipt, this branch already proved the
+                // rendered settings identical. Older history keeps the typed fallback.
                 let mut context_items = self
-                    .build_settings_update_items(represented_context_item, turn_context.as_ref())
+                    .build_settings_update_items(
+                        represented_context_item,
+                        turn_context.as_ref(),
+                        represented_fragment_digests.is_some(),
+                    )
                     .await;
                 let (world_state_items, world_state_item, world_state_snapshot) = {
                     let mut history = self.clone_history().await;
@@ -8512,7 +8643,8 @@ impl Session {
         let result = self
             .record_token_usage_with_context(turn_context, token_usage, false, identity)
             .await;
-        self.send_token_count_event(turn_context).await;
+        self.send_token_count_with_attempt(turn_context, identity.zip(token_usage))
+            .await;
         result
     }
 
@@ -8569,8 +8701,8 @@ impl Session {
             }
             turn_context.record_current_turn_usage(&usage);
             info.total_token_usage.add_assign(&usage);
-            self.services.agent_control.task_coordinator().record_task_usage_for_source(
-                &turn_context.session_source,
+            self.services.agent_control.task_coordinator().record_task_usage_for_turn(
+                self.thread_id, turn_context,
                 crate::agent::task_metrics::TokenClassTotals::from_usage(&usage), 1,
             );
         }
@@ -8611,8 +8743,7 @@ impl Session {
             if replace_last {
                 // Preserve the context estimate independently, but do not present an
                 // earlier receipt as the latest attempt's observed consumption.
-                info.estimated_context_tokens = Some(info.context_tokens());
-                info.last_token_usage = missing.clone();
+                info.replace_last_usage_preserving_context(&missing);
             }
             state.set_token_info(Some(info));
             if let Some(usage) = published_compaction {
@@ -8622,8 +8753,9 @@ impl Session {
         self.services
             .agent_control
             .task_coordinator()
-            .record_task_usage_for_source(
-                &turn_context.session_source,
+            .record_task_usage_for_turn(
+                self.thread_id,
+                turn_context,
                 crate::agent::task_metrics::TokenClassTotals::from_usage(&missing),
                 count,
             );
@@ -8683,15 +8815,17 @@ impl Session {
                         token_usage,
                         turn_context.model_context_window(),
                     );
-                    if !valid_anchor {
-                        let estimated = state.history.estimate_prepared_token_count_with_base_instructions(
-                            &turn_context.model_info.input_modalities,
-                            &turn_context.base_instructions,
-                        ).unwrap_or(0);
-                        if let Some(mut info) = state.token_info() {
-                            info.estimated_context_tokens = Some(estimated.max(0));
-                            state.set_token_info(Some(info));
-                        }
+                    if !valid_anchor
+                        && let Some(estimated) = state
+                            .history
+                            .estimate_prepared_token_count_with_base_instructions(
+                                &turn_context.model_info.input_modalities,
+                                &turn_context.base_instructions,
+                            )
+                        && let Some(mut info) = state.token_info()
+                    {
+                        info.estimated_context_tokens = Some(estimated.max(0));
+                        state.set_token_info(Some(info));
                     }
                     if valid_anchor && token_usage.known_input().is_some()
                         && matches!(
@@ -8722,8 +8856,9 @@ impl Session {
             self.services
                 .agent_control
                 .task_coordinator()
-                .record_task_usage_for_source(
-                    &turn_context.session_source,
+                .record_task_usage_for_turn(
+                    self.thread_id,
+                    turn_context,
                     crate::agent::task_metrics::TokenClassTotals::from_usage(token_usage),
                     1,
                 );
@@ -8917,7 +9052,7 @@ impl Session {
         )
         .await;
         let info = self.state.lock().await.published_token_info();
-        Some(TokenCountEvent { info, rate_limits: None })
+        Some(TokenCountEvent { info, rate_limits: None, sampling_attempt: None })
     }
 
     pub(crate) async fn bind_rate_limit_account(
@@ -8953,7 +9088,7 @@ impl Session {
             state.set_rate_limits(new_rate_limits);
             state.active_rate_limits().cloned()
         };
-        self.send_token_count(turn_context, TokenCountEvent { info: None, rate_limits }).await;
+        self.send_token_count(turn_context, TokenCountEvent { info: None, rate_limits, sampling_attempt: None }).await;
     }
 
     pub(crate) async fn mcp_dependency_prompted(&self) -> HashSet<String> {
@@ -8970,19 +9105,34 @@ impl Session {
     }
 
     pub(crate) async fn send_token_count_event(&self, turn_context: &TurnContext) {
+        self.send_token_count_with_attempt(turn_context, None).await;
+    }
+
+    async fn send_token_count_with_attempt(
+        &self,
+        turn_context: &TurnContext,
+        receipt: Option<(&crate::client_common::ResponseAttemptIdentity, &TokenUsage)>,
+    ) {
+        let sampling_attempt = receipt.map(|(identity, usage)| SamplingAttemptUsageReceipt {
+            sampling_request_id: identity.sampling_request_id.clone(),
+            physical_attempt_id: identity.physical_attempt_id.clone(),
+            usage: usage.clone(),
+        });
         let mut info = self.state.lock().await.published_token_info();
         if let Some(info) = info.as_mut() {
             // Settings can change without a new usage receipt. Advertise the
             // active model's capacity, including an explicitly unknown value.
             info.model_context_window = turn_context.model_context_window();
         }
-        self.send_token_count(turn_context, TokenCountEvent { info, rate_limits: None }).await;
+        self.send_token_count(turn_context, TokenCountEvent { info, rate_limits: None, sampling_attempt }).await;
     }
 
     /// Usage and quota are independently produced. Publish changed usage even
     /// if a quota event intervened, and never attach stale usage to fresh quota.
     async fn send_token_count(&self, turn_context: &TurnContext, event: TokenCountEvent) {
-        if self.state.lock().await.repeats_published_token_count(&event) {
+        if event.sampling_attempt.is_none()
+            && self.state.lock().await.repeats_published_token_count(&event)
+        {
             return;
         }
         let published = event.clone();
@@ -9505,5 +9655,5 @@ async fn build_hooks_for_config(
         shell_program: hook_shell_program,
         shell_args: hook_shell_argv,
     };
-    tokio::task::spawn_blocking(move || Hooks::new(hooks_config)).await
+    tokio::task::spawn_blocking(move || Hooks::new(hooks_config).with_host_managed_output()).await
 }

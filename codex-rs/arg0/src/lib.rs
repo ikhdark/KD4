@@ -12,6 +12,9 @@ use tempfile::TempDir;
 const APPLY_PATCH_ARG0: &str = "apply_patch";
 const MISSPELLED_APPLY_PATCH_ARG0: &str = "applypatch";
 const LOCK_FILENAME: &str = ".lock";
+const JANITOR_LOCK_FILENAME: &str = ".janitor.lock";
+const CLAIMABLE_SESSION_DIR_PREFIX: &str = "codex-arg0-claimable-";
+const UNPUBLISHED_DIR_GRACE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 const TOKIO_WORKER_STACK_SIZE_BYTES: usize = 16 * 1024 * 1024;
 // Tokio performs Windows child-pipe reads on this runtime's blocking pool, so
 // each idle child pipe (stdio MCP servers, piped commands, hosts) holds one
@@ -36,7 +39,7 @@ pub struct Arg0DispatchPaths {
 
 /// Keeps the per-session PATH entry alive and locked for the process lifetime.
 pub struct Arg0PathEntryGuard {
-    _temp_dir: TempDir,
+    temp_dir: TempDir,
     _lock_file: File,
 }
 
@@ -110,7 +113,7 @@ fn prepare_path_env_var_with_aliases(
     }
 }
 
-/// Prepares the Windows helper aliases and dispatches the async entry point.
+/// Prepares the helper aliases and dispatches the async entry point.
 ///
 /// 1.  Load `.env` values from `~/.codex/.env` before creating any threads.
 /// 2.  Spawn a main runtime thread with a controlled stack size.
@@ -178,6 +181,11 @@ where
                     return;
                 }
             };
+            if let Some(guard) = &path_entry_guard {
+                // Alias setup and environment mutation are complete. Cleanup is best-effort
+                // and must not delay main or enter Tokio's blocking-work retirement path.
+                start_arg0_janitor(guard);
+            }
             // Main can panic while constructing or polling its future. Publish
             // that outcome before runtime teardown, which can wait on blocking
             // work, so panic and success share the same retirement deadline.
@@ -267,14 +275,14 @@ where
     }
 }
 
-/// Creates a temporary directory with `apply_patch.bat` helpers that re-invoke
-/// this executable with the hidden `--codex-run-as-apply-patch` flag.
+/// Creates per-session aliases for this executable: symlinks on Unix and batch
+/// scripts on Windows. The Windows scripts use the hidden apply-patch flag.
 ///
 /// Returns the temporary directory guard and the PATH value that prepends the
 /// temporary directory so `apply_patch` can be on the PATH without requiring the
 /// user to install a separate executable, simplifying the deployment of Codex
 /// CLI.
-/// Note: In debug builds the temp-dir guard is disabled to ease local testing.
+/// Debug builds permit CODEX_HOME under the system temporary directory.
 ///
 /// IMPORTANT: Callers must update the environment before multiple threads are spawned.
 fn prepare_path_entry_for_codex_aliases(
@@ -305,25 +313,31 @@ fn prepare_path_entry_for_codex_aliases(
         .join("tmp")
         .join(format!("arg0-{}", std::env::consts::OS));
     std::fs::create_dir_all(&temp_root)?;
-    // Best-effort cleanup of stale per-session dirs. Ignore failures so startup proceeds.
-    if let Err(err) = janitor_cleanup(&temp_root) {
-        eprintln!("WARNING: failed to clean up stale arg0 temp dirs: {err}");
+    let guard = create_session_dir(&temp_root)?;
+    let path = guard.temp_dir.path();
+    let exe = std::env::current_exe()?;
+    let updated_path_env_var = path_env_with_entry(path, existing_path)?;
+
+    #[cfg(unix)]
+    for filename in [APPLY_PATCH_ARG0, MISSPELLED_APPLY_PATCH_ARG0] {
+        // Let the kernel preserve argv[0], arguments and stdin; no shell quoting.
+        std::os::unix::fs::symlink(&exe, path.join(filename))?;
     }
 
-    let temp_dir = tempfile::Builder::new()
-        .prefix("codex-arg0")
-        .tempdir_in(&temp_root)?;
-    let path = temp_dir.path();
+    #[cfg(windows)]
+    write_windows_patch_aliases(path, &exe)?;
 
-    let lock_file = lock_session_dir(path)?;
+    Ok((guard, updated_path_env_var))
+}
 
-    let exe = std::env::current_exe()?;
+#[cfg(windows)]
+fn write_windows_patch_aliases(path: &Path, exe: &Path) -> std::io::Result<()> {
     // cmd decodes batch source using its active code page, but expands
     // environment variables as Unicode. Bind the variable to this alias
     // directory so a nested Codex invocation cannot redirect these aliases.
     let exe_env = path
         .file_name()
-        .filter(|_| cfg!(windows) && !exe.as_os_str().as_encoded_bytes().is_ascii())
+        .filter(|_| !exe.as_os_str().as_encoded_bytes().is_ascii())
         .map(|name| format!("CODEX_ARG0_EXE_{}", name.to_string_lossy()));
     let literal_exe = exe.display().to_string().replace('%', "%%");
     let batch_contents = if let Some(exe_env) = exe_env.as_deref() {
@@ -344,21 +358,14 @@ fn prepare_path_entry_for_codex_aliases(
         std::fs::write(&batch_script, &batch_contents)?;
     }
 
-    let updated_path_env_var = path_env_with_entry(path, existing_path)?;
     if let Some(exe_env) = exe_env {
         // SAFETY: Alias preparation runs during single-threaded startup.
-        unsafe { std::env::set_var(exe_env, &exe) };
+        unsafe { std::env::set_var(exe_env, exe) };
     }
-
-    Ok((
-        Arg0PathEntryGuard {
-            _temp_dir: temp_dir,
-            _lock_file: lock_file,
-        },
-        updated_path_env_var,
-    ))
+    Ok(())
 }
 
+#[cfg(windows)]
 fn patch_alias_batch_script(exe: &str, exe_env: Option<&str>) -> String {
     // Quotes do not suppress percent expansion in batch source. Delayed
     // expansion must also be disabled before cmd reads the executable line.
@@ -374,13 +381,40 @@ fn patch_alias_batch_script(exe: &str, exe_env: Option<&str>) -> String {
     )
 }
 
+fn create_session_dir(temp_root: &Path) -> std::io::Result<Arg0PathEntryGuard> {
+    let create = || {
+        let temp_dir = tempfile::Builder::new()
+            .prefix(CLAIMABLE_SESSION_DIR_PREFIX)
+            .tempdir_in(temp_root)?;
+        let lock_file = lock_session_dir(temp_dir.path())?;
+        Ok(Arg0PathEntryGuard {
+            temp_dir,
+            _lock_file: lock_file,
+        })
+    };
+    match create() {
+        // If setup was suspended through the grace period, the janitor can win
+        // publication and retire that directory. Retry before exposing any PATH entry.
+        Err(err) if lock_publication_raced(&err) => create(),
+        result => result,
+    }
+}
+
+fn lock_publication_raced(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotFound
+    )
+}
+
 fn lock_session_dir(path: &Path) -> std::io::Result<File> {
     // Publish only an already locked handle so concurrent janitors cannot
-    // acquire a newly created session's lock before its owner does.
+    // acquire a newly created session's lock before its owner does. Do not
+    // replace a janitor's claim if it won publication.
     let pending_lock = tempfile::NamedTempFile::new_in(path)?;
     pending_lock.as_file().try_lock()?;
     pending_lock
-        .persist(path.join(LOCK_FILENAME))
+        .persist_noclobber(path.join(LOCK_FILENAME))
         .map_err(|err| err.error)
 }
 
@@ -415,7 +449,34 @@ fn path_env_with_entry(
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))
 }
 
+fn start_arg0_janitor(guard: &Arg0PathEntryGuard) {
+    let Some(temp_root) = guard.temp_dir.path().parent().map(Path::to_path_buf) else {
+        return;
+    };
+    if let Err(err) = std::thread::Builder::new()
+        .name("codex-arg0-janitor".to_owned())
+        .spawn(move || {
+            if let Err(err) = janitor_cleanup(&temp_root) {
+                eprintln!("WARNING: failed to clean up stale arg0 temp dirs: {err}");
+            }
+        })
+    {
+        eprintln!("WARNING: could not start arg0 temp dir cleanup: {err}");
+    }
+}
+
 fn janitor_cleanup(temp_root: &Path) -> std::io::Result<()> {
+    // Coordinate only janitors; no launcher waits or needs this lock to set up aliases.
+    // Leave the lock file in place so all sweeps keep using the same lock identity.
+    let scan_lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(temp_root.join(JANITOR_LOCK_FILENAME))?;
+    let Some(_scan_lock) = try_lock_file(scan_lock)? else {
+        return Ok(());
+    };
     let entries = match std::fs::read_dir(temp_root) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -431,12 +492,12 @@ fn janitor_cleanup(temp_root: &Path) -> std::io::Result<()> {
             }
         };
         let path = entry.path();
-        if !path.is_dir() {
+        if !entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
             continue;
         }
 
         // Skip the directory if locking fails or the lock is currently held.
-        let _lock_file = match try_lock_dir(&path) {
+        let _lock_file = match try_lock_dir(&entry) {
             Ok(Some(file)) => file,
             Ok(None) => continue,
             Err(err) => {
@@ -458,14 +519,44 @@ fn janitor_cleanup(temp_root: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn try_lock_dir(dir: &Path) -> std::io::Result<Option<File>> {
-    let lock_path = dir.join(LOCK_FILENAME);
-    let lock_file = match File::options().read(true).write(true).open(&lock_path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+fn try_lock_dir(entry: &std::fs::DirEntry) -> std::io::Result<Option<File>> {
+    let dir = entry.path();
+    match File::options()
+        .read(true)
+        .write(true)
+        .open(dir.join(LOCK_FILENAME))
+    {
+        Ok(file) => return try_lock_file(file),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
-    };
+    }
 
+    // A legacy lockless directory has no ownership proof: older writers can
+    // overwrite a lock and have no retry protocol. Preserve it regardless of age.
+    let can_claim = entry
+        .file_name()
+        .as_encoded_bytes()
+        .starts_with(CLAIMABLE_SESSION_DIR_PREFIX.as_bytes())
+        && entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= UNPUBLISHED_DIR_GRACE);
+    if !can_claim {
+        return Ok(None);
+    }
+
+    // Atomically claim the same lock name a writer must publish before it can
+    // expose any aliases. A concurrent winner owns the directory instead.
+    match lock_session_dir(&dir) {
+        Ok(file) => Ok(Some(file)),
+        Err(err) if lock_publication_raced(&err) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn try_lock_file(lock_file: File) -> std::io::Result<Option<File>> {
     match lock_file.try_lock() {
         Ok(()) => Ok(Some(lock_file)),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),

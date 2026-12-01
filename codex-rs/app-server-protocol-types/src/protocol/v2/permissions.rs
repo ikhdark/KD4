@@ -21,8 +21,11 @@ use codex_utils_path_uri::LegacyAppPathString;
 use codex_utils_path_uri::PathConvention;
 use codex_utils_path_uri::PathUri;
 use schemars::JsonSchema;
+use schemars::r#gen::SchemaGenerator;
+use schemars::schema::Schema;
 use serde::Deserialize;
 use serde::Serialize;
+use std::borrow::Cow;
 use std::io;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -55,7 +58,7 @@ impl From<CoreNetworkApprovalContext> for NetworkApprovalContext {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export_to = "v2/")]
 pub struct AdditionalFileSystemPermissions {
     /// This will be removed in favor of `entries`.
@@ -63,12 +66,23 @@ pub struct AdditionalFileSystemPermissions {
     /// This will be removed in favor of `entries`.
     pub write: Option<Vec<LegacyAppPathString>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "optional_glob_scan_max_depth_schema")]
     #[ts(optional)]
     pub glob_scan_max_depth: Option<NonZeroUsize>,
-    /// When present, replaces legacy `read` and `write`, including when empty.
+    /// A non-null array replaces legacy `read` and `write`, even when empty.
+    /// Omission and explicit null both fall back to the legacy fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub entries: Option<Vec<FileSystemSandboxEntry>>,
+}
+
+fn optional_glob_scan_max_depth_schema(generator: &mut SchemaGenerator) -> Schema {
+    let mut schema = Option::<NonZeroUsize>::json_schema(generator).into_object();
+    // Schemars stores numeric bounds as f64, which rounds usize::MAX on 64-bit targets.
+    schema
+        .extensions
+        .insert("maximum".to_owned(), usize::MAX.into());
+    schema.into()
 }
 
 // TODO(anp): Remove this conversion once core permission paths use PathUri.
@@ -254,7 +268,7 @@ impl TryFrom<AdditionalFileSystemPermissions> for CoreFileSystemPermissions<Abso
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export_to = "v2/")]
 pub struct AdditionalNetworkPermissions {
     pub enabled: Option<bool>,
@@ -337,15 +351,13 @@ v2_enum_from_core!(
     }
 );
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[schemars(rename = "V2FileSystemSpecialPath")]
+#[derive(Serialize, Debug, Clone, PartialEq, Eq, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[ts(tag = "kind")]
 #[ts(export_to = "v2/")]
 pub enum FileSystemSpecialPath {
     Root,
     Minimal,
-    #[serde(alias = "current_working_directory")]
     ProjectRoots {
         subpath: Option<PathBuf>,
     },
@@ -355,6 +367,63 @@ pub enum FileSystemSpecialPath {
         path: String,
         subpath: Option<PathBuf>,
     },
+}
+
+// Serde's internally tagged unit variants ignore extra fields. Empty struct
+// variants enforce the closed input shape without changing the public Rust or
+// TypeScript type. An explicit legacy variant also makes the alias visible in
+// the input schema, while serialization continues to emit only project_roots.
+#[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "V2FileSystemSpecialPath")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum FileSystemSpecialPathInput {
+    Root {},
+    Minimal {},
+    ProjectRoots {
+        subpath: Option<PathBuf>,
+    },
+    Tmpdir {},
+    SlashTmp {},
+    Unknown {
+        path: String,
+        subpath: Option<PathBuf>,
+    },
+    CurrentWorkingDirectory {
+        subpath: Option<PathBuf>,
+    },
+}
+
+impl<'de> Deserialize<'de> for FileSystemSpecialPath {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(match FileSystemSpecialPathInput::deserialize(deserializer)? {
+            FileSystemSpecialPathInput::Root {} => Self::Root,
+            FileSystemSpecialPathInput::Minimal {} => Self::Minimal,
+            FileSystemSpecialPathInput::ProjectRoots { subpath }
+            | FileSystemSpecialPathInput::CurrentWorkingDirectory { subpath } => {
+                Self::ProjectRoots { subpath }
+            }
+            FileSystemSpecialPathInput::Tmpdir {} => Self::Tmpdir,
+            FileSystemSpecialPathInput::SlashTmp {} => Self::SlashTmp,
+            FileSystemSpecialPathInput::Unknown { path, subpath } => Self::Unknown { path, subpath },
+        })
+    }
+}
+
+impl JsonSchema for FileSystemSpecialPath {
+    fn schema_name() -> String {
+        FileSystemSpecialPathInput::schema_name()
+    }
+
+    fn schema_id() -> Cow<'static, str> {
+        FileSystemSpecialPathInput::schema_id()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        FileSystemSpecialPathInput::json_schema(generator)
+    }
 }
 
 impl From<CoreFileSystemSpecialPath> for FileSystemSpecialPath {
@@ -385,7 +454,7 @@ impl From<FileSystemSpecialPath> for CoreFileSystemSpecialPath {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[schemars(rename = "V2FileSystemPath")]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 #[ts(tag = "type")]
 #[ts(export_to = "v2/")]
 // TODO(anp): Rename this type to distinguish it from the generic protocol FileSystemPath.
@@ -458,7 +527,7 @@ impl TryFrom<FileSystemPath> for CoreFileSystemPath<AbsolutePathBuf> {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[schemars(rename = "V2FileSystemSandboxEntry")]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export_to = "v2/")]
 pub struct FileSystemSandboxEntry {
     pub path: FileSystemPath,
@@ -511,7 +580,8 @@ pub struct PermissionProfileListParams {
     /// Opaque pagination cursor returned by a previous call.
     #[ts(optional = nullable)]
     pub cursor: Option<String>,
-    /// Optional page size; defaults to the full result set.
+    /// Page size. Omitted or null means 100, zero means one, and larger values
+    /// are capped at 1,000. Follow `nextCursor` for additional pages.
     #[ts(optional = nullable)]
     pub limit: Option<u32>,
     /// Optional working directory to resolve project config layers.
@@ -619,7 +689,7 @@ impl TryFrom<AdditionalPermissionProfile> for CoreAdditionalPermissionProfile {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export_to = "v2/")]
 pub struct GrantedPermissionProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -914,7 +984,7 @@ pub struct PermissionsRequestApprovalParams {
     #[ts(type = "number")]
     pub started_at_ms: i64,
     /// Legacy native working directory. For foreign selected environments this
-    /// is a compatibility fallback; `cwd_uri` is authoritative.
+    /// is a compatibility fallback; `cwdUri` is authoritative.
     pub cwd: AbsolutePathBuf,
     /// URI-preserving working directory for the selected environment.
     pub cwd_uri: PathUri,
@@ -932,7 +1002,7 @@ v2_enum_from_core!(
 );
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export_to = "v2/")]
 pub struct PermissionsRequestApprovalResponse {
     pub permissions: GrantedPermissionProfile,

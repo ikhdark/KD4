@@ -468,7 +468,7 @@ fn default_tty() -> bool {
 pub(crate) struct ResolvedCommand {
     pub(crate) command: Vec<String>,
     pub(crate) safety_command: Vec<String>,
-    pub(crate) shell_type: ShellType,
+    pub(crate) shell_type: Option<ShellType>,
     pub(crate) use_login_shell: bool,
     pub(crate) preflight_shell_type: Option<ShellType>,
 }
@@ -495,19 +495,37 @@ fn post_unified_exec_tool_use_payload(
 
 pub(crate) fn get_command(
     args: &ExecCommandArgs,
-    session_shell: Arc<Shell>,
+    session_shell: Option<&Shell>,
     allow_login_shell: bool,
     environment_is_remote: bool,
 ) -> Result<ResolvedCommand, String> {
     let use_login_shell = resolve_use_login_shell(args.login, allow_login_shell)?;
     let invocation = args.command_invocation();
 
+    if let Some(command) = invocation.direct_argv() {
+        if args.shell.is_some() || args.login == Some(true) {
+            return Err(
+                "`shell` and `login=true` require a script command; omit `shell` and omit `login` or set it to false with program/args."
+                    .to_string(),
+            );
+        }
+        return Ok(ResolvedCommand {
+            safety_command: command.clone(),
+            command,
+            shell_type: None,
+            use_login_shell,
+            preflight_shell_type: None,
+        });
+    }
+
+    let session_shell = session_shell
+        .ok_or_else(|| "script command requires an environment shell".to_string())?;
     if invocation.is_powershell_script() {
         let powershell = match args.shell.as_ref() {
             Some(shell) => get_shell_by_model_provided_path(&PathBuf::from(shell))
                 .map_err(|err| err.to_string())?,
             None if session_shell.shell_type == ShellType::PowerShell => {
-                session_shell.as_ref().clone()
+                session_shell.clone()
             }
             None if environment_is_remote => {
                 return Err(
@@ -533,28 +551,9 @@ pub(crate) fn get_command(
             safety_command: invocation
                 .to_safety_args(&powershell, use_login_shell)
                 .map_err(|error| error.to_string())?,
-            shell_type: ShellType::PowerShell,
+            shell_type: Some(ShellType::PowerShell),
             use_login_shell,
             preflight_shell_type: Some(ShellType::PowerShell),
-        });
-    }
-
-    if invocation.is_argv() {
-        if args.shell.is_some() || args.login == Some(true) {
-            return Err(
-                "`shell` and `login=true` require a script command; omit `shell` and omit `login` or set it to false with program/args."
-                    .to_string(),
-            );
-        }
-        let command = invocation
-            .to_exec_args(session_shell.as_ref(), use_login_shell)
-            .map_err(|error| error.to_string())?;
-        return Ok(ResolvedCommand {
-            safety_command: command.clone(),
-            command,
-            shell_type: session_shell.shell_type,
-            use_login_shell,
-            preflight_shell_type: None,
         });
     }
 
@@ -564,7 +563,7 @@ pub(crate) fn get_command(
         .map(|shell_str| get_shell_by_model_provided_path(&PathBuf::from(shell_str)))
         .transpose()
         .map_err(|err| err.to_string())?;
-    let shell = model_shell.as_ref().unwrap_or(session_shell.as_ref());
+    let shell = model_shell.as_ref().unwrap_or(session_shell);
     if shell.shell_type == ShellType::Cmd && args.login == Some(true) {
         return Err(
             "cmd.exe does not support login/profile loading; omit `login` or set it to false."
@@ -577,7 +576,7 @@ pub(crate) fn get_command(
     Ok(ResolvedCommand {
         safety_command: command.clone(),
         command,
-        shell_type: shell.shell_type,
+        shell_type: Some(shell.shell_type),
         use_login_shell,
         preflight_shell_type: Some(shell.shell_type),
     })

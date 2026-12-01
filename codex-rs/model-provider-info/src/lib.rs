@@ -20,6 +20,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fmt;
 use std::time::Duration;
 
@@ -234,6 +235,9 @@ impl ModelProviderInfo {
                 ));
             }
         }
+        self.validate_aws_provider()?;
+        // Environment-backed values are resolved anew for each request setup.
+        self.build_header_map(/*include_environment_values*/ false)?;
 
         let Some(auth) = self.auth.as_ref() else {
             return Ok(());
@@ -264,32 +268,43 @@ impl ModelProviderInfo {
         }
     }
 
-    fn build_header_map(&self) -> CodexResult<HeaderMap> {
+    fn validate_aws_provider(&self) -> Result<(), String> {
+        if self.aws.is_some() && !self.is_amazon_bedrock() {
+            return Err(format!(
+                "provider aws is only supported for `{AMAZON_BEDROCK_PROVIDER_ID}` and `{AMAZON_BEDROCK_RUNTIME_PROVIDER_ID}`"
+            ));
+        }
+        Ok(())
+    }
+
+    fn build_header_map(&self, include_environment_values: bool) -> Result<HeaderMap, String> {
         let capacity = self.http_headers.as_ref().map_or(0, HashMap::len)
             + self.env_http_headers.as_ref().map_or(0, HashMap::len);
         let mut headers = HeaderMap::with_capacity(capacity);
-        if let Some(extra) = &self.http_headers {
-            for (k, v) in extra {
-                if let (Ok(name), Ok(mut value)) = (HeaderName::try_from(k), HeaderValue::try_from(v)) {
-                    // Arbitrary provider headers may contain credentials. Keep
-                    // their origin binding through transport and diagnostics.
-                    value.set_sensitive(true);
-                    headers.insert(name, value);
-                }
-            }
+        for entry in configured_header_names("http_headers", self.http_headers.as_ref()) {
+            let (name, raw_value) = entry?;
+            let value = configured_header_value("http_headers", &name, raw_value)?;
+            headers.insert(name, value);
         }
 
-        if let Some(env_headers) = &self.env_http_headers {
-            for (header, env_var) in env_headers {
-                if let Ok(val) = std::env::var(env_var)
-                    && !val.trim().is_empty()
-                    && let (Ok(name), Ok(mut value)) =
-                        (HeaderName::try_from(header), HeaderValue::try_from(val))
-                {
-                    value.set_sensitive(true);
-                    headers.insert(name, value);
-                }
+        for entry in configured_header_names("env_http_headers", self.env_http_headers.as_ref()) {
+            let (name, env_var) = entry?;
+            if !include_environment_values {
+                continue;
             }
+            let raw_value = match std::env::var(env_var) {
+                Ok(value) if !value.trim().is_empty() => value,
+                Ok(_) | Err(std::env::VarError::NotPresent) => continue,
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    return Err(format!(
+                        "provider env_http_headers.{name} has a non-Unicode environment value"
+                    ));
+                }
+            };
+            let value = configured_header_value("env_http_headers", &name, &raw_value)?;
+            // A present environment-backed value takes precedence over a literal
+            // value for the same header, even if the configured casing differs.
+            headers.insert(name, value);
         }
 
         Ok(headers)
@@ -314,7 +329,11 @@ impl ModelProviderInfo {
     }
 
     pub fn to_api_provider(&self, auth_mode: Option<AuthMode>) -> CodexResult<ApiProvider> {
-        let headers = self.build_header_map()?;
+        self.validate_aws_provider()
+            .map_err(CodexErr::RequestBuild)?;
+        let headers = self
+            .build_header_map(/*include_environment_values*/ true)
+            .map_err(CodexErr::RequestBuild)?;
         let retry = self.request_retry_config();
 
         Ok(ApiProvider {
@@ -503,6 +522,39 @@ impl ModelProviderInfo {
     }
 }
 
+fn configured_header_names<'a>(
+    field: &'static str,
+    configured: Option<&'a HashMap<String, String>>,
+) -> impl Iterator<Item = Result<(HeaderName, &'a str), String>> {
+    let mut names = HashSet::new();
+    configured
+        .into_iter()
+        .flatten()
+        .map(move |(raw_name, value)| {
+            let name = HeaderName::try_from(raw_name)
+                .map_err(|_| format!("provider {field} has an invalid header name {raw_name:?}"))?;
+            if !names.insert(name.clone()) {
+                return Err(format!(
+                    "provider {field} has a duplicate header name {name}"
+                ));
+            }
+            Ok((name, value.as_str()))
+        })
+}
+
+fn configured_header_value(
+    field: &str,
+    name: &HeaderName,
+    raw_value: &str,
+) -> Result<HeaderValue, String> {
+    let mut value = HeaderValue::from_str(raw_value)
+        .map_err(|_| format!("provider {field}.{name} has an invalid header value"))?;
+    // Arbitrary provider headers may contain credentials. Keep their origin
+    // binding through transport and diagnostics without exposing raw values.
+    value.set_sensitive(true);
+    Ok(value)
+}
+
 pub const DEFAULT_LMSTUDIO_PORT: u16 = 1234;
 pub const DEFAULT_OLLAMA_PORT: u16 = 11434;
 
@@ -589,7 +641,17 @@ pub fn merge_configured_model_providers(
                 }
             }
         } else {
-            model_providers.entry(key).or_insert(provider);
+            match model_providers.entry(key) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(provider);
+                }
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    return Err(format!(
+                        "model_providers.{} cannot override a built-in provider; use a custom provider ID",
+                        entry.key()
+                    ));
+                }
+            }
         }
     }
 

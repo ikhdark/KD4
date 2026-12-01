@@ -3,6 +3,7 @@ use std::io;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use codex_exec_server_protocol::JSONRPCErrorError;
+use codex_file_system::RegularFileRead;
 
 use crate::CopyOptions;
 use crate::CreateDirectoryOptions;
@@ -28,6 +29,7 @@ use crate::protocol::FsOpenResponse;
 use crate::protocol::FsReadBlockParams;
 use crate::protocol::FsReadBlockResponse;
 use crate::protocol::FsReadDirectoryEntry;
+use crate::protocol::FsReadDirectoryPageInfo;
 use crate::protocol::FsReadDirectoryParams;
 use crate::protocol::FsReadDirectoryResponse;
 use crate::protocol::FsReadFileBoundedParams;
@@ -130,6 +132,38 @@ impl FileSystemHandler {
         Ok(FsReadFileResponse {
             data_base64: STANDARD.encode(bytes),
         })
+    }
+
+    pub(crate) async fn read_regular_file(
+        &self,
+        params: FsReadFileParams,
+    ) -> Result<Option<FsReadFileResponse>, JSONRPCErrorError> {
+        match self
+            .file_system
+            .read_regular_file_capped(
+                &params.path,
+                MAX_FILE_PAYLOAD_BYTES,
+                params.sandbox.as_ref(),
+            )
+            .await
+            .map_err(map_fs_error)?
+        {
+            RegularFileRead::NotRegular => Ok(None),
+            RegularFileRead::Selected(result) => result
+                .map(|bytes| {
+                    Some(FsReadFileResponse {
+                        data_base64: STANDARD.encode(bytes),
+                    })
+                })
+                .map_err(|error| {
+                    let mut error = map_fs_error(error);
+                    if let Some(data) = &mut error.data {
+                        data[crate::file_read::FS_READ_REGULAR_FILE_SELECTED] =
+                            serde_json::Value::Bool(true);
+                    }
+                    error
+                }),
+        }
     }
 
     pub(crate) async fn read_file_bounded(
@@ -280,6 +314,19 @@ impl FileSystemHandler {
         &self,
         params: FsReadDirectoryParams,
     ) -> Result<FsReadDirectoryResponse, JSONRPCErrorError> {
+        if let Some(options) = params.pagination {
+            let page = self
+                .file_system
+                .read_directory_page(&params.path, options, params.sandbox.as_ref())
+                .await
+                .map_err(map_fs_error)?;
+            return Ok(FsReadDirectoryResponse {
+                entries: page.entries.into_iter().map(directory_rpc_entry).collect(),
+                pagination: Some(FsReadDirectoryPageInfo {
+                    next_cursor: page.next_cursor,
+                }),
+            });
+        }
         self.read_directory_with_limit(params, MAX_DIRECTORY_ENTRIES).await
     }
 
@@ -296,15 +343,11 @@ impl FileSystemHandler {
         if outcome.limit_reached {
             return Err(invalid_request("directory RPC entry limit reached; use fs/walk with explicit bounds".into()));
         }
-        let entries = outcome.entries
-            .into_iter()
-            .map(|entry| FsReadDirectoryEntry {
-                file_name: entry.file_name,
-                is_directory: entry.is_directory,
-                is_file: entry.is_file,
-            })
-            .collect();
-        Ok(FsReadDirectoryResponse { entries })
+        let entries = outcome.entries.into_iter().map(directory_rpc_entry).collect();
+        Ok(FsReadDirectoryResponse {
+            entries,
+            pagination: None,
+        })
     }
 
     pub(crate) async fn walk(
@@ -360,6 +403,14 @@ fn validate_file_read_handle_id(handle_id: &str) -> Result<(), JSONRPCErrorError
         )));
     }
     Ok(())
+}
+
+fn directory_rpc_entry(entry: codex_file_system::ReadDirectoryEntry) -> FsReadDirectoryEntry {
+    FsReadDirectoryEntry {
+        file_name: entry.file_name,
+        is_directory: entry.is_directory,
+        is_file: entry.is_file,
+    }
 }
 
 fn map_fs_error(err: io::Error) -> JSONRPCErrorError {

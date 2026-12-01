@@ -14,6 +14,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -24,13 +25,34 @@ pub struct MatchOptions {
     pub resolve_host_executables: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Policy {
     rules_by_program: MultiMap<String, RuleRef>,
     network_rules: Vec<NetworkRule>,
     basename_rules: MultiMap<String, RuleRef>,
     host_executables_by_name: Arc<HashMap<String, Arc<[AbsolutePathBuf]>>>,
-    managed_basename_rules: Vec<RuleRef>,
+    // Identities are valid while the corresponding Arcs are retained by the indexes.
+    managed_basename_rules: HashSet<usize>,
+}
+
+impl fmt::Debug for Policy {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Render rules, not the in-memory addresses used for identity lookup.
+        let managed_rules: Vec<_> = self
+            .basename_rules
+            .iter_all()
+            .flat_map(|(_, rules)| rules)
+            .filter(|rule| self.managed_basename_rules.contains(&rule_id(rule)))
+            .collect();
+        formatter
+            .debug_struct("Policy")
+            .field("rules_by_program", &self.rules_by_program)
+            .field("network_rules", &self.network_rules)
+            .field("basename_rules", &self.basename_rules)
+            .field("host_executables_by_name", &self.host_executables_by_name)
+            .field("managed_basename_rules", &managed_rules)
+            .finish()
+    }
 }
 
 impl Policy {
@@ -57,12 +79,47 @@ impl Policy {
         network_rules: Vec<NetworkRule>,
         host_executables_by_name: Arc<HashMap<String, Arc<[AbsolutePathBuf]>>>,
     ) -> Self {
+        Self::from_parts_with_authority(
+            rules_by_program,
+            network_rules,
+            host_executables_by_name,
+            &HashSet::new(),
+        )
+    }
+
+    fn from_parts_with_authority(
+        mut rules_by_program: MultiMap<String, RuleRef>,
+        network_rules: Vec<NetworkRule>,
+        host_executables_by_name: Arc<HashMap<String, Arc<[AbsolutePathBuf]>>>,
+        managed: &HashSet<usize>,
+    ) -> Self {
         let mut basename_rules = MultiMap::new();
-        for (program, rules) in rules_by_program.iter_all() {
+        let mut managed_basename_rules = HashSet::new();
+        for (program, rules) in rules_by_program.iter_all_mut() {
+            if rules.len() > 1 {
+                let mut seen = HashSet::new();
+                // Last wins for equally specific diagnostic reasons. Retain that
+                // occurrence, and keep separately authorized rules distinct.
+                rules.reverse();
+                rules.retain(|rule| {
+                    seen.insert((Arc::clone(rule), managed.contains(&rule_id(rule))))
+                });
+                rules.reverse();
+            }
             if !program.contains(['/', '\\']) {
+                let basename = executable_lookup_key(program);
                 for rule in rules {
-                    basename_rules.insert(executable_lookup_key(program), Arc::clone(rule));
+                    if managed.contains(&rule_id(rule)) {
+                        managed_basename_rules.insert(rule_id(rule));
+                    }
+                    basename_rules.insert(basename.clone(), Arc::clone(rule));
                 }
+            }
+        }
+        if cfg!(windows) {
+            for (_, rules) in basename_rules.iter_all_mut() {
+                // Stable sort: preserve declaration order within an exact spelling.
+                rules.sort_by(|first, second| first.program().cmp(second.program()));
             }
         }
         Self {
@@ -70,7 +127,7 @@ impl Policy {
             network_rules,
             basename_rules,
             host_executables_by_name,
-            managed_basename_rules: Vec::new(),
+            managed_basename_rules,
         }
     }
 
@@ -131,9 +188,21 @@ impl Policy {
             justification: None,
         });
 
+        let replaces = |existing: &RuleRef| {
+            **existing == *rule && !self.managed_basename_rules.contains(&rule_id(existing))
+        };
+        if let Some(rules) = self.rules_by_program.get_vec_mut(&first_token) {
+            rules.retain(|existing| !replaces(existing));
+        }
         if !first_token.contains(['/', '\\']) {
-            self.basename_rules
-                .insert(executable_lookup_key(&first_token), Arc::clone(&rule));
+            let basename = executable_lookup_key(&first_token);
+            if let Some(rules) = self.basename_rules.get_vec_mut(&basename) {
+                rules.retain(|existing| !replaces(existing));
+                let index = rules.partition_point(|existing| existing.program() <= rule.program());
+                rules.insert(index, Arc::clone(&rule));
+            } else {
+                self.basename_rules.insert(basename, Arc::clone(&rule));
+            }
         }
         self.rules_by_program.insert(first_token, rule);
         Ok(())
@@ -145,6 +214,15 @@ impl Policy {
     }
 
     pub fn merge_overlay(&self, overlay: &Policy) -> Policy {
+        self.merge(overlay, /*overlay_is_managed*/ false)
+    }
+
+    /// Requirements retain their own executable authority, independent of user mappings.
+    pub fn merge_requirements(&self, requirements: &Policy) -> Policy {
+        self.merge(requirements, /*overlay_is_managed*/ true)
+    }
+
+    fn merge(&self, overlay: &Policy, overlay_is_managed: bool) -> Policy {
         let mut combined_rules = self.rules_by_program.clone();
         for (program, rules) in overlay.rules_by_program.iter_all() {
             for rule in rules {
@@ -156,29 +234,33 @@ impl Policy {
         combined_network_rules.extend(overlay.network_rules.iter().cloned());
 
         let mut host_executables_by_name = self.host_executables_by_name.clone();
-        Arc::make_mut(&mut host_executables_by_name).extend(
-            overlay
-                .host_executables_by_name
-                .iter()
-                .map(|(name, paths)| (name.clone(), paths.clone())),
-        );
+        if !overlay.host_executables_by_name.is_empty() {
+            Arc::make_mut(&mut host_executables_by_name).extend(
+                overlay
+                    .host_executables_by_name
+                    .iter()
+                    .map(|(name, paths)| (name.clone(), paths.clone())),
+            );
+        }
 
-        let mut combined = Policy::from_shared_parts(
+        let mut managed = self.managed_basename_rules.clone();
+        managed.extend(overlay.managed_basename_rules.iter().copied());
+        if overlay_is_managed {
+            managed.extend(
+                overlay
+                    .basename_rules
+                    .iter_all()
+                    .flat_map(|(_, rules)| rules)
+                    .filter(|rule| rule.decision == Decision::Forbidden)
+                    .map(rule_id),
+            );
+        }
+        Self::from_parts_with_authority(
             combined_rules,
             combined_network_rules,
             host_executables_by_name,
-        );
-        combined.managed_basename_rules = self.managed_basename_rules.clone();
-        combined.managed_basename_rules.extend(overlay.managed_basename_rules.iter().cloned());
-        combined
-    }
-
-    /// Requirements retain their own executable authority, independent of user mappings.
-    pub fn merge_requirements(&self, requirements: &Policy) -> Policy {
-        let mut combined = self.merge_overlay(requirements);
-        combined.managed_basename_rules.extend(requirements.basename_rules.iter_all()
-            .flat_map(|(_, rules)| rules.iter().filter(|rule| rule.decision == Decision::Forbidden).cloned()));
-        combined
+            &managed,
+        )
     }
 
     /// Projects rules into the proxy's host-wide permissions. Protocol records the
@@ -364,9 +446,6 @@ impl Policy {
             return matched;
         };
         for rule in rules {
-            if !host_matches && !self.managed_basename_rules.iter().any(|managed| Arc::ptr_eq(managed, rule)) {
-                continue;
-            }
             // Rules keyed by this exact spelling were visited above.
             if rule.program() == first {
                 continue;
@@ -379,7 +458,10 @@ impl Policy {
             } else {
                 name == filename
             };
-            if applicable && rule.pattern.matches_args(&cmd[1..]) {
+            if applicable
+                && (host_matches || self.managed_basename_rules.contains(&rule_id(rule)))
+                && rule.pattern.matches_args(&cmd[1..])
+            {
                 matched = true;
                 if visit(rule, program.as_ref()) {
                     return true;
@@ -388,6 +470,10 @@ impl Policy {
         }
         matched
     }
+}
+
+fn rule_id(rule: &RuleRef) -> usize {
+    Arc::as_ptr(rule) as usize
 }
 
 fn render_pattern_token(token: &PatternToken) -> String {

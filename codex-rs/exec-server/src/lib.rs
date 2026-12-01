@@ -132,6 +132,7 @@ pub use protocol::FsOpenResponse;
 pub use protocol::FsReadBlockParams;
 pub use protocol::FsReadBlockResponse;
 pub use protocol::FsReadDirectoryEntry;
+pub use protocol::FsReadDirectoryPageInfo;
 pub use protocol::FsReadDirectoryParams;
 pub use protocol::FsReadDirectoryResponse;
 pub use protocol::FsReadFileBoundedParams;

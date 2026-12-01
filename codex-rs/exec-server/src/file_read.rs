@@ -8,6 +8,12 @@ use tokio::sync::Mutex;
 
 pub(crate) const MAX_OPEN_FILE_READS: usize = 128;
 
+/// Internal opt-in RPC using ordinary fs/readFile parameters. A null result
+/// means the probed path was not regular; errors keep their fs kind and carry
+/// the selected marker only after the regular-file probe succeeded.
+pub(crate) const FS_READ_REGULAR_FILE_METHOD: &str = "fs/readRegularFile";
+pub(crate) const FS_READ_REGULAR_FILE_SELECTED: &str = "regularFileSelected";
+
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct FileReadBlock {
     pub(crate) bytes: Vec<u8>,

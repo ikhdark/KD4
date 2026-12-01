@@ -11,6 +11,7 @@ use codex_protocol::protocol::HookRunStatus;
 use codex_protocol::protocol::HookRunSummary;
 use codex_protocol::protocol::HookScope;
 
+use super::ClaimedHandler;
 use super::CommandShell;
 use super::ConfiguredHandler;
 use super::command_runner::CommandRunResult;
@@ -23,56 +24,42 @@ pub(crate) struct ParsedHandler<T> {
     pub completion_order: usize,
 }
 
-pub(crate) fn select_handlers(
-    handlers: &[ConfiguredHandler],
+pub(crate) fn matching_handlers<'h, 'm>(
+    handlers: &'h [ConfiguredHandler],
     event_name: HookEventName,
-    matcher_input: Option<&str>,
-) -> Vec<ConfiguredHandler> {
-    let matcher_inputs = matcher_input.into_iter().collect::<Vec<_>>();
-    select_handlers_for_matcher_inputs(handlers, event_name, &matcher_inputs)
-}
-
-pub(crate) fn select_handlers_for_matcher_inputs(
-    handlers: &[ConfiguredHandler],
-    event_name: HookEventName,
-    matcher_inputs: &[&str],
-) -> Vec<ConfiguredHandler> {
-    matching_handlers_for_matcher_inputs(handlers, event_name, matcher_inputs)
-        .cloned()
-        .collect()
-}
-
-/// Borrows matching handlers so existence checks can stop at the first match
-/// without cloning commands, environments, paths, and compiled regex state.
-pub(crate) fn matching_handlers_for_matcher_inputs<'a>(
-    handlers: &'a [ConfiguredHandler],
-    event_name: HookEventName,
-    matcher_inputs: &'a [&str],
-) -> impl Iterator<Item = &'a ConfiguredHandler> {
-    // Check each configured handler once, even when several compatibility names
-    // match the same regex. A hook like `apply_patch|Write|Edit` should run a
-    // single time for one tool call, not once per matching alias.
+    matcher_input: Option<&'m str>,
+) -> impl Iterator<Item = &'h ConfiguredHandler> + use<'h, 'm> {
     handlers
         .iter()
-        .filter(move |handler| handler.event_name == event_name)
-        .filter(move |handler| {
-            if !crate::hook_event_supports_matcher(event_name) {
-                return true;
-            }
-            if matcher_inputs.is_empty() {
-                handler
-                    .matcher
-                    .as_ref()
-                    .is_none_or(|matcher| matcher.matches(None))
-            } else {
-                matcher_inputs.iter().any(|input| {
-                    handler
-                        .matcher
-                        .as_ref()
-                        .is_none_or(|matcher| matcher.matches(Some(input)))
-                })
-            }
-        })
+        .filter(move |handler| matches_handler(handler, event_name, matcher_input.as_slice()))
+}
+
+/// Check each configured handler once even when multiple compatibility names
+/// match it. The caller can preview or claim without copying the handler.
+pub(crate) fn matching_handlers_for_matcher_inputs<'h, 'm>(
+    handlers: &'h [ConfiguredHandler],
+    event_name: HookEventName,
+    matcher_inputs: &'m [&'m str],
+) -> impl Iterator<Item = &'h ConfiguredHandler> + use<'h, 'm> {
+    handlers
+        .iter()
+        .filter(move |handler| matches_handler(handler, event_name, matcher_inputs))
+}
+
+fn matches_handler(
+    handler: &ConfiguredHandler,
+    event_name: HookEventName,
+    matcher_inputs: &[&str],
+) -> bool {
+    handler.event_name == event_name
+        && (!crate::hook_event_supports_matcher(event_name)
+            || handler.matcher.as_ref().is_none_or(|matcher| {
+                if matcher_inputs.is_empty() {
+                    matcher.matches(None)
+                } else {
+                    matcher_inputs.iter().any(|input| matcher.matches(Some(input)))
+                }
+            }))
 }
 
 pub(crate) fn running_summary(handler: &ConfiguredHandler) -> HookRunSummary {
@@ -96,23 +83,35 @@ pub(crate) fn running_summary(handler: &ConfiguredHandler) -> HookRunSummary {
 
 pub(crate) async fn execute_handlers<T>(
     shell: &CommandShell,
-    handlers: Vec<ConfiguredHandler>,
+    handlers: Vec<ClaimedHandler<'_>>,
     input_json: String,
     cwd: &Path,
     turn_id: Option<String>,
     parse: fn(&ConfiguredHandler, CommandRunResult, Option<String>) -> ParsedHandler<T>,
 ) -> Vec<ParsedHandler<T>> {
+    let mcp_event = crate::mcp::SharedMcpEvent::new(&input_json);
     let mut pending = FuturesUnordered::new();
-    for (configured_order, handler) in handlers.into_iter().enumerate() {
+    for (configured_order, claimed) in handlers.into_iter().enumerate() {
         let input_json = input_json.as_str();
+        let mcp_event = &mcp_event;
         let turn_id = turn_id.clone();
         pending.push(async move {
+            let handler = claimed.handler;
+            let execution = &claimed.execution;
             let result = if let Some(target) = &handler.mcp_tool {
-                crate::mcp::run_mcp_tool(shell.mcp_executor.as_deref(), &handler, target, input_json).await
+                crate::mcp::run_mcp_tool(
+                    shell.mcp_executor.as_deref(),
+                    handler,
+                    target,
+                    mcp_event,
+                    execution,
+                )
+                .await
             } else {
-                run_command(shell, &handler, configured_order, input_json, cwd).await
+                run_command(shell, handler, configured_order, input_json, cwd, execution).await
             };
-            (configured_order, parse(&handler, result, turn_id))
+            drop(claimed);
+            (configured_order, parse(handler, result, turn_id))
         });
     }
 

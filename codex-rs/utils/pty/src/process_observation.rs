@@ -71,25 +71,71 @@ pub struct ProcessStartSnapshot {
     pub auxiliary_root_coverage: String,
 }
 
+#[derive(Debug)]
+struct RecordedRoot {
+    creation: Arc<ProcessStart>,
+    cleanup: RootCleanup,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct RootCleanup {
+    outcome: Option<&'static str>,
+    descendant: Option<DescendantCleanupObservation>,
+}
+
+#[derive(Debug, Default)]
+struct ProcessStartDetails {
+    roots: Vec<RecordedRoot>,
+    shared_instance_references: Vec<Arc<ProcessStart>>,
+}
+
 #[derive(Debug, Default)]
 pub struct ProcessStartRecorder {
     requested: AtomicU64,
     auxiliary: AtomicU64,
     dropped: AtomicU64,
-    details: Mutex<(Vec<ProcessStart>, Vec<ProcessStart>)>,
+    details: Mutex<ProcessStartDetails>,
 }
 
 impl ProcessStartRecorder {
     pub fn snapshot(&self) -> ProcessStartSnapshot {
         let details = self.details.try_lock().ok();
+        let requested_root_starts_observed = self.requested.load(Ordering::Acquire);
+        let auxiliary_root_starts_observed = self.auxiliary.load(Ordering::Acquire);
+        let dropped_details = self.dropped.load(Ordering::Acquire) + u64::from(details.is_none());
+
+        // Only clone pointers and copy cleanup facts while holding the lock.
+        // Materializing receipts can copy large environments, so do it after
+        // releasing the guard writers need to record births and cleanup.
+        let (roots, references) = details
+            .map(|details| {
+                let roots = details
+                    .roots
+                    .iter()
+                    .map(|root| (Arc::clone(&root.creation), root.cleanup))
+                    .collect::<Vec<_>>();
+                (roots, details.shared_instance_references.clone())
+            })
+            .unwrap_or_default();
         ProcessStartSnapshot {
             schema_version: 2,
             unobserved_launch_environment: None,
-            requested_root_starts_observed: self.requested.load(Ordering::Acquire),
-            auxiliary_root_starts_observed: self.auxiliary.load(Ordering::Acquire),
-            dropped_details: self.dropped.load(Ordering::Acquire) + u64::from(details.is_none()),
-            roots: details.as_ref().map(|d| d.0.clone()).unwrap_or_default(),
-            shared_instance_references: details.as_ref().map(|d| d.1.clone()).unwrap_or_default(),
+            requested_root_starts_observed,
+            auxiliary_root_starts_observed,
+            dropped_details,
+            roots: roots
+                .into_iter()
+                .map(|(creation, cleanup)| {
+                    let mut start = (*creation).clone();
+                    start.cleanup_observation = cleanup.outcome.map(str::to_owned);
+                    start.descendant_cleanup_observation = cleanup.descendant;
+                    start
+                })
+                .collect(),
+            shared_instance_references: references
+                .into_iter()
+                .map(|creation| (*creation).clone())
+                .collect(),
             descendant_starts: None,
             requested_root_coverage:
                 "instrumented_boundaries_only; late creation may outlive this snapshot".into(),
@@ -97,13 +143,48 @@ impl ProcessStartRecorder {
                 "instrumented_boundaries_only; uninstrumented producers unknown".into(),
         }
     }
+
+    fn record_birth(&self, creation: Arc<ProcessStart>) {
+        match creation.role {
+            ProcessRole::RequestedRoot => &self.requested,
+            ProcessRole::AuxiliaryRoot => &self.auxiliary,
+        }
+        .fetch_add(1, Ordering::Release);
+        if let Ok(mut details) = self.details.try_lock()
+            && details.roots.len() < DETAIL_LIMIT
+        {
+            details.roots.push(RecordedRoot {
+                creation,
+                cleanup: RootCleanup::default(),
+            });
+        } else {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn record_reference(&self, creation: &Arc<ProcessStart>) {
+        if let Ok(mut details) = self.details.try_lock() {
+            let references = &mut details.shared_instance_references;
+            if references
+                .iter()
+                .any(|reference| reference.instance_id == creation.instance_id)
+            {
+                return;
+            }
+            if references.len() < DETAIL_LIMIT {
+                references.push(Arc::clone(creation));
+                return;
+            }
+        }
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct ProcessObservationContext {
     recorder: Arc<ProcessStartRecorder>,
     execution_id: String,
-    environment: Option<crate::environment_receipt::LaunchEnvironment>,
+    environment: Option<Arc<crate::environment_receipt::LaunchEnvironment>>,
 }
 
 tokio::task_local! { static ACTIVE: ProcessObservationContext; }
@@ -129,7 +210,7 @@ impl ProcessObservationContext {
     pub fn snapshot(&self) -> ProcessStartSnapshot {
         let mut snapshot = self.recorder.snapshot();
         if snapshot.roots.iter().all(|root| root.environment.is_none()) {
-            snapshot.unobserved_launch_environment = self.environment.clone();
+            snapshot.unobserved_launch_environment = self.environment.as_deref().cloned();
         }
         snapshot
     }
@@ -139,7 +220,7 @@ impl ProcessObservationContext {
     ) -> F::Output {
         match Self::current() {
             Some(mut context) => {
-                context.environment = Some(environment);
+                context.environment = Some(Arc::new(environment));
                 context.scope(future).await
             }
             None => future.await,
@@ -160,9 +241,9 @@ impl ProcessObservationContext {
 #[derive(Debug, Clone, Default)]
 pub struct ObservedProcess {
     instance_id: String,
-    /// Shared by clones so a pre-started root adopted by a later scope routes
-    /// its cleanup evidence to that scope.
-    recorder: Arc<Mutex<Weak<ProcessStartRecorder>>>,
+    /// Shared by clones so cleanup goes to the original observer. A dead
+    /// recorder is still a historical binding, not an unobserved process.
+    recorder: Arc<Mutex<Option<Weak<ProcessStartRecorder>>>>,
     creation: Option<Arc<ProcessStart>>,
 }
 
@@ -170,9 +251,9 @@ impl ObservedProcess {
     /// Attribute a pre-started root, created outside any scope, to the current
     /// scope when its launch is handed to that scope's call: one start of its
     /// role with this scope's environment, executable identity and execution
-    /// ID, the original creation time and the hand-off time. Later cleanup
-    /// evidence is recorded in this scope. No-op without a creation record,
-    /// without a current scope, or when the root was already observed by one.
+    /// ID, the original creation time and the hand-off time. Cleanup stays
+    /// with the scope that recorded the birth. A later scope gets only a
+    /// reference, even if the original recorder no longer exists.
     pub fn adopt_into_current_scope(&self) {
         let (Some(creation), Some(context)) =
             (self.creation.as_ref(), ProcessObservationContext::current())
@@ -183,14 +264,21 @@ impl ObservedProcess {
             context.recorder.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        if binding.upgrade().is_some() {
+        let current = Arc::downgrade(&context.recorder);
+        if let Some(previous) = binding.as_ref() {
+            let is_new_scope = !previous.ptr_eq(&current);
+            drop(binding);
+            if is_new_scope {
+                context.recorder.record_reference(creation);
+            }
             return;
         }
         let mut start = (**creation).clone();
         start.environment = context
             .environment
-            .clone()
-            .filter(|_| start.role == ProcessRole::RequestedRoot);
+            .as_deref()
+            .filter(|_| start.role == ProcessRole::RequestedRoot)
+            .cloned();
         start.resolved_executable = start
             .environment
             .as_ref()
@@ -202,72 +290,45 @@ impl ObservedProcess {
         );
         start.execution_id = Some(context.execution_id.clone());
         start.handoff_at_unix_ms = Some(unix_ms());
-        match start.role {
-            ProcessRole::RequestedRoot => &context.recorder.requested,
-            ProcessRole::AuxiliaryRoot => &context.recorder.auxiliary,
-        }
-        .fetch_add(1, Ordering::Release);
-        if let Ok(mut details) = context.recorder.details.try_lock()
-            && details.0.len() < DETAIL_LIMIT
-        {
-            details.0.push(start);
-        } else {
-            context.recorder.dropped.fetch_add(1, Ordering::Relaxed);
-        }
-        *binding = Arc::downgrade(&context.recorder);
+        context.recorder.record_birth(Arc::new(start));
+        *binding = Some(current);
     }
 
     /// Shared service references are not process births.
     pub fn reference(&self) {
-        let Some(creation) = self.creation.as_ref() else {
-            return;
-        };
-        if let Some(context) = ProcessObservationContext::current() {
-            if let Ok(mut details) = context.recorder.details.try_lock() {
-                if details
-                    .1
-                    .iter()
-                    .any(|reference| reference.instance_id == self.instance_id)
-                {
-                    return;
-                }
-                if details.1.len() < DETAIL_LIMIT {
-                    details.1.push((**creation).clone());
-                } else {
-                    context.recorder.dropped.fetch_add(1, Ordering::Relaxed);
-                }
-            } else {
-                context.recorder.dropped.fetch_add(1, Ordering::Relaxed);
-            }
+        if let (Some(creation), Some(context)) =
+            (self.creation.as_ref(), ProcessObservationContext::current())
+        {
+            context.recorder.record_reference(creation);
         }
     }
+
     /// Separate evidence: dropping a handle is not proof of cleanup/reaping.
     pub fn cleanup_observed(&self, outcome: &'static str) {
-        self.update_start(|start| start.cleanup_observation = Some(outcome.into()));
+        self.update_cleanup(|cleanup| cleanup.outcome = Some(outcome));
     }
 
     #[cfg(windows)]
     pub(crate) fn contained_windows_job_emptied(&self) {
-        self.update_start(|start| {
-            start.descendant_cleanup_observation =
-                Some(DescendantCleanupObservation::ContainedWindowsJobEmpty);
+        self.update_cleanup(|cleanup| {
+            cleanup.descendant = Some(DescendantCleanupObservation::ContainedWindowsJobEmpty);
         });
     }
 
-    fn update_start(&self, update: impl FnOnce(&mut ProcessStart)) {
+    fn update_cleanup(&self, update: impl FnOnce(&mut RootCleanup)) {
         let recorder = self
             .recorder
             .lock()
             .ok()
-            .and_then(|recorder| recorder.upgrade());
+            .and_then(|binding| binding.as_ref().and_then(Weak::upgrade));
         if let Some(recorder) = recorder {
             if let Ok(mut details) = recorder.details.try_lock() {
-                if let Some(start) = details
-                    .0
+                if let Some(root) = details
+                    .roots
                     .iter_mut()
-                    .find(|start| start.instance_id == self.instance_id)
+                    .find(|root| root.creation.instance_id == self.instance_id)
                 {
-                    update(start);
+                    update(&mut root.cleanup);
                 }
             } else {
                 recorder.dropped.fetch_add(1, Ordering::Relaxed);
@@ -290,8 +351,11 @@ pub fn observe_process_start(
         *RECORDER_ID,
         NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed)
     );
-    let environment = context.as_ref().filter(|_| role == ProcessRole::RequestedRoot)
-        .and_then(|context| context.environment.clone());
+    let environment = context
+        .as_ref()
+        .filter(|_| role == ProcessRole::RequestedRoot)
+        .and_then(|context| context.environment.as_deref())
+        .cloned();
     let resolved_executable = context.as_ref().filter(|context| context.environment.is_some())
         .and_then(|_| os_pid.and_then(crate::environment_receipt::executable_for_pid));
     let start = ProcessStart {
@@ -319,31 +383,17 @@ pub fn observe_process_start(
     };
     // Keep birth/cleanup observation memory-only: logging or filesystem I/O at
     // this boundary must not delay containment, cleanup, or process delivery.
-    let creation = Some(Arc::new(start.clone()));
+    let creation = Arc::new(start);
     let recorder = Arc::new(Mutex::new(
-        context
-            .as_ref()
-            .map(|c| Arc::downgrade(&c.recorder))
-            .unwrap_or_default(),
+        context.as_ref().map(|c| Arc::downgrade(&c.recorder)),
     ));
     if let Some(context) = context {
-        match role {
-            ProcessRole::RequestedRoot => &context.recorder.requested,
-            ProcessRole::AuxiliaryRoot => &context.recorder.auxiliary,
-        }
-        .fetch_add(1, Ordering::Release);
-        if let Ok(mut details) = context.recorder.details.try_lock()
-            && details.0.len() < DETAIL_LIMIT
-        {
-            details.0.push(start);
-        } else {
-            context.recorder.dropped.fetch_add(1, Ordering::Relaxed);
-        }
+        context.recorder.record_birth(Arc::clone(&creation));
     }
     ObservedProcess {
         instance_id,
         recorder,
-        creation,
+        creation: Some(creation),
     }
 }
 

@@ -12,7 +12,7 @@ use serde_json::json;
 use crate::FunctionCallError;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
-use crate::tools::handlers::git_inspection::git_read_output;
+use crate::tools::handlers::git_inspection::git_observation_output;
 use crate::tools::handlers::git_inspection::prepare_git_read;
 use crate::tools::handlers::parse_arguments;
 use crate::tools::registry::CoreToolRuntime;
@@ -54,7 +54,7 @@ impl ToolExecutor<ToolInvocation> for GitBlameHandler {
         let nullable_string = json!({"type":["string","null"]});
         ToolSpec::Function(ResponsesApiTool {
             name: "git_blame".into(),
-            description: "Secondary Git attribution for one repository-root-relative regular UTF-8 file and a one-based inclusive line range (maximum 200 lines; file limit 8 MiB). revision defaults to HEAD and resolves once to an immutable commit. source:revision (default) blames that committed blob, ignoring working-tree edits; source:working_tree captures current bytes and blames them against that resolved commit with Git's built-in EOL normalization (as git_diff), following index-tracked renames and marking changed/new lines working_tree with no commit attribution. Working-tree attribution is explicitly unavailable for files with filter/working-tree-encoding/ident attributes or a path .gitattributes present in the index but missing or unreadable in the working tree, during a merge, or for untracked paths that are not exactly a file of this repository (case, symlinked directory, submodule). blob_oid identifies the blamed content (after EOL normalization); working-tree blobs are not written to Git and may not remain current. Groups bind final ranges to original paths/line starts and commit IDs; zero-OID pseudo-commits are never committed authorship. Missing repositories/revisions/objects/files or exhausted history are explicit unavailable_reason, not clean/no-change results. Boundary commits with unavailable parents are unavailable_history, not definitive origins; true roots remain committed. range_complete measures requested-line coverage; history_complete is separate. No fetching, filters/textconv, hooks, writes to the repository or author-intent inference. Local environments with full disk read access only. This does not read source text for review coverage: use read_file (with the returned commit_oid for committed source) and prioritize missing source reads over blame.".into(),
+            description: "Secondary Git attribution for one repository-root-relative regular UTF-8 file and a one-based inclusive line range (maximum 200 lines; file limit 8 MiB). revision defaults to HEAD and resolves once to an immutable commit. source:revision (default) blames that committed blob, ignoring working-tree edits; source:working_tree captures current bytes and blames them against that resolved commit with Git's built-in EOL normalization (as git_diff), following index-tracked renames and marking changed/new lines working_tree with no commit attribution. Working-tree attribution is explicitly unavailable for files with filter/working-tree-encoding/ident attributes or a path .gitattributes present in the index but missing or unreadable in the working tree, during a merge, or for untracked paths that are not exactly a file of this repository (case, symlinked directory, submodule). blob_oid identifies the blamed content (after EOL normalization); working-tree blobs are not written to Git and may not remain current. Groups bind final ranges to original paths/line starts and commit IDs; zero-OID pseudo-commits are never committed authorship. Missing repositories/revisions/objects/files or exhausted history are explicit unavailable_reason, not clean/no-change results. Boundary commits with unavailable parents are unavailable_history, not definitive origins; true roots remain committed. range_complete measures requested-line coverage; history_complete is separate. No fetching, filters/textconv, hooks, writes to the repository or author-intent inference. Local environments with full disk read access only. This does not read source text for review coverage: use read_file (with the returned commit_oid for committed source) and prioritize missing source reads over blame. Oversized direct results retain the exact attribution observation, not source bytes.".into(),
             strict: false,
             defer_loading: None,
             parameters: JsonSchema::object(BTreeMap::from([
@@ -65,7 +65,7 @@ impl ToolExecutor<ToolInvocation> for GitBlameHandler {
                 ("source".into(), JsonSchema { enum_values: Some(vec!["revision".into(), "working_tree".into()]), ..JsonSchema::string(Some("Default revision; working_tree explicitly opts into captured uncommitted bytes.".into())) }),
                 ("environment_id".into(), JsonSchema::string(Some("Selected local execution environment.".into()))),
             ]), Some(vec!["path".into(), "start".into(), "end".into()]), Some(false.into())),
-            output_schema: Some(json!({"type":"object","additionalProperties":false,"properties":{
+            output_schema: Some(crate::tools::context::exact_or_retained_output_schema(json!({"type":"object","additionalProperties":false,"properties":{
                 "environment_id":{"type":"string"},"repository_root":nullable_string,"path":{"type":"string"},"revision":{"type":"string"},
                 "source":{"type":"string","enum":["revision","working_tree"]},
                 "commit_oid":nullable_string,"blob_oid":nullable_string,"range":range,
@@ -76,7 +76,7 @@ impl ToolExecutor<ToolInvocation> for GitBlameHandler {
                     "commit_oid":nullable_string,"original_path":nullable_string,
                     "original_start":{"type":["integer","null"],"minimum":1},"boundary":{"type":"boolean"}
                 },"required":["range","attribution","commit_oid","original_start","original_path","boundary"]}}
-            },"required":["environment_id","repository_root","path","revision","source","commit_oid","blob_oid","range","range_complete","history_complete","groups","unavailable_reason"]}).into()),
+            },"required":["environment_id","repository_root","path","revision","source","commit_oid","blob_oid","range","range_complete","history_complete","groups","unavailable_reason"]})).into()),
         })
     }
 
@@ -116,12 +116,7 @@ impl ToolExecutor<ToolInvocation> for GitBlameHandler {
             };
             let output = serde_json::to_value(result)
                 .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
-            git_read_output(
-                output,
-                &environment.environment_id,
-                &invocation,
-                || "git_blame result exceeds the current model delivery budget; nothing was delivered. Request a smaller line range.".into(),
-            )
+            git_observation_output(output, &environment.environment_id, &invocation).await
         };
         // Like `git_status`, a read-only Git observation leaves no effects.
         Box::pin(async move {

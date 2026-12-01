@@ -280,6 +280,7 @@ async fn run_connection_with_shutdown(
                             );
                         let filesystem_read = initialized && matches!(method,
                             crate::protocol::FS_READ_FILE_METHOD
+                                | crate::file_read::FS_READ_REGULAR_FILE_METHOD
                                 | crate::protocol::FS_READ_FILE_BOUNDED_METHOD
                                 | crate::protocol::FS_READ_BLOCK_METHOD
                                 | crate::protocol::FS_GET_METADATA_METHOD
@@ -342,6 +343,40 @@ async fn run_connection_with_shutdown(
                             }
                             continue;
                         }
+                        let stdin_pending = if initialized && method == crate::protocol::EXEC_WRITE_METHOD {
+                            let encoded = request.params.as_ref()
+                                .and_then(|params| params.get("chunk"))
+                                .and_then(serde_json::Value::as_str);
+                            match encoded {
+                                Some(chunk) if chunk.len() > crate::local_process::MAX_STDIN_CHUNK_BYTES.div_ceil(3) * 4 =>
+                                    Err(crate::rpc::invalid_params(
+                                        "stdin chunk exceeds the 1 MiB limit; input was not accepted".into(),
+                                    )),
+                                // Charge the queued wire string and space for
+                                // decoding before routing materializes a Vec.
+                                Some(chunk) => crate::local_process::reserve_pending_stdin(
+                                    chunk.len() + chunk.len().div_ceil(4) * 3,
+                                ).map(Some),
+                                // Malformed requests keep the normal router error.
+                                None => Ok(None),
+                            }
+                        } else {
+                            Ok(None)
+                        };
+                        let stdin_pending = match stdin_pending {
+                            Ok(permit) => permit,
+                            Err(error) => {
+                                request_metrics.set_result("rejected_stdin_admission");
+                                if send_outbound(
+                                    &outgoing_tx,
+                                    RpcServerOutboundMessage::Error { request_id: request.id, error },
+                                    &cancelled,
+                                ).await.is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
                         // Reserve HTTP identity before spawning: cancellation may
                         // arrive before the spawned request starts running.
                         let process_id = request.params.as_ref()
@@ -656,7 +691,10 @@ async fn run_connection_with_shutdown(
                         } else {
                             route(Arc::clone(&handler), request)
                         };
-                        let response = response.instrument(request_span.clone());
+                        let response = async move {
+                            let _stdin_pending = stdin_pending;
+                            response.await
+                        }.instrument(request_span.clone());
                         let request_cancelled = cancelled.clone();
                         let outgoing_tx = outgoing_tx.clone();
                         let read_capacity = filesystem_read.then(|| Arc::clone(&filesystem_capacity));

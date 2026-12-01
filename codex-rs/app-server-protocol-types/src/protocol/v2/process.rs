@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use ts_rs::TS;
 
 use super::PtyTerminalSize;
+use super::command_exec::ExactOutputBase64;
 
 /// PTY size in character cells for `process/spawn` PTY sessions.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
@@ -177,6 +178,7 @@ pub struct ProcessOutputDeltaNotification {
     /// Output stream this chunk belongs to.
     pub stream: ProcessOutputStream,
     /// Base64-encoded output bytes.
+    #[schemars(with = "ExactOutputBase64")]
     pub delta_base64: String,
     /// True on the final streamed chunk for this stream when output was
     /// truncated by `outputBytesCap`.
@@ -213,9 +215,11 @@ pub struct ProcessExitedNotification {
     /// Exact undelivered stdout suffix, appended after streamed raw deltas.
     /// When present use these bytes, not the lossy legacy text projection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<ExactOutputBase64>")]
     #[ts(optional)]
     pub stdout_base64: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<ExactOutputBase64>")]
     #[ts(optional)]
     pub stderr_base64: Option<String>,
     /// Root exit does not establish output EOF; post-exit drain is bounded

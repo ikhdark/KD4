@@ -37,6 +37,7 @@ pub const MAX_PROMPT_IMAGE_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_IMAGE_CACHE_BYTES: usize = MAX_PROMPT_IMAGE_SOURCE_BYTES;
 const MAX_IMAGE_PROCESSING_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_IMAGE_METADATA_BYTES: u64 = 16 * 1024 * 1024;
+const IMAGE_METADATA_WORKING_SET_BYTES: u64 = 2 * MAX_IMAGE_METADATA_BYTES;
 
 pub mod error;
 
@@ -148,6 +149,15 @@ type ImageCache = BlockingLruCache<ImageCacheKey, EncodedImage>;
 static IMAGE_CACHE: LazyLock<ImageCache> =
     LazyLock::new(|| BlockingLruCache::new(NonZeroUsize::new(32).unwrap_or(NonZeroUsize::MIN)));
 
+fn validate_resize_mode(mode: PromptImageMode) -> Result<(), ImageProcessingError> {
+    if let PromptImageMode::ResizeWithLimits(limits) = mode
+        && (limits.max_dimension == 0 || limits.max_patches == 0)
+    {
+        return Err(ImageProcessingError::InvalidResizeLimits);
+    }
+    Ok(())
+}
+
 pub fn load_for_prompt_bytes(
     path: &Path,
     file_bytes: Vec<u8>,
@@ -160,11 +170,7 @@ pub fn load_for_prompt_bytes(
             max: MAX_PROMPT_IMAGE_SOURCE_BYTES,
         });
     }
-    if let PromptImageMode::ResizeWithLimits(limits) = mode
-        && (limits.max_dimension == 0 || limits.max_patches == 0)
-    {
-        return Err(ImageProcessingError::InvalidResizeLimits);
-    }
+    validate_resize_mode(mode)?;
     let path_buf = path.to_path_buf();
 
     let key = ImageCacheKey {
@@ -221,10 +227,26 @@ pub fn load_for_prompt_bytes(
             }
             PromptImageMode::Original => (width, height),
         };
-        let transform = target != (width, height) || !format.is_some_and(can_preserve_source_bytes);
+        let preserved_format = format
+            .filter(|format| target == source_dimensions && can_preserve_source_bytes(*format));
+        let transform = preserved_format.is_none();
         let decoded_bytes = decoder.total_bytes();
         let color = decoder.color_type();
-        let source_bytes = file_bytes.len();
+        let source_bytes = file_bytes.capacity();
+        let compressed_bytes = file_bytes.len() as u64;
+        // image 0.25's JPEG decoder owns a compressed copy while decoding pixels.
+        // That copy is gone before resizing or moving the original into its Arc.
+        if guessed_format == ImageFormat::Jpeg {
+            let decode_bytes = decoded_bytes
+                .saturating_add(source_bytes as u64)
+                .saturating_add(compressed_bytes)
+                .saturating_add(IMAGE_METADATA_WORKING_SET_BYTES);
+            check_working_set(decode_bytes, MAX_IMAGE_PROCESSING_BYTES)?;
+        }
+        if preserved_format.is_some() {
+            let transfer_bytes = (source_bytes as u64).saturating_add(compressed_bytes);
+            check_working_set(transfer_bytes, MAX_IMAGE_PROCESSING_BYTES)?;
+        }
         check_processing_budget(
             decoded_bytes,
             color,
@@ -275,6 +297,19 @@ pub fn load_for_prompt_bytes(
         }
         let dynamic = DynamicImage::from_decoder(decoder)
             .map_err(|source| ImageProcessingError::decode_error(&path_buf, source))?;
+        if let Some(format) = preserved_format {
+            // Decoding validates the default pixels, but only the original bytes
+            // are returned. Release those pixels before the Vec-to-Arc copy.
+            drop(dynamic);
+            return Ok(EncodedImage {
+                bytes: file_bytes.into(),
+                mime: format_to_mime(format),
+                width,
+                height,
+                source_dimensions,
+                animation_present,
+            });
+        }
 
         let target_dimensions = if target != (width, height) {
             let opaque = is_opaque(&dynamic);
@@ -316,27 +351,15 @@ pub fn load_for_prompt_bytes(
                 animation_present,
             }
         } else {
-            if let Some(format) = format.filter(|format| can_preserve_source_bytes(*format)) {
-                let mime = format_to_mime(format);
-                EncodedImage {
-                    bytes: file_bytes.into(),
-                    mime,
-                    width,
-                    height,
-                    source_dimensions,
-                    animation_present,
-                }
-            } else {
-                let (bytes, output_format) = encode_image(&dynamic, ImageFormat::Png, metadata)?;
-                let mime = format_to_mime(output_format);
-                EncodedImage {
-                    bytes: bytes.into(),
-                    mime,
-                    width,
-                    height,
-                    source_dimensions,
-                    animation_present,
-                }
+            let (bytes, output_format) = encode_image(&dynamic, ImageFormat::Png, metadata)?;
+            let mime = format_to_mime(output_format);
+            EncodedImage {
+                bytes: bytes.into(),
+                mime,
+                width,
+                height,
+                source_dimensions,
+                animation_present,
             }
         };
 
@@ -364,7 +387,7 @@ fn check_processing_budget(
         let output = pixels.checked_mul(u64::from(color.bytes_per_pixel()))?;
         let mut total = live_bytes
             .checked_add(source_bytes as u64)?
-            .checked_add(MAX_IMAGE_METADATA_BYTES.checked_mul(2)?)?;
+            .checked_add(IMAGE_METADATA_WORKING_SET_BYTES)?;
         if source != target {
             total = total
                 .checked_add(
@@ -380,6 +403,10 @@ fn check_processing_budget(
         Some(total)
     })()
     .unwrap_or(u64::MAX);
+    check_working_set(estimate, max_bytes)
+}
+
+fn check_working_set(estimate: u64, max_bytes: u64) -> Result<(), ImageProcessingError> {
     if estimate > max_bytes {
         return Err(ImageProcessingError::ImageTooLarge {
             representation: "processing working set",
@@ -451,24 +478,9 @@ pub fn prompt_image_dimensions(bytes: &[u8]) -> image::ImageResult<(u32, u32)> {
 }
 
 pub fn prompt_image_dimensions_from_path(path: &Path) -> image::ImageResult<(u32, u32)> {
-    let metadata = std::fs::metadata(path)?;
-    inspect_image_source(&metadata)?;
-    let mut file = std::fs::File::open(path)?;
-    // The pathname gate above only selects the file: validate the opened object
-    // itself, then sniff, bound and decode that same descriptor.
-    inspect_image_source(&file.metadata()?)?;
-    let mut reader = ImageReader::new(std::io::BufReader::new(&mut file)).with_guessed_format()?;
-    if reader.format() == Some(ImageFormat::Png) {
-        drop(reader);
-        std::io::Seek::rewind(&mut file)?;
-        // Inspect the bounded source, not just its header: png intentionally
-        // suppresses ICC decompression-limit errors as optional metadata damage.
-        return prompt_image_dimensions(&read_opened_image_source(&mut file)?);
-    }
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(MAX_IMAGE_METADATA_BYTES);
-    reader.limits(limits);
-    reader.into_dimensions()
+    // Decoder construction can read past the header (JPEG reads to EOF).
+    // Acquire the same bounded, stable snapshot for every format.
+    prompt_image_dimensions(&read_image_source(path)?)
 }
 
 fn cache_image(cache: &ImageCache, key: ImageCacheKey, image: EncodedImage, byte_capacity: usize) {
@@ -496,6 +508,7 @@ pub fn load_data_url_for_prompt(
     image_url: &str,
     mode: PromptImageMode,
 ) -> Result<EncodedImage, ImageProcessingError> {
+    validate_resize_mode(mode)?;
     let rest = image_url
         .get(..DATA_URL_PREFIX.len())
         .filter(|prefix| prefix.eq_ignore_ascii_case(DATA_URL_PREFIX))

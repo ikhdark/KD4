@@ -1,13 +1,17 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use codex_mcp::CODEX_APPS_MCP_SERVER_NAME;
+use codex_mcp::McpResourcePage;
 use codex_protocol::mcp::Resource;
 use codex_protocol::mcp::ResourceContent;
+use tokio::time::Instant;
 use url::Url;
 
 use crate::catalog::SkillAuthority;
 use crate::catalog::SkillCatalog;
 use crate::catalog::SkillCatalogEntry;
+use crate::catalog::SkillDiscoveryContinuation;
 use crate::catalog::SkillPackageId;
 use crate::catalog::SkillProviderError;
 use crate::catalog::SkillProviderErrorKind;
@@ -23,14 +27,39 @@ const ORCHESTRATOR_SKILL_MIME_TYPE: &str = "mcp/skill";
 const ORCHESTRATOR_SKILL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 const ORCHESTRATOR_SKILL_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RESOURCE_PAGES: usize = 10;
+const MAX_RAW_RESOURCE_RECORDS: usize = 512;
 const MAX_ORCHESTRATOR_SKILLS: usize = 100;
+const MAX_NORMALIZATION_INPUT_BYTES: usize = 16 * 1024;
 const MAX_SKILL_NAME_CHARS: usize = 64;
 const MAX_QUALIFIED_SKILL_NAME_CHARS: usize = 128;
 const MAX_SKILL_PACKAGE_URI_CHARS: usize = 1_024;
 const MAX_SKILL_RESOURCE_URI_CHARS: usize = 2_048;
 const MAX_SKILL_RESOURCE_CONTENT_BYTES: usize = 1024 * 1024;
+const DISCOVERY_TIMEOUT_WARNING: &str =
+    "Orchestrator skill discovery timed out; continue listing to retry.";
 const SKIPPED_RESOURCE_WARNING_PREFIX: &str = "Skipped ";
 const SKIPPED_RESOURCE_WARNING_SUFFIX: &str = " malformed orchestrator skill resources.";
+
+/// Shared raw page retained while its unconsumed suffix belongs to a continuation.
+#[derive(Clone)]
+pub(crate) struct OrchestratorResourcePage(Arc<McpResourcePage>);
+
+impl PartialEq for OrchestratorResourcePage {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for OrchestratorResourcePage {}
+
+impl std::fmt::Debug for OrchestratorResourcePage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OrchestratorResourcePage")
+            .field("resource_count", &self.0.resources.len())
+            .finish_non_exhaustive()
+    }
+}
 
 /// Discovers and reads skills owned by the orchestrator.
 ///
@@ -59,21 +88,37 @@ impl OrchestratorSkillProvider {
     }
 }
 
+async fn discover_catalog(query: SkillListQuery, deadline: Instant) -> SkillCatalog {
+    let Some(client) = query.mcp_resources else {
+        return SkillCatalog::default();
+    };
+    if !client.has_server(CODEX_APPS_MCP_SERVER_NAME).await {
+        return SkillCatalog::default();
+    }
+
+    discover(query.continuation, deadline, |cursor| {
+        client.list_resources(CODEX_APPS_MCP_SERVER_NAME, cursor)
+    })
+    .await
+}
+
 impl SkillProvider for OrchestratorSkillProvider {
     fn list(&self, query: SkillListQuery) -> SkillProviderFuture<'_, SkillCatalog> {
         Box::pin(async move {
-            let Some(client) = query.mcp_resources else {
-                return Ok(SkillCatalog::default());
-            };
-            if !client.has_server(CODEX_APPS_MCP_SERVER_NAME).await {
-                return Ok(SkillCatalog::default());
-            }
-
-            Ok(discover(query.continuation, |cursor| {
-                client.list_resources(CODEX_APPS_MCP_SERVER_NAME, cursor)
-            })
+            Ok(discover_catalog(
+                query,
+                Instant::now() + ORCHESTRATOR_SKILL_DISCOVERY_TIMEOUT,
+            )
             .await)
         })
+    }
+
+    fn list_shared_until(
+        &self,
+        query: SkillListQuery,
+        deadline: Instant,
+    ) -> SkillProviderFuture<'_, Arc<SkillCatalog>> {
+        Box::pin(async move { Ok(Arc::new(discover_catalog(query, deadline).await)) })
     }
 
     fn read(&self, request: SkillReadRequest) -> SkillProviderFuture<'_, SkillReadResult> {
@@ -149,14 +194,14 @@ impl SkillProvider for OrchestratorSkillProvider {
 }
 
 async fn discover<F, Fut, E>(
-    continuation: Option<crate::catalog::SkillDiscoveryContinuation>,
+    continuation: Option<SkillDiscoveryContinuation>,
+    discovery_deadline: Instant,
     mut list_page: F,
 ) -> SkillCatalog
 where
     F: FnMut(Option<String>) -> Fut,
-    Fut: std::future::Future<Output = Result<codex_mcp::McpResourcePage, E>>,
+    Fut: std::future::Future<Output = Result<McpResourcePage, E>>,
 {
-    let discovery_deadline = tokio::time::Instant::now() + ORCHESTRATOR_SKILL_DISCOVERY_TIMEOUT;
     let mut catalog = SkillCatalog::default();
     let mut progress = continuation.unwrap_or_default();
     // Detect loops within one bounded attempt, not across explicit retries.
@@ -165,70 +210,84 @@ where
         progress.blocked = false;
         progress.seen_cursors.clear();
     }
-    let mut skill_resources_seen = 0usize;
-    let mut skipped_resources = 0usize;
-    for page_index in 0..MAX_RESOURCE_PAGES {
-        let page =
+    let mut pages_fetched = 0;
+    let mut raw_resources_seen = 0;
+    let mut skill_resources_seen = 0;
+    let mut skipped_resources = 0;
+    let has_more = 'discovery: loop {
+        if Instant::now() >= discovery_deadline {
+            catalog.warnings.push(DISCOVERY_TIMEOUT_WARNING.to_string());
+            break true;
+        }
+        if progress.pending_page.is_none() {
+            if pages_fetched == MAX_RESOURCE_PAGES
+                || raw_resources_seen == MAX_RAW_RESOURCE_RECORDS
+                || skill_resources_seen == MAX_ORCHESTRATOR_SKILLS
+            {
+                break true;
+            }
             match tokio::time::timeout_at(discovery_deadline, list_page(progress.cursor.clone()))
                 .await
             {
-                Ok(result) => result.map_err(|_| {
-                    SkillProviderError::new(
-                        "Orchestrator skill discovery is unavailable; continue listing to retry.",
-                    )
-                    .with_kind(SkillProviderErrorKind::Transport)
-                }),
-                Err(_) => Err(SkillProviderError::new(
-                    "Orchestrator skill discovery timed out; continue listing to retry.",
-                )
-                .with_kind(SkillProviderErrorKind::Timeout)),
-            };
-        let result = match page {
-            Ok(result) => result,
-            Err(error) => {
-                catalog.warnings.push(error.message);
-                catalog.continuation = Some(progress);
-                break;
-            }
-        };
-        for (index, resource) in result
-            .resources
-            .iter()
-            .enumerate()
-            .skip(progress.resource_offset)
-        {
-            if resource.mime_type.as_deref() != Some(ORCHESTRATOR_SKILL_MIME_TYPE) {
-                continue;
-            }
-            if skill_resources_seen == MAX_ORCHESTRATOR_SKILLS {
-                progress.resource_offset = index;
-                catalog.continuation = Some(progress.clone());
-                break;
-            }
-            skill_resources_seen += 1;
-            match catalog_entry_from_resource(resource) {
-                Some(entry) => catalog.push_entry(entry),
-                None => skipped_resources += 1,
+                Ok(Ok(page)) => {
+                    pages_fetched += 1;
+                    progress.pending_page = Some(OrchestratorResourcePage(Arc::new(page)));
+                }
+                Ok(Err(_)) => {
+                    catalog.warnings.push(
+                        "Orchestrator skill discovery is unavailable; continue listing to retry."
+                            .to_string(),
+                    );
+                    break true;
+                }
+                Err(_) => {
+                    catalog.warnings.push(DISCOVERY_TIMEOUT_WARNING.to_string());
+                    break true;
+                }
             }
         }
-        if catalog.continuation.is_some() {
-            break;
-        }
-        let Some(next_cursor) = result.next_cursor else {
-            break;
+
+        let Some(OrchestratorResourcePage(page)) = progress.pending_page.as_ref() else {
+            unreachable!("set after successful fetch");
         };
+        while let Some(resource) = page.resources.get(progress.resource_offset) {
+            if Instant::now() >= discovery_deadline {
+                catalog.warnings.push(DISCOVERY_TIMEOUT_WARNING.to_string());
+                break 'discovery true;
+            }
+            if raw_resources_seen == MAX_RAW_RESOURCE_RECORDS {
+                break 'discovery true;
+            }
+            let is_skill = resource.mime_type.as_deref() == Some(ORCHESTRATOR_SKILL_MIME_TYPE);
+            if is_skill && skill_resources_seen == MAX_ORCHESTRATOR_SKILLS {
+                break 'discovery true;
+            }
+            progress.resource_offset += 1;
+            raw_resources_seen += 1;
+
+            if is_skill {
+                skill_resources_seen += 1;
+                match catalog_entry_from_resource(resource) {
+                    Some(entry) => catalog.push_entry(entry),
+                    None => skipped_resources += 1,
+                }
+            }
+        }
+
+        let Some(next_cursor) = page.next_cursor.clone() else {
+            break false;
+        };
+        progress.pending_page = None;
+        progress.resource_offset = 0;
         if !progress.seen_cursors.insert(next_cursor.clone()) {
             catalog.warnings.push("Orchestrator skill pagination repeated a cursor; discovery cannot advance on this provider response.".to_string());
             progress.blocked = true;
-            catalog.continuation = Some(progress);
-            break;
+            break true;
         }
         progress.cursor = Some(next_cursor);
-        progress.resource_offset = 0;
-        if page_index + 1 == MAX_RESOURCE_PAGES || skill_resources_seen == MAX_ORCHESTRATOR_SKILLS {
-            catalog.continuation = Some(progress);
-            break;
-        }
+    };
+    if has_more {
+        catalog.continuation = Some(progress);
     }
     if catalog.discovery_blocked() {
         catalog.warnings.push("Orchestrator skill discovery stopped on repeated pagination. Known skills remain available; follow skills.list next_cursor to retry.".to_string());
@@ -236,6 +295,7 @@ where
         catalog.warnings.push("Orchestrator skill discovery is incomplete. Follow skills.list next_cursor to continue discovery.".to_string());
     }
     if skipped_resources > 0 {
+        catalog.discovery_incomplete = true;
         catalog
             .warnings
             .push(OrchestratorSkillProvider::skipped_resource_warning(skipped_resources));
@@ -338,13 +398,14 @@ fn normalized_label(value: &str, max_chars: usize) -> Option<String> {
 }
 
 fn normalized_description(value: &str) -> Option<String> {
-    // Bound normalization before allocating a potentially huge description.
-    // Keep the raw text: the catalog renderer escapes it once at the XML
-    // boundary, and `skills.list` returns and searches it as JSON text.
+    // Bound both input scanned and output allocated. Keep the raw text: the
+    // catalog renderer escapes it once at the XML boundary, while skills.list
+    // returns and searches it as JSON text.
+    let raw_end = value.floor_char_boundary(MAX_NORMALIZATION_INPUT_BYTES);
     let mut output = String::new();
     let mut pending_space = false;
     let mut count = 0;
-    for ch in value.chars() {
+    for ch in value[..raw_end].chars() {
         if ch.is_whitespace() {
             pending_space = !output.is_empty();
             continue;
@@ -355,7 +416,7 @@ fn normalized_description(value: &str) -> Option<String> {
         let added = 1 + usize::from(pending_space);
         if count + added > 1_021 {
             output.push_str("...");
-            break;
+            return Some(output);
         }
         if pending_space {
             output.push(' ');
@@ -364,10 +425,17 @@ fn normalized_description(value: &str) -> Option<String> {
         output.push(ch);
         count += added;
     }
+    if raw_end < value.len() {
+        output.push_str("...");
+    }
     Some(output)
 }
 
 fn normalized_single_line(value: &str, max_chars: usize) -> Option<String> {
+    // Labels are selection identities; never admit a prefix as a different name.
+    if value.len() > MAX_NORMALIZATION_INPUT_BYTES {
+        return None;
+    }
     let mut output = String::new();
     let mut pending_space = false;
     let mut count = 0;

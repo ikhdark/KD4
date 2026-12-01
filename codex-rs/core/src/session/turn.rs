@@ -272,6 +272,134 @@ pub(crate) fn prepare_sampling_prompt_with_workspace_identity(
     }
 }
 
+/// Project plan debt into the existing repair request. The plan tool still
+/// owns all acceptance, evidence checks, and revision-guarded writes.
+async fn completion_recovery_notice(
+    session: &Session,
+    turn: &TurnContext,
+    plan: &crate::plan_store::PlanExecutionSnapshot,
+    previous_input: &[ResponseItem],
+    mut notice: String,
+) -> String {
+    let mut recovery = serde_json::Map::new();
+    let has_visible_plan = previous_input
+        .iter()
+        .rev()
+        .find_map(crate::plan_store::plan_snapshot_from_item)
+        .is_some_and(|snapshot| snapshot.revision == plan.revision);
+    let user_messages = previous_input
+        .iter()
+        .rev()
+        .filter_map(|item| match item {
+            ResponseItem::Message { id, role, content, .. } if role == "user" => {
+                Some((id.as_ref(), content.as_slice()))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let mut referenced_inputs = HashSet::new();
+    if !has_visible_plan {
+        let requirements = plan
+            .requirement_texts
+            .iter()
+            .map(|(id, requirement)| {
+                let locator = user_messages.iter().enumerate().find_map(
+                    |(offset, (input_id, content))| {
+                        let input_id = (*input_id)?;
+                        let index = content.iter().position(|part| {
+                            matches!(part, ContentItem::InputText { text } if text == requirement)
+                        })?;
+                        referenced_inputs.insert(input_id.as_str());
+                        // Some provider transports strip message IDs. The
+                        // position makes the existing text visible without a copy.
+                        Some(serde_json::json!({
+                            "input_id": input_id,
+                            "user_message_from_deferral": offset,
+                            "content_index": index,
+                        }))
+                    },
+                );
+                (id.clone(), locator.unwrap_or_else(|| serde_json::json!(requirement)))
+            })
+            .collect::<serde_json::Map<_, _>>();
+        if !requirements.is_empty() {
+            recovery.insert("unresolved_requirements".into(), requirements.into());
+        }
+        if !plan.has_steps {
+            recovery.insert("current_checklist".into(), serde_json::json!([]));
+        } else if let Some((current, lineage)) =
+            session.services.plan_store.snapshot_with_lineage().await
+            && crate::plan_store::plan_revision_with_lineage(Some(&current), &lineage)
+                == plan.revision
+        {
+            let steps = current.plan.iter().map(|row| serde_json::json!({
+                "step_id": lineage.step_id(&row.step),
+                "step": row.step,
+                "status": row.status,
+            })).collect::<Vec<_>>();
+            recovery.insert("current_checklist".into(), serde_json::json!(steps));
+        }
+    }
+
+    if plan.obligations.unresolved.iter().any(|id| !id.starts_with("inventory:")) {
+        // These are citation aids, not authority. Show locators and recent
+        // anchors rather than resending the complete authenticated history.
+        if let Ok((_guard, scope)) = session.plan_scope_inputs().await {
+            let provenance = scope.reconciliation_value();
+            if let Some(refs) = provenance["scope_change_refs"].as_array() {
+                let recent = user_messages.iter().take(2)
+                    .filter_map(|(id, _)| id.map(|id| id.as_str()))
+                    .collect::<HashSet<_>>();
+                let referenced = |r: &&serde_json::Value| {
+                    r["input_id"].as_str().is_some_and(|id| referenced_inputs.contains(id))
+                };
+                let anchors = refs.iter().rev().filter(referenced).chain(
+                    refs.iter().rev().filter(|r| {
+                        !referenced(r) && r["input_id"].as_str().is_some_and(|id| recent.contains(id))
+                    }).take(4)
+                ).collect::<Vec<_>>();
+                if !anchors.is_empty() {
+                    recovery.insert("scope_input_provenance".into(), serde_json::json!({
+                        "recent_refs": anchors,
+                        "scope_change_reviewed_revision": provenance["scope_change_reviewed_revision"],
+                    }));
+                }
+            }
+        }
+        if crate::tools::effective_tool_mode(turn)
+            == codex_protocol::openai_models::ToolMode::CodeModeOnly
+            && let codex_tools::ToolSpec::Function(spec) =
+                codex_tools::builtin_specs::create_update_plan_tool()
+            && let Some(mut properties) = spec.parameters.properties
+        {
+            // Add only the scope fields withheld from the eager projection.
+            properties.retain(|field, _| matches!(
+                field.as_str(), "superseded" | "scope_change_instructions" | "scope_change_refs"
+            ));
+            recovery.insert("update_plan_schema_additions".into(), serde_json::json!(properties));
+        }
+    }
+    if !plan.stale_validation_ids.is_empty() {
+        recovery.insert("stale_validation_ids".into(), serde_json::json!(plan.stale_validation_ids));
+    }
+
+    let supplement = format!(
+        "\nUse the revision above as update_plan.expected_revision. If retained evidence already supports a disposition, make the applicable update directly rather than probing the plan. Preserve current rows and finish mapped descendants before resolving original IDs. For an unmapped pin use the unchanged plan plus resolve; for inventory use inventory.dispositions with current native proof when required. Scope retirement requires superseded and authentic accepted user authorization; reconcile any later input before citing earlier authority. Leave unsupported work unresolved. A user_message_from_deferral locator counts user messages backward from this notice (0 is the latest preceding one); content_index selects the matching part.\n<completion_recovery>\n{}\n</completion_recovery>",
+        serde_json::Value::Object(recovery),
+    );
+    let already_visible = previous_input.iter().rev().any(|item| {
+        matches!(item, ResponseItem::Message { role, content, .. }
+            if role == "developer" && content.iter().any(|part| {
+                matches!(part, ContentItem::InputText { text }
+                    if text.strip_prefix(notice.as_str()) == Some(supplement.as_str()))
+            }))
+    });
+    if !already_visible {
+        notice.push_str(&supplement);
+    }
+    notice
+}
+
 async fn finish_stopped_session_start(
     sess: &Session,
     turn_context: &TurnContext,
@@ -1620,6 +1748,13 @@ pub(crate) fn run_turn<'a>(
                                     last_agent_message = None;
                                     break 'sampling_loop;
                                 }
+                                let text = if let Some(plan) = turn_execution.unresolved_plan() {
+                                    completion_recovery_notice(
+                                        &sess, &turn_context, plan, &sampling_request_input, text,
+                                    ).await
+                                } else {
+                                    text
+                                };
                                 sess.record_conversation_items(&turn_context, &[ResponseItem::Message {
                                     id: None,
                                     role: "developer".to_string(),
@@ -3818,6 +3953,8 @@ async fn build_pure_pending_turn_plan(
         &available_connectors,
         &step_context.mcp.config().mcp_server_catalog,
         &connector_snapshot,
+        &loaded_plugins,
+        skills_outcome,
     );
     let mut explicitly_enabled_connectors = collect_explicit_app_ids(&user_input);
     explicitly_enabled_connectors.extend(skill_connector_ids);
@@ -3910,13 +4047,8 @@ async fn build_pure_pending_turn_plan(
     );
     let context_tokens = estimate_pending_additional_context_tokens(sess, input).await;
     pending_token_estimate.total_tokens = pending_token_estimate.total_tokens.saturating_add(
-        crate::client_common::output_schema_tokens(
-            turn_context
-                .final_output_json_schema
-                .as_ref()
-                .map(|schema| schema.original()),
-            true,
-        ),
+        turn_context.final_output_json_schema.as_ref()
+            .map_or(0, |schema| schema.request_schema().tokens()),
     );
     pending_token_estimate.total_tokens = pending_token_estimate
         .total_tokens
@@ -4574,6 +4706,11 @@ async fn build_extension_turn_input_items(
         bound_selected_capability_roots,
         ready_selected_capability_roots,
         file_system_sandboxes,
+        selected_capability_roots_complete: sess.services.selected_capability_roots.iter().all(
+            |selected| step_context.selected_capability_roots.iter().any(
+                |ready| ready.selected_root() == selected,
+            ),
+        ),
     };
 
     // Contributors are independent read-only DAG leaves. FuturesOrdered polls
@@ -5344,7 +5481,7 @@ async fn retire_consumed_tool_outputs_before_limit(
     };
     let charged = history
         .tool_history_state_ref()
-        .pressure_retirement_rent(&call_ids, delivered);
+        .pressure_retirement_rent(&call_ids, history.raw_items(), delivered);
     let charged_this_request = charged.values().copied().fold(0_u64, u64::saturating_add);
     let carried = {
         let mut state = sess.state.lock().await;
@@ -6907,17 +7044,17 @@ async fn drain_in_flight_with_buffer(
         });
         if let Some(err) = stale_relay_error.as_ref() {
             error!("{err}");
+            completion.timing.abandon_relay();
+        } else {
+            completion.timing.mark_relay_delivery(&completion.execution_id);
+            turn_context
+                .turn_timing_state
+                .update_tool_dispatch_lifecycle(
+                    &completion.call_id,
+                    &completion.execution_id,
+                    completion.timing.snapshot(tokio::time::Instant::now()),
+                );
         }
-        completion
-            .timing
-            .mark_relay_delivery(&expected_execution_id);
-        turn_context
-            .turn_timing_state
-            .update_tool_dispatch_lifecycle(
-                &completion.call_id,
-                &expected_execution_id,
-                completion.timing.snapshot(tokio::time::Instant::now()),
-            );
         let (response_input, required_terminal, completion_error, failure_detail, pending_continuation_ack) =
             match stale_relay_error {
                 Some(err) => {
@@ -7795,16 +7932,20 @@ fn try_run_sampling_request<'a>(
             let active_turn = sess.active_turn.lock().await;
             active_turn
                 .as_ref()
-                .and_then(|active| active.terminal.clone())
+                .and_then(|active| active.terminal.as_ref())
+                .filter(|terminal| terminal.turn_id() == turn_context.sub_id)
+                .cloned()
+                .ok_or(CodexErr::TurnAborted)?
         };
-        if let Some(terminal) = terminal
-            && terminal.sampling_admission() == SamplingAdmission::Fenced
-        {
+        let admission = terminal.sampling_admission();
+        if matches!(admission, SamplingAdmission::Closed) {
+            return Err(CodexErr::TurnAborted);
+        }
+        if let SamplingAdmission::Fenced(expected_generation) = admission {
             turn_context
                 .turn_timing_state
                 .record_next_sample_block_reason_async(NextSampleBlockReason::WaitingForGate).await;
             let wait_started_at_ms = turn_context.turn_timing_state.monotonic_offset_ms();
-            let expected_generation = terminal.wake_generation_id();
             let _sampling_waiter =
                 SamplingGateWaiterGuard::new(Arc::clone(&turn_context.turn_timing_state));
             let wake = turn_context.turn_timing_state.observe_wait(
@@ -7822,7 +7963,7 @@ fn try_run_sampling_request<'a>(
                         wait_finished_at_ms.saturating_sub(wait_started_at_ms),
                     ),
                     deadline_at_ms: None,
-                    wake_reason: if wake == TerminalWakeResult::Applied {
+                    wake_reason: if wake != TerminalWakeResult::Stale {
                         ToolLifecycleWakeReason::Completed
                     } else {
                         ToolLifecycleWakeReason::Retry
@@ -7833,7 +7974,7 @@ fn try_run_sampling_request<'a>(
                 "sampling interrupt resolution",
             )
             .await;
-            if terminal.interrupt_persistence_failed() {
+            if wake == TerminalWakeResult::PersistenceFailed {
                 return Err(CodexErr::Fatal(
                     "interrupted request_user_input output was not durably persisted".to_string(),
                 ));
@@ -7988,6 +8129,8 @@ fn try_run_sampling_request<'a>(
         let attempt_prepared: AttemptPreparedCallback = Arc::new(move |identity| {
             let tool_runtime = boundary_tool_runtime.clone();
             let sess = Arc::clone(&boundary_session);
+            // Retain the request's own coordinator after detach or successor install.
+            let terminal = Arc::clone(&terminal);
             let turn_context = Arc::clone(&boundary_turn_context);
             let request_effort = boundary_request_effort.clone();
             let cancellation_token = boundary_cancellation_token.clone();
@@ -7999,25 +8142,20 @@ fn try_run_sampling_request<'a>(
             let pending_tool_manifest = Arc::clone(&boundary_pending_tool_manifest);
             let workspace_freshness_notices = boundary_workspace_freshness_notices.clone();
             Box::pin(async move {
-                let terminal = sess
-                    .active_turn
-                    .lock()
-                    .await
-                    .as_ref()
-                    .and_then(|active| active.terminal.clone());
-                let sampling_admission = if let Some(terminal) = terminal.as_ref() {
-                    turn_timing_state
-                        .record_next_sample_block_reason_async(NextSampleBlockReason::WaitingForGate).await;
-                    let wait_started_at_ms = turn_timing_state.monotonic_offset_ms();
-                    let mut active_without_pending_passes = 0;
-                    let sampling_waiter =
-                        SamplingGateWaiterGuard::new(Arc::clone(&turn_timing_state));
-                    let Some(admission) = turn_timing_state.observe_wait(
-                        "sampling", "resource:sampling-admission",
-                        codex_protocol::timing::TurnTimingBlockingCategory::ResourceContention,
-                        terminal.acquire_sampling_admission(),
-                    ).await else {
-                        let expected_generation = terminal.wake_generation_id();
+                turn_timing_state
+                    .record_next_sample_block_reason_async(NextSampleBlockReason::WaitingForGate).await;
+                let wait_started_at_ms = turn_timing_state.monotonic_offset_ms();
+                let mut active_without_pending_passes = 0;
+                let sampling_waiter =
+                    SamplingGateWaiterGuard::new(Arc::clone(&turn_timing_state));
+                let admission = match turn_timing_state.observe_wait(
+                    "sampling", "resource:sampling-admission",
+                    codex_protocol::timing::TurnTimingBlockingCategory::ResourceContention,
+                    terminal.acquire_sampling_admission(),
+                ).await {
+                    SamplingAdmission::Allowed(admission) => admission,
+                    SamplingAdmission::Closed => return Err(CodexErr::TurnAborted),
+                    SamplingAdmission::Fenced(expected_generation) => {
                         let wake = turn_timing_state.observe_wait(
                             "sampling", "sampling:interrupt-resolution",
                             codex_protocol::timing::TurnTimingBlockingCategory::DependencyWait,
@@ -8033,7 +8171,7 @@ fn try_run_sampling_request<'a>(
                                     wait_finished_at_ms.saturating_sub(wait_started_at_ms),
                                 ),
                                 deadline_at_ms: None,
-                                wake_reason: if wake == TerminalWakeResult::Applied {
+                                wake_reason: if wake != TerminalWakeResult::Stale {
                                     ToolLifecycleWakeReason::Completed
                                 } else {
                                     ToolLifecycleWakeReason::Retry
@@ -8044,7 +8182,7 @@ fn try_run_sampling_request<'a>(
                             "sampling gate fenced",
                         )
                         .await;
-                        return if terminal.interrupt_persistence_failed() {
+                        return if wake == TerminalWakeResult::PersistenceFailed {
                             Err(CodexErr::Fatal(
                                 "interrupted request_user_input output was not durably persisted"
                                     .to_string(),
@@ -8052,29 +8190,26 @@ fn try_run_sampling_request<'a>(
                         } else {
                             Err(CodexErr::TurnAborted)
                         };
-                    };
-                    drop(sampling_waiter);
-                    let wait_finished_at_ms = turn_timing_state.monotonic_offset_ms();
-                    record_sampling_timer_reconciliation(
-                        &turn_timing_state,
-                        ToolLifecycleTimerWait {
-                            wait_kind: "sampling_gate_acquisition".to_string(),
-                            requested_timeout_ms: None,
-                            effective_timeout_ms: Some(
-                                wait_finished_at_ms.saturating_sub(wait_started_at_ms),
-                            ),
-                            deadline_at_ms: None,
-                            wake_reason: ToolLifecycleWakeReason::Completed,
-                            sequence: 0,
-                        },
-                        &mut active_without_pending_passes,
-                        "sampling gate acquired",
-                    )
-                    .await;
-                    Some(admission)
-                } else {
-                    None
+                    }
                 };
+                drop(sampling_waiter);
+                let wait_finished_at_ms = turn_timing_state.monotonic_offset_ms();
+                record_sampling_timer_reconciliation(
+                    &turn_timing_state,
+                    ToolLifecycleTimerWait {
+                        wait_kind: "sampling_gate_acquisition".to_string(),
+                        requested_timeout_ms: None,
+                        effective_timeout_ms: Some(
+                            wait_finished_at_ms.saturating_sub(wait_started_at_ms),
+                        ),
+                        deadline_at_ms: None,
+                        wake_reason: ToolLifecycleWakeReason::Completed,
+                        sequence: 0,
+                    },
+                    &mut active_without_pending_passes,
+                    "sampling gate acquired",
+                )
+                .await;
                 let manifest = pending_tool_manifest
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -8196,7 +8331,14 @@ fn try_run_sampling_request<'a>(
                 }
                 turn_timing_state
                     .record_next_sample_block_reason_async(NextSampleBlockReason::ReadyToSample).await;
-                Ok(sampling_admission)
+                // Preparation can await persistence and environment readiness
+                // while terminalization independently claims this turn.
+                if cancellation_token.is_cancelled()
+                    || !matches!(terminal.sampling_admission(), SamplingAdmission::Allowed(()))
+                {
+                    return Err(CodexErr::TurnAborted);
+                }
+                Ok(Some(admission))
             })
         });
         // In-memory history already contains the accepted ordered mutations.
@@ -8263,7 +8405,9 @@ fn try_run_sampling_request<'a>(
         let mut context_baseline_committed = false;
         let mut should_emit_turn_diff = false;
         let mut should_emit_token_count = false;
+        let mut completed_sampling_usage = None;
         let mut latest_models_etag = None;
+        let mut last_safety_buffering = None;
         let reasoning_effort = request_effort
             .as_ref()
             .map(ToString::to_string)
@@ -8616,17 +8760,19 @@ fn try_run_sampling_request<'a>(
                         .await;
                 }
                 ResponseEvent::SafetyBuffering(buffering) => {
-                    sess.send_event(
-                        &turn_context,
-                        EventMsg::SafetyBuffering(SafetyBufferingEvent {
-                            model: turn_context.model_info.slug.clone(),
-                            use_cases: buffering.use_cases,
-                            reasons: buffering.reasons,
-                            show_buffering_ui: buffering.show_buffering_ui,
-                            faster_model: buffering.faster_model,
-                        }),
-                    )
-                    .await;
+                    let update = SafetyBufferingEvent {
+                        model: turn_context.model_info.slug.clone(),
+                        use_cases: buffering.use_cases,
+                        reasons: buffering.reasons,
+                        show_buffering_ui: buffering.show_buffering_ui,
+                        faster_model: buffering.faster_model,
+                    };
+                    // Scope suppression to this response, not across retries or turns.
+                    if last_safety_buffering.as_ref() != Some(&update) {
+                        last_safety_buffering = Some(update.clone());
+                        sess.send_event(&turn_context, EventMsg::SafetyBuffering(update))
+                            .await;
+                    }
                 }
                 ResponseEvent::ServerReasoningIncluded(_) => {}
                 ResponseEvent::RateLimits(snapshot) => {
@@ -8660,6 +8806,7 @@ fn try_run_sampling_request<'a>(
                         sess.mark_tool_history_consumed(
                             &turn_context,
                             &consumed,
+                            client_session.effective_history().map_or(input, Arc::as_ref),
                             generation_id.clone(),
                         )
                         .await;
@@ -8702,6 +8849,7 @@ fn try_run_sampling_request<'a>(
                         .record_token_usage_info(&turn_context, token_usage.as_ref())
                         .await;
                     should_emit_token_count = true;
+                    completed_sampling_usage = token_usage;
                     should_emit_turn_diff = true;
                     if let Err(err) = budget_result {
                         break Err(err);
@@ -8710,7 +8858,7 @@ fn try_run_sampling_request<'a>(
                         needs_follow_up = true;
                         server_end_turn_false = true;
                     }
-                    let generation_cache_warm = token_usage
+                    let generation_cache_warm = completed_sampling_usage
                         .as_ref()
                         .and_then(|usage| {
                             Some((usage.known_cached_input()?, usage.known_non_cached_input()?))
@@ -8969,7 +9117,11 @@ fn try_run_sampling_request<'a>(
             // counts only after pending tools resolve so clients do not see progress events while the
             // turn is waiting on the user. This also needs to happen before returning cancellation so
             // token usage already recorded from the completed response is still persisted.
-            sess.send_token_count_event(&turn_context).await;
+            sess.send_token_count_with_attempt(
+                &turn_context,
+                attempt_identity.as_ref().zip(completed_sampling_usage.as_ref()),
+            )
+            .await;
         }
 
         if cancellation_token.is_cancelled() {
@@ -9030,9 +9182,7 @@ fn try_run_sampling_request<'a>(
         if let Some(etag) = latest_models_etag {
             let models_manager = Arc::clone(&sess.services.models_manager);
             let http_client_factory = turn_context.config.http_client_factory();
-            drop(tokio::spawn(async move {
-                models_manager.notify_etag(etag, http_client_factory).await;
-            }));
+            models_manager.hint_etag(etag, http_client_factory);
         }
 
         // A later local failure returned above must not inherit this stream's source.

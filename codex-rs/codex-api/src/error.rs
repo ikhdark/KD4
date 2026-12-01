@@ -104,9 +104,7 @@ pub fn is_stream_idle_timeout_message(message: &str) -> bool {
     // as a policy-close reason that happens to mention a timeout.
     matches!(
         message,
-        "timeout waiting for websocket dispatch queue"
-            | "model progress timeout waiting for SSE"
-            | "model progress timeout waiting for websocket"
+        "model progress timeout waiting for SSE" | "model progress timeout waiting for websocket"
     ) || [
         "idle timeout waiting for SSE after ",
         "idle timeout waiting for websocket after ",

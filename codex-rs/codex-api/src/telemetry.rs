@@ -147,6 +147,17 @@ pub trait WebsocketTelemetry: Send + Sync {
         result: &Result<Option<Result<Message, Error>>, ApiError>,
         duration: Duration,
     );
+
+    /// Raw carrier receipt-to-dequeue time (including a wait for staging space),
+    /// not a server timing or a decoded-event delivery delay.
+    fn on_ws_event_with_ingress(
+        &self,
+        result: &Result<Option<Result<Message, Error>>, ApiError>,
+        poll_duration: Duration,
+        _raw_ingress_residence: Option<Duration>,
+    ) {
+        self.on_ws_event(result, poll_duration);
+    }
 }
 
 pub(crate) trait WithStatus {
@@ -171,6 +182,21 @@ impl WithStatus for Response {
 
     fn headers(&self) -> Option<&http::HeaderMap> {
         Some(&self.headers)
+    }
+}
+
+pub(crate) struct TimedStreamResponse {
+    pub(crate) response: StreamResponse,
+    pub(crate) timing: codex_http_client::TransportTimingHandoff,
+}
+
+impl WithStatus for TimedStreamResponse {
+    fn status(&self) -> StatusCode {
+        self.response.status
+    }
+
+    fn headers(&self) -> Option<&http::HeaderMap> {
+        Some(&self.response.headers)
     }
 }
 

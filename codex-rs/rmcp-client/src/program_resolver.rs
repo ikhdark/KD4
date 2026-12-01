@@ -13,9 +13,64 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::path::Path;
+use std::path::PathBuf;
+
+use tokio::sync::Semaphore;
+use tokio::time::Instant;
+use tokio::time::timeout_at;
 use which::sys::Sys;
 
-/// Resolves a program to its executable path on Windows systems.
+// Bound filesystem queries that may outlive their startup observer. Allow
+// unrelated servers to resolve concurrently without filling the blocking pool.
+static RESOLUTION_SLOTS: Semaphore = Semaphore::const_new(16);
+
+type ServerEnvironmentMap = HashMap<OsString, OsString>;
+
+pub(super) async fn resolve_for_startup(
+    program: OsString,
+    env: ServerEnvironmentMap,
+    cwd: PathBuf,
+    deadline: Instant,
+) -> std::io::Result<(OsString, ServerEnvironmentMap, PathBuf)> {
+    let timed_out = || {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "MCP executable resolution exceeded the startup deadline",
+        )
+    };
+    let permit = timeout_at(deadline, RESOLUTION_SLOTS.acquire())
+        .await
+        .map_err(|_| timed_out())?
+        .map_err(std::io::Error::other)?;
+    if Instant::now() >= deadline {
+        return Err(timed_out());
+    }
+
+    let task = tokio::task::spawn_blocking(move || {
+        // Aborting the observer cannot release a slot while filesystem work
+        // still owns it. Never reserve or start a child from this task.
+        let _permit = permit;
+        resolve(program, &env, &cwd).map(|resolved| (resolved, env, cwd))
+    });
+    let _abort_on_drop = AbortResolutionOnDrop(task.abort_handle());
+    let result = timeout_at(deadline, task).await.map_err(|_| timed_out())?;
+    if Instant::now() >= deadline {
+        return Err(timed_out());
+    }
+    result.map_err(std::io::Error::other)?
+}
+
+struct AbortResolutionOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortResolutionOnDrop {
+    fn drop(&mut self) {
+        // Tokio will skip a not-yet-started blocking job. A running OS query
+        // keeps sole ownership of its inputs and capacity until it can return.
+        self.0.abort();
+    }
+}
+
+/// Resolves a local MCP program in the configured child environment.
 ///
 /// Windows requires explicit file extensions for script execution. This function
 /// uses the `which` crate to search the `PATH` environment variable and find
@@ -24,7 +79,7 @@ use which::sys::Sys;
 ///
 /// This enables tools like `npx`, `pnpm`, and `yarn` to work correctly on Windows
 /// without requiring users to specify full paths or extensions in their configuration.
-pub fn resolve(
+fn resolve(
     program: OsString,
     env: &HashMap<OsString, OsString>,
     cwd: &Path,
@@ -51,10 +106,14 @@ struct ServerEnvironment<'a>(&'a HashMap<OsString, OsString>);
 
 impl ServerEnvironment<'_> {
     fn get(&self, name: &str) -> Option<OsString> {
-        self.0
-            .iter()
-            .find(|(key, _)| crate::utils::env_keys_equal(key, OsStr::new(name)))
-            .map(|(_, value)| value.clone())
+        if cfg!(windows) {
+            self.0
+                .iter()
+                .find(|(key, _)| crate::utils::local_env_keys_equal(key, OsStr::new(name)))
+                .map(|(_, value)| value.clone())
+        } else {
+            self.0.get(OsStr::new(name)).cloned()
+        }
     }
 }
 

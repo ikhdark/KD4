@@ -1,6 +1,7 @@
 use std::env;
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use codex_agent_identity::AgentIdentityKey;
 use codex_agent_identity::ChatGptEnvironment;
@@ -14,10 +15,12 @@ use codex_agent_identity::is_retryable_registration_error;
 use codex_agent_identity::public_key_ssh_from_private_key_pkcs8_base64;
 use codex_agent_identity::register_agent_identity;
 use codex_agent_identity::register_agent_task;
+use codex_agent_identity::registration_retry_after;
 use codex_agent_identity::verify_agent_identity_jwt;
 use codex_http_client::HttpClient;
 use codex_protocol::account::PlanType as AccountPlanType;
 use codex_protocol::protocol::SessionSource;
+use rand::RngExt;
 use thiserror::Error;
 
 use crate::default_client::create_default_auth_client;
@@ -25,7 +28,10 @@ use crate::outbound_proxy::AuthRouteConfig;
 
 use super::storage::AgentIdentityAuthRecord;
 
-pub(super) const MAX_AGENT_IDENTITY_BOOTSTRAP_ATTEMPTS: usize = 3;
+const MAX_AGENT_IDENTITY_BOOTSTRAP_ATTEMPTS: usize = 3;
+const INITIAL_AGENT_IDENTITY_RETRY_DELAY_CAP_MS: u64 = 500;
+const MAX_AGENT_IDENTITY_RETRY_DELAY_CAP_MS: u64 = 1_000;
+const MAX_AGENT_IDENTITY_SERVER_RETRY_DELAY: Duration = Duration::from_secs(5);
 const CODEX_AGENT_IDENTITY_AUTHAPI_BASE_URL_ENV_VAR: &str = "CODEX_AGENT_IDENTITY_AUTHAPI_BASE_URL";
 const CODEX_AGENT_IDENTITY_JWKS_BASE_URL_ENV_VAR: &str = "CODEX_AGENT_IDENTITY_JWKS_BASE_URL";
 
@@ -104,14 +110,9 @@ impl AgentIdentityAuthError {
 
 #[derive(Debug, Error)]
 #[error("retryable agent identity registration failure: {message}")]
-pub(super) struct RetryableAgentIdentityRegistrationError {
+struct RetryableAgentIdentityRegistrationError {
     message: String,
-}
-
-impl RetryableAgentIdentityRegistrationError {
-    pub(super) fn new(message: String) -> Self {
-        Self { message }
-    }
+    retry_after: Option<Duration>,
 }
 
 #[derive(Clone, Debug)]
@@ -208,7 +209,7 @@ pub(super) async fn register_managed_chatgpt_agent_identity(
     let key_material = generate_agent_key_material().map_err(std::io::Error::other)?;
     let registration_url = agent_registration_url(agent_identity_authapi_base_url);
     let client = create_default_auth_client(&registration_url, auth_route_config).await?;
-    let runtime_id = retry_registration(|| async {
+    let runtime_id = retry_registration("agent identity registration", || async {
         register_agent_identity(
             &client,
             agent_identity_authapi_base_url,
@@ -221,16 +222,16 @@ pub(super) async fn register_managed_chatgpt_agent_identity(
         .await
         .map_err(|err| {
             if is_retryable_registration_error(&err) {
-                std::io::Error::other(RetryableAgentIdentityRegistrationError::new(
-                    err.to_string(),
-                ))
+                std::io::Error::other(RetryableAgentIdentityRegistrationError {
+                    retry_after: registration_retry_after(&err),
+                    message: err.to_string(),
+                })
             } else {
                 std::io::Error::other(err)
             }
         })
     })
-    .await
-    .map_err(|err| classify_bootstrap_error("agent identity registration", err))?;
+    .await?;
 
     let record = AgentIdentityAuthRecord {
         issuer_origin: Some(agent_identity_authapi_base_url.trim_end_matches('/').to_string()),
@@ -291,51 +292,55 @@ pub(super) fn record_matches_managed_chatgpt_binding(
         && public_key_ssh_from_private_key_pkcs8_base64(&record.agent_private_key).is_ok()
 }
 
-pub(super) fn classify_bootstrap_error(
+async fn retry_registration<T, F, Fut>(
     operation: &'static str,
-    err: std::io::Error,
-) -> std::io::Error {
-    if is_retryable_io_registration_error(&err) {
-        std::io::Error::other(AgentIdentityAuthError::BootstrapUnavailable {
-            operation,
-            attempts: MAX_AGENT_IDENTITY_BOOTSTRAP_ATTEMPTS,
-            message: err.to_string(),
-        })
-    } else {
-        err
-    }
-}
-
-pub(super) fn is_retryable_io_registration_error(err: &std::io::Error) -> bool {
-    err.get_ref().is_some_and(
-        <dyn std::error::Error + std::marker::Send + std::marker::Sync + 'static>::is::<
-            RetryableAgentIdentityRegistrationError,
-        >,
-    )
-}
-
-pub(super) async fn retry_registration<T, F, Fut>(mut operation: F) -> std::io::Result<T>
+    mut request: F,
+) -> std::io::Result<T>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = std::io::Result<T>>,
 {
     let mut attempt = 1;
+    let mut delay_cap_ms = INITIAL_AGENT_IDENTITY_RETRY_DELAY_CAP_MS;
     loop {
-        match operation().await {
+        match request().await {
             Ok(value) => return Ok(value),
-            Err(err)
-                if attempt < MAX_AGENT_IDENTITY_BOOTSTRAP_ATTEMPTS
-                    && is_retryable_io_registration_error(&err) =>
-            {
+            Err(err) => {
+                let Some(retryable) = err
+                    .get_ref()
+                    .and_then(|err| err.downcast_ref::<RetryableAgentIdentityRegistrationError>())
+                else {
+                    return Err(err);
+                };
+                let server_delay = retryable.retry_after.unwrap_or_default();
+                // A longer request from the server means defer, not retry early
+                // or let an optional bootstrap delay ordinary auth indefinitely.
+                if attempt == MAX_AGENT_IDENTITY_BOOTSTRAP_ATTEMPTS
+                    || server_delay > MAX_AGENT_IDENTITY_SERVER_RETRY_DELAY
+                {
+                    return Err(std::io::Error::other(
+                        AgentIdentityAuthError::BootstrapUnavailable {
+                            operation,
+                            attempts: attempt,
+                            message: err.to_string(),
+                        },
+                    ));
+                }
+                // Keep a nonzero recovery window while spreading concurrent retries.
+                let jitter_ms = rand::rng().random_range(delay_cap_ms / 2..=delay_cap_ms);
+                let delay = Duration::from_millis(jitter_ms).max(server_delay);
                 tracing::warn!(
+                    operation,
                     attempt,
                     max_attempts = MAX_AGENT_IDENTITY_BOOTSTRAP_ATTEMPTS,
+                    retry_delay_ms = delay.as_millis(),
                     error = %err,
                     "agent identity registration attempt failed; retrying"
                 );
+                tokio::time::sleep(delay).await;
+                delay_cap_ms = (delay_cap_ms * 2).min(MAX_AGENT_IDENTITY_RETRY_DELAY_CAP_MS);
                 attempt += 1;
             }
-            Err(err) => return Err(err),
         }
     }
 }
@@ -348,8 +353,8 @@ async fn register_task_for_record_with_retries(
     let task_registration_url =
         agent_task_registration_url(agent_identity_authapi_base_url, &record.agent_runtime_id);
     let client = create_default_auth_client(&task_registration_url, auth_route_config).await?;
-    retry_registration(|| async {
-        register_task_for_record(&client, record, agent_identity_authapi_base_url).await
+    retry_registration("agent task registration", || {
+        register_task_for_record(&client, record, agent_identity_authapi_base_url)
     })
     .await
 }
@@ -367,9 +372,10 @@ async fn register_task_for_record(
     .await
     .map_err(|err| {
         if is_retryable_registration_error(&err) {
-            std::io::Error::other(RetryableAgentIdentityRegistrationError::new(
-                err.to_string(),
-            ))
+            std::io::Error::other(RetryableAgentIdentityRegistrationError {
+                retry_after: registration_retry_after(&err),
+                message: err.to_string(),
+            })
         } else {
             std::io::Error::other(err)
         }

@@ -98,6 +98,17 @@ pub struct Cli {
     pub prompt: Option<String>,
 }
 
+impl Cli {
+    /// Normalize this command level before merging any ancestor image options.
+    pub fn apply_cli_image_order(&mut self, matches: &clap::ArgMatches) {
+        SharedCliOptions::merge_image_paths_in_arg_order(
+            matches,
+            &mut self.shared.images,
+            &mut self.image_paths,
+        );
+    }
+}
+
 impl std::ops::Deref for Cli {
     type Target = SharedCliOptions;
 
@@ -209,6 +220,7 @@ struct ResumeArgsRaw {
     all: bool,
 
     /// Optional image(s) to attach to the prompt sent after resuming.
+    /// Repeat -i or use comma-separated paths. For a filename containing a comma, use --image-path.
     #[arg(
         long = "image",
         short = 'i',
@@ -246,8 +258,13 @@ pub struct ResumeArgs {
     pub prompt: Option<String>,
 }
 
-impl From<ResumeArgsRaw> for ResumeArgs {
-    fn from(raw: ResumeArgsRaw) -> Self {
+impl ResumeArgs {
+    fn from_raw(mut raw: ResumeArgsRaw, matches: &clap::ArgMatches) -> Self {
+        SharedCliOptions::merge_image_paths_in_arg_order(
+            matches,
+            &mut raw.images,
+            &mut raw.image_paths,
+        );
         // When --last is used without an explicit prompt, treat the positional as the prompt
         // (clap can’t express this conditional positional meaning cleanly).
         let (session_id, prompt) = if raw.last && raw.prompt.is_none() {
@@ -259,7 +276,7 @@ impl From<ResumeArgsRaw> for ResumeArgs {
             session_id,
             last: raw.last,
             all: raw.all,
-            images: raw.images.into_iter().chain(raw.image_paths).collect(),
+            images: raw.images,
             prompt,
         }
     }
@@ -277,11 +294,11 @@ impl Args for ResumeArgs {
 
 impl FromArgMatches for ResumeArgs {
     fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
-        ResumeArgsRaw::from_arg_matches(matches).map(Self::from)
+        ResumeArgsRaw::from_arg_matches(matches).map(|raw| Self::from_raw(raw, matches))
     }
 
     fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
-        *self = ResumeArgsRaw::from_arg_matches(matches).map(Self::from)?;
+        *self = Self::from_arg_matches(matches)?;
         Ok(())
     }
 }

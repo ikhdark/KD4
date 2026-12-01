@@ -84,11 +84,13 @@ use super::workspace_settings;
 use crate::error_code::internal_error;
 use crate::error_code::invalid_request;
 use codex_analytics::PluginInstallSource;
+use codex_app_server_protocol_types::MarketplaceLoadErrorInfo;
 use codex_app_server_protocol_types::PluginAvailability;
 use codex_app_server_protocol_types::PluginInstallPolicy;
 use codex_app_server_protocol_types::PluginRemoteErrorReason;
 use codex_app_server_protocol_types::PluginSharePrincipalRole;
 use codex_app_server_protocol_types::PluginShareTargetRole;
+use codex_app_server_protocol_types::RemoteMarketplaceLoadErrorInfo;
 use codex_config::types::McpServerConfig;
 use codex_core_plugins::OPENAI_CURATED_MARKETPLACE_NAME;
 use codex_core_plugins::PluginListBackgroundTaskOptions;
@@ -101,6 +103,7 @@ use codex_core_plugins::remote::REMOTE_WORKSPACE_SHARED_WITH_ME_MARKETPLACE_NAME
 use codex_core_plugins::remote::REMOTE_WORKSPACE_SHARED_WITH_ME_PRIVATE_MARKETPLACE_NAME;
 use codex_core_plugins::remote::REMOTE_WORKSPACE_SHARED_WITH_ME_UNLISTED_MARKETPLACE_NAME;
 use codex_core_plugins::remote::RemoteAppTemplateUnavailableReason;
+use codex_core_plugins::remote::RemoteMarketplaceLoadFailure;
 use codex_core_plugins::remote::is_valid_remote_plugin_id;
 use codex_core_plugins::remote::validate_remote_plugin_id;
 use codex_core_plugins::remote_bundle::RemotePluginBundleInstallError;
@@ -115,7 +118,6 @@ use futures::StreamExt;
 
 const PLUGIN_OAUTH_DISCOVERY_CONCURRENCY: usize = 8;
 /// Serializes plugin MCP OAuth logins that share the configured callback port.
-static PLUGIN_OAUTH_FIXED_PORT_LOGIN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn join_plugin_listing_reads<L, R, E>(
     local: impl std::future::Future<Output = Result<L, E>>,
@@ -255,13 +257,13 @@ async fn load_shared_plugin_ids_for_listing(
     config: &Config,
 ) -> (
     std::collections::BTreeMap<AbsolutePathBuf, String>,
-    Vec<codex_app_server_protocol_types::MarketplaceLoadErrorInfo>,
+    Vec<MarketplaceLoadErrorInfo>,
 ) {
     match load_shared_plugin_ids_by_local_path(config).await {
         Ok(mapping) => (mapping, Vec::new()),
         Err(err) => (
             Default::default(),
-            vec![codex_app_server_protocol_types::MarketplaceLoadErrorInfo {
+            vec![MarketplaceLoadErrorInfo {
                 marketplace_path: config.codex_home.clone(),
                 message: err.message,
             }],
@@ -433,9 +435,9 @@ fn remote_plugin_share_update_discoverability(
     }
 }
 
-fn validate_client_plugin_share_targets(
-    targets: &[PluginShareTarget],
-) -> Result<(), JSONRPCErrorError> {
+fn normalize_client_plugin_share_targets(
+    targets: Vec<PluginShareTarget>,
+) -> Result<Vec<PluginShareTarget>, JSONRPCErrorError> {
     if targets
         .iter()
         .any(|target| target.principal_type == PluginSharePrincipalType::Workspace)
@@ -444,7 +446,22 @@ fn validate_client_plugin_share_targets(
             "shareTargets cannot include workspace principals; use discoverability UNLISTED for workspace link access",
         ));
     }
-    Ok(())
+    let mut roles = HashMap::new();
+    let mut normalized = Vec::new();
+    for target in &targets {
+        let key = (target.principal_type, target.principal_id.as_str());
+        match roles.insert(key, target.role) {
+            None => normalized.push(target.clone()),
+            Some(role) if role == target.role => {}
+            Some(_) => {
+                return Err(invalid_request(format!(
+                    "shareTargets specifies conflicting roles for {:?} principal {:?}",
+                    target.principal_type, target.principal_id
+                )));
+            }
+        }
+    }
+    Ok(normalized)
 }
 
 fn remote_plugin_share_target_role(
@@ -714,25 +731,34 @@ impl PluginRequestProcessor {
         &self,
         roots: &[AbsolutePathBuf],
         global_config: &Config,
-    ) -> (Vec<PluginMarketplaceScope>, Vec<codex_app_server_protocol_types::MarketplaceLoadErrorInfo>) {
+    ) -> (Vec<PluginMarketplaceScope>, Vec<MarketplaceLoadErrorInfo>) {
         if roots.is_empty() {
-            return (vec![PluginMarketplaceScope {
-                config: global_config.plugins_config_input(), roots: Vec::new(),
-            }], Vec::new());
+            return (
+                vec![PluginMarketplaceScope {
+                    config: global_config.plugins_config_input(),
+                    roots: Vec::new(),
+                }],
+                Vec::new(),
+            );
         }
         let mut scopes = Vec::new();
         let mut errors = Vec::new();
         let mut seen = HashSet::new();
         for cwd in roots {
+            // AbsolutePathBuf already normalizes request spellings. Do not
+            // merge merely filesystem-equivalent paths: project layers use
+            // the logical ancestry of each cwd.
             if !seen.insert(cwd) {
                 continue;
             }
             match self.load_latest_config(Some(cwd.to_path_buf())).await {
                 Ok(config) => scopes.push(PluginMarketplaceScope {
-                    config: config.plugins_config_input(), roots: vec![cwd.clone()],
+                    config: config.plugins_config_input(),
+                    roots: vec![cwd.clone()],
                 }),
-                Err(err) => errors.push(codex_app_server_protocol_types::MarketplaceLoadErrorInfo {
-                    marketplace_path: cwd.clone(), message: err.message,
+                Err(err) => errors.push(MarketplaceLoadErrorInfo {
+                    marketplace_path: cwd.clone(),
+                    message: err.message,
                 }),
             }
         }
@@ -765,6 +791,7 @@ impl PluginRequestProcessor {
         let empty_response = || PluginListResponse {
             marketplaces: Vec::new(),
             marketplace_load_errors: Vec::new(),
+            remote_marketplace_load_errors: Vec::new(),
             featured_plugin_ids: Vec::new(),
         };
         if !global_plugins_enabled && !scopes.iter().any(|scope| scope.config.plugins_enabled)
@@ -813,7 +840,7 @@ impl PluginRequestProcessor {
                 Ok::<
                     (
                         Vec<PluginMarketplaceEntry>,
-                        Vec<codex_app_server_protocol_types::MarketplaceLoadErrorInfo>,
+                        Vec<MarketplaceLoadErrorInfo>,
                     ),
                     MarketplaceError,
                 >((
@@ -843,7 +870,7 @@ impl PluginRequestProcessor {
                     outcome
                         .errors
                         .into_iter()
-                        .map(|err| codex_app_server_protocol_types::MarketplaceLoadErrorInfo {
+                        .map(|err| MarketplaceLoadErrorInfo {
                             marketplace_path: err.path,
                             message: err.message,
                         })
@@ -871,107 +898,93 @@ impl PluginRequestProcessor {
         };
 
         let remote = async {
-        let mut data = Vec::new();
-        let mut global_observation = if use_remote_global_catalog {
-            codex_core_plugins::remote::observe_cached_global_remote_plugin_catalog(
-                config.codex_home.as_path(), &remote_plugin_service_config, auth.as_ref(),
-            ).await
-        } else {
-            None
-        };
-        // TODO(remote plugins): Remove this once remote plugins are ready and vertical plugins are
-        // served directly from the normal remote catalog.
-        if include_vertical && !config.features.enabled(Feature::RemotePlugin) {
-            match codex_core_plugins::remote::fetch_openai_curated_remote_collection_marketplace(
-                &remote_plugin_service_config,
-                auth.as_ref(),
-            )
-            .await
-            {
-                Ok(Some(remote_marketplace)) => {
-                    data.push(remote_marketplace_to_info(remote_marketplace));
-                }
-                Ok(None) => {}
-                Err(RemotePluginCatalogError::UnsupportedAuthMode) => {}
-                Err(err) if explicit_marketplace_kinds => {
-                    return Err(remote_plugin_catalog_error_to_jsonrpc(
-                        err,
-                        "list OpenAI Curated remote plugin catalog",
-                    ));
-                }
-                Err(RemotePluginCatalogError::AuthRequired) => {}
-                Err(err) => {
-                    warn!(
-                        error = %err,
-                        "plugin/list openai-curated-remote collection fetch failed; returning local marketplaces only"
-                    );
-                }
-            }
-        }
-
-        let mut remote_sources = Vec::new();
-        if use_remote_global_catalog {
-            remote_sources.push(RemoteMarketplaceSource::Global);
-        }
-        if include_created_by_me_remote {
-            remote_sources.push(RemoteMarketplaceSource::CreatedByMeRemote);
-        }
-        if global_plugins_enabled && marketplace_kinds.contains(&PluginListMarketplaceKind::WorkspaceDirectory) {
-            remote_sources.push(RemoteMarketplaceSource::WorkspaceDirectory);
-        }
-        if include_shared_with_me && config.features.enabled(Feature::PluginSharing) {
-            remote_sources.push(RemoteMarketplaceSource::SharedWithMe);
-        }
-        if !remote_sources.is_empty() {
-            match codex_core_plugins::remote::fetch_remote_marketplaces_with_global_cache_observation(
-                &remote_plugin_service_config,
-                auth.as_ref(),
-                &remote_sources,
-                /*global_catalog_cache_path*/ Some(config.codex_home.as_path()),
-                global_observation.as_mut(),
-            )
-            .await
-            {
-                Ok(remote_marketplaces) => {
-                    for remote_marketplace in remote_marketplaces
-                        .into_iter()
-                        .map(remote_marketplace_to_info)
-                    {
-                        data.push(remote_marketplace);
+            let mut data = Vec::new();
+            let mut failures = Vec::new();
+            let mut successful_sources = 0;
+            let mut global_observation = if use_remote_global_catalog {
+                codex_core_plugins::remote::observe_cached_global_remote_plugin_catalog(
+                    config.codex_home.as_path(), &remote_plugin_service_config, auth.as_ref(),
+                ).await
+            } else {
+                None
+            };
+            // TODO(remote plugins): Remove this once remote plugins are ready and vertical plugins are
+            // served directly from the normal remote catalog.
+            if include_vertical && !config.features.enabled(Feature::RemotePlugin) {
+                match codex_core_plugins::remote::fetch_openai_curated_remote_collection_marketplace(
+                    &remote_plugin_service_config,
+                    auth.as_ref(),
+                )
+                .await
+                {
+                    Ok(Some(remote_marketplace)) => {
+                        successful_sources += 1;
+                        data.push(remote_marketplace_to_info(remote_marketplace));
                     }
-                }
-                Err(
-                    err @ (RemotePluginCatalogError::AuthRequired
-                    | RemotePluginCatalogError::UnsupportedAuthMode),
-                ) if explicit_marketplace_kinds => {
-                    return Err(remote_plugin_catalog_error_to_jsonrpc(
-                        err,
-                        "list remote plugin catalog",
-                    ));
-                }
-                Err(
-                    RemotePluginCatalogError::AuthRequired
-                    | RemotePluginCatalogError::UnsupportedAuthMode,
-                ) => {}
-                Err(err) if explicit_marketplace_kinds => {
-                    return Err(remote_plugin_catalog_error_to_jsonrpc(
-                        err,
-                        "list remote plugin catalog",
-                    ));
-                }
-                Err(err) => {
-                    warn!(
-                        error = %err,
-                        "plugin/list remote plugin catalog fetch failed; returning local marketplaces only"
-                    );
+                    Ok(None) => successful_sources += 1,
+                    Err(RemotePluginCatalogError::UnsupportedAuthMode) => {}
+                    Err(RemotePluginCatalogError::AuthRequired) if !explicit_marketplace_kinds => {}
+                    Err(error) => failures.push((
+                        "list OpenAI Curated remote plugin catalog",
+                        RemoteMarketplaceLoadFailure {
+                            marketplace_names: &[REMOTE_GLOBAL_MARKETPLACE_NAME],
+                            error: Arc::new(error),
+                        },
+                    )),
                 }
             }
-        }
-        let refresh_global_remote_catalog_cache = global_observation.as_ref().is_some_and(|observed|
-            observed.is_cached_for(config.codex_home.as_path(), &remote_plugin_service_config, auth.as_ref()));
-        Ok::<_, JSONRPCErrorError>((data, refresh_global_remote_catalog_cache))
+
+            let mut remote_sources = Vec::new();
+            if use_remote_global_catalog {
+                remote_sources.push(RemoteMarketplaceSource::Global);
+            }
+            if include_created_by_me_remote {
+                remote_sources.push(RemoteMarketplaceSource::CreatedByMeRemote);
+            }
+            if global_plugins_enabled && marketplace_kinds.contains(&PluginListMarketplaceKind::WorkspaceDirectory) {
+                remote_sources.push(RemoteMarketplaceSource::WorkspaceDirectory);
+            }
+            if include_shared_with_me && config.features.enabled(Feature::PluginSharing) {
+                remote_sources.push(RemoteMarketplaceSource::SharedWithMe);
+            }
+            if !remote_sources.is_empty() {
+                match codex_core_plugins::remote::fetch_remote_marketplaces_with_global_cache_observation(
+                    &remote_plugin_service_config,
+                    auth.as_ref(),
+                    &remote_sources,
+                    /*global_catalog_cache_path*/ Some(config.codex_home.as_path()),
+                    global_observation.as_mut(),
+                )
+                .await
+                {
+                    Ok(outcome) => {
+                        successful_sources += outcome.successful_sources;
+                        data.extend(outcome.marketplaces.into_iter().map(remote_marketplace_to_info));
+                        failures.extend(
+                            outcome.failures.into_iter().map(|failure| ("list remote plugin catalog", failure)),
+                        );
+                    }
+                    Err(err) if explicit_marketplace_kinds => {
+                        return Err(remote_plugin_catalog_error_to_jsonrpc(err, "list remote plugin catalog"));
+                    }
+                    Err(RemotePluginCatalogError::AuthRequired | RemotePluginCatalogError::UnsupportedAuthMode) => {}
+                    Err(err) => return Err(remote_plugin_catalog_error_to_jsonrpc(err, "list remote plugin catalog")),
+                }
+            }
+            if explicit_marketplace_kinds && !include_local && successful_sources == 0
+                && let Some((context, failure)) = failures.first()
+            {
+                return Err(remote_plugin_catalog_error_ref_to_jsonrpc(&failure.error, context));
+            }
+            let errors = remote_marketplace_load_errors(
+                failures.into_iter().map(|(_, failure)| failure),
+                |_| true,
+            );
+            let refresh_global_remote_catalog_cache = global_observation.as_ref().is_some_and(|observed|
+                observed.is_cached_for(config.codex_home.as_path(), &remote_plugin_service_config, auth.as_ref()));
+            Ok::<_, JSONRPCErrorError>((data, errors, refresh_global_remote_catalog_cache))
         };
-        let ((mut data, mut marketplace_load_errors), (remote_data, refresh_global_remote_catalog_cache)) =
+        let ((mut data, mut marketplace_load_errors), (remote_data, remote_errors, refresh_global_remote_catalog_cache)) =
             join_plugin_listing_reads(local, remote).await?;
         marketplace_load_errors.extend(scope_load_errors);
         if use_remote_global_catalog
@@ -1042,6 +1055,7 @@ impl PluginRequestProcessor {
         Ok(PluginListResponse {
             marketplaces: data,
             marketplace_load_errors,
+            remote_marketplace_load_errors: remote_errors,
             featured_plugin_ids,
         })
     }
@@ -1064,6 +1078,7 @@ impl PluginRequestProcessor {
         let empty_response = || PluginInstalledResponse {
             marketplaces: Vec::new(),
             marketplace_load_errors: Vec::new(),
+            remote_marketplace_load_errors: Vec::new(),
         };
         let config = self.config_manager.load_non_project_config().await.map_config_load_error()?;
         let (scopes, scope_load_errors) = self.load_marketplace_scopes(&roots, &config).await;
@@ -1103,7 +1118,7 @@ impl PluginRequestProcessor {
             warn!(%error, "installed plugin list registration worker failed");
         }
 
-        let ((mut data, mut marketplace_load_errors), remote) = join_plugin_listing_reads(
+        let ((mut data, mut marketplace_load_errors), (remote, remote_errors)) = join_plugin_listing_reads(
             self.load_local_installed_and_suggested_plugins(
                 plugins_manager.clone(),
                 &config,
@@ -1136,6 +1151,7 @@ impl PluginRequestProcessor {
         Ok(PluginInstalledResponse {
             marketplaces: data,
             marketplace_load_errors,
+            remote_marketplace_load_errors: remote_errors,
         })
     }
 
@@ -1148,7 +1164,7 @@ impl PluginRequestProcessor {
     ) -> Result<
         (
             Vec<PluginMarketplaceEntry>,
-            Vec<codex_app_server_protocol_types::MarketplaceLoadErrorInfo>,
+            Vec<MarketplaceLoadErrorInfo>,
         ),
         JSONRPCErrorError,
     > {
@@ -1162,7 +1178,7 @@ impl PluginRequestProcessor {
             Ok::<
                 (
                     Vec<PluginMarketplaceEntry>,
-                    Vec<codex_app_server_protocol_types::MarketplaceLoadErrorInfo>,
+                    Vec<MarketplaceLoadErrorInfo>,
                 ),
                 MarketplaceError,
             >((
@@ -1200,7 +1216,7 @@ impl PluginRequestProcessor {
                 outcome
                     .errors
                     .into_iter()
-                    .map(|err| codex_app_server_protocol_types::MarketplaceLoadErrorInfo {
+                    .map(|err| MarketplaceLoadErrorInfo {
                         marketplace_path: err.path,
                         message: err.message,
                     })
@@ -1228,40 +1244,51 @@ impl PluginRequestProcessor {
         plugins_input: &codex_core_plugins::PluginsConfigInput,
         visible_marketplaces: &[&str],
         auth: Option<&CodexAuth>,
-    ) -> Vec<PluginMarketplaceEntry> {
+    ) -> (Vec<PluginMarketplaceEntry>, Vec<RemoteMarketplaceLoadErrorInfo>) {
         if !plugins_input.plugins_enabled || visible_marketplaces.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
-        let remote_marketplaces = if let Some(remote_marketplaces) = plugins_manager
-            .build_remote_installed_plugin_marketplaces_from_cache(visible_marketplaces)
+        if let Some(remote_marketplaces) =
+            plugins_manager.build_remote_installed_plugin_marketplaces_from_cache(visible_marketplaces)
         {
-            Ok(remote_marketplaces)
-        } else {
-            plugins_manager
-                .build_and_cache_remote_installed_plugin_marketplaces(
-                    plugins_input,
-                    auth,
-                    visible_marketplaces,
-                    Some(self.effective_plugins_changed_callback()),
-                )
-                .await
-        };
+            return (
+                remote_marketplaces
+                    .into_iter()
+                    .map(remote_marketplace_to_info)
+                    .collect(),
+                Vec::new(),
+            );
+        }
 
-        match remote_marketplaces {
-            Ok(remote_marketplaces) => remote_marketplaces
-                .into_iter()
-                .map(remote_marketplace_to_info)
-                .collect(),
+        match plugins_manager
+            .build_and_cache_remote_installed_plugin_marketplaces(
+                plugins_input,
+                auth,
+                visible_marketplaces,
+                Some(self.effective_plugins_changed_callback()),
+            )
+            .await
+        {
+            Ok(outcome) => (
+                outcome
+                    .marketplaces
+                    .into_iter()
+                    .map(remote_marketplace_to_info)
+                    .collect(),
+                remote_marketplace_load_errors(outcome.failures, |name| {
+                    visible_marketplaces.contains(&name)
+                }),
+            ),
             Err(
                 RemotePluginCatalogError::AuthRequired
                 | RemotePluginCatalogError::UnsupportedAuthMode,
-            ) => Vec::new(),
+            ) => (Vec::new(), Vec::new()),
             Err(err) => {
                 warn!(
                     error = %err,
                     "plugin/installed remote installed plugin fetch failed; returning local marketplaces only"
                 );
-                Vec::new()
+                (Vec::new(), Vec::new())
             }
         }
     }
@@ -1530,9 +1557,9 @@ impl PluginRequestProcessor {
                 "discoverability LISTED is not supported for plugin/share/save; use UNLISTED or PRIVATE",
             ));
         }
-        if let Some(share_targets) = share_targets.as_ref() {
-            validate_client_plugin_share_targets(share_targets)?;
-        }
+        let share_targets = share_targets
+            .map(normalize_client_plugin_share_targets)
+            .transpose()?;
 
         let remote_plugin_service_config = RemotePluginServiceConfig::new(
             config.chatgpt_base_url.clone(),
@@ -1576,7 +1603,7 @@ impl PluginRequestProcessor {
         if remote_plugin_id.is_empty() || !is_valid_remote_plugin_id(&remote_plugin_id) {
             return Err(invalid_request("invalid remote plugin id"));
         }
-        validate_client_plugin_share_targets(&share_targets)?;
+        let share_targets = normalize_client_plugin_share_targets(share_targets)?;
 
         let remote_plugin_service_config = RemotePluginServiceConfig::new(
             config.chatgpt_base_url.clone(),
@@ -1593,7 +1620,8 @@ impl PluginRequestProcessor {
         .map_err(|err| {
             remote_plugin_catalog_error_to_jsonrpc(err, "update remote plugin share targets")
         })?;
-        self.clear_plugin_related_caches();
+        // This only changes remote sharing metadata, which share reads fetch
+        // from the service. It does not publish local executable policy.
         Ok(PluginShareUpdateTargetsResponse {
             principals: result
                 .principals
@@ -2216,13 +2244,6 @@ impl PluginRequestProcessor {
             let notification_name = name.clone();
 
             tokio::spawn(async move {
-                // A configured callback port can be bound by one login at a time.
-                // Queue those logins instead of letting the later ones fail with
-                // an address-in-use error; ephemeral-port logins stay concurrent.
-                let fixed_port_login = match callback_port {
-                    Some(_) => Some(PLUGIN_OAUTH_FIXED_PORT_LOGIN.lock().await),
-                    None => None,
-                };
                 let oauth_client_id = server.oauth_client_id();
                 let first_attempt = perform_oauth_login_silent_with_http_client(
                     &codex_home,
@@ -2262,7 +2283,6 @@ impl PluginRequestProcessor {
                     }
                     result => result,
                 };
-                drop(fixed_port_login);
 
                 let (success, error) = match final_result {
                     Ok(()) => (true, None),
@@ -2559,6 +2579,29 @@ fn plugin_apps_needing_auth(
         .collect()
 }
 
+fn remote_marketplace_load_errors(
+    failures: impl IntoIterator<Item = RemoteMarketplaceLoadFailure>,
+    include: impl Fn(&str) -> bool,
+) -> Vec<RemoteMarketplaceLoadErrorInfo> {
+    let mut errors = Vec::new();
+    for failure in failures {
+        for name in failure
+            .marketplace_names
+            .iter()
+            .copied()
+            .filter(|name| include(name))
+        {
+            warn!(marketplace = name, error = %failure.error, "failed to load remote marketplace");
+            errors.push(RemoteMarketplaceLoadErrorInfo {
+                remote_marketplace_name: name.to_string(),
+                message: format!("failed to load remote marketplace {name}"),
+                error: failure.error.error_data(),
+            });
+        }
+    }
+    errors
+}
+
 fn remote_marketplace_to_info(marketplace: RemoteMarketplace) -> PluginMarketplaceEntry {
     PluginMarketplaceEntry {
         name: marketplace.name,
@@ -2724,6 +2767,13 @@ fn remote_plugin_bundle_install_error_type(err: &RemotePluginBundleInstallError)
 
 fn remote_plugin_catalog_error_to_jsonrpc(
     err: RemotePluginCatalogError,
+    context: &str,
+) -> JSONRPCErrorError {
+    remote_plugin_catalog_error_ref_to_jsonrpc(&err, context)
+}
+
+fn remote_plugin_catalog_error_ref_to_jsonrpc(
+    err: &RemotePluginCatalogError,
     context: &str,
 ) -> JSONRPCErrorError {
     let message = format!("{context}: {err}");

@@ -29,6 +29,7 @@ use crate::model::epoch_millis_to_datetime;
 use crate::telemetry::DbKind;
 use crate::telemetry::DbTelemetry;
 use crate::telemetry::DbTelemetryHandle;
+use crate::telemetry::RuntimeInitTimer;
 use chrono::DateTime;
 use chrono::Utc;
 use codex_protocol::ThreadId;
@@ -46,8 +47,8 @@ use sqlx::migrate::Migrator;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::sqlite::SqlitePoolOptions;
 use sqlx::sqlite::SqliteSynchronous;
-use std::collections::BTreeSet;
 
+use std::future::Future;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -60,7 +61,7 @@ use uuid::Uuid;
 mod agent_jobs;
 mod backfill;
 mod external_agent_config_imports;
-pub use external_agent_config_imports::{ExternalAgentConfigImportFailureRecord, ExternalAgentConfigImportHistoryRecord, ExternalAgentConfigImportSuccessRecord};
+pub use external_agent_config_imports::{ExternalAgentConfigImportFailureRecord, ExternalAgentConfigImportHistoryCursor, ExternalAgentConfigImportHistoryRecord, ExternalAgentConfigImportSuccessRecord};
 
 mod logs;
 pub use logs::LogReader;
@@ -149,7 +150,9 @@ pub struct StateRuntime {
     default_provider: String,
     pool: Arc<sqlx::SqlitePool>,
     input_receipts_pool: Arc<tokio::sync::Mutex<Option<sqlx::SqlitePool>>>,
-    logs_pool: Arc<sqlx::SqlitePool>,
+    logs_pool: Arc<std::sync::OnceLock<SqlitePool>>,
+    logs_initialization: Arc<tokio::sync::Mutex<()>>,
+    deleted_thread_log_cleanup: Arc<logs::DeletedThreadLogCleanup>,
     agent_job_runner_instance_id: String,
     // Capability for owning jobs; the actual lease is enrolled on first use.
     agent_job_runner_registered: bool,
@@ -179,7 +182,8 @@ impl StateRuntime {
     }
 
     /// Open state for non-owning access without starting a job-runner lease.
-    /// Database migrations remain enabled; this is not a SQLite read-only pool.
+    /// State migrations remain enabled; this is not a SQLite read-only pool.
+    /// The log database is opened and migrated only on the first log operation.
     pub async fn init_for_read(codex_home: PathBuf, default_provider: String) -> anyhow::Result<Arc<Self>> {
         Self::init_serialized(codex_home, default_provider, None, false).await
     }
@@ -191,55 +195,85 @@ impl StateRuntime {
         telemetry_override: Option<DbTelemetryHandle>,
         register_job_runner: bool,
     ) -> anyhow::Result<Arc<Self>> {
-        let owners = recovery::lock_runtime_initialization(&codex_home).await?;
-        // The owned task retains exclusion through pool cleanup even if its
-        // caller stops waiting during a migration.
-        tokio::spawn(async move {
-            let _owners = owners;
-            Self::init_inner(codex_home, default_provider, telemetry_override, register_job_runner).await
-        })
-        .await?
+        let operation = if register_job_runner {
+            "init"
+        } else {
+            "init_for_read"
+        };
+        let telemetry = telemetry_override.clone();
+        let total = RuntimeInitTimer::total(telemetry.as_deref(), operation);
+        let state_only_path = (!register_job_runner).then(|| STATE_DB.path(&codex_home));
+        let result = run_owned_initialization(
+            codex_home,
+            state_only_path.as_deref(),
+            telemetry.as_deref(),
+            operation,
+            move |home| {
+                Self::init_inner(home, default_provider, telemetry_override, register_job_runner)
+            },
+        )
+        .await;
+        total.finish(&result);
+        result
     }
 
-    /// Recheck damage after admission, quarantine only damaged databases, and
-    /// retain ownership until replacement initialization has completed.
+    /// Recheck and rebuild only the requested database. The next full startup
+    /// will report any independent failure in the other database.
     pub async fn recover_for_fresh_start(
         database_path: PathBuf,
-        default_provider: String,
+        _default_provider: String,
     ) -> anyhow::Result<Vec<RuntimeDbBackup>> {
-        let home = database_path
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("database has no parent"))?
-            .to_path_buf();
-        let owners = recovery::lock_runtime_initialization(&home).await?;
-        tokio::spawn(async move {
-            let _owners = owners;
-            let mut backups = Vec::new();
-            let mut attempted = BTreeSet::new();
-            loop {
-                let error =
-                    match Self::init_inner(home.clone(), default_provider.clone(), None, true).await {
-                        Ok(runtime) => {
-                            runtime.close().await;
-                            return Ok(backups);
+        let total = RuntimeInitTimer::total(None, "recover_for_fresh_start");
+        let result = async {
+            let home = database_path
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("database has no parent"))?
+                .to_path_buf();
+            let spec = RUNTIME_DBS
+                .into_iter()
+                .find(|spec| database_path.file_name().is_some_and(|name| name == spec.filename))
+                .ok_or_else(|| anyhow::anyhow!("unrecognized runtime database: {}", database_path.display()))?;
+            let mut backups = recovery::repair_obstructed_sqlite_home(&home)
+                .await?
+                .unwrap_or_default();
+            let recovery_path = database_path.clone();
+            run_owned_initialization(
+                home,
+                Some(&database_path),
+                None,
+                "recover_for_fresh_start",
+                move |_| async move {
+                    let path = recovery_path.as_path();
+                    if let Err(error) = Self::recheck_runtime_database(path, spec).await {
+                        if !is_sqlite_corruption_error(&error) {
+                            return Err(error);
                         }
-                        Err(error) => error,
-                    };
-                let blocking_home = tokio::fs::metadata(&home)
-                    .await
-                    .is_ok_and(|metadata| metadata.is_file());
-                let path = match runtime_db_path_for_corruption_error(&error) {
-                    Some(path) => path,
-                    None if blocking_home => database_path.clone(),
-                    None => return Err(error),
-                };
-                if !attempted.insert(path.clone()) {
-                    return Err(error);
-                }
-                backups.extend(recovery::backup_runtime_db_owned(&path).await?);
-            }
-        })
-        .await?
+                        backups.extend(recovery::backup_runtime_db_files(path).await?);
+                        Self::recheck_runtime_database(path, spec).await?;
+                    }
+                    Ok(backups)
+                },
+            )
+            .await
+        }
+        .await;
+        total.finish(&result);
+        result
+    }
+
+    async fn recheck_runtime_database(path: &Path, spec: RuntimeDbSpec) -> anyhow::Result<()> {
+        let migrator = match spec.kind {
+            DbKind::State => runtime_state_migrator(),
+            DbKind::Logs => runtime_logs_migrator(),
+        };
+        let pool = open_sqlite(path, &migrator, spec, None).await?;
+        let result = if matches!(spec.kind, DbKind::State) {
+            read_initialized_state(&pool, path, None).await.map(|_| ())
+        } else {
+            Ok(())
+        };
+        pool.close().await;
+        result
     }
 
     async fn init_inner(
@@ -251,78 +285,36 @@ impl StateRuntime {
         tokio::fs::create_dir_all(&codex_home).await?;
 
         let state_migrator = runtime_state_migrator();
-        let logs_migrator = runtime_logs_migrator();
         let state_path = STATE_DB.path(codex_home.as_path());
-        let logs_path = LOGS_DB.path(codex_home.as_path());
         let telemetry = telemetry_override.as_deref();
-        // These migrations touch only their own database. Await every opener
-        // so failure cleanup also closes pools that succeeded concurrently.
-        let results = tokio::join!(
-            open_state_sqlite(&state_path, &state_migrator, telemetry),
-            open_logs_sqlite(&logs_path, &logs_migrator, telemetry),
-        );
-        let results = [results.0, results.1];
-        if results.iter().any(Result::is_err) {
-            for pool in results.iter().filter_map(|result| result.as_ref().ok()) {
-                pool.close().await;
+        let (pool, logs_pool) = if register_job_runner {
+            let logs_migrator = runtime_logs_migrator();
+            let logs_path = LOGS_DB.path(codex_home.as_path());
+            // Await both independent openers so failure cleanup can close
+            // the pool that succeeded concurrently.
+            let (state, logs) = tokio::join!(
+                open_state_sqlite(&state_path, &state_migrator, telemetry),
+                open_logs_sqlite(&logs_path, &logs_migrator, telemetry),
+            );
+            if state.is_err() || logs.is_err() {
+                for pool in [state.as_ref().ok(), logs.as_ref().ok()].into_iter().flatten() {
+                    pool.close().await;
+                }
             }
-        }
-        let [pool, logs_pool] = results;
-        let (pool, logs_pool) = (Arc::new(pool?), Arc::new(logs_pool?));
-        let started = Instant::now();
-        let backfill_state_result = ensure_backfill_state_row_in_pool(pool.as_ref())
-            .await
-            .map_err(|source| {
-                anyhow::Error::new(recovery::RuntimeDbInitError::new(
-                    STATE_DB.label,
-                    "ensure backfill state",
-                    &state_path,
-                    source,
-                ))
-            });
-        crate::telemetry::record_init_result(
-            telemetry,
-            DbKind::State,
-            "ensure_backfill_state",
-            started.elapsed(),
-            &backfill_state_result,
-        );
-        if let Err(err) = backfill_state_result {
-            close_sqlite_pools(&[pool.as_ref(), logs_pool.as_ref()]).await;
-            return Err(err);
-        }
-        let started = Instant::now();
-        let thread_timestamp_millis_result: anyhow::Result<(Option<i64>, Option<i64>)> =
-            sqlx::query_as(
-                r#"
-SELECT
-    (SELECT MAX(updated_at_ms) FROM threads),
-    (SELECT MAX(recency_at_ms) FROM threads)
-                "#,
-            )
-            .fetch_one(pool.as_ref())
-            .await
-            .map_err(|source| {
-                anyhow::Error::new(recovery::RuntimeDbInitError::new(
-                    STATE_DB.label,
-                    "initialize thread timestamps",
-                    &state_path,
-                    source.into(),
-                ))
-            });
-        crate::telemetry::record_init_result(
-            telemetry,
-            DbKind::State,
-            "post_init_query",
-            started.elapsed(),
-            &thread_timestamp_millis_result,
-        );
+            (state?, Some(logs?))
+        } else {
+            (open_state_sqlite(&state_path, &state_migrator, telemetry).await?, None)
+        };
+        let pool = Arc::new(pool);
         let (thread_updated_at_millis, thread_recency_at_millis) =
-            match thread_timestamp_millis_result {
+            match read_initialized_state(pool.as_ref(), &state_path, telemetry).await {
                 Ok(value) => value,
                 Err(err) => {
-                    close_sqlite_pools(&[pool.as_ref(), logs_pool.as_ref()])
-                        .await;
+                    if let Some(logs_pool) = &logs_pool {
+                        close_sqlite_pools(&[pool.as_ref(), logs_pool]).await;
+                    } else {
+                        pool.close().await;
+                    }
                     return Err(err);
                 }
             };
@@ -334,7 +326,12 @@ SELECT
         let runtime = Arc::new(Self {
             pool,
             input_receipts_pool: Default::default(),
-            logs_pool,
+            logs_pool: Arc::new(logs_pool.map_or_else(
+                std::sync::OnceLock::new,
+                std::sync::OnceLock::from,
+            )),
+            logs_initialization: Default::default(),
+            deleted_thread_log_cleanup: Default::default(),
             agent_job_runner_instance_id,
             agent_job_runner_registered: register_job_runner,
             agent_job_runner_enrollment: Arc::new(tokio::sync::Mutex::new(false)),
@@ -347,7 +344,51 @@ SELECT
             thread_recency_at_millis: Arc::new(AtomicI64::new(thread_recency_at_millis)),
             backfill_worker: Default::default(),
         });
+        if register_job_runner {
+            runtime.schedule_deleted_thread_log_cleanup();
+        }
         Ok(runtime)
+    }
+
+    async fn logs_pool(&self) -> anyhow::Result<&SqlitePool> {
+        if let Some(pool) = self.logs_pool.get() {
+            return Ok(pool);
+        }
+        let owner = Arc::clone(&self.logs_initialization).lock_owned().await;
+        if let Some(pool) = self.logs_pool.get() {
+            return Ok(pool);
+        }
+        if self.is_closed() {
+            return Err(sqlx::Error::PoolClosed.into());
+        }
+
+        let logs = Arc::clone(&self.logs_pool);
+        let telemetry = self.db_telemetry.clone();
+        let logs_path = LOGS_DB.path(&self.codex_home);
+        let operation = "open_deferred_logs";
+        let total = RuntimeInitTimer::total(self.db_telemetry.as_deref(), operation);
+        let result = run_owned_initialization(
+            self.codex_home.clone(),
+            Some(&logs_path),
+            self.db_telemetry.as_deref(),
+            operation,
+            move |home| async move {
+                // Transfer publication custody once admitted. A cancelled log
+                // caller cannot race close or force a second migration.
+                let _owner = owner;
+                let migrator = runtime_logs_migrator();
+                let pool =
+                    open_logs_sqlite(&LOGS_DB.path(&home), &migrator, telemetry.as_deref()).await?;
+                logs.get_or_init(|| pool);
+                Ok(())
+            },
+        )
+        .await;
+        total.finish(&result);
+        result?;
+        self.logs_pool.get().ok_or_else(|| {
+            anyhow::anyhow!("log database initialization did not publish a pool")
+        })
     }
 
     /// Return the configured Codex home directory for this runtime.
@@ -385,10 +426,93 @@ SELECT
         if let Some(pool) = input_receipts_pool.as_ref() {
             pool.close().await;
         }
-        self.logs_pool.close().await;
+        let logs_initialization = self.logs_initialization.lock().await;
+        if let Some(pool) = self.logs_pool.get() {
+            pool.close().await;
+        }
         self.pool.close().await;
+        drop(logs_initialization);
         drop(input_receipts_pool);
     }
+}
+
+async fn run_owned_initialization<T, Fut>(
+    home: PathBuf,
+    database: Option<&Path>,
+    telemetry: Option<&dyn DbTelemetry>,
+    operation: &'static str,
+    initialize: impl FnOnce(PathBuf) -> Fut + Send + 'static,
+) -> anyhow::Result<T>
+where
+    T: Send + 'static,
+    Fut: Future<Output = anyhow::Result<T>> + Send + 'static,
+{
+    let admission = RuntimeInitTimer::admission(telemetry, operation);
+    let owners = recovery::lock_runtime_initialization(&home, database)
+        .await
+        .map_err(anyhow::Error::from);
+    admission.finish(&owners);
+    let owners = owners?;
+    // The owned task retains exclusion through pool cleanup even if its
+    // caller stops waiting during a migration.
+    tokio::spawn(async move {
+        let _owners = owners;
+        initialize(home).await
+    })
+    .await?
+}
+
+async fn read_initialized_state(
+    pool: &SqlitePool,
+    state_path: &Path,
+    telemetry: Option<&dyn DbTelemetry>,
+) -> anyhow::Result<(Option<i64>, Option<i64>)> {
+    let started = Instant::now();
+    let backfill_state_result = ensure_backfill_state_row_in_pool(pool)
+        .await
+        .map_err(|source| {
+            anyhow::Error::new(recovery::RuntimeDbInitError::new(
+                STATE_DB.label,
+                "ensure backfill state",
+                state_path,
+                source,
+            ))
+        });
+    crate::telemetry::record_init_result(
+        telemetry,
+        DbKind::State,
+        "ensure_backfill_state",
+        started.elapsed(),
+        &backfill_state_result,
+    );
+    backfill_state_result?;
+    let started = Instant::now();
+    let thread_timestamp_millis_result: anyhow::Result<(Option<i64>, Option<i64>)> =
+        sqlx::query_as(
+            r#"
+SELECT
+(SELECT MAX(updated_at_ms) FROM threads),
+(SELECT MAX(recency_at_ms) FROM threads)
+            "#,
+        )
+        .fetch_one(pool)
+        .await
+        .map_err(|source| {
+            anyhow::Error::new(recovery::RuntimeDbInitError::new(
+                STATE_DB.label,
+                "initialize thread timestamps",
+                state_path,
+                source.into(),
+            ))
+        });
+    crate::telemetry::record_init_result(
+        telemetry,
+        DbKind::State,
+        "post_init_query",
+        started.elapsed(),
+        &thread_timestamp_millis_result,
+    );
+    thread_timestamp_millis_result
 }
 
 async fn close_sqlite_pools(pools: &[&SqlitePool]) {
@@ -486,13 +610,10 @@ async fn open_sqlite(
     let migrate_result = migrate_tolerating_concurrent_initializers(pool_ref, move || async move {
         if matches!(spec.kind, DbKind::State) {
             repair_legacy_validation_index_migration_order(pool_ref, migrator).await?;
+            repair_legacy_recency_migration_version(pool_ref, migrator).await?;
         }
-        let compatible = runtime_migrator_for_pool(pool_ref, migrator).await?;
-        if matches!(spec.kind, DbKind::State) {
-            repair_legacy_recency_migration_version(pool_ref, &compatible).await?;
-        }
-        // A legacy repair can move a checksum to a different version. Rebuild
-        // from the embedded source, not the pre-repair per-version overrides.
+        // Build per-version checksum overrides only after all legacy rows have
+        // their deployed versions.
         let migrator = runtime_migrator_for_pool(pool_ref, migrator).await?;
         if matches!(spec.kind, DbKind::State) {
             crate::migrations::run_state_migrations(pool_ref, &migrator).await?;

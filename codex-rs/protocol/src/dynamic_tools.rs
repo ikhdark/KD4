@@ -21,9 +21,43 @@ pub enum DynamicToolSpec {
 pub struct DynamicToolFunctionSpec {
     pub name: String,
     pub description: String,
+    /// JSON Schema object describing the function's arguments. The legacy
+    /// `true` spelling is accepted and normalized like an empty object.
+    #[schemars(schema_with = "dynamic_tool_input_schema")]
+    #[ts(as = "DynamicToolInputSchemaShape")]
     pub input_schema: JsonValue,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub defer_loading: bool,
+}
+
+#[allow(dead_code)]
+#[derive(TS)]
+#[ts(untagged, export_to = "v2/")]
+enum DynamicToolInputSchemaShape {
+    Object(HashMap<String, JsonValue>),
+    AllowAll(#[ts(type = "true")] bool),
+}
+
+fn dynamic_tool_input_schema(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    use schemars::schema::{SchemaObject, SubschemaValidation};
+
+    let allow_all = SchemaObject {
+        const_value: Some(JsonValue::Bool(true)),
+        ..Default::default()
+    };
+    SchemaObject {
+        subschemas: Some(Box::new(SubschemaValidation {
+            any_of: Some(vec![
+                generator.subschema_for::<HashMap<String, JsonValue>>(),
+                allow_all.into(),
+            ]),
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+    .into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema, TS)]

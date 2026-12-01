@@ -84,7 +84,11 @@ impl RepositoryRunner {
     }
 
     pub fn matches(&self, program: &str, args: &[String]) -> bool {
-        let Some(args) = self.normalized_args(program, args) else { return false; };
+        let binary = normalized_program_name(program);
+        let Some(args) = (if binary == "just" { self.just_runner_args(args) } else { Some(args) })
+        else {
+            return false;
+        };
         if self.passthrough_args.is_some()
             && (self.receipt_runner.is_some() || self.passthrough_after.is_some())
         {
@@ -102,13 +106,14 @@ impl RepositoryRunner {
             args
         };
         if (self.operations.is_empty() && self.passthrough_after.is_none() && self.passthrough_args.is_none())
-            || !self
-                .programs
-                .iter()
-                .any(|expected| expected == &normalized_program_name(program))
-            || args
-                .iter()
-                .any(|arg| matches!(arg.as_str(), "-h" | "--help" | "--version"))
+            || !self.programs.contains(&binary)
+            || (if binary == "just" {
+                self.just_owned_args(args)
+            } else {
+                args
+            })
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "-h" | "--help" | "--version"))
         {
             return false;
         }
@@ -150,6 +155,27 @@ impl RepositoryRunner {
         })
     }
 
+    /// Only a declared Rust lane has a known boundary between Just's
+    /// arguments and the arguments forwarded to Cargo/the child executable.
+    fn just_owned_args<'a>(&self, args: &'a [String]) -> &'a [String] {
+        if self.admission_runner.as_deref() != Some("rust_build_status") {
+            return args;
+        }
+        match args.first().map(String::as_str) {
+            Some("cargo-lane" | "cargo-lane-isolated-home") if self.passthrough_args == Some(2) => {
+                args.get(..2).unwrap_or(args)
+            }
+            Some("check-lane") if self.operations.contains(&ValidationOperation::Check) => {
+                args.get(..2).unwrap_or(args)
+            }
+            Some("clippy-lane") if self.operations.contains(&ValidationOperation::Lint) => {
+                args.get(..2).unwrap_or(args)
+            }
+            Some("clippy") if self.operations.contains(&ValidationOperation::Lint) => &args[..1],
+            _ => args,
+        }
+    }
+
     fn just_runner_args<'a>(&self, mut args: &'a [String]) -> Option<&'a [String]> {
         while args.first().is_some_and(|arg| arg == "--set") {
             let name = args.get(1)?;
@@ -166,11 +192,9 @@ impl RepositoryRunner {
             }
             args = &args[3..];
         }
-        // Never authenticate a different producer or a nonexecuting invocation
-        // through extra args. Just passes words after the recipe to the recipe,
-        // so a recipe-forwarded `-E <filterset>` is a nextest filter, not
-        // Just's `--dotenv-path`; a leading global cannot match a runner prefix.
-        if args.iter().any(|arg| {
+        // A recipe's forwarded option values do not select Just's producer
+        // or execution mode. Unknown recipe layouts keep the conservative scan.
+        if self.just_owned_args(args).iter().any(|arg| {
             let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
             matches!(
                 flag,
@@ -337,20 +361,25 @@ pub fn classify_powershell_script_with_runners(
     ) {
         return simple;
     }
-    let command = vec![
-        crate::PowershellAnalysisScope::selected_executable(),
-        "-Command".to_string(),
-        script.to_string(),
-    ];
-    let Some(commands) = crate::powershell::parse_powershell_command_into_plain_commands(&command)
+    let executable = crate::PowershellAnalysisScope::selected_executable();
+    let Some(analysis) = crate::command_safety::try_parse_powershell_ast_analysis(&executable, script)
     else {
         return simple;
     };
-    if commands.is_empty() {
+    // For a single literal Cargo invocation under modern PowerShell argv
+    // semantics, an unquoted Windows path is data. Like the literal path,
+    // the final native command's success/failure determines command success;
+    // this does not assert its exact numeric exit code or prove execution.
+    if let Some(candidate) = analysis.direct_argv.as_ref()
+        && let Some((program, args)) = literal_cargo_argv(&candidate.argv)
+    {
+        return classify_argv_with_runners(program, args, runners);
+    }
+    if analysis.commands.is_empty() {
         return simple;
     }
     let mut combined =
-        combine_validation_classifications(commands.into_iter().filter_map(|argv| {
+        combine_validation_classifications(analysis.commands.into_iter().filter_map(|argv| {
             let mut arguments = argv.into_iter();
             let program = arguments.next()?;
             Some(classify_argv_with_runners(
@@ -359,8 +388,8 @@ pub fn classify_powershell_script_with_runners(
                 runners,
             ))
         }));
-    // The word-only fallback discards exit guards and control-flow lineage.
-    // It can recover intent, never upgrade the fast path's exit authority.
+    // The flattened fallback discards exit guards and control-flow lineage.
+    // Without the singleton proof it recovers intent, not exit authority.
     if let ValidationClassification::Validation {
         exit_code_is_authoritative,
         ..
@@ -410,6 +439,16 @@ pub fn combine_validation_classifications(
                 && !saw_opaque,
         }
     }
+}
+
+fn literal_cargo_argv(argv: &[String]) -> Option<(&str, &[String])> {
+    let (program, args) = argv.split_first()?;
+    (program.eq_ignore_ascii_case("cargo")
+        || program
+            .rsplit(['/', '\\'])
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case("cargo.exe")))
+    .then_some((program.as_str(), args))
 }
 
 const MAX_WRAPPER_DEPTH: usize = 4;
@@ -486,8 +525,8 @@ fn classify_simple_script(
         }
         return combined;
     }
-    // The fast path is deliberately literal. Native AST fallback may recover
-    // intent for expansion/comments but cannot supply the missing exit proof.
+    // The fast path is deliberately literal. A flattened AST may recover
+    // intent for expansion/comments but does not supply an exit proof.
     if script.contains(['$', '#', '`', '\\']) {
         return ValidationClassification::Opaque;
     }
@@ -858,7 +897,19 @@ fn classify_argv_at_depth(
         let Some((_, script)) = crate::powershell::extract_powershell_command(&command) else {
             return ValidationClassification::Opaque;
         };
-        return classify_simple_script(script, depth + 1, runners, true);
+        let simple = classify_simple_script(script, depth + 1, runners, true);
+        // Use the requested shell's strict proof for an explicit -NoProfile
+        // wrapper. A profile or an older/default host is not this proof.
+        if matches!(simple, ValidationClassification::Opaque)
+            && let Some((shell, _)) = crate::powershell::extract_noprofile_powershell_command(&command)
+            && let Some(candidate) =
+                crate::command_safety::try_parse_powershell_ast_analysis(shell, script)
+                    .and_then(|analysis| analysis.direct_argv)
+            && let Some((program, args)) = literal_cargo_argv(&candidate.argv)
+        {
+            return classify_argv_at_depth(program, args, depth + 1, runners);
+        }
+        return simple;
     }
     if binary == "cmd" {
         let Some(index) = args
@@ -1545,25 +1596,33 @@ fn python_operation(args: &[String]) -> Option<ValidationOperation> {
     matches!(module, "pytest" | "unittest").then_some(ValidationOperation::Test)
 }
 
+fn jvm_task_names<'a>(binary: &'a str, args: &'a [String]) -> impl Iterator<Item = &'a str> {
+    let mut args = args.iter();
+    let mut options = true;
+    std::iter::from_fn(move || {
+        loop {
+            let argument = args.next()?.as_str();
+            if options && argument == "--" {
+                options = false;
+                continue;
+            }
+            if argument.starts_with('-') {
+                if options {
+                    for _ in 0..runner_option_value_count(binary, argument) {
+                        args.next()?;
+                    }
+                }
+                continue;
+            }
+            return argument.rsplit(':').next();
+        }
+    })
+}
+
 fn jvm_test_operation(binary: &str, args: &[String]) -> Option<ValidationOperation> {
-    let mut index = 0;
-    while let Some(argument) = args.get(index) {
-        let value_count = runner_option_value_count(binary, argument);
-        if value_count > 0 {
-            index += value_count + 1;
-            continue;
-        }
-        if !argument.starts_with('-')
-            && argument
-                .rsplit(':')
-                .next()
-                .is_some_and(|component| component.eq_ignore_ascii_case("test"))
-        {
-            return Some(ValidationOperation::Test);
-        }
-        index += 1;
-    }
-    None
+    jvm_task_names(binary, args)
+        .any(|task| task.eq_ignore_ascii_case("test"))
+        .then_some(ValidationOperation::Test)
 }
 
 fn node_operations(binary: &str, args: &[String]) -> Vec<ValidationOperation> {
@@ -1912,11 +1971,27 @@ pub fn is_standalone_cargo_fmt_check(program: &str, args: &[String]) -> bool {
 }
 
 /// Build and inventory commands may compile, but do not establish a test pass.
-pub fn is_build_or_discovery(program: &str, args: &[String]) -> bool {
-    let program = normalized_program_name(program);
+pub fn is_build_or_discovery<'a>(mut program: &'a str, mut args: &'a [String]) -> bool {
+    // Match the same bounded wrapper traversal used for validation intent. A
+    // wrapper that does not run its child cannot inherit its observation wait.
+    for _ in 0..=MAX_WRAPPER_DEPTH {
+        let binary = normalized_program_name(program);
+        if !matches!(binary.as_str(), "env" | "command" | "time" | "exec" | "rustup") {
+            return is_direct_build_or_discovery(&binary, args);
+        }
+        let ExecutionWrapper::Child(index) = decode_execution_wrapper(&binary, args) else {
+            return false;
+        };
+        program = &args[index];
+        args = &args[index + 1..];
+    }
+    false
+}
+
+fn is_direct_build_or_discovery(program: &str, args: &[String]) -> bool {
     if program != "cargo" {
         let subcommand = args.first().map(String::as_str);
-        return match program.as_str() {
+        return match program {
             "npm" | "pnpm" | "yarn" | "bun" => {
                 matches!(subcommand, Some("install" | "ci" | "add" | "build"))
                     || (subcommand == Some("run") && args.get(1).is_some_and(|arg| arg == "build"))
@@ -1981,8 +2056,18 @@ pub fn analyze_validation_policy_argv_with_runners(
     args: &[String],
     runners: &[RepositoryRunner],
 ) -> (ValidationPolicyClassification, String) {
+    analyze_validation_policy_argv_with_runner_lookup(program, args, || runners)
+}
+
+pub fn analyze_validation_policy_argv_with_runner_lookup<R: AsRef<[RepositoryRunner]>>(
+    program: &str,
+    args: &[String],
+    load_runners: impl FnOnce() -> R,
+) -> (ValidationPolicyClassification, String) {
     let mut leaves = Vec::new();
-    let runners = if validation_resource_cwd_is_unambiguous(program, args) { runners } else { &[] };
+    let runners = validation_cwd_is_unambiguous(program, args, /*allow_lane_sequence*/ true)
+        .then(load_runners);
+    let runners = runners.as_ref().map(AsRef::as_ref).unwrap_or_default();
     let policy = policy_argv(program, args, runners, 0, &mut leaves);
     (policy, policy_selection(leaves, program, args))
 }
@@ -1992,28 +2077,73 @@ pub fn analyze_validation_policy_argv_with_runners(
 /// Unlike policy leaves, this must not discard sibling shell commands: `cd`
 /// and Set-Location are not validation, but change a later test's resources.
 pub fn validation_resource_cwd_is_unambiguous(program: &str, args: &[String]) -> bool {
-    fn script(body: &str, powershell: bool, depth: usize) -> bool {
-        if depth > MAX_WRAPPER_DEPTH { return false; }
-        let commands = if powershell {
+    validation_cwd_is_unambiguous(program, args, /*allow_lane_sequence*/ false)
+}
+
+fn validation_cwd_is_unambiguous(
+    program: &str,
+    args: &[String],
+    allow_lane_sequence: bool,
+) -> bool {
+    fn script(
+        body: &str,
+        powershell: Option<&str>,
+        depth: usize,
+        allow_lane_sequence: bool,
+    ) -> bool {
+        if depth > MAX_WRAPPER_DEPTH {
+            return false;
+        }
+        let commands = if powershell.is_some() {
             let wrapper = [
                 crate::PowershellAnalysisScope::selected_executable(), "-Command".to_owned(), body.to_owned(),
             ];
             crate::powershell::parse_powershell_command_into_plain_commands(&wrapper)
+                .map(|commands| (commands, Vec::new()))
         } else {
             crate::bash::try_parse_shell(body).and_then(|tree| {
                 crate::bash::try_parse_word_only_commands_with_operators(&tree, body)
-                    .map(|(commands, _)| commands)
             })
         };
-        let Some(commands) = commands else {
-            return !powershell && grouped_command_body(body.trim())
-                .is_some_and(|body| script(body, false, depth + 1));
+        let Some((commands, operators)) = commands else {
+            return powershell.is_none() && grouped_command_body(body.trim())
+                .is_some_and(|body| script(body, None, depth + 1, allow_lane_sequence));
         };
-        let [command] = commands.as_slice() else { return false; };
-        command.split_first().is_some_and(|(program, args)| argv(program, args, depth + 1))
+        if let [command] = commands.as_slice() {
+            return command.split_first().is_some_and(|(program, args)| {
+                argv(program, args, depth + 1, allow_lane_sequence)
+            });
+        }
+
+        // This exception supplies runner context only. Do not change the
+        // singleton contracts for resource locks, compilation input custody,
+        // or receipt authentication.
+        if !allow_lane_sequence
+            || commands.is_empty()
+            || !commands.iter().all(|command| is_cwd_stable_lane_command(command))
+        {
+            return false;
+        }
+        let Some(executable) = powershell else {
+            return operators.iter().all(|operator| operator == "&&");
+        };
+        let Some((parts, success_chain)) = split_deterministic_script(body) else {
+            return false;
+        };
+        if !success_chain || parts.len() != commands.len() {
+            return false;
+        }
+        parts.into_iter().zip(&commands).all(|(part, command)| {
+            // The full PowerShell AST can also lower known bindings. Require
+            // each segment to agree with a singleton literal argv proof from
+            // the requested shell (not an unrelated modern parser host).
+            crate::command_safety::try_parse_powershell_ast_analysis(executable, part)
+                .and_then(|analysis| analysis.inspection_argv)
+                .is_some_and(|literal| literal.as_slice() == command.as_slice())
+        })
     }
 
-    fn argv(program: &str, args: &[String], depth: usize) -> bool {
+    fn argv(program: &str, args: &[String], depth: usize, allow_lane_sequence: bool) -> bool {
         if depth > MAX_WRAPPER_DEPTH { return false; }
         let binary = normalized_program_name(program);
         if matches!(binary.as_str(), "env" | "command" | "time" | "exec" | "rustup") {
@@ -2024,7 +2154,7 @@ pub fn validation_resource_cwd_is_unambiguous(program: &str, args: &[String]) ->
                             || arg.starts_with("--chdir=")
                             || (arg.starts_with("-C") && arg.len() > 2)
                         });
-                    !changes_cwd && argv(&args[index], &args[index + 1..], depth + 1)
+                    !changes_cwd && argv(&args[index], &args[index + 1..], depth + 1, allow_lane_sequence)
                 }
                 ExecutionWrapper::NonExecution => true,
                 ExecutionWrapper::Opaque => false,
@@ -2032,12 +2162,12 @@ pub fn validation_resource_cwd_is_unambiguous(program: &str, args: &[String]) ->
         }
         if matches!(binary.as_str(), "bash" | "sh" | "zsh") {
             return executing_posix_shell_script(args)
-                .is_some_and(|body| script(body, false, depth + 1));
+                .is_some_and(|body| script(body, None, depth + 1, allow_lane_sequence));
         }
         if matches!(binary.as_str(), "pwsh" | "powershell") {
             let wrapper = std::iter::once(program.to_owned()).chain(args.iter().cloned()).collect::<Vec<_>>();
             return crate::powershell::extract_powershell_command(&wrapper)
-                .is_some_and(|(_, body)| script(body, true, depth + 1));
+                .is_some_and(|(shell, body)| script(body, Some(shell), depth + 1, allow_lane_sequence));
         }
         if binary == "cmd" {
             let Some(index) = args.iter().position(|arg| arg.eq_ignore_ascii_case("/c")
@@ -2058,7 +2188,9 @@ pub fn validation_resource_cwd_is_unambiguous(program: &str, args: &[String]) ->
             let mut leaves = Vec::new();
             let policy = policy_cmd_script(body, &[], depth + 1, &mut leaves);
             return policy.is_validation() && leaves.len() == 1
-                && leaves[0].split_first().is_some_and(|(program, args)| argv(program, args, depth + 1));
+                && leaves[0].split_first().is_some_and(|(program, args)| {
+                    argv(program, args, depth + 1, allow_lane_sequence)
+                });
         }
         if matches!(binary.as_str(), "npx" | "bunx")
             || (matches!(binary.as_str(), "npm" | "pnpm" | "yarn")
@@ -2081,19 +2213,59 @@ pub fn validation_resource_cwd_is_unambiguous(program: &str, args: &[String]) ->
         }
         if binary == "uv" && args.first().is_some_and(|arg| arg == "run") {
             return args.get(1).filter(|arg| !arg.starts_with('-'))
-                .is_some_and(|program| argv(program, &args[2..], depth + 1));
+                .is_some_and(|program| argv(program, &args[2..], depth + 1, allow_lane_sequence));
         }
         // Inline code can call chdir before launching its recognized child.
         !(is_python_launcher(&binary) && python_inline_code(args).is_some())
     }
 
-    argv(program, args, 0)
+    argv(program, args, 0, allow_lane_sequence)
+}
+
+// Only the native tool and known lane shapes, not arbitrary shell siblings,
+// can share repository-runner context across an inline success chain. Trust
+// of the selected recipe is still checked against the loaded declaration.
+fn is_cwd_stable_lane_command(command: &[String]) -> bool {
+    let Some((program, args)) = command.split_first() else {
+        return false;
+    };
+    match program.to_ascii_lowercase().as_str() {
+        "cargo" | "cargo.exe" => true,
+        "just" | "just.exe" => match args.first().map(String::as_str) {
+            Some("cargo-lane" | "cargo-lane-isolated-home") => {
+                args.get(1).is_some_and(|lane| literal_package_selector(lane))
+                    && just_lane_child(args).is_some()
+            }
+            Some("check-lane" | "clippy-lane") => {
+                args.get(1).is_some_and(|lane| literal_package_selector(lane))
+            }
+            Some("clippy") => true,
+            _ => false,
+        },
+        "python" | "python.exe" | "python3" | "python3.exe" | "py" | "py.exe" => {
+            python_script_index(args).is_some_and(|index| {
+                let script = args[index].replace('\\', "/");
+                (script == "scripts/build/rust_build_status.py"
+                    || script.ends_with("/scripts/build/rust_build_status.py"))
+                    && args.get(index + 1).is_some_and(|arg| arg == "run-lane")
+            })
+        }
+        _ => false,
+    }
 }
 
 pub fn analyze_validation_policy_script_with_runners(
     script: &str,
     runners: &[RepositoryRunner],
     powershell: bool,
+) -> (ValidationPolicyClassification, String) {
+    analyze_validation_policy_script_with_runner_lookup(script, powershell, || runners)
+}
+
+pub fn analyze_validation_policy_script_with_runner_lookup<R: AsRef<[RepositoryRunner]>>(
+    script: &str,
+    powershell: bool,
+    load_runners: impl FnOnce() -> R,
 ) -> (ValidationPolicyClassification, String) {
     let mut leaves = Vec::new();
     // A selected cwd authenticates no owner after an inline cwd change or
@@ -2104,17 +2276,94 @@ pub fn analyze_validation_policy_script_with_runners(
         crate::PowershellAnalysisScope::selected_executable()
     } else { "sh".to_owned()
     };
-    let runners = if validation_resource_cwd_is_unambiguous(
+    let runners = validation_cwd_is_unambiguous(
         &executable,
         if powershell { &wrapper } else { &posix_wrapper },
-    ) { runners } else { &[] };
-    let policy = policy_script(script, runners, powershell, 0, &mut leaves);
-    (policy, policy_selection(leaves, if powershell { "powershell-script" } else { "script" }, &[script.to_owned()],
-        ),
+        /*allow_lane_sequence*/ true,
     )
+    .then(load_runners);
+    let runners = runners.as_ref().map(AsRef::as_ref).unwrap_or_default();
+    let mut context_network_selection = None;
+    let policy = policy_script_with_selection(
+        script,
+        runners,
+        powershell,
+        0,
+        &mut leaves,
+        &mut context_network_selection,
+    );
+    let selection = policy_selection(
+        leaves,
+        if powershell { "powershell-script" } else { "script" },
+        &[script.to_owned()],
+    );
+    let selection = if policy == ValidationPolicyClassification::Restricted
+        && selection == KDR_CONTEXT_NETWORK_COARSE_SELECTION
+        && let Some(kdr_context_network_selection_v1) = context_network_selection
+    {
+        serde_json::to_string(&KdrContextNetworkReservation { kdr_context_network_selection_v1 })
+            .unwrap_or(selection)
+    } else {
+        selection
+    };
+    (policy, selection)
 }
 
 
+
+/// Original partial policy leaf. Unproved and restored launches keep this identity.
+pub const KDR_CONTEXT_NETWORK_COARSE_SELECTION: &str = r#"[["kdr","benchmark","app-server","--codex"]]"#;
+
+// Closed, order-independent case sets. Add no discriminator for an unknown or
+// duplicate case; the original prefix must still collide with refined attempts.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KdrContextNetworkSelection {
+    Context(u8),
+    Steer(u8),
+}
+
+impl KdrContextNetworkSelection {
+    fn from_cases(kind: &str, selected: &[String]) -> Option<Self> {
+        let (names, build): (&[&str], fn(u8) -> Self) = match kind {
+            "context" => (&["context-short", "context-ascii", "context-escaped"], Self::Context),
+            "steer" => (&[
+                "steer-stop", "steer-loss", "steer-recorded",
+                "steer-held-artifact", "steer-held-complete",
+            ], Self::Steer),
+            _ => return None,
+        };
+        let mut mask = 0;
+        for name in selected {
+            let bit = 1 << names.iter().position(|known| *known == name.as_str())?;
+            if mask & bit != 0 { return None; }
+            mask |= bit;
+        }
+        (mask != 0).then(|| build(mask))
+    }
+
+    pub fn conflicts_with(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Context(a), Self::Context(b)) | (Self::Steer(a), Self::Steer(b)) => a & b != 0,
+            _ => false,
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KdrContextNetworkReservation {
+    kdr_context_network_selection_v1: KdrContextNetworkSelection,
+}
+
+pub fn kdr_context_network_reservation(selection: &str) -> Option<KdrContextNetworkSelection> {
+    let reservation: KdrContextNetworkReservation = serde_json::from_str(selection).ok()?;
+    match reservation.kdr_context_network_selection_v1 {
+        selection @ (KdrContextNetworkSelection::Context(1..=7)
+        | KdrContextNetworkSelection::Steer(1..=31)) => Some(selection),
+        _ => None,
+    }
+}
 
 fn policy_selection(mut leaves: Vec<Vec<String>>, program: &str, args: &[String]) -> String {
     if leaves.is_empty() {
@@ -2131,6 +2380,17 @@ fn policy_script(
     depth: usize,
     leaves: &mut Vec<Vec<String>>,
 ) -> ValidationPolicyClassification {
+    policy_script_with_selection(script, runners, powershell, depth, leaves, &mut None)
+}
+
+fn policy_script_with_selection(
+    script: &str,
+    runners: &[RepositoryRunner],
+    powershell: bool,
+    depth: usize,
+    leaves: &mut Vec<Vec<String>>,
+    context_network_selection: &mut Option<KdrContextNetworkSelection>,
+) -> ValidationPolicyClassification {
     use ValidationPolicyClassification as Policy;
     if depth > MAX_WRAPPER_DEPTH {
         return Policy::Opaque;
@@ -2143,14 +2403,16 @@ fn policy_script(
                 crate::PowershellAnalysisScope::selected_executable(), "-Command".to_owned(), script.to_owned(),
             ];
             let Some(commands) = crate::powershell::parse_powershell_command_into_plain_commands(&command) else {
-                let (possible, exact) =
+                let possible =
                     crate::command_safety::possible_powershell_ast_commands(&command[0], script);
-                if let Some(argv) = exact
+                if let Some(argv) = possible.validation_argv
                     && let Some((program, args)) = argv.split_first()
                 {
                     return policy_argv(program, args, &[], depth + 1, leaves);
                 }
-                return policy_possible_commands(possible, depth, leaves);
+                *context_network_selection = possible.context_network_selection
+                    .and_then(|(kind, cases)| KdrContextNetworkSelection::from_cases(&kind, &cases));
+                return policy_possible_commands(possible.commands, depth, leaves);
             };
             commands
         }
@@ -2158,7 +2420,7 @@ fn policy_script(
         let Some(tree) = crate::bash::try_parse_shell(script) else {
             return Policy::Opaque;
         };
-        let Some((commands, _)) = crate::bash::try_parse_word_only_commands_with_operators(&tree, script) else {
+        let Some(commands) = crate::bash::try_parse_word_only_commands_sequence(&tree, script) else {
             let root = tree.root_node();
             if root.named_child_count() == 1
                 && root.named_child(0).is_some_and(|node| matches!(node.kind(), "compound_statement" | "subshell"))
@@ -2461,8 +2723,7 @@ fn policy_language_tool(binary: &str, args: &[String]) -> Option<ValidationPolic
             })
     { return Some(Policy::Tests); }
     if matches!(binary, "mvn" | "mvnw" | "gradle" | "gradlew")
-        && args.iter().any(|arg| {
-            let task = arg.rsplit(':').next().unwrap_or(arg);
+        && jvm_task_names(binary, args).any(|task| {
             if matches!(binary, "mvn" | "mvnw") {
                 matches!(task, "verify" | "integration-test" | "package" | "install" | "deploy")
             } else { matches!(task, "build" | "check") || (task.starts_with("test") || task.ends_with("Test")) && !task.ends_with("Classes") }

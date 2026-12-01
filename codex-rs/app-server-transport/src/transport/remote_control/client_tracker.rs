@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tokio::task::Id;
 use tokio::task::JoinSet;
 use tokio::time::Duration;
 use tokio::time::Instant;
@@ -26,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 use tracing::warn;
 
+const MAX_REMOTE_CONTROL_CLIENTS: usize = 4096;
 const REMOTE_CONTROL_CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub(crate) const REMOTE_CONTROL_IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 const REMOTE_CONTROL_TRANSPORT_EVENT_SEND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -47,8 +48,18 @@ struct ClientState {
     last_inbound_seq_id: Option<u64>,
     // Keep accepted identities across same-stream replacement until retirement.
     // Count and serialized bytes share the existing ingress/message budgets.
-    admitted_initializes: Vec<(u64, JSONRPCMessage, usize)>,
+    admitted_initializes: Vec<AdmittedInitialize>,
     status_tx: watch::Sender<PongStatus>,
+}
+
+enum InitializeIdentity {
+    RelayCursor(Arc<str>),
+    NoCursor(u64, JSONRPCMessage),
+}
+
+struct AdmittedInitialize {
+    identity: InitializeIdentity,
+    bytes: usize,
 }
 
 #[derive(Clone)]
@@ -72,15 +83,86 @@ impl OutboundLane {
     ) -> Option<Arc<super::ReplayCredit>> {
         let bytes = Arc::clone(&self.bytes).acquire_many_owned(cost).await.ok()?;
         let global = Arc::clone(&self.slots).acquire_owned().await.ok()?;
-        Some(Arc::new(super::ReplayCredit { _stream: Some(stream), _global: global, _bytes: bytes }))
+        Some(Arc::new(super::ReplayCredit {
+            _stream: Some(stream),
+            _global: global,
+            _bytes: bytes,
+            attempted_frames: std::sync::atomic::AtomicUsize::new(0),
+        }))
+    }
+}
+
+pub(super) type ClientStreamKey = (ClientId, StreamId);
+
+pub(super) enum IngressTrackerEvent {
+    WriterStopped(ClientStreamKey),
+    Closed(ClientStreamKey),
+}
+
+pub(super) enum IngressEffect {
+    Ready,
+    Closing(ClientStreamKey),
+    Opening(Box<PendingClientOpen>),
+}
+
+#[derive(Default)]
+pub(super) struct OpeningReservations {
+    pub(super) streams: usize,
+    pub(super) identities: usize,
+    pub(super) bytes: usize,
+}
+
+pub(super) struct PendingClientOpen {
+    pub(super) key: ClientStreamKey,
+    pub(super) reservations: OpeningReservations,
+    event_sender: ControlReserveSender<TransportEvent>,
+    client: ClientState,
+    writer_rx: mpsc::Receiver<QueuedOutgoingMessage>,
+    status_rx: watch::Receiver<PongStatus>,
+    is_legacy: bool,
+    seq_id: Option<u64>,
+    admitted_initialize: Option<AdmittedInitialize>,
+    message: JSONRPCMessage,
+}
+
+impl PendingClientOpen {
+    // Polled directly by the ingress owner: if this send becomes ready,
+    // the same task poll installs the route before its next suspension.
+    pub(super) async fn send_open(&self) -> Result<(), Stopped> {
+        let event = TransportEvent::ConnectionOpened {
+            connection_id: self.client.connection_id,
+            origin: ConnectionOrigin::RemoteControl,
+            writer: self.client.writer.clone(),
+            disconnect_sender: Some(self.client.disconnect_token.clone()),
+        };
+        match timeout(
+            REMOTE_CONTROL_TRANSPORT_EVENT_SEND_TIMEOUT,
+            self.event_sender.send_unreserved(event),
+        ).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => {
+                warn!(transport_event = "connection_opened", "remote control transport event receiver dropped");
+                Err(Stopped)
+            }
+            Err(_) => {
+                warn!(transport_event = "connection_opened", timeout = ?REMOTE_CONTROL_TRANSPORT_EVENT_SEND_TIMEOUT,
+                    "timed out forwarding remote control transport event");
+                Err(Stopped)
+            }
+        }
     }
 }
 
 pub(crate) struct ClientTracker {
     clients: HashMap<(ClientId, StreamId), ClientState>,
     legacy_stream_ids: HashMap<ClientId, StreamId>,
+    // The (client, stream) pair is still the replay key. A legacy unknown
+    // heartbeat must not allocate another sequence identity for the same client.
+    unknown_legacy_stream_id: StreamId,
+    active_clients_tx: watch::Sender<bool>,
     join_set: JoinSet<(ClientId, StreamId, ConnectionId)>,
-    cleanup: Vec<JoinHandle<Result<(), Stopped>>>,
+    cleanup: JoinSet<Result<(), Stopped>>,
+    closing: HashMap<Id, ClientStreamKey>,
     data_lane: OutboundLane,
     status_lane: OutboundLane,
     unknown_replay: Arc<tokio::sync::Semaphore>,
@@ -100,8 +182,11 @@ impl ClientTracker {
         Self {
             clients: HashMap::new(),
             legacy_stream_ids: HashMap::new(),
+            unknown_legacy_stream_id: StreamId::new_random(),
+            active_clients_tx: watch::channel(false).0,
             join_set: JoinSet::new(),
-            cleanup: Vec::new(),
+            cleanup: JoinSet::new(),
+            closing: HashMap::new(),
             data_lane: OutboundLane::new(server_event_tx, super::REPLAY_BYTE_BUDGET),
             status_lane: OutboundLane::new(server_status_tx, super::STATUS_REPLAY_BYTE_BUDGET),
             unknown_replay: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -111,22 +196,47 @@ impl ClientTracker {
         }
     }
 
-    pub(crate) async fn bookkeep_join_set(&mut self) -> Option<(ClientId, StreamId)> {
-        while let Some(join_result) = self.join_set.join_next().await {
-            let Ok((client_id, stream_id, connection_id)) = join_result else {
-                continue;
-            };
-            let client_key = (client_id, stream_id);
-            // Reinitialization may replace the same stream before its old writer exits.
-            if self
-                .clients
-                .get(&client_key)
-                .is_some_and(|client| client.connection_id == connection_id)
-            {
-                return Some(client_key);
+    pub(super) async fn bookkeep_ingress(&mut self) -> Result<IngressTrackerEvent, Stopped> {
+        loop {
+            tokio::select! {
+                joined = self.join_set.join_next(), if !self.join_set.is_empty() => {
+                    if let Some(Ok((client_id, stream_id, connection_id))) = joined {
+                        let key = (client_id, stream_id);
+                        // Old writers may exit after same-stream replacement.
+                        if self.clients.get(&key).is_some_and(|client| client.connection_id == connection_id) {
+                            return Ok(IngressTrackerEvent::WriterStopped(key));
+                        }
+                    }
+                }
+                closed = self.cleanup.join_next_with_id(), if !self.cleanup.is_empty() => {
+                    let (id, result) = closed.ok_or(Stopped)?.map_err(|error| {
+                        self.closing.remove(&error.id());
+                        Stopped
+                    })?;
+                    let key = self.closing.remove(&id).ok_or(Stopped)?;
+                    result?;
+                    return Ok(IngressTrackerEvent::Closed(key));
+                }
+                else => return futures::future::pending().await,
             }
         }
-        futures::future::pending().await
+    }
+
+    pub(super) fn active_clients(&self) -> watch::Receiver<bool> {
+        self.active_clients_tx.subscribe()
+    }
+
+    pub(super) fn has_active_clients(&self) -> bool {
+        !self.clients.is_empty()
+    }
+
+    fn publish_active_clients(&self) {
+        let active = self.has_active_clients();
+        self.active_clients_tx.send_if_modified(|previous| {
+            let changed = *previous != active;
+            *previous = active;
+            changed
+        });
     }
 
     pub(crate) async fn shutdown(&mut self) {
@@ -139,7 +249,7 @@ impl ClientTracker {
         self.drain_join_set().await;
         // Final shutdown must reap every cleanup, even if one fails.
         let mut reported_failure = false;
-        while let Some(result) = self.join_next_cleanup().await {
+        while let Some((_, result)) = self.join_next_cleanup().await {
             if reported_failure {
                 continue;
             }
@@ -161,29 +271,39 @@ impl ClientTracker {
     pub(super) fn retire_clients(&mut self) {
         let clients = std::mem::take(&mut self.clients);
         self.legacy_stream_ids.clear();
-        for client in clients.into_values() {
+        self.unknown_legacy_stream_id = StreamId::new_random();
+        for (key, client) in clients {
             observe_retirement(client.connection_id, "transport_retired");
             client.disconnect_token.cancel();
-            let cleanup = self.spawn_connection_closed(client.connection_id);
-            self.cleanup.push(cleanup);
+            self.spawn_connection_closed(key, client.connection_id);
         }
+        self.publish_active_clients();
     }
 
-    async fn wait_for_cleanup(&mut self) -> Result<(), Stopped> {
-        while let Some(result) = self.join_next_cleanup().await {
-            result.map_err(|_| Stopped)??;
-        }
-        Ok(())
+    // A streamless legacy operation may alias the assigned ID. Explicit
+    // streams of the same client otherwise do not wait for one another.
+    pub(super) fn can_start_initialize(&self) -> bool {
+        // If closes remain backpressured, existing routes can still retire,
+        // but stop recycling capacity into new routes. The closing set stays
+        // bounded by this threshold plus the live/opening client cap.
+        self.closing.len() < MAX_REMOTE_CONTROL_CLIENTS
+    }
+
+    pub(super) fn cleanup_pending(&self, client: &ClientId, stream: Option<&StreamId>) -> bool {
+        self.closing.values().any(|(closing_client, closing_stream)| {
+            closing_client == client && stream.is_none_or(|stream| stream == closing_stream)
+        })
     }
 
     async fn join_next_cleanup(
         &mut self,
-    ) -> Option<Result<Result<(), Stopped>, tokio::task::JoinError>> {
-        let cleanup = self.cleanup.last_mut()?;
-        // Do not remove its owner before awaiting: cancellation must preserve it.
-        let result = cleanup.await;
-        self.cleanup.pop();
-        Some(result)
+    ) -> Option<(Option<ClientStreamKey>, Result<Result<(), Stopped>, tokio::task::JoinError>)> {
+        let result = self.cleanup.join_next_with_id().await?;
+        let id = match &result {
+            Ok((id, _)) => *id,
+            Err(error) => error.id(),
+        };
+        Some((self.closing.remove(&id), result.map(|(_, result)| result)))
     }
 
     pub(super) fn contains_client_stream(
@@ -206,12 +326,12 @@ impl ClientTracker {
         while self.join_set.join_next().await.is_some() {}
     }
 
-    pub(crate) async fn handle_message(
+    pub(super) async fn handle_message(
         &mut self,
         client_envelope: ClientEnvelope,
-    ) -> Result<(), Stopped> {
-        // Account retirement and same-stream replacement cannot overtake closes.
-        self.wait_for_cleanup().await?;
+        initialize_cursor: Option<Arc<str>>,
+        reservations: &OpeningReservations,
+    ) -> Result<IngressEffect, Stopped> {
         let ClientEnvelope {
             client_id,
             event,
@@ -221,6 +341,9 @@ impl ClientTracker {
         } = client_envelope;
         let is_legacy_stream_id = stream_id.is_none();
         let is_initialize = matches!(&event, ClientEvent::ClientMessage { message } if remote_control_message_starts_connection(message));
+        let unknown_legacy_ping = is_legacy_stream_id
+            && matches!(&event, ClientEvent::Ping)
+            && self.legacy_stream_id(&client_id).is_none();
         let stream_id = match stream_id {
             Some(stream_id) => stream_id,
             None if is_initialize => {
@@ -233,38 +356,43 @@ impl ClientTracker {
                 .legacy_stream_id(&client_id)
                 .cloned()
                 .unwrap_or_else(|| {
-                    if matches!(&event, ClientEvent::Ping) {
-                        StreamId::new_random()
+                    if unknown_legacy_ping {
+                        self.unknown_legacy_stream_id.clone()
                     } else {
                         StreamId(String::new())
                     }
                 }),
         };
         if stream_id.0.is_empty() {
-            return Ok(());
+            return Ok(IngressEffect::Ready);
         }
         let client_key = (client_id.clone(), stream_id.clone());
         match event {
             ClientEvent::ClientMessage { message } => {
                 // Only an exact admitted replay is redundant. A new initialize,
                 // even with a reset sequence, still replaces the old generation.
-                let admitted_initialize_size = if is_initialize && seq_id.is_some() {
+                let admitted_initialize = if is_initialize && (initialize_cursor.is_some() || seq_id.is_some()) {
                     let prior = self.clients.get(&client_key)
                         .map(|client| client.admitted_initializes.as_slice()).unwrap_or_default();
-                    if prior.iter().any(|(admitted_seq_id, admitted, _)| {
-                        Some(*admitted_seq_id) == seq_id && admitted == &message
+                    if prior.iter().any(|admitted| match (&admitted.identity, &initialize_cursor) {
+                        (InitializeIdentity::RelayCursor(previous), Some(cursor)) => previous == cursor,
+                        (InitializeIdentity::NoCursor(previous_seq, previous), None) =>
+                            Some(*previous_seq) == seq_id && previous == &message,
+                        _ => false,
                     }) {
-                        return Ok(());
+                        return Ok(IngressEffect::Ready);
                     }
-                    let size = serde_json::to_vec(&message).map_err(|error| {
-                        warn!(%error, "failed to account initialize replay identity");
-                        Stopped
-                    })?.len();
-                    let retained_bytes: usize = self.clients.values().flat_map(|client| &client.admitted_initializes)
-                        .map(|(_, _, size)| *size).sum();
-                    let retained_identities: usize = self.clients.values().map(|client| client.admitted_initializes.len()).sum();
+                    let bytes = match &initialize_cursor {
+                        Some(cursor) => cursor.len(),
+                        None => crate::transport::serialized_request_bytes_up_to(
+                            &message, super::segment::REMOTE_CONTROL_REASSEMBLED_MAX_BYTES),
+                    };
+                    let retained_bytes = self.clients.values().flat_map(|client| &client.admitted_initializes)
+                        .map(|admitted| admitted.bytes).sum::<usize>() + reservations.bytes;
+                    let retained_identities = self.clients.values().map(|client| client.admitted_initializes.len())
+                        .sum::<usize>() + reservations.identities;
                     if prior.len() >= CHANNEL_CAPACITY || retained_identities >= 4096
-                        || size > super::segment::REMOTE_CONTROL_REASSEMBLED_MAX_BYTES
+                        || bytes > super::segment::REMOTE_CONTROL_REASSEMBLED_MAX_BYTES
                             .saturating_sub(retained_bytes)
                     {
                         // Never evict an accepted identity and later replay its
@@ -272,7 +400,12 @@ impl ClientTracker {
                         warn!("remote control initialize replay identity capacity reached");
                         return Err(Stopped);
                     }
-                    Some(size)
+                    let identity = match (initialize_cursor, seq_id) {
+                        (Some(cursor), _) => InitializeIdentity::RelayCursor(cursor),
+                        (None, Some(seq_id)) => InitializeIdentity::NoCursor(seq_id, message.clone()),
+                        (None, None) => return Err(Stopped),
+                    };
+                    Some(AdmittedInitialize { identity, bytes })
                 } else {
                     None
                 };
@@ -283,13 +416,13 @@ impl ClientTracker {
                         .is_some_and(|last_seq_id| last_seq_id >= seq_id)
                     && !is_initialize
                 {
-                    return Ok(());
+                    return Ok(IngressEffect::Ready);
                 }
 
                 let mut admitted_initializes = Vec::new();
                 if is_initialize && let Some(client) = self.clients.get_mut(&client_key) {
                     admitted_initializes = std::mem::take(&mut client.admitted_initializes);
-                    self.close_client(&client_key, "reinitialized").await?;
+                    self.close_client(&client_key, "reinitialized");
                 }
 
                 if let Some((connection_id, writer)) = self.clients.get_mut(&client_key).map(|client| {
@@ -298,14 +431,14 @@ impl ClientTracker {
                 }) {
                     self.forward_message(&writer, connection_id, message).await?;
                     self.record_inbound_message_delivery(&client_key, seq_id);
-                    return Ok(());
+                    return Ok(IngressEffect::Ready);
                 }
 
                 if !is_initialize {
-                    return Ok(());
+                    return Ok(IngressEffect::Ready);
                 }
 
-                if self.clients.len() >= 4096 {
+                if self.clients.len() + reservations.streams >= MAX_REMOTE_CONTROL_CLIENTS {
                     warn!("remote control active client capacity reached");
                     return Err(Stopped);
                 }
@@ -313,96 +446,121 @@ impl ClientTracker {
                 let (writer_tx, writer_rx) =
                     mpsc::channel::<QueuedOutgoingMessage>(CHANNEL_CAPACITY);
                 let disconnect_token = self.shutdown_token.child_token();
-                self.send_transport_event(TransportEvent::ConnectionOpened {
-                    connection_id,
-                    origin: ConnectionOrigin::RemoteControl,
-                    writer: writer_tx.clone(),
-                    disconnect_sender: Some(disconnect_token.clone()),
-                })
-                .await?;
-
+                let reservations = OpeningReservations {
+                    streams: 1,
+                    identities: admitted_initializes.len() + usize::from(admitted_initialize.is_some()),
+                    bytes: admitted_initializes.iter().map(|admitted| admitted.bytes).sum::<usize>()
+                        + admitted_initialize.as_ref().map_or(0, |admitted| admitted.bytes),
+                };
                 let (status_tx, status_rx) = watch::channel(PongStatus::Active);
-                self.join_set.spawn(Self::run_client_outbound(
-                    client_id.clone(),
-                    stream_id.clone(),
-                    connection_id,
-                    self.data_lane.clone(),
-                    self.status_lane.clone(),
-                    writer_rx,
-                    status_rx,
-                    disconnect_token.clone(),
-                ));
-                self.clients.insert(
-                    client_key.clone(),
-                    ClientState {
+                Ok(IngressEffect::Opening(Box::new(PendingClientOpen {
+                    key: client_key,
+                    reservations,
+                    event_sender: self.transport_event_tx.clone(),
+                    client: ClientState {
                         connection_id,
-                        writer: writer_tx.clone(),
+                        writer: writer_tx,
                         disconnect_token,
                         last_activity_at: Instant::now(),
                         last_inbound_seq_id: None,
                         admitted_initializes,
                         status_tx,
                     },
-                );
-                info!(?connection_id, "remote control client opened");
-                if is_legacy_stream_id {
-                    self.legacy_stream_ids.insert(client_id.clone(), stream_id);
-                }
-                let admitted_initialize = seq_id.zip(admitted_initialize_size)
-                    .map(|(seq_id, size)| (seq_id, message.clone(), size));
-                if let Err(err) = self
-                    .forward_message(&writer_tx, connection_id, message)
-                    .await
-                {
-                    if let Some(client) = self.remove_client(&client_key) {
-                        observe_retirement(client.connection_id, "initialize_forward_failed");
-                        client.disconnect_token.cancel();
-                        // The initialize send already timed out on this queue; preserve close
-                        // delivery without blocking reconnect on the same backpressure.
-                        let cleanup = self.spawn_connection_closed(client.connection_id);
-                        self.cleanup.push(cleanup);
-                    }
-                    return Err(err);
-                }
-                if let Some(admitted_initialize) = admitted_initialize
-                    && let Some(client) = self.clients.get_mut(&client_key)
-                {
-                    client.admitted_initializes.push(admitted_initialize);
-                }
-                if !is_legacy_stream_id {
-                    self.record_inbound_message_delivery(&client_key, seq_id);
-                }
-                Ok(())
+                    writer_rx,
+                    status_rx,
+                    is_legacy: is_legacy_stream_id,
+                    seq_id,
+                    admitted_initialize,
+                    message,
+                })))
             }
-            ClientEvent::ClientMessageChunk { .. } | ClientEvent::Ack { .. } => Ok(()),
+            ClientEvent::ClientMessageChunk { .. } | ClientEvent::Ack { .. } => Ok(IngressEffect::Ready),
             ClientEvent::Ping => {
-                if let Some(client) = self.clients.get_mut(&client_key) {
+                if !unknown_legacy_ping && let Some(client) = self.clients.get_mut(&client_key) {
                     client.last_activity_at = Instant::now();
                     let _ = client.status_tx.send(PongStatus::Active);
-                    return Ok(());
+                    return Ok(IngressEffect::Ready);
                 }
 
                 // Unknown heartbeats are best effort. Waiting here would prevent the
                 // reader from handling ACKs that free outbound capacity.
-                let Some(cost) = super::replay_byte_cost(256, &client_id, &stream_id) else { return Ok(()) };
-                let Ok(unknown) = Arc::clone(&self.unknown_replay).try_acquire_owned() else { return Ok(()) };
-                let Ok(slot) = Arc::clone(&self.data_lane.slots).try_acquire_owned() else { return Ok(()) };
-                let Ok(bytes) = Arc::clone(&self.data_lane.bytes).try_acquire_many_owned(cost) else { return Ok(()) };
+                let Some(cost) = super::replay_byte_cost(256, &client_id, &stream_id) else { return Ok(IngressEffect::Ready) };
+                let Ok(unknown) = Arc::clone(&self.unknown_replay).try_acquire_owned() else { return Ok(IngressEffect::Ready) };
+                let Ok(slot) = Arc::clone(&self.data_lane.slots).try_acquire_owned() else { return Ok(IngressEffect::Ready) };
+                let Ok(bytes) = Arc::clone(&self.data_lane.bytes).try_acquire_many_owned(cost) else { return Ok(IngressEffect::Ready) };
                 let _ = self.data_lane.sender.try_send(QueuedServerEnvelope {
                     event: ServerEvent::Pong {
                         status: PongStatus::Unknown,
                     },
+                    prepared: None,
                     message_observation_id: None,
                     client_id,
                     stream_id,
                     write_complete_tx: None,
                     delivery_failure: None,
-                    replay_credit: Arc::new(super::ReplayCredit { _stream: Some(unknown), _global: slot, _bytes: bytes }),
+                    replay_credit: Arc::new(super::ReplayCredit {
+                        _stream: Some(unknown),
+                        _global: slot,
+                        _bytes: bytes,
+                        attempted_frames: std::sync::atomic::AtomicUsize::new(0),
+                    }),
                 });
-                Ok(())
+                Ok(IngressEffect::Ready)
             }
-            ClientEvent::ClientClosed => self.close_client(&client_key, "peer_closed").await,
+            ClientEvent::ClientClosed => Ok(if self.close_client(&client_key, "peer_closed") {
+                IngressEffect::Closing(client_key)
+            } else {
+                IngressEffect::Ready
+            }),
         }
+    }
+
+    pub(super) async fn finish_open(&mut self, opening: PendingClientOpen) -> Result<(), Stopped> {
+        let PendingClientOpen {
+            key: (client_id, stream_id),
+            mut client,
+            writer_rx,
+            status_rx,
+            is_legacy,
+            seq_id,
+            admitted_initialize,
+            message,
+            ..
+        } = opening;
+        let key = (client_id.clone(), stream_id.clone());
+        let connection_id = client.connection_id;
+        let writer = client.writer.clone();
+        // ConnectionOpened was enqueued before publishing this route.
+        self.join_set.spawn(Self::run_client_outbound(
+            client_id.clone(),
+            stream_id.clone(),
+            connection_id,
+            self.data_lane.clone(),
+            self.status_lane.clone(),
+            writer_rx,
+            status_rx,
+            client.disconnect_token.clone(),
+        ));
+        client.last_activity_at = Instant::now();
+        self.clients.insert(key.clone(), client);
+        self.publish_active_clients();
+        if is_legacy {
+            self.legacy_stream_ids.insert(client_id, stream_id);
+        }
+        info!(?connection_id, "remote control client opened");
+        if let Err(err) = self.forward_message(&writer, connection_id, message).await {
+            self.close_client(&key, "initialize_forward_failed");
+            return Err(err);
+        }
+        if let Some(admitted_initialize) = admitted_initialize
+            && let Some(client) = self.clients.get_mut(&key)
+        {
+            client.admitted_initializes.push(admitted_initialize);
+        }
+        if !is_legacy {
+            self.record_inbound_message_delivery(&key, seq_id);
+        }
+        Ok(())
     }
 
     async fn run_client_outbound(
@@ -430,13 +588,20 @@ impl ClientTracker {
                     window += 1;
                 }
                 let Some(mut queued_message) = writer_rx.recv().await else { break };
-                let bytes = match queued_message.encoded_json.as_ref() {
-                    Some(encoded) => encoded.streamed_len.unwrap_or(encoded.bytes.len()),
-                    None => match queued_message.prepare_stdio_json(0) {
-                        Ok(bytes) => bytes,
-                        Err(_) => break,
-                    },
+                if queued_message.encoded_json.is_none()
+                    && queued_message.prepare_stdio_json(16 * 1024).is_err()
+                {
+                    break;
+                }
+                let Some(encoded) = queued_message.encoded_json.take() else { break };
+                let bytes = encoded.streamed_len.unwrap_or(encoded.bytes.len());
+                let prepared = super::segment::PreparedServerMessage {
+                    len: bytes,
+                    bytes: encoded.streamed_len.is_none().then_some(encoded.bytes),
                 };
+                // Upstream staging retains its separate delivery credit until
+                // this transfer to replay custody is complete.
+                let _delivery_credit = encoded.delivery_credit;
                 let message_observation_id = queued_message.remote_observation_id;
                 if let Some(observation) = super::protocol::DeliveryObservation::new(&client_id, &stream_id, 0, None) {
                     let mut facts = super::protocol::response_observation(&queued_message.message);
@@ -452,6 +617,7 @@ impl ClientTracker {
                 let Some(replay_credit) = data_lane.acquire_credit(permit, cost).await else { break };
                 if data_lane.sender.send(QueuedServerEnvelope {
                     event: ServerEvent::ServerMessage { message: Box::new(queued_message.message) },
+                    prepared: Some(prepared),
                     message_observation_id,
                     client_id: client_id.clone(),
                     stream_id: stream_id.clone(),
@@ -472,6 +638,7 @@ impl ClientTracker {
                 let Some(replay_credit) = status_lane.acquire_credit(permit, cost).await else { break };
                 if status_lane.sender.send(QueuedServerEnvelope {
                     event: ServerEvent::Pong { status },
+                    prepared: None,
                     message_observation_id: None,
                     client_id: client_id.clone(),
                     stream_id: stream_id.clone(),
@@ -513,19 +680,18 @@ impl ClientTracker {
         }
     }
 
-    pub(super) async fn close_client(
+    pub(super) fn close_client(
         &mut self,
-        client_key: &(ClientId, StreamId),
+        client_key: &ClientStreamKey,
         retirement_reason: &'static str,
-    ) -> Result<(), Stopped> {
+    ) -> bool {
         let Some(client) = self.remove_client(client_key) else {
-            return Ok(());
+            return false;
         };
         observe_retirement(client.connection_id, retirement_reason);
         client.disconnect_token.cancel();
-        let cleanup = self.spawn_connection_closed(client.connection_id);
-        self.cleanup.push(cleanup);
-        self.wait_for_cleanup().await
+        self.spawn_connection_closed(client_key.clone(), client.connection_id);
+        true
     }
 
     fn remove_client(&mut self, client_key: &(ClientId, StreamId)) -> Option<ClientState> {
@@ -537,6 +703,7 @@ impl ClientTracker {
         {
             self.legacy_stream_ids.remove(&client_key.0);
         }
+        self.publish_active_clients();
         Some(client)
     }
 
@@ -553,33 +720,6 @@ impl ClientTracker {
         }
     }
 
-    async fn send_transport_event(&self, event: TransportEvent) -> Result<(), Stopped> {
-        let event_name = transport_event_name(&event);
-        match timeout(
-            REMOTE_CONTROL_TRANSPORT_EVENT_SEND_TIMEOUT,
-            self.transport_event_tx.send_unreserved(event),
-        )
-        .await
-        {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) => {
-                warn!(
-                    transport_event = event_name,
-                    "remote control transport event receiver dropped"
-                );
-                Err(Stopped)
-            }
-            Err(_) => {
-                warn!(
-                    transport_event = event_name,
-                    timeout = ?REMOTE_CONTROL_TRANSPORT_EVENT_SEND_TIMEOUT,
-                    "timed out forwarding remote control transport event"
-                );
-                Err(Stopped)
-            }
-        }
-    }
-
     fn record_inbound_message_delivery(
         &mut self,
         client_key: &(ClientId, StreamId),
@@ -593,17 +733,14 @@ impl ClientTracker {
         }
     }
 
-    fn spawn_connection_closed(
-        &self,
-        connection_id: ConnectionId,
-    ) -> JoinHandle<Result<(), Stopped>> {
+    fn spawn_connection_closed(&mut self, key: ClientStreamKey, connection_id: ConnectionId) {
         info!(
             connection_id = ?connection_id,
             "forwarding remote control connection closed transport event"
         );
         let transport_event_tx = self.transport_event_tx.clone();
         let transport_shutdown_token = self.transport_shutdown_token.clone();
-        tokio::spawn(async move {
+        let task = self.cleanup.spawn(async move {
             let event = TransportEvent::ConnectionClosed { connection_id };
             let result = match transport_event_tx.try_send_unreserved(event) {
                 Ok(()) => return Ok(()),
@@ -625,7 +762,8 @@ impl ClientTracker {
                 );
                 Stopped
             })
-        })
+        });
+        self.closing.insert(task.id(), key);
     }
 }
 
@@ -637,15 +775,6 @@ fn observe_retirement(connection_id: ConnectionId, retirement_reason: &'static s
             serde_json::json!({"schema_version":1, "connection_id":connection_id.0,
                 "reason":retirement_reason, "boundary":"server_retirement_not_phone_cause"}),
         );
-    }
-}
-
-fn transport_event_name(event: &TransportEvent) -> &'static str {
-    match event {
-        TransportEvent::ConnectionOpened { .. } => "connection_opened",
-        TransportEvent::ConnectionClosed { .. } => "connection_closed",
-        TransportEvent::IncomingMessage { .. } => "incoming_message",
-        TransportEvent::RequestRejected { .. } => "request_rejected",
     }
 }
 

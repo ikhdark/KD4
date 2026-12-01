@@ -1,5 +1,9 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use codex_file_system::ReadDirectoryPage;
+use codex_file_system::ReadDirectoryPageOptions;
+use codex_file_system::RegularFileRead;
+use codex_file_system::read_regular_file_via_metadata;
 use codex_utils_path_uri::PathUri;
 use std::sync::Arc;
 use tokio::io;
@@ -338,18 +342,11 @@ impl RemoteFileSystem {
             .fs_read_directory(FsReadDirectoryParams {
                 path: path.clone(),
                 sandbox: remote_sandbox_context(sandbox),
+                pagination: None,
             })
             .await
             .map_err(map_remote_error)?;
-        Ok(response
-            .entries
-            .into_iter()
-            .map(|entry| ReadDirectoryEntry {
-                file_name: entry.file_name,
-                is_directory: entry.is_directory,
-                is_file: entry.is_file,
-            })
-            .collect())
+        Ok(response.entries.into_iter().map(remote_directory_entry).collect())
     }
 
     async fn walk(
@@ -586,6 +583,51 @@ impl ExecutorFileSystem for RemoteFileSystem {
         Box::pin(RemoteFileSystem::read_file(self, path, sandbox))
     }
 
+    fn read_regular_file<'a>(
+        &'a self,
+        path: &'a PathUri,
+        sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, RegularFileRead> {
+        Box::pin(async move {
+            let client = self.client.get().await.map_err(map_remote_error)?;
+            let response = client
+                .fs_read_regular_file(FsReadFileParams {
+                    path: path.clone(),
+                    sandbox: remote_sandbox_context(sandbox),
+                })
+                .await;
+            match response {
+                Ok(None) => Ok(RegularFileRead::NotRegular),
+                Ok(Some(contents)) => Ok(RegularFileRead::Selected(
+                    STANDARD.decode(contents.data_base64).map_err(|error| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("remote fs/readRegularFile returned invalid base64: {error}"),
+                        )
+                    }),
+                )),
+                Err(ExecServerError::Server {
+                    code: METHOD_NOT_FOUND_ERROR_CODE,
+                    ..
+                }) => read_regular_file_via_metadata(self, path, sandbox).await,
+                Err(error) => {
+                    let selected = matches!(
+                        &error,
+                        ExecServerError::Server { data: Some(data), .. }
+                            if data.get(crate::file_read::FS_READ_REGULAR_FILE_SELECTED)
+                                .and_then(serde_json::Value::as_bool) == Some(true)
+                    );
+                    let error = map_remote_error(error);
+                    if selected {
+                        Ok(RegularFileRead::Selected(Err(error)))
+                    } else {
+                        Err(error)
+                    }
+                }
+            }
+        })
+    }
+
     fn read_file_stream<'a>(
         &'a self,
         path: &'a PathUri,
@@ -668,6 +710,36 @@ impl ExecutorFileSystem for RemoteFileSystem {
         Box::pin(RemoteFileSystem::read_directory(self, path, sandbox))
     }
 
+    fn read_directory_page<'a>(
+        &'a self,
+        path: &'a PathUri,
+        options: ReadDirectoryPageOptions,
+        sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, ReadDirectoryPage> {
+        Box::pin(async move {
+            options.validate()?;
+            let client = self.client.get().await.map_err(map_remote_error)?;
+            let response = client
+                .fs_read_directory(FsReadDirectoryParams {
+                    path: path.clone(),
+                    sandbox: remote_sandbox_context(sandbox),
+                    pagination: Some(options),
+                })
+                .await
+                .map_err(map_remote_error)?;
+            let pagination = response.pagination.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "remote filesystem did not apply directory pagination; update the execution server",
+                )
+            })?;
+            Ok(ReadDirectoryPage {
+                entries: response.entries.into_iter().map(remote_directory_entry).collect(),
+                next_cursor: pagination.next_cursor,
+            })
+        })
+    }
+
     fn walk<'a>(
         &'a self,
         path: &'a PathUri,
@@ -731,6 +803,14 @@ fn remote_sandbox_context(
 ) -> Option<FileSystemSandboxContext> {
     // Do not forward obsolete restrictions to an older remote executor.
     None
+}
+
+fn remote_directory_entry(entry: crate::protocol::FsReadDirectoryEntry) -> ReadDirectoryEntry {
+    ReadDirectoryEntry {
+        file_name: entry.file_name,
+        is_directory: entry.is_directory,
+        is_file: entry.is_file,
+    }
 }
 
 fn map_remote_error(error: ExecServerError) -> io::Error {

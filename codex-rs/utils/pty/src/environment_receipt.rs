@@ -70,6 +70,21 @@ pub struct ShellStartup {
     pub profile_loading: bool,
 }
 
+/// Match the native launcher's environment-name lookup and collision winner.
+pub fn prepared_environment_value<'a>(
+    env: &'a std::collections::HashMap<String, String>,
+    name: &str,
+) -> Option<&'a str> {
+    #[cfg(windows)]
+    {
+        crate::pipe::windows_environment_value(env, name)
+    }
+    #[cfg(not(windows))]
+    {
+        env.get(name).map(String::as_str)
+    }
+}
+
 impl LaunchEnvironment {
     /// Only caller-selected entries are retained. Never enumerate ambient secrets.
     pub fn new(
@@ -131,30 +146,20 @@ impl LaunchEnvironment {
             name.as_str(),
             "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe"
         );
-        let cmd = matches!(name.as_str(), "cmd" | "cmd.exe");
-        if !powershell && !cmd {
-            return self;
-        }
-        let Some(payload_flag) = command
-            .iter()
-            .skip(1)
-            .position(|arg| {
-                if powershell {
-                    arg.eq_ignore_ascii_case("-Command")
-                        || arg.eq_ignore_ascii_case("-EncodedCommand")
-                } else {
-                    arg.eq_ignore_ascii_case("/c")
-                }
-            })
-            .map(|index| index + 1)
-        else {
+        let (startup_flags, profile_loading) = if powershell {
+            let Some(startup) = powershell_startup(&command[1..]) else {
+                return self;
+            };
+            startup
+        } else if matches!(name.as_str(), "cmd" | "cmd.exe") {
+            let Some(payload_flag) = command[1..].iter().position(|arg| arg.eq_ignore_ascii_case("/c"))
+            else {
+                return self;
+            };
+            (command[1..payload_flag + 2].to_vec(), false)
+        } else {
             return self;
         };
-        let startup_flags = command[1..=payload_flag].to_vec();
-        let profile_loading = powershell
-            && !startup_flags
-                .iter()
-                .any(|arg| arg.eq_ignore_ascii_case("-NoProfile"));
         self.shell = Some(ShellStartup {
             executable: executable.clone(),
             startup_flags,
@@ -162,6 +167,91 @@ impl LaunchEnvironment {
         });
         self
     }
+}
+
+fn powershell_startup(args: &[String]) -> Option<(Vec<String>, bool)> {
+    let mut args = args.iter();
+    let mut flags = Vec::new();
+    let mut profile_loading = true;
+    while let Some(arg) = args.next() {
+        let arg = arg.as_str();
+        let trimmed = arg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let prefix = trimmed.chars().next()?;
+        let tail = &trimmed[prefix.len_utf8()..];
+        let key = match prefix {
+            '-' | '\u{2013}' | '\u{2014}' | '\u{2015}' => tail.strip_prefix(prefix).unwrap_or(tail),
+            '/' => tail,
+            // A bare operand starts the payload, not a prefix to a later switch.
+            _ => return None,
+        };
+        // PowerShell accepts unambiguous prefixes of each switch, with
+        // switch-specific minimum lengths (e.g. -c, -f, -nop, and -ec).
+        let is = |full: &str, minimum: usize| {
+            key.len() >= minimum
+                && full
+                    .get(..key.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(key))
+        };
+        if is("command", 1)
+            || is("encodedcommand", 1)
+            || is("ec", 2)
+            || is("file", 1)
+            || is("commandwithargs", 15)
+            || is("cwa", 3)
+        {
+            flags.push(arg);
+            return Some((flags.into_iter().map(str::to_owned).collect(), profile_loading));
+        }
+
+        if is("noprofile", 3) {
+            profile_loading = false;
+        } else if is("encodedarguments", 8) || is("ea", 2) {
+            // This switch's value is script argument payload, not provenance.
+            args.next()?;
+        } else if [
+            ("windowstyle", 1),
+            ("executionpolicy", 2),
+            ("ep", 2),
+            ("workingdirectory", 2),
+            ("wd", 2),
+            ("inputformat", 3),
+            ("if", 2),
+            ("outputformat", 1),
+            ("of", 2),
+            ("configurationname", 6),
+            ("configurationfile", 17),
+            ("custompipename", 3),
+            ("settingsfile", 8),
+        ]
+        .into_iter()
+        .any(|(full, minimum)| is(full, minimum))
+        {
+            flags.push(arg);
+            flags.push(args.next()?.as_str());
+            continue;
+        } else if ![
+            ("nologo", 3),
+            ("noexit", 3),
+            ("noninteractive", 4),
+            ("interactive", 1),
+            ("login", 1),
+            ("sta", 3),
+            ("mta", 3),
+            ("noprofileloadtime", 17),
+        ]
+        .into_iter()
+        .any(|(full, minimum)| is(full, minimum))
+        {
+            // Unknown switches can start implicit File mode. Do not guess or
+            // scan subsequent payload arguments for a recognizable switch.
+            return None;
+        }
+        flags.push(arg);
+    }
+    None
 }
 
 fn sensitive(name: &str) -> bool {

@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 
+use crate::branch::merge_base_with_resolved_head;
 use crate::historical::disabled_filter_config;
 use crate::historical::read_git;
 use crate::historical::read_git_command;
@@ -15,14 +16,26 @@ use crate::historical::read_git_command_with;
 use crate::historical::resolve_read_revision;
 use crate::historical::valid_oid;
 use crate::inspection::private_index_copy;
-use crate::merge_base_with_head;
 use crate::operations::GitCommandControl;
 use crate::operations::resolve_head;
 use crate::operations::resolve_repository_root;
 use codex_protocol::protocol::ReviewOutputEvent;
 use codex_protocol::protocol::ReviewTarget;
+use sha2::Digest;
+use sha2::Sha256;
 
 const MAX_GIT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_UNTRACKED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_UNTRACKED_PATHS: usize = 16_384;
+
+#[derive(Clone, Debug, PartialEq)]
+enum UntrackedReviewSource {
+    Nonregular,
+    Regular {
+        digest: [u8; 32],
+        lines: Option<usize>,
+    },
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReviewSourceScope {
@@ -30,9 +43,9 @@ pub struct ReviewSourceScope {
     head: Option<String>,
     comparison: Vec<String>,
     commit_base: Option<String>,
-    diff: String,
-    staged_diff: Option<String>,
-    untracked: Vec<String>,
+    diff: Vec<u8>,
+    staged_diff: Option<Vec<u8>>,
+    untracked: HashMap<String, UntrackedReviewSource>,
     custom: bool,
 }
 
@@ -120,7 +133,7 @@ impl ReviewSourceScope {
         if !output.status.success() {
             return Err(format!(
                 "Git review commit header read failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                crate::historical::git_diagnostic(&output.stderr)
             ));
         }
         for header in output.stdout.split(|&byte| byte == b'\n') {
@@ -146,16 +159,76 @@ impl ReviewSourceScope {
         Ok(base.to_owned())
     }
 
-    fn read_untracked(root: &Path, control: &GitCommandControl) -> Result<Vec<String>, String> {
-        Ok(read_git(
+    fn read_untracked(
+        root: &Path,
+        validation: Option<&ReviewValidationControl>,
+    ) -> Result<HashMap<String, UntrackedReviewSource>, String> {
+        let control = match validation {
+            Some(validation) => validation.start_git()?,
+            None => GitCommandControl::new(),
+        };
+        let inventory = read_git(
             root,
             &["ls-files", "--others", "--exclude-standard", "-z"],
             MAX_GIT_BYTES,
-            control,
-        )?
-        .split_terminator('\0')
-        .map(str::to_owned)
-        .collect())
+            &control,
+        )?;
+        let check = || validation.map_or(Ok(()), ReviewValidationControl::check);
+        let mut snapshots = HashMap::new();
+        let mut remaining = MAX_UNTRACKED_BYTES;
+        let mut bytes = Vec::new();
+        for (index, name) in inventory.split_terminator('\0').enumerate() {
+            check()?;
+            if index >= MAX_UNTRACKED_PATHS {
+                return Err("review untracked source exceeds 16,384 paths".into());
+            }
+            let relative = Path::new(name);
+            if relative.as_os_str().is_empty()
+                || relative
+                    .components()
+                    .any(|part| !matches!(part, Component::Normal(_)))
+            {
+                return Err(format!("Git returned a non-relative untracked path: {name}"));
+            }
+            let path = root.join(relative);
+            let metadata = std::fs::symlink_metadata(&path)
+                .map_err(|error| format!("cannot inspect untracked review source {name}: {error}"))?;
+            let snapshot = if metadata.is_file() {
+                let limit = remaining.min(MAX_GIT_BYTES);
+                let too_large = || format!("untracked review source {name} exceeds the 8 MiB per-file or 64 MiB total limit");
+                if metadata.len() > limit as u64 {
+                    return Err(too_large());
+                }
+                // Git's path inventory and the read are separate operations;
+                // never follow a substituted symlink or read a special file.
+                let mut file = codex_file_system::open_regular_file_no_follow(&path)
+                    .map_err(|error| format!("cannot read untracked review source {name}: {error}"))?
+                    .take(limit as u64 + 1);
+                bytes.clear();
+                let mut chunk = [0; 16 * 1024];
+                loop {
+                    check()?;
+                    match file.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(count) => bytes.extend_from_slice(&chunk[..count]),
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(error) => return Err(format!("cannot read untracked review source {name}: {error}")),
+                    }
+                }
+                if bytes.len() > limit {
+                    return Err(too_large());
+                }
+                remaining -= bytes.len();
+                UntrackedReviewSource::Regular {
+                    digest: Sha256::digest(&bytes).into(),
+                    lines: std::str::from_utf8(&bytes).ok().map(|text| text.lines().count()),
+                }
+            } else {
+                UntrackedReviewSource::Nonregular
+            };
+            snapshots.insert(name.to_owned(), snapshot);
+        }
+        Ok(snapshots)
     }
 
     pub fn capture(cwd: &Path, target: &ReviewTarget) -> Result<Self, String> {
@@ -177,9 +250,14 @@ impl ReviewSourceScope {
                 .chain(head.clone()).collect(),
             ReviewTarget::BaseBranch { branch } => vec![
                 "diff".into(),
-                merge_base_with_head(&root, branch)
-                    .map_err(|error| error.to_string())?
-                    .ok_or("review base could not be resolved")?,
+                merge_base_with_resolved_head(
+                    &root,
+                    head.as_deref(),
+                    branch,
+                    &GitCommandControl::new(),
+                )
+                .map_err(|error| error.to_string())?
+                .ok_or("review base could not be resolved")?,
             ],
             ReviewTarget::Commit { sha, .. } => {
                 let revision = resolve_read_revision(&root, sha, &GitCommandControl::new())?;
@@ -190,7 +268,7 @@ impl ReviewSourceScope {
             ReviewTarget::Custom { .. } => Vec::new(),
         };
         let diff = if custom {
-            String::new()
+            Vec::new()
         } else {
             Self::read_diff(
                 &root,
@@ -200,9 +278,9 @@ impl ReviewSourceScope {
             )?
         };
         let untracked = if matches!(target, ReviewTarget::UncommittedChanges) {
-            Self::read_untracked(&root, &GitCommandControl::new())?
+            Self::read_untracked(&root, None)?
         } else {
-            Vec::new()
+            HashMap::new()
         };
         let staged_diff = if matches!(target, ReviewTarget::UncommittedChanges) {
             Some(Self::read_diff(
@@ -229,7 +307,7 @@ impl ReviewSourceScope {
         comparison: &[String],
         worktree: bool,
         control: &GitCommandControl,
-    ) -> Result<String, String> {
+    ) -> Result<Vec<u8>, String> {
         let filters = if worktree {
             disabled_filter_config(root, control)?
         } else {
@@ -240,11 +318,16 @@ impl ReviewSourceScope {
         } else {
             None
         };
-        let mut args = Vec::new();
+        let mut args = vec!["-c", "core.quotePath=true"];
         if worktree {
             args.extend(["-c", "core.splitIndex=false", "-c", "core.safecrlf=false"]);
         }
         args.extend(comparison.iter().map(String::as_str));
+        if worktree {
+            // Keep changes to the gitlink, but do not enter the child
+            // worktree: parent filter suppression does not cover it.
+            args.push("--ignore-submodules=dirty");
+        }
         args.extend([
             "--no-ext-diff",
             "--no-textconv",
@@ -252,6 +335,8 @@ impl ReviewSourceScope {
             "--no-renames",
             "--no-relative",
             "--unified=0",
+            "--inter-hunk-context=0",
+            "--submodule=short",
             "--src-prefix=a/",
             "--dst-prefix=b/",
             "--",
@@ -267,10 +352,10 @@ impl ReviewSourceScope {
         if !output.status.success() {
             return Err(format!(
                 "Git review diff failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                crate::historical::git_diagnostic(&output.stderr)
             ));
         }
-        String::from_utf8(output.stdout).map_err(|error| error.to_string())
+        Ok(output.stdout)
     }
 
     /// Validate on the blocking worker. Dropping this future cancels the
@@ -309,7 +394,7 @@ impl ReviewSourceScope {
             );
         }
         let has_locations = !self.custom && !output.findings.is_empty();
-        let changes = ReviewDiffIndex::new(if has_locations { &self.diff } else { "" }, control)?;
+        let changes = ReviewDiffIndex::new(if has_locations { &self.diff } else { &[] }, control)?;
         let staged_changes = self.staged_diff.as_deref().filter(|_| has_locations)
             .map(|diff| ReviewDiffIndex::new(diff, control))
             .transpose()?;
@@ -327,7 +412,7 @@ impl ReviewSourceScope {
                 if !output.status.success() {
                     return Err(format!(
                         "Git review location read failed: {}",
-                        String::from_utf8_lossy(&output.stderr).trim()
+                        crate::historical::git_diagnostic(&output.stderr)
                     ));
                 }
                 String::from_utf8(output.stdout).map_err(|error| error.to_string())?
@@ -404,60 +489,71 @@ impl ReviewSourceScope {
             {
                 return Err("review location contains non-canonical path components".into());
             }
-            let name = relative
-                .to_str()
-                .ok_or("review path is not UTF-8")?
-                .replace('\\', "/");
+            let name = relative.to_str().ok_or("review path is not UTF-8")?;
+            #[cfg(windows)]
+            let name = name.replace('\\', "/");
+            #[cfg(windows)]
+            let name = name.as_str();
             let range = &finding.code_location.line_range;
-            let (mut deleted, mut changed) = changes.changed_ranges(&name)?;
-            let overlaps = |changed: &[(u32, u32)]| changed.iter()
-                .any(|(start, end)| range.start <= *end && range.end >= *start);
+            let mut side = changes.changed_side(name, range.start, range.end)?;
             let mut staged = false;
-            if !overlaps(changed) && let Some(diff) = &staged_changes {
-                (deleted, changed) = diff.changed_ranges(&name)?;
-                staged = overlaps(changed);
+            if side.is_none() && let Some(diff) = &staged_changes {
+                side = diff.changed_side(name, range.start, range.end)?;
+                staged = side.is_some();
             }
-            let untracked = self.untracked.contains(&name);
-            if !self.custom
-                && !untracked
-                && !overlaps(changed)
-            {
+            let untracked = self.untracked.get(name);
+            if untracked.is_none() && side.is_none() {
                 return Err(format!(
                     "review location does not overlap the requested change: {name}"
                 ));
             }
+            let deleted = side == Some(ReviewDiffSide::Removed);
+            let base = self
+                .commit_base
+                .as_deref()
+                .or_else(|| self.comparison.get(1).map(String::as_str))
+                // In an unborn uncommitted review, plain git diff compares
+                // the worktree to the index. The staged diff compares to
+                // the empty tree, which cannot supply a removed source.
+                .or_else(|| (!staged && self.staged_diff.is_some()).then_some(""));
             let revision = if deleted {
-                let revision = if let Some(base) = &self.commit_base {
-                    base.clone()
-                } else if self.staged_diff.is_some() {
-                    self.head.clone().unwrap_or_default()
+                let base = base.ok_or("missing review base for removed source")?;
+                finding.body = if base.is_empty() {
+                    format!("Index-side location (removed from the workspace). {}", finding.body)
                 } else {
-                    self.comparison
-                        .last()
-                        .cloned()
-                        .ok_or("missing review base")?
+                    format!(
+                        "Base-side location at {base} (not current workspace lines). {}",
+                        finding.body
+                    )
                 };
-                finding.body = format!(
-                    "Base-side location at {revision} (not current workspace lines). {}",
-                    finding.body
-                );
-                Some(revision)
+                Some(base)
             } else if staged {
                 finding.body = format!("Index-side location (staged source, not workspace lines). {}", finding.body);
-                Some(String::new())
+                Some("")
             } else if historical {
-                Some(self.comparison.last().ok_or("missing review commit")?.clone())
+                Some(self.comparison_revision().ok_or("missing review commit")?)
             } else {
                 None
             };
-            let (empty, mut lines) = source_lines(path, &name, revision.as_deref())?;
+            let (empty, mut lines) = if revision.is_none() {
+                match untracked {
+                    Some(UntrackedReviewSource::Regular { lines: Some(lines), .. }) => (*lines == 0, *lines),
+                    Some(_) => return Err("review location is not a supported regular UTF-8 source file".into()),
+                    None => source_lines(path, name, None)?,
+                }
+            } else {
+                source_lines(path, name, revision)?
+            };
             // A retained file can become empty through deletions alone. With
             // no surviving line, line 1 explicitly refers to its removed base.
-            let empty_base = self.commit_base.as_deref().or(self.head.as_deref());
-            if empty && range.start == 1 && range.end == 1
-                && !untracked && let Some(base) = empty_base {
-                (_, lines) = source_lines(path, &name, Some(base))?;
-                finding.body = format!("Base-side location at {base} (file is now empty). {}", finding.body);
+            if !deleted && empty && range.start == 1 && range.end == 1
+                && untracked.is_none() && let Some(base) = base {
+                (_, lines) = source_lines(path, name, Some(base))?;
+                finding.body = if base.is_empty() {
+                    format!("Index-side location (workspace file is now empty). {}", finding.body)
+                } else {
+                    format!("Base-side location at {base} (file is now empty). {}", finding.body)
+                };
             }
             if range.end as usize > lines {
                 return Err(format!("review location is beyond source EOF: {name}"));
@@ -508,7 +604,7 @@ impl ReviewSourceScope {
             /*worktree*/ false,
             &control.start_git()?,
         )? != *staged_diff
-            || Self::read_untracked(&self.root, &control.start_git()?)? != self.untracked)
+            || Self::read_untracked(&self.root, Some(control))? != self.untracked)
     }
 
     fn read_validation_head(
@@ -526,7 +622,7 @@ impl ReviewSourceScope {
         }
         Err(format!(
             "Git review HEAD lookup failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            crate::historical::git_diagnostic(&output.stderr)
         ))
     }
 
@@ -542,94 +638,136 @@ impl ReviewSourceScope {
 }
 
 type ReviewLineRange = (u32, u32);
-type ChangedReviewRanges = Result<(bool, Vec<ReviewLineRange>), String>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReviewDiffSide {
+    Present,
+    Removed,
+}
+
+struct ReviewDiffBlock {
+    side: ReviewDiffSide,
+    regular: bool,
+    ranges: Result<Vec<ReviewLineRange>, String>,
+}
+
+impl Default for ReviewDiffBlock {
+    fn default() -> Self {
+        Self {
+            side: ReviewDiffSide::Present,
+            regular: true,
+            ranges: Ok(Vec::new()),
+        }
+    }
+}
 
 #[derive(Default)]
 struct ReviewDiffIndex {
-    files: HashMap<String, ChangedReviewRanges>,
-    header_error: Option<String>,
+    files: HashMap<String, Vec<ReviewDiffBlock>>,
 }
 
 impl ReviewDiffIndex {
-    fn new(diff: &str, control: &ReviewValidationControl) -> Result<Self, String> {
+    fn new(diff: &[u8], control: &ReviewValidationControl) -> Result<Self, String> {
         let mut index = Self::default();
         let mut name = None;
-        let mut deleted = false;
-        // File labels precede a file's first hunk. Inside hunks, `--- ` and
-        // `+++ ` prefixes are removed/added source lines, not labels.
+        let mut block = ReviewDiffBlock::default();
+        // Only patch structure needs decoding. Hunk payloads and suffixes
+        // can contain arbitrary bytes and must not poison other files.
         let mut in_header = false;
-        let mut old_name = String::new();
-        let mut ranges = Ok(Vec::new());
-        for (i, line) in diff.lines().enumerate() {
+        let mut old_name = None;
+        for (i, line) in diff.split(|&byte| byte == b'\n').enumerate() {
             if i % 256 == 0 {
                 control.check()?;
             }
-            if line.starts_with("diff --git ") {
-                index.record(name.take(), deleted, std::mem::replace(&mut ranges, Ok(Vec::new())));
-                deleted = false;
+            if let Some(labels) = line.strip_prefix(b"diff --git ") {
+                index.record(name.take(), std::mem::take(&mut block));
+                name = diff_header_name(labels);
+                old_name = None;
                 in_header = true;
+                continue;
             }
-            if line.starts_with("@@ ") {
+            if line.starts_with(b"@@ ") {
                 in_header = false;
-            }
-            if in_header && let Some(path) = line.strip_prefix("--- ") {
-                match decode_diff_path(path) {
-                    Ok(path) => old_name = path,
-                    Err(error) => { index.header_error = Some(error); break; }
+                if name.is_some() && let Ok(ranges) = &mut block.ranges {
+                    match Self::hunk_range(line, block.side) {
+                        Ok(range) => ranges.push(range),
+                        Err(error) => block.ranges = Err(error),
+                    }
                 }
-            }
-            if in_header && let Some(path) = line.strip_prefix("+++ ") {
-                let new_name = match decode_diff_path(path) {
-                    Ok(path) => path,
-                    Err(error) => { index.header_error = Some(error); break; }
-                };
-                deleted = new_name == "/dev/null";
-                name = if deleted {
-                    old_name.strip_prefix("a/")
-                } else {
-                    new_name.strip_prefix("b/")
-                }.map(str::to_owned);
-            }
-            if name.is_some() && line.starts_with("@@ ")
-                && let Ok(current) = &mut ranges
-            {
-                match Self::hunk_range(line, deleted) {
-                    Ok(range) => current.push(range),
-                    Err(error) => ranges = Err(error),
+            } else if in_header {
+                if let Some(mode) = line.strip_prefix(b"deleted file mode ") {
+                    block.side = ReviewDiffSide::Removed;
+                    block.regular = matches!(mode, b"100644" | b"100755");
+                } else if let Some(mode) = line.strip_prefix(b"new file mode ") {
+                    block.regular = matches!(mode, b"100644" | b"100755");
+                } else if let Some(path) = line.strip_prefix(b"--- ") {
+                    old_name = decode_diff_path(path);
+                } else if let Some(path) = line.strip_prefix(b"+++ ") {
+                    // A byte-only path cannot be a UTF-8 finding location.
+                    // Do not retarget it or reject otherwise valid paths.
+                    if path == b"/dev/null" {
+                        block.side = ReviewDiffSide::Removed;
+                        name = old_name
+                            .as_deref()
+                            .and_then(|path| path.strip_prefix("a/"))
+                            .map(str::to_owned);
+                    } else {
+                        name = decode_diff_path(path)
+                            .and_then(|path| path.strip_prefix("b/").map(str::to_owned));
+                    }
                 }
             }
         }
-        index.record(name, deleted, ranges);
+        index.record(name, block);
         Ok(index)
     }
 
-    fn record(&mut self, name: Option<String>, deleted: bool, ranges: Result<Vec<(u32, u32)>, String>) {
-        let Some(name) = name else { return; };
-        // The previous parser stopped after the first range-bearing file for
-        // this path. A header-only entry can still be superseded by a later one.
-        if self.files.get(&name).is_none_or(|entry| matches!(entry, Ok((_, ranges)) if ranges.is_empty())) {
-            self.files.insert(name, ranges.map(|ranges| (deleted, ranges)));
+    fn record(&mut self, name: Option<String>, block: ReviewDiffBlock) {
+        if let Some(name) = name {
+            self.files.entry(name).or_default().push(block);
         }
     }
 
-    fn changed_ranges(&self, name: &str) -> Result<(bool, &[ReviewLineRange]), String> {
-        match self.files.get(name) {
-            Some(Err(error)) => Err(error.clone()),
-            Some(Ok((deleted, ranges))) if !ranges.is_empty() || self.header_error.is_none() => {
-                Ok((*deleted, ranges))
+    fn changed_side(
+        &self,
+        name: &str,
+        start: u32,
+        end: u32,
+    ) -> Result<Option<ReviewDiffSide>, String> {
+        let Some(blocks) = self.files.get(name) else {
+            return Ok(None);
+        };
+        // Git emits a removal and an addition for a type change. Do
+        // not let a symlink target masquerade as regular source, even
+        // when its one-line range overlaps the regular-file side.
+        let regular_only = blocks.iter().any(|block| block.regular)
+            && blocks.iter().any(|block| !block.regular);
+        for side in [ReviewDiffSide::Present, ReviewDiffSide::Removed] {
+            for block in blocks
+                .iter()
+                .filter(|block| block.side == side && (!regular_only || block.regular))
+            {
+                let ranges = block.ranges.as_ref().map_err(Clone::clone)?;
+                if ranges.iter().any(|(first, last)| start <= *last && end >= *first) {
+                    return Ok(Some(side));
+                }
             }
-            _ => match &self.header_error {
-                Some(error) => Err(error.clone()),
-                None => Ok((false, &[])),
-            },
         }
+        Ok(None)
     }
 
-    fn hunk_range(line: &str, deleted: bool) -> Result<(u32, u32), String> {
-        let marker = if deleted { '-' } else { '+' };
-        let field = line.split_whitespace().find(|field| field.starts_with(marker))
+    fn hunk_range(line: &[u8], side: ReviewDiffSide) -> Result<ReviewLineRange, String> {
+        let (index, marker) = match side {
+            ReviewDiffSide::Removed => (1, b'-'),
+            ReviewDiffSide::Present => (2, b'+'),
+        };
+        let field = line
+            .split(|byte| byte.is_ascii_whitespace())
+            .nth(index)
+            .and_then(|field| field.strip_prefix(&[marker]))
+            .and_then(|field| std::str::from_utf8(field).ok())
             .ok_or("invalid review diff hunk")?;
-        let (start, count) = field[1..].split_once(',').unwrap_or((&field[1..], "1"));
+        let (start, count) = field.split_once(',').unwrap_or((field, "1"));
         let start: u32 = start.parse().map_err(|_| "invalid review hunk start")?;
         let count: u32 = count.parse().map_err(|_| "invalid review hunk count")?;
         if count > 0 {
@@ -642,15 +780,28 @@ impl ReviewDiffIndex {
     }
 }
 
-fn decode_diff_path(path: &str) -> Result<String, String> {
+/// With renames disabled the two labels have the same length and pathname.
+/// This also identifies header-only blocks, such as an empty added file.
+fn diff_header_name(labels: &[u8]) -> Option<String> {
+    let mid = labels.len() / 2;
+    if labels.get(mid) != Some(&b' ') {
+        return None;
+    }
+    let old = decode_diff_path(&labels[..mid])?;
+    let new = decode_diff_path(&labels[mid + 1..])?;
+    let old = old.strip_prefix("a/")?;
+    let new = new.strip_prefix("b/")?;
+    (old == new).then(|| new.to_owned())
+}
+
+fn decode_diff_path(path: &[u8]) -> Option<String> {
     // Git ends a ---/+++ label that contains a space with one TAB; raw TABs
     // inside a name are always C-quoted.
-    let path = path.strip_suffix('\t').unwrap_or(path);
-    if path.len() >= 2 && path.starts_with('"') && path.ends_with('"') {
-        let bytes = crate::unescape_c_bytes(&path[1..path.len() - 1]);
-        String::from_utf8(bytes).map_err(|_| "review diff path is not UTF-8".into())
+    let path = std::str::from_utf8(path.strip_suffix(b"\t").unwrap_or(path)).ok()?;
+    if let Some(quoted) = path.strip_prefix('"').and_then(|path| path.strip_suffix('"')) {
+        String::from_utf8(crate::unescape_c_bytes(quoted)).ok()
     } else {
-        Ok(path.to_string())
+        Some(path.to_owned())
     }
 }
 

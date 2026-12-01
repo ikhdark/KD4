@@ -63,6 +63,7 @@ struct ActiveAgents {
     used_agent_nicknames: HashSet<String>,
     nickname_reset_count: usize,
     closing_threads: HashMap<ThreadId, usize>,
+    cold_recovery_generations: HashMap<ThreadId, std::sync::Weak<()>>,
     parent_spawn_reservations: HashMap<ThreadId, usize>,
     // Mail is logical-agent state, not resident-runtime state. Reuse the existing
     // bounded queue and dedup owner instead of transferring messages on reload.
@@ -487,14 +488,56 @@ impl AgentRegistry {
         (agents.turn_spawn_owners.clone(), agents.followup_started.clone())
     }
 
-    pub(crate) fn restore_cold_agent(
+    pub(crate) fn is_closing_agent_or_parent(&self, child: ThreadId, parent: Option<ThreadId>) -> bool {
+        let active = self.active_agents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        active.closing_threads.contains_key(&child)
+            || parent.is_some_and(|parent| active.closing_threads.contains_key(&parent))
+    }
+
+    pub(crate) fn begin_cold_agent_recovery(
+        self: &Arc<Self>,
+        parent: ThreadId,
+        child: ThreadId,
+    ) -> Result<ColdAgentRecovery> {
+        if parent == child {
+            return Err(CodexErr::InvalidRequest("cold agent cannot be its own parent".into()));
+        }
+        let mut active = self
+            .active_agents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active.closing_threads.contains_key(&parent)
+            || active.closing_threads.contains_key(&child)
+        {
+            return Err(parent_closing_error(parent));
+        }
+        let generations = [parent, child].map(|id| {
+            let slot = active.cold_recovery_generations.entry(id).or_default();
+            let generation = slot.upgrade().unwrap_or_else(|| {
+                let generation = Arc::new(());
+                *slot = Arc::downgrade(&generation);
+                generation
+            });
+            (id, generation)
+        });
+        Ok(ColdAgentRecovery { state: Arc::clone(self), generations })
+    }
+
+    fn restore_cold_agent(
         &self,
         metadata: AgentMetadata,
-        parent: ThreadId,
+        recovery: &ColdAgentRecovery,
     ) -> Result<()> {
+        let [(parent, _), (child, _)] = &recovery.generations;
+        let parent = *parent;
         let thread_id = metadata
             .agent_id
             .ok_or_else(|| CodexErr::Fatal("cold agent has no thread id".into()))?;
+        if thread_id != *child {
+            return Err(CodexErr::Fatal("cold recovery changed thread identity".into()));
+        }
         let path = metadata
             .agent_path
             .as_ref()
@@ -504,9 +547,11 @@ impl AgentRegistry {
             .active_agents
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if active.closing_threads.contains_key(&parent)
-            || active.closing_threads.contains_key(&thread_id)
-        {
+        if recovery.generations.iter().any(|(id, generation)| {
+            !active.cold_recovery_generations
+                .get(id)
+                .is_some_and(|current| current.as_ptr() == Arc::as_ptr(generation))
+        }) {
             return Err(parent_closing_error(parent));
         }
         if let Some(existing) = active.agent_tree.get(&path) {
@@ -597,6 +642,7 @@ impl AgentRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for thread_id in thread_ids {
+            active_agents.cold_recovery_generations.remove(thread_id);
             let count = active_agents.closing_threads.entry(*thread_id).or_default();
             *count = count.saturating_add(1);
         }
@@ -722,6 +768,34 @@ fn parent_closing_error(parent_thread_id: ThreadId) -> CodexErr {
     CodexErr::UnsupportedOperation(format!(
         "cannot spawn a child agent while parent agent {parent_thread_id} is closing"
     ))
+}
+
+/// Pins the in-memory observation epoch, without holding a mutex during graph reads.
+pub(crate) struct ColdAgentRecovery {
+    state: Arc<AgentRegistry>,
+    generations: [(ThreadId, Arc<()>); 2],
+}
+
+impl ColdAgentRecovery {
+    pub(crate) fn restore(self, metadata: AgentMetadata) -> Result<()> {
+        self.state.restore_cold_agent(metadata, &self)
+    }
+}
+
+impl Drop for ColdAgentRecovery {
+    fn drop(&mut self) {
+        let mut active = self.state.active_agents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (id, generation) in &self.generations {
+            if active.cold_recovery_generations.get(id).is_some_and(|current| {
+                current.as_ptr() == Arc::as_ptr(generation)
+                    && Arc::strong_count(generation) == 1
+            }) {
+                active.cold_recovery_generations.remove(id);
+            }
+        }
+    }
 }
 
 pub(crate) struct AgentTreeClosingGuard {

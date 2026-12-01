@@ -1,5 +1,173 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
+  "allOf": [
+    {
+      "if": {
+        "anyOf": [
+          {
+            "properties": {
+              "tty": {
+                "const": true
+              }
+            },
+            "required": [
+              "tty"
+            ],
+            "title": "Ttyv2::CommandExecParams"
+          },
+          {
+            "properties": {
+              "streamStdin": {
+                "const": true
+              }
+            },
+            "required": [
+              "streamStdin"
+            ],
+            "title": "StreamStdinv2::CommandExecParams"
+          },
+          {
+            "properties": {
+              "streamStdoutStderr": {
+                "const": true
+              }
+            },
+            "required": [
+              "streamStdoutStderr"
+            ],
+            "title": "StreamStdoutStderrv2::CommandExecParams"
+          },
+          {
+            "properties": {
+              "disableTimeout": {
+                "const": true
+              }
+            },
+            "required": [
+              "disableTimeout"
+            ],
+            "title": "DisableTimeoutv2::CommandExecParams"
+          }
+        ]
+      },
+      "then": {
+        "properties": {
+          "processId": {
+            "not": {
+              "type": "null"
+            }
+          }
+        },
+        "required": [
+          "processId"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "disableTimeout": {
+            "const": true
+          }
+        },
+        "required": [
+          "disableTimeout"
+        ]
+      },
+      "then": {
+        "not": {
+          "properties": {
+            "timeoutMs": {
+              "not": {
+                "type": "null"
+              }
+            }
+          },
+          "required": [
+            "timeoutMs"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "disableOutputCap": {
+            "const": true
+          }
+        },
+        "required": [
+          "disableOutputCap"
+        ]
+      },
+      "then": {
+        "not": {
+          "properties": {
+            "outputBytesCap": {
+              "not": {
+                "type": "null"
+              }
+            }
+          },
+          "required": [
+            "outputBytesCap"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "size": {
+            "not": {
+              "type": "null"
+            }
+          }
+        },
+        "required": [
+          "size"
+        ]
+      },
+      "then": {
+        "properties": {
+          "tty": {
+            "const": true
+          }
+        },
+        "required": [
+          "tty"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "permissionProfile": {
+            "not": {
+              "type": "null"
+            }
+          }
+        },
+        "required": [
+          "permissionProfile"
+        ]
+      },
+      "then": {
+        "not": {
+          "properties": {
+            "sandboxPolicy": {
+              "not": {
+                "type": "null"
+              }
+            }
+          },
+          "required": [
+            "sandboxPolicy"
+          ]
+        }
+      }
+    }
+  ],
   "definitions": {
     "AbsolutePathBuf": {
       "description": "A path that is guaranteed to be absolute and normalized (though it is not guaranteed to be canonicalized or exist on the filesystem).\n\nIMPORTANT: When deserializing an `AbsolutePathBuf`, a base path must be set using [AbsolutePathBufGuard::new]. If no base path is set, the deserialization will fail unless the path being deserialized is already absolute.",
@@ -141,6 +309,7 @@
       "items": {
         "type": "string"
       },
+      "minItems": 1,
       "type": "array"
     },
     "cwd": {
@@ -155,7 +324,7 @@
       "type": "boolean"
     },
     "disableTimeout": {
-      "description": "Disable the timeout entirely for this request.\n\nCannot be combined with `timeoutMs`.",
+      "description": "Disable the timeout entirely for this request.\n\nRequires a client-supplied `processId` so the command can be terminated. Cannot be combined with `timeoutMs`.",
       "type": "boolean"
     },
     "env": {
@@ -188,7 +357,7 @@
       ]
     },
     "processId": {
-      "description": "Optional client-supplied, connection-scoped process id.\n\nRequired for `tty`, `streamStdin`, `streamStdoutStderr`, and follow-up `command/exec/write`, `command/exec/resize`, and `command/exec/terminate` calls. When omitted, buffered execution gets an internal id that is not exposed to the client.",
+      "description": "Optional client-supplied, connection-scoped process id.\n\nRequired for `tty`, `streamStdin`, `streamStdoutStderr`, `disableTimeout`, and follow-up `command/exec/write`, `command/exec/resize`, and `command/exec/terminate` calls. When omitted, buffered execution gets an internal id that is not exposed to the client.",
       "type": [
         "string",
         "null"

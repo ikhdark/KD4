@@ -6,6 +6,7 @@ use http::header::CONTENT_TYPE;
 use http::header::HeaderValue;
 use serde::Deserialize;
 use serde::Serialize;
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -34,7 +35,7 @@ pub struct ApiKeyTurnCost {
 
 #[derive(Serialize)]
 struct ApiKeyTurnCostsRequest<'a> {
-    turn_ids: &'a [String],
+    turn_ids: Vec<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -43,11 +44,15 @@ struct ApiKeyTurnCostsResponse {
 }
 
 impl Client {
+    /// Queries the configured API-key analytics route; an empty batch returns locally.
     pub async fn query_api_key_turn_costs(
         &self,
         turn_ids: &[String],
         provider_headers: &HeaderMap,
     ) -> Result<Vec<ApiKeyTurnCost>, RequestError> {
+        if turn_ids.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut url =
             url::Url::parse(&self.base_url).map_err(|error| RequestError::Other(error.into()))?;
         let analytics_host = match url.host_str() {
@@ -77,12 +82,22 @@ impl Client {
 
     /// Queries an API-key turn-cost endpoint chosen by the caller, attaching
     /// the supplied provider headers in addition to this client's auth.
+    /// Empty batches return locally; omitted or pending results are not priced.
     pub async fn query_api_key_turn_costs_at(
         &self,
         url: &str,
         turn_ids: &[String],
         provider_headers: &HeaderMap,
     ) -> Result<Vec<ApiKeyTurnCost>, RequestError> {
+        if turn_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut requested = HashSet::new();
+        let turn_ids = turn_ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| requested.insert(*id))
+            .collect();
         let mut headers = provider_headers.clone();
         headers.extend(self.headers()?);
         let request = self
@@ -94,6 +109,22 @@ impl Client {
         let response: ApiKeyTurnCostsResponse = self
             .decode_json(url, &content_type, &body)
             .map_err(RequestError::Other)?;
+        for turn in &response.turns {
+            // Consuming the requested ID rejects both unrequested and repeated turns.
+            if !requested.remove(turn.turn_id.as_str()) {
+                return Err(RequestError::Other(anyhow::anyhow!(
+                    "API-key turn cost response contained an unexpected or duplicate turn"
+                )));
+            }
+            if turn.responses.as_ref().is_some_and(|responses| {
+                let mut seen = HashSet::new();
+                responses.iter().any(|row| !seen.insert(&row.response_id))
+            }) {
+                return Err(RequestError::Other(anyhow::anyhow!(
+                    "API-key turn cost response contained a duplicate response ID for a turn"
+                )));
+            }
+        }
         Ok(response.turns)
     }
 }

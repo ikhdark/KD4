@@ -122,11 +122,14 @@ impl ShellCommandHandler {
         turn_context: &TurnContext,
         cwd: AbsolutePathBuf,
         allow_login_shell: bool,
-        shell: &Shell,
+        shell: Option<&Shell>,
     ) -> Result<ExecParams, FunctionCallError> {
         let use_login_shell = resolve_use_login_shell(params.login, allow_login_shell)
             .map_err(FunctionCallError::RespondToModel)?;
-        let command = invocation.to_exec_args(shell, use_login_shell)?;
+        let command = match invocation.direct_argv() {
+            Some(argv) => argv,
+            None => invocation.to_exec_args(require_invocation_shell(shell)?, use_login_shell)?,
+        };
 
         let mut env = create_env(
             &turn_context.config.permissions.shell_environment_policy,
@@ -305,41 +308,25 @@ impl ShellCommandHandler {
         let allow_login_shell = turn.config.permissions.allow_login_shell;
         let use_login_shell = resolve_use_login_shell(params.login, allow_login_shell)
             .map_err(command_argument_refusal)?;
-        let session_shell = session
-            .shell_for_environment(&turn_environment)
-            .await
-            .map_err(|error| command_not_started(error.to_string()))?;
-        let original_safety_shell = resolve_command_shell_async(
+        let original_safety_shell = resolve_invocation_shell(
+            session.as_ref(),
             &original_invocation,
             &turn_environment,
-            session_shell.as_ref(),
             params.shell.as_deref(),
+            params.login,
         )
         .await?;
-        if original_invocation.is_argv() && params.login.is_some() {
-            return Err(command_argument_refusal(
-                "`login` is only valid for shell scripts, not program/args.".into(),
-            ));
-        }
-        if original_safety_shell.shell_type == ShellType::Cmd && params.login == Some(true) {
-            return Err(command_argument_refusal(
-                "cmd.exe does not support login/profile loading; omit `login` or set it to false."
-                    .into(),
-            ));
-        }
-        if original_safety_shell.shell_type == ShellType::PowerShell && !original_invocation.is_argv() {
+        if let Some(shell) = &original_safety_shell
+            && shell.shell_type == ShellType::PowerShell
+        {
             codex_shell_command::PowershellAnalysisScope::select_executable(
-                original_safety_shell.shell_path.to_string_lossy().into_owned(),
+                shell.shell_path.to_string_lossy().into_owned(),
             );
         }
-        let original_safety_command = original_invocation
-            .to_safety_args(&original_safety_shell, use_login_shell)
-            .map_err(before_launch(command_argument_refusal))?;
-        let original_shell_type = if original_invocation.is_argv() {
-            None
-        } else {
-            Some(original_safety_shell.shell_type)
-        };
+        let original_safety_command =
+            invocation_safety_args(&original_invocation, original_safety_shell.as_ref(), use_login_shell)
+                .map_err(before_launch(command_argument_refusal))?;
+        let original_shell_type = original_safety_shell.as_ref().map(|shell| shell.shell_type);
         let (mut policy_classification, mut policy_selection) =
             crate::validation::analyze_validation_policy_with_shell(
                 &original_invocation, original_shell_type,
@@ -402,29 +389,25 @@ impl ShellCommandHandler {
         maybe_emit_implicit_skill_invocation(session.as_ref(), turn.as_ref(), &hook_command, &cwd)
             .await;
         let safety_shell = if invocation_changed {
-            resolve_command_shell_async(
+            resolve_invocation_shell(
+                session.as_ref(),
                 &command_invocation,
                 &turn_environment,
-                session_shell.as_ref(),
                 params.shell.as_deref(),
+                params.login,
             )
             .await?
         } else {
             original_safety_shell
         };
         let safety_command = if invocation_changed {
-            command_invocation
-                .to_safety_args(&safety_shell, use_login_shell)
+            invocation_safety_args(&command_invocation, safety_shell.as_ref(), use_login_shell)
                 .map_err(before_launch(command_argument_refusal))?
         } else {
             original_safety_command.clone()
         };
         let shell_wrapper_is_owned = !command_invocation.is_argv();
-        let shell_type = if shell_wrapper_is_owned {
-            Some(safety_shell.shell_type)
-        } else {
-            None
-        };
+        let shell_type = safety_shell.as_ref().map(|shell| shell.shell_type);
         let is_powershell_script = command_invocation.is_powershell_script();
         let exec_params = Self::to_exec_params_with_shell(
             &params,
@@ -433,7 +416,7 @@ impl ShellCommandHandler {
             turn.as_ref(),
             cwd,
             allow_login_shell,
-            &safety_shell,
+            safety_shell.as_ref(),
         )
         .map_err(before_launch(command_argument_refusal))?;
         let sandbox_context = (
@@ -507,6 +490,7 @@ impl ShellCommandHandler {
             &turn_environment.environment_id,
             &PathUri::from_abs_path(&exec_params.cwd),
             &exec_params.command,
+            false,
             &exec_params.env,
             turn_environment.environment.get_filesystem().as_ref(),
         ).await {
@@ -542,6 +526,56 @@ impl ShellCommandHandler {
         };
         run_exec_like(run_args).await.map(boxed_tool_output)
     }
+}
+
+fn require_invocation_shell(shell: Option<&Shell>) -> Result<&Shell, FunctionCallError> {
+    shell.ok_or_else(|| command_not_started("script command requires an environment shell".into()))
+}
+
+fn invocation_safety_args(
+    invocation: &CommandInvocation,
+    shell: Option<&Shell>,
+    use_login_shell: bool,
+) -> Result<Vec<String>, FunctionCallError> {
+    match invocation.direct_argv() {
+        Some(argv) => Ok(argv),
+        None => invocation.to_safety_args(require_invocation_shell(shell)?, use_login_shell),
+    }
+}
+
+async fn resolve_invocation_shell(
+    session: &crate::session::Session,
+    invocation: &CommandInvocation,
+    environment: &TurnEnvironment,
+    requested_shell: Option<&str>,
+    login: Option<bool>,
+) -> Result<Option<Shell>, FunctionCallError> {
+    if invocation.is_argv() {
+        if requested_shell.is_some() {
+            return Err(command_argument_refusal(
+                "`shell` is only valid for shell scripts, not program/args.".into(),
+            ));
+        }
+        if login.is_some() {
+            return Err(command_argument_refusal(
+                "`login` is only valid for shell scripts, not program/args.".into(),
+            ));
+        }
+        return Ok(None);
+    }
+    let session_shell = session
+        .shell_for_environment(environment)
+        .await
+        .map_err(|error| command_not_started(error.to_string()))?;
+    let shell = resolve_command_shell_async(
+        invocation, environment, session_shell.as_ref(), requested_shell,
+    ).await?;
+    if shell.shell_type == ShellType::Cmd && login == Some(true) {
+        return Err(command_argument_refusal(
+            "cmd.exe does not support login/profile loading; omit `login` or set it to false.".into(),
+        ));
+    }
+    Ok(Some(shell))
 }
 
 async fn resolve_command_shell_async(

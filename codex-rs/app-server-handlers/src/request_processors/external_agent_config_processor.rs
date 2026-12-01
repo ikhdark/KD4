@@ -1,10 +1,14 @@
 //! Endpoint-local compatibility adapter. No retired migration engine is loaded.
 use super::ConfigRequestProcessor;
-use crate::error_code::internal_error;
+use crate::error_code::{internal_error, invalid_params};
 use crate::outgoing_message::{ConnectionRequestId, OutgoingMessageSender, RESOURCE_DELIVERY_TIMEOUT};
 use codex_app_server_protocol_types::*;
 use codex_rollout::StateDbHandle;
-use codex_state::{ExternalAgentConfigImportFailureRecord, ExternalAgentConfigImportSuccessRecord};
+use codex_state::{
+    ExternalAgentConfigImportFailureRecord, ExternalAgentConfigImportHistoryCursor,
+    ExternalAgentConfigImportHistoryRecord, ExternalAgentConfigImportSuccessRecord,
+};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::result::Result;
 use std::sync::Arc;
@@ -65,6 +69,7 @@ impl ExternalAgentConfigRequestProcessor {
         request_id: ConnectionRequestId,
         params: ExternalAgentConfigImportParams,
     ) -> Result<(), JSONRPCErrorError> {
+        validate_import_selection(&params)?;
         // Disconnect must not detach file mutations from response, cache
         // invalidation, history persistence, and completion notification.
         let processor = self.clone();
@@ -87,18 +92,6 @@ impl ExternalAgentConfigRequestProcessor {
             "external-agent compatibility import started"
         );
         let has_items = !params.migration_items.is_empty();
-        let needs_runtime_refresh = params.migration_items.iter().any(|item| {
-            matches!(
-                item.item_type,
-                ExternalAgentConfigMigrationItemType::Config
-                    | ExternalAgentConfigMigrationItemType::Skills
-                    | ExternalAgentConfigMigrationItemType::McpServerConfig
-                    | ExternalAgentConfigMigrationItemType::Hooks
-                    | ExternalAgentConfigMigrationItemType::Commands
-                    | ExternalAgentConfigMigrationItemType::Plugins
-                    | ExternalAgentConfigMigrationItemType::Subagents
-            )
-        });
         let home = self.codex_home.clone();
         let cancellation = self.shutdown.child_token();
         let _cancel_on_drop = cancellation.clone().drop_guard();
@@ -107,7 +100,20 @@ impl ExternalAgentConfigRequestProcessor {
         let item_type_results = tokio::task::spawn_blocking(move || {
             files::import(&home, items, &worker_cancellation)
         }).await.map_err(|err| internal_error(format!("import worker failed: {err}")))?;
-        if needs_runtime_refresh {
+        // The file importer reports a success only after publishing the item.
+        // A type can contain both committed successes and later failures.
+        if item_type_results.iter().any(|result| {
+            !result.successes.is_empty()
+                && matches!(
+                    result.item_type,
+                    ExternalAgentConfigMigrationItemType::Config
+                        | ExternalAgentConfigMigrationItemType::Skills
+                        | ExternalAgentConfigMigrationItemType::McpServerConfig
+                        | ExternalAgentConfigMigrationItemType::Hooks
+                        | ExternalAgentConfigMigrationItemType::Commands
+                        | ExternalAgentConfigMigrationItemType::Subagents
+                )
+        }) {
             self.config_processor.handle_config_mutation();
         }
         self.outgoing.send_response(request_id, ExternalAgentConfigImportResponse {
@@ -147,10 +153,16 @@ impl ExternalAgentConfigRequestProcessor {
                     ),
                 );
         }
+        let mut selected_plugins = HashSet::new();
+        let mut selected_sessions = sessions::SessionImportSelection::default();
         for item in async_items {
             let result = match item.item_type {
-                ExternalAgentConfigMigrationItemType::Plugins => self.import_plugin_item(item).await,
-                ExternalAgentConfigMigrationItemType::Sessions => self.import_session_item(item).await,
+                ExternalAgentConfigMigrationItemType::Plugins => {
+                    self.import_plugin_item(item, &mut selected_plugins).await
+                }
+                ExternalAgentConfigMigrationItemType::Sessions => {
+                    self.import_session_item(item, &mut selected_sessions).await
+                }
                 _ => unreachable!("foreground item reached background import"),
             };
             let _ = self.outgoing.try_send_server_notification(ServerNotification::ExternalAgentConfigImportProgress(
@@ -220,27 +232,92 @@ impl ExternalAgentConfigRequestProcessor {
             .ok_or_else(|| internal_error("state database is unavailable"))?;
         let records = state_db.external_agent_config_import_history_records().await
             .map_err(|err| internal_error(format!("failed to read import histories: {err}")))?;
-        let data = records.into_iter().map(|record| {
-            Ok(ExternalAgentConfigImportHistory {
-                import_id: record.import_id,
-                completed_at_ms: record.completed_at_ms,
-                successes: record.successes.into_iter().map(|success| {
-                    Ok(ExternalAgentConfigImportItemTypeSuccess {
-                        item_type: parse_item_type(success.item_type)?,
-                        cwd: success.cwd, source: success.source, target: success.target,
-                    })
-                }).collect::<Result<Vec<_>, JSONRPCErrorError>>()?,
-                failures: record.failures.into_iter().map(|failure| {
-                    Ok(ExternalAgentConfigImportItemTypeFailure {
-                        item_type: parse_item_type(failure.item_type)?,
-                        error_type: failure.error_type, failure_stage: failure.failure_stage,
-                        message: failure.message, cwd: failure.cwd, source: failure.source,
-                    })
-                }).collect::<Result<Vec<_>, JSONRPCErrorError>>()?,
-            })
-        }).collect::<Result<Vec<_>, JSONRPCErrorError>>()?;
+        let data = records.into_iter().map(decode_import_history)
+            .collect::<Result<Vec<_>, JSONRPCErrorError>>()?;
         Ok(ExternalAgentConfigImportHistoriesReadResponse { data })
     }
+
+    pub(crate) async fn list_import_histories(
+        &self,
+        params: ExternalAgentConfigImportHistoriesListParams,
+    ) -> Result<ExternalAgentConfigImportHistoriesListResponse, JSONRPCErrorError> {
+        let limit = params.limit.unwrap_or(50);
+        if !(1..=100).contains(&limit) {
+            return Err(invalid_params("limit must be between 1 and 100"));
+        }
+        let state_db = self.state_db.as_ref()
+            .ok_or_else(|| internal_error("state database is unavailable"))?;
+        let cursor = params.cursor.map(|cursor| ExternalAgentConfigImportHistoryCursor {
+            import_id: cursor.import_id,
+            completed_at_ms: cursor.completed_at_ms,
+        });
+        let mut rows = state_db.external_agent_config_import_history_page(cursor.as_ref(), limit + 1).await
+            .map_err(|err| internal_error(format!("failed to list import histories: {err}")))?;
+        let has_next_page = rows.len() > limit as usize;
+        rows.truncate(limit as usize);
+        let data = rows.into_iter().map(|row| ExternalAgentConfigImportHistorySummary {
+            import_id: row.import_id,
+            completed_at_ms: row.completed_at_ms,
+        }).collect::<Vec<_>>();
+        let next_cursor = if has_next_page { data.last().cloned() } else { None };
+        Ok(ExternalAgentConfigImportHistoriesListResponse { data, next_cursor })
+    }
+
+    pub(crate) async fn read_import_history(
+        &self,
+        params: ExternalAgentConfigImportHistoryReadParams,
+    ) -> Result<ExternalAgentConfigImportHistoryReadResponse, JSONRPCErrorError> {
+        let state_db = self.state_db.as_ref()
+            .ok_or_else(|| internal_error("state database is unavailable"))?;
+        let record = state_db.external_agent_config_import_history_record(&params.import_id).await
+            .map_err(|err| internal_error(format!("failed to read import history: {err}")))?;
+        let data = record.map(decode_import_history).transpose()?;
+        Ok(ExternalAgentConfigImportHistoryReadResponse { data })
+    }
+}
+
+fn decode_import_history(record: ExternalAgentConfigImportHistoryRecord) -> Result<ExternalAgentConfigImportHistory, JSONRPCErrorError> {
+    Ok(ExternalAgentConfigImportHistory {
+        import_id: record.import_id,
+        completed_at_ms: record.completed_at_ms,
+        successes: record.successes.into_iter().map(|success| {
+            Ok(ExternalAgentConfigImportItemTypeSuccess {
+                item_type: parse_item_type(success.item_type)?,
+                cwd: success.cwd, source: success.source, target: success.target,
+            })
+        }).collect::<Result<Vec<_>, JSONRPCErrorError>>()?,
+        failures: record.failures.into_iter().map(|failure| {
+            Ok(ExternalAgentConfigImportItemTypeFailure {
+                item_type: parse_item_type(failure.item_type)?,
+                error_type: failure.error_type, failure_stage: failure.failure_stage,
+                message: failure.message, cwd: failure.cwd, source: failure.source,
+            })
+        }).collect::<Result<Vec<_>, JSONRPCErrorError>>()?,
+    })
+}
+
+fn validate_import_selection(params: &ExternalAgentConfigImportParams) -> Result<(), JSONRPCErrorError> {
+    use ExternalAgentConfigMigrationItemType::*;
+    for (index, item) in params.migration_items.iter().enumerate() {
+        let Some(details) = &item.details else { continue; };
+        for (kind, field, populated) in [
+            (Plugins, "plugins", !details.plugins.is_empty()),
+            (Skills, "skills", !details.skills.is_empty()),
+            (Sessions, "sessions", !details.sessions.is_empty()),
+            (McpServerConfig, "mcpServers", !details.mcp_servers.is_empty()),
+            (Hooks, "hooks", !details.hooks.is_empty()),
+            (Subagents, "subagents", !details.subagents.is_empty()),
+            (Commands, "commands", !details.commands.is_empty()),
+        ] {
+            if populated && item.item_type != kind {
+                return Err(invalid_params(format!(
+                    "migrationItems[{index}].details.{field} does not match itemType {}",
+                    item_type_name(item.item_type),
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn item_type_name(item_type: ExternalAgentConfigMigrationItemType) -> String {

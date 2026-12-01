@@ -52,7 +52,12 @@ pub(crate) struct ThreadMetadataSync {
 
 pub(crate) struct PendingThreadMetadataPatch {
     pub(crate) patch: ThreadMetadataPatch,
+    pub(crate) receipt: PendingThreadMetadataReceipt,
+}
+
+pub(crate) struct PendingThreadMetadataReceipt {
     generation: u64,
+    touches_updated_at: bool,
 }
 
 impl ThreadMetadataSync {
@@ -132,38 +137,68 @@ impl ThreadMetadataSync {
         self.defer_resume_update_until_append = self.pending_update.is_some();
     }
 
+    pub(crate) fn has_pending_update(&self) -> bool {
+        self.pending_update.is_some()
+    }
+
     pub(crate) fn take_pending_update(&self) -> Option<PendingThreadMetadataPatch> {
-        self.pending_update
-            .clone()
-            .map(|patch| PendingThreadMetadataPatch {
-                patch,
+        self.pending_update.as_ref().map(|patch| PendingThreadMetadataPatch {
+            patch: patch.clone(),
+            receipt: PendingThreadMetadataReceipt {
                 generation: self.pending_update_generation,
-            })
+                touches_updated_at: patch.updated_at.is_some(),
+            },
+        })
     }
 
     pub(crate) fn take_pending_update_for_existing_history(
         &self,
     ) -> Option<PendingThreadMetadataPatch> {
-        if self.defer_create_update_until_history_exists {
-            return None;
-        }
-        if self.defer_resume_update_until_append {
+        if !self.can_update_existing_history() {
             return None;
         }
         self.take_pending_update()
     }
 
-    pub(crate) fn mark_pending_update_applied(&mut self, update: &PendingThreadMetadataPatch) {
-        if self.pending_update_generation == update.generation {
+    /// A routine barrier coalesces touches but never delays substantive metadata.
+    /// Forced settlement still uses the latest retained touch.
+    pub(crate) fn take_due_pending_update(&self) -> Option<PendingThreadMetadataPatch> {
+        let patch = self.pending_update.as_ref()?;
+        if patch.updated_at.is_some()
+            && !update_has_metadata_facts(patch)
+            && self
+                .last_touch_persisted_at
+                .is_some_and(|last_touch| last_touch.elapsed() < THREAD_UPDATED_AT_TOUCH_INTERVAL)
+        {
+            return None;
+        }
+        self.take_pending_update()
+    }
+
+    pub(crate) fn take_due_pending_update_for_existing_history(
+        &self,
+    ) -> Option<PendingThreadMetadataPatch> {
+        if !self.can_update_existing_history() {
+            return None;
+        }
+        self.take_due_pending_update()
+    }
+
+    fn can_update_existing_history(&self) -> bool {
+        !self.defer_create_update_until_history_exists && !self.defer_resume_update_until_append
+    }
+
+    pub(crate) fn mark_pending_update_applied(&mut self, receipt: PendingThreadMetadataReceipt) {
+        if self.pending_update_generation == receipt.generation {
             self.pending_update = None;
         }
-        if update.patch.updated_at.is_some() {
+        if receipt.touches_updated_at {
             self.last_touch_persisted_at = Some(Instant::now());
         }
     }
 
     pub(crate) fn observe_recovered_history(&mut self, items: &[RolloutItem]) {
-        let _ = self.observe_appended_items(items, ThreadGitInfoOrigin::HistoricalFill);
+        self.observe_appended_items(items, ThreadGitInfoOrigin::HistoricalFill);
     }
 
     // A known accepted append can supply fresh Git even when an older ambiguous
@@ -187,7 +222,7 @@ impl ThreadMetadataSync {
         &mut self,
         items: &[RolloutItem],
         git_origin: ThreadGitInfoOrigin,
-    ) -> Option<PendingThreadMetadataPatch> {
+    ) {
         self.defer_create_update_until_history_exists = false;
         self.defer_resume_update_until_append = false;
         let affects_metadata = items
@@ -196,27 +231,20 @@ impl ThreadMetadataSync {
         let advances_recency = items
             .iter()
             .any(|item| matches!(item, RolloutItem::EventMsg(EventMsg::TurnStarted(_))));
-        let mut update = if affects_metadata {
-            self.observe_items_with_update(items, thread_updated_at_touch(), git_origin)?
+        let touch = thread_updated_at_touch();
+        let update = if affects_metadata {
+            self.observe_items_with_update(items, touch, git_origin)
         } else {
-            thread_updated_at_touch()
+            Some(touch)
+        };
+        let Some(mut update) = update else {
+            return;
         };
         if advances_recency {
             update.advance_recency_at =
                 Some(codex_state::latest_rollout_recency_at(items).unwrap_or_else(Utc::now));
         }
         self.merge_pending_update(Some(update));
-        if !self
-            .pending_update
-            .as_ref()
-            .is_some_and(update_has_metadata_facts)
-            && self.last_touch_persisted_at.is_some_and(|last_touch| {
-                Instant::now().duration_since(last_touch) < THREAD_UPDATED_AT_TOUCH_INTERVAL
-            })
-        {
-            return None;
-        }
-        self.take_pending_update()
     }
 
     fn observe_resume_history(&mut self, items: &[RolloutItem]) -> Option<ThreadMetadataPatch> {
@@ -503,7 +531,8 @@ fn thread_updated_at_touch() -> ThreadMetadataPatch {
 }
 
 fn update_has_metadata_facts(update: &ThreadMetadataPatch) -> bool {
-    update.rollout_path.is_some()
+    update.name.is_some()
+        || update.rollout_path.is_some()
         || update.preview.is_some()
         || update.title.is_some()
         || update.model_provider.is_some()
@@ -523,6 +552,7 @@ fn update_has_metadata_facts(update: &ThreadMetadataPatch) -> bool {
         || update.token_usage.is_some()
         || update.first_user_message.is_some()
         || update.git_info.is_some()
+        || update.project_id.is_some()
 }
 
 fn observe_optional_header<T: Clone>(
@@ -542,13 +572,15 @@ fn observe_git_info(
     git_info: GitInfo,
     origin: ThreadGitInfoOrigin,
 ) {
-    update.merge_git_info(
-        GitInfoPatch {
-            sha: git_info.commit_hash.map(|sha| Some(sha.0)),
-            branch: git_info.branch.map(Some),
-            origin_url: git_info.repository_url.map(Some),
-        },
-        ThreadGitInfoOrigins::all(origin),
-    );
+    let patch = GitInfoPatch {
+        sha: git_info.commit_hash.map(|sha| Some(sha.0)),
+        branch: git_info.branch.map(Some),
+        origin_url: git_info.repository_url.map(Some),
+    };
+    // No observed facts is distinct from an explicit empty request to drain
+    // pending Git compatibility work.
+    if patch.sha.is_some() || patch.branch.is_some() || patch.origin_url.is_some() {
+        update.merge_git_info(patch, ThreadGitInfoOrigins::all(origin));
+    }
 }
 

@@ -17,6 +17,7 @@ use crate::engine::ScopedRunGate;
 use crate::engine::command_runner::CommandRunResult;
 use crate::engine::dispatcher;
 use crate::engine::output_parser;
+use crate::engine::output_parser::OutputParseError;
 use crate::schema::PreToolUseCommandInput;
 use crate::schema::SubagentCommandInputFields;
 
@@ -65,15 +66,14 @@ pub(crate) fn preview(
     gate: &ScopedRunGate<'_>,
 ) -> Vec<HookRunSummary> {
     let matcher_inputs = common::matcher_inputs(&request.tool_name, &request.matcher_aliases);
-    dispatcher::select_handlers_for_matcher_inputs(
+    dispatcher::matching_handlers_for_matcher_inputs(
         handlers,
         HookEventName::PreToolUse,
         &matcher_inputs,
     )
-    .into_iter()
     .filter(|handler| gate.admits(handler))
     .map(|handler| {
-        common::hook_run_for_tool_use(dispatcher::running_summary(&handler), &request.tool_use_id)
+        common::hook_run_for_tool_use(dispatcher::running_summary(handler), &request.tool_use_id)
     })
     .collect()
 }
@@ -98,16 +98,18 @@ pub(crate) fn has_matching_handler(
 pub(crate) async fn run(
     handlers: &[ConfiguredHandler],
     shell: &CommandShell,
-    request: PreToolUseRequest,
+    mut request: PreToolUseRequest,
     gate: &ScopedRunGate<'_>,
+    tool_history: impl FnOnce() -> Vec<String>,
 ) -> PreToolUseOutcome {
     let matcher_inputs = common::matcher_inputs(&request.tool_name, &request.matcher_aliases);
-    let mut matched = dispatcher::select_handlers_for_matcher_inputs(
+    let matched: Vec<_> = dispatcher::matching_handlers_for_matcher_inputs(
         handlers,
         HookEventName::PreToolUse,
         &matcher_inputs,
-    );
-    matched.retain(|handler| gate.claim(handler));
+    )
+    .filter_map(|handler| gate.claim(handler))
+    .collect();
     if matched.is_empty() {
         return PreToolUseOutcome {
             hook_events: Vec::new(),
@@ -116,6 +118,22 @@ pub(crate) async fn run(
             additional_contexts: Vec::new(),
             updated_input: None,
         };
+    }
+
+    // Command hooks receive the full legacy stdin payload. MCP hooks only
+    // receive their declared inputs, so omit the history when no placeholder
+    // can observe it.
+    let needs_tool_history = matched.iter().any(|claimed| {
+        claimed.handler.mcp_tool.as_ref().is_none_or(|target| {
+            target.references_event_field("turn_tool_calls")
+        })
+    });
+    if needs_tool_history {
+        if request.turn_tool_calls.is_empty() {
+            request.turn_tool_calls = tool_history();
+        }
+    } else {
+        request.turn_tool_calls.clear();
     }
 
     let cwd = request.cwd.clone();
@@ -134,7 +152,7 @@ pub(crate) async fn run(
         }
     };
 
-    let results = dispatcher::execute_handlers(
+    let mut results = dispatcher::execute_handlers(
         shell,
         matched,
         input_json,
@@ -145,14 +163,16 @@ pub(crate) async fn run(
     .await;
 
     let should_block = results.iter().any(|result| result.data.should_block);
-    let block_reason = results
-        .iter()
-        .find_map(|result| result.data.block_reason.clone());
+    let block_reason = common::join_distinct_text_chunks(
+        results
+            .iter()
+            .filter_map(|result| result.data.block_reason.as_deref()),
+    );
 
     let updated_input = if should_block {
         None
     } else {
-        configured_updated_input(&results)
+        configured_updated_input(&mut results)
     };
 
     let mut additional_contexts = Vec::new();
@@ -176,12 +196,12 @@ pub(crate) async fn run(
 /// The dispatcher keeps results in configured order while executing hooks
 /// concurrently. Scheduler timing must not decide which command is executed.
 fn configured_updated_input(
-    results: &[dispatcher::ParsedHandler<PreToolUseHandlerData>],
+    results: &mut [dispatcher::ParsedHandler<PreToolUseHandlerData>],
 ) -> Option<Value> {
     results
-        .iter()
+        .iter_mut()
         .rev()
-        .find_map(|result| result.data.updated_input.clone())
+        .find_map(|result| result.data.updated_input.take())
 }
 
 /// Serializes command stdin for a selected `PreToolUse` hook.
@@ -223,19 +243,29 @@ fn parse_completed(
     let mut additional_contexts_for_model = Vec::new();
     let mut updated_input = None;
 
-    match run_result.error.as_deref() {
-        Some(error) => {
+    match (run_result.output_failure, run_result.error.as_deref()) {
+        (Some(failure), _) => {
+            status = HookRunStatus::Blocked;
+            should_block = true;
+            block_reason = Some(format!(
+                "PreToolUse hook blocked execution because its output could not be used: {}",
+                failure.message()
+            ));
+            entries.push(HookOutputEntry {
+                kind: HookOutputEntryKind::Error,
+                text: common::command_failure_message(failure.message(), &run_result.stderr),
+            });
+        }
+        (_, Some(error)) => {
             status = HookRunStatus::Failed;
             entries.push(HookOutputEntry {
                 kind: HookOutputEntryKind::Error,
-                text: error.to_string(),
+                text: common::command_failure_message(error, &run_result.stderr),
             });
         }
-        None => match run_result.exit_code {
-            Some(0) => {
-                let trimmed_stdout = run_result.stdout.trim();
-                if trimmed_stdout.is_empty() {
-                } else if let Some(parsed) = output_parser::parse_pre_tool_use(&run_result.stdout) {
+        (_, None) => match run_result.exit_code {
+            Some(0) => match output_parser::parse_pre_tool_use(&run_result.stdout) {
+                Ok(parsed) => {
                     if let Some(system_message) = parsed.universal.system_message {
                         entries.push(HookOutputEntry {
                             kind: HookOutputEntryKind::Warning,
@@ -246,7 +276,15 @@ fn parse_completed(
                         if parsed.should_block {
                             status = HookRunStatus::Blocked;
                             should_block = true;
-                            block_reason = Some(invalid_reason.clone());
+                            if let Some(reason) = parsed.block_reason {
+                                block_reason = Some(reason.clone());
+                                entries.push(HookOutputEntry {
+                                    kind: HookOutputEntryKind::Feedback,
+                                    text: reason,
+                                });
+                            } else {
+                                block_reason = Some(invalid_reason.clone());
+                            }
                         } else {
                             status = HookRunStatus::Failed;
                         }
@@ -275,14 +313,16 @@ fn parse_completed(
                             updated_input = parsed.updated_input;
                         }
                     }
-                } else if output_parser::looks_like_json(&run_result.stdout) {
+                }
+                Err(OutputParseError::Empty | OutputParseError::NonJson) => {}
+                Err(error) => {
                     status = HookRunStatus::Failed;
                     entries.push(HookOutputEntry {
                         kind: HookOutputEntryKind::Error,
-                        text: "hook returned invalid pre-tool-use JSON output".to_string(),
+                        text: common::output_parse_error_message("PreToolUse", &error),
                     });
                 }
-            }
+            },
             Some(2) => {
                 if let Some(reason) = common::trimmed_non_empty(&run_result.stderr) {
                     status = HookRunStatus::Blocked;
@@ -308,14 +348,14 @@ fn parse_completed(
                 status = HookRunStatus::Failed;
                 entries.push(HookOutputEntry {
                     kind: HookOutputEntryKind::Error,
-                    text: format!("hook exited with code {exit_code}"),
+                    text: common::exit_error_message(Some(exit_code), &run_result.stderr),
                 });
             }
             None => {
                 status = HookRunStatus::Failed;
                 entries.push(HookOutputEntry {
                     kind: HookOutputEntryKind::Error,
-                    text: "hook exited without a status code".to_string(),
+                    text: common::exit_error_message(None, &run_result.stderr),
                 });
             }
         },

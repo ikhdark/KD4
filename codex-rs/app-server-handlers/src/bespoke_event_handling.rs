@@ -1,6 +1,7 @@
 use crate::error_code::internal_error;
 use crate::error_code::invalid_request;
 use crate::outgoing_message::ClientRequestResult;
+use crate::outgoing_message::PendingClientRequest;
 use crate::outgoing_message::ThreadScopedOutgoingMessageSender;
 use crate::request_processors::normalize_thread_turns_status;
 use crate::request_processors::populate_thread_turns_from_history;
@@ -24,6 +25,7 @@ use codex_app_server_protocol_types::CommandExecutionStatus;
 use codex_app_server_protocol_types::DeprecationNoticeNotification;
 use codex_app_server_protocol_types::DynamicToolCallParams;
 use codex_app_server_protocol_types::ErrorNotification;
+use codex_app_server_protocol_types::JSONRPCErrorError;
 use codex_app_server_protocol_types::ExecPolicyAmendment as V2ExecPolicyAmendment;
 use codex_app_server_protocol_types::FileChangeApprovalDecision;
 use codex_app_server_protocol_types::FileChangeRequestApprovalParams;
@@ -78,6 +80,7 @@ use codex_app_server_protocol_types::TurnStatus;
 use codex_app_server_protocol_types::TurnTiming;
 use codex_app_server_protocol_types::WarningNotification;
 use codex_app_server_protocol_projection::item_event_to_server_notification;
+use codex_app_server_protocol_projection::stream_item_event_to_server_notification;
 use codex_core::CodexThread;
 use codex_protocol::protocol::AgentStatus;
 use codex_core::ThreadManager;
@@ -161,6 +164,7 @@ pub(crate) async fn apply_bespoke_event_handling(
     thread_watch_manager: ThreadWatchManager,
     thread_list_state_permit: Arc<crate::request_processors::ThreadListState>,
     fallback_model_provider: String,
+    queue_pause_error: Option<JSONRPCErrorError>,
 ) {
     let Event {
         id: event_turn_id,
@@ -225,7 +229,13 @@ pub(crate) async fn apply_bespoke_event_handling(
             if is_current {
                 outgoing.abort_pending_server_requests().await;
             }
-            respond_to_pending_interrupts(&thread_state, &outgoing, &event_turn_id).await;
+            respond_to_pending_interrupts(
+                &thread_state,
+                &outgoing,
+                &event_turn_id,
+                queue_pause_error.as_ref(),
+            )
+            .await;
             handle_turn_complete(
                 conversation_id,
                 event_turn_id,
@@ -262,6 +272,8 @@ pub(crate) async fn apply_bespoke_event_handling(
             };
             let notification = McpServerStatusUpdatedNotification {
                 thread_id: Some(conversation_id.to_string()),
+                startup_attempt_id: update.startup_attempt_id,
+                refresh_id: update.refresh_id,
                 name: update.server,
                 status,
                 error,
@@ -274,6 +286,8 @@ pub(crate) async fn apply_bespoke_event_handling(
         EventMsg::McpStartupComplete(completed) => {
             let notification = McpServerStartupCompletedNotification {
                 thread_id: Some(conversation_id.to_string()),
+                startup_attempt_id: completed.startup_attempt_id,
+                refresh_id: completed.refresh_id,
                 ready: completed.ready,
                 failed: completed
                     .failed
@@ -281,6 +295,7 @@ pub(crate) async fn apply_bespoke_event_handling(
                     .map(|failure| McpServerStartupFailure {
                         server: failure.server,
                         error: failure.error,
+                        failure_reason: failure.reason.map(Into::into),
                     })
                     .collect(),
                 cancelled: completed.cancelled,
@@ -608,6 +623,7 @@ pub(crate) async fn apply_bespoke_event_handling(
                 }
             };
             let server_name = request.server_name.clone();
+            let response_mode = McpElicitationResponseMode::from(&request.request);
             let request_body = match request.request.try_into() {
                 Ok(request_body) => request_body,
                 Err(err) => {
@@ -642,11 +658,13 @@ pub(crate) async fn apply_bespoke_event_handling(
                 .send_request(ServerRequestPayload::McpServerElicitationRequest(params))
                 .await;
             tokio::spawn(async move {
+                let response =
+                    mcp_server_elicitation_response_from_client_result(rx.await, response_mode);
                 on_mcp_server_elicitation_response(
                     request.server_name,
                     request.id,
                     pending_request_id,
-                    rx,
+                    response,
                     conversation,
                     thread_state,
                     permission_guard,
@@ -767,11 +785,13 @@ pub(crate) async fn apply_bespoke_event_handling(
         | EventMsg::ReasoningContentDelta(_)
         | EventMsg::ReasoningRawContentDelta(_)
         | EventMsg::AgentReasoningSectionBreak(_)) => {
-            let mut notification = item_event_to_server_notification(
+            let Some(mut notification) = stream_item_event_to_server_notification(
                 msg,
                 &conversation_id.to_string(),
                 &event_turn_id,
-            );
+            ) else {
+                return;
+            };
             if let ServerNotification::AgentMessageDelta(delta) = &mut notification
                 && codex_protocol::timing::observations::enabled()
             {
@@ -963,21 +983,55 @@ pub(crate) async fn apply_bespoke_event_handling(
             outgoing.send_server_notification(notification).await;
         }
         EventMsg::HookStarted(event) => {
-            let notification = HookStartedNotification {
-                thread_id: conversation_id.to_string(),
-                turn_id: event.turn_id,
-                run: event.run.into(),
+            let notification = match HookStartedNotification::new(
+                conversation_id.to_string(),
+                event.turn_id,
+                event.run,
+            ) {
+                Ok(notification) => notification,
+                Err(error) => {
+                    tracing::warn!(%error, "not publishing invalid hook start");
+                    return;
+                }
             };
             outgoing
                 .send_server_notification(ServerNotification::HookStarted(notification))
                 .await;
         }
         EventMsg::HookCompleted(event) => {
-            let notification = HookCompletedNotification {
-                thread_id: conversation_id.to_string(),
-                turn_id: event.turn_id,
-                run: event.run.into(),
+            // The event's envelope is tied to its original turn, not to any
+            // newer active turn in ThreadState.
+            let turn_id = if event.run.scope == codex_protocol::protocol::HookScope::Turn {
+                event
+                    .turn_id
+                    .filter(|turn_id| !turn_id.is_empty())
+                    .or_else(|| (!event_turn_id.is_empty()).then_some(event_turn_id))
+            } else {
+                event.turn_id
             };
+            let mut notification = match HookCompletedNotification::new(
+                conversation_id.to_string(),
+                turn_id,
+                event.run,
+            ) {
+                Ok(notification) => notification,
+                Err(error) => {
+                    tracing::warn!(%error, "not publishing invalid hook completion");
+                    return;
+                }
+            };
+            if notification.run.output_exceeds_inline_limit() {
+                let artifact_path = match serde_json::to_vec(&notification.run) {
+                    Ok(bytes) => codex_hooks::retain_hook_completion_output(conversation_id, &bytes)
+                        .await
+                        .ok(),
+                    Err(error) => {
+                        tracing::warn!(%error, "could not serialize hook completion for recovery");
+                        None
+                    }
+                };
+                notification.run.omit_oversized_output(artifact_path);
+            }
             outgoing
                 .send_server_notification(ServerNotification::HookCompleted(notification))
                 .await;
@@ -1014,7 +1068,13 @@ pub(crate) async fn apply_bespoke_event_handling(
             if is_current {
                 outgoing.abort_pending_server_requests().await;
             }
-            respond_to_pending_interrupts(&thread_state, &outgoing, &event_turn_id).await;
+            respond_to_pending_interrupts(
+                &thread_state,
+                &outgoing,
+                &event_turn_id,
+                queue_pause_error.as_ref(),
+            )
+            .await;
             handle_turn_interrupted(
                 conversation_id,
                 event_turn_id,
@@ -1229,13 +1289,15 @@ async fn emit_turn_completed_with_status(
         started_at: turn_completion_metadata.started_at,
         completed_at: turn_completion_metadata.completed_at,
         duration_ms: turn_completion_metadata.duration_ms,
-        timing: turn_completion_metadata.timing,
-        surfaced_result: turn_completion_metadata.surfaced_result,
+        // Terminal notification metadata belongs on the envelope. History
+        // and standalone turn responses still carry it on their Turn.
+        timing: None,
+        surfaced_result: None,
     };
     let notification = TurnCompletedNotification {
         thread_id: conversation_id.to_string(),
-        timing: turn.timing.clone(),
-        surfaced_result: turn.surfaced_result.clone(),
+        timing: turn_completion_metadata.timing,
+        surfaced_result: turn_completion_metadata.surfaced_result,
         turn,
     };
     outgoing
@@ -1534,6 +1596,7 @@ async fn respond_to_pending_interrupts(
     thread_state: &Arc<Mutex<ThreadState>>,
     outgoing: &ThreadScopedOutgoingMessageSender,
     turn_id: &str,
+    queue_pause_error: Option<&JSONRPCErrorError>,
 ) {
     let pending = {
         let mut state = thread_state.lock().await;
@@ -1542,6 +1605,10 @@ async fn respond_to_pending_interrupts(
 
     let deadline = tokio::time::Instant::now() + crate::outgoing_message::RESOURCE_DELIVERY_TIMEOUT;
     for request_id in pending {
+        if let Some(error) = queue_pause_error {
+            outgoing.send_error_before(request_id, error.clone(), deadline).await;
+            continue;
+        }
         if codex_protocol::timing::observations::runtime_async_enabled() {
             let _ = codex_protocol::timing::observations::enqueue_runtime("cancel_ack_ready", "", turn_id, turn_id,
                 serde_json::json!({"connection_id":request_id.connection_id.0,
@@ -1560,7 +1627,7 @@ async fn handle_token_count_event(
     token_count_event: TokenCountEvent,
     outgoing: &ThreadScopedOutgoingMessageSender,
 ) {
-    let TokenCountEvent { info, rate_limits } = token_count_event;
+    let TokenCountEvent { info, rate_limits, .. } = token_count_event;
     if let Some(token_usage) = info.map(ThreadTokenUsage::from) {
         let notification = ThreadTokenUsageUpdatedNotification {
             thread_id: conversation_id.to_string(),
@@ -1749,6 +1816,7 @@ pub(crate) async fn with_startup_mcp_elicitation<F: std::future::Future>(
                 content: None,
                 meta: None,
             };
+            let response_mode = McpElicitationResponseMode::from(&request.request);
             let Ok(request_body) = request.request.try_into() else {
                 return cancel();
             };
@@ -1766,7 +1834,8 @@ pub(crate) async fn with_startup_mcp_elicitation<F: std::future::Future>(
                     Some(thread_id),
                 )
                 .await;
-            let response = mcp_server_elicitation_response_from_client_result(result);
+            let response =
+                mcp_server_elicitation_response_from_client_result(result, response_mode);
             let action = match response.action {
                 McpServerElicitationAction::Accept => codex_rmcp_client::ElicitationAction::Accept,
                 McpServerElicitationAction::Decline => {
@@ -1774,8 +1843,15 @@ pub(crate) async fn with_startup_mcp_elicitation<F: std::future::Future>(
                 }
                 McpServerElicitationAction::Cancel => codex_rmcp_client::ElicitationAction::Cancel,
             };
-            let content = matches!(action, codex_rmcp_client::ElicitationAction::Accept)
-                .then(|| response.content.unwrap_or_else(|| serde_json::json!({})));
+            let content = match action {
+                codex_rmcp_client::ElicitationAction::Accept
+                    if matches!(response_mode, McpElicitationResponseMode::OpenAiForm) =>
+                {
+                    Some(response.content.unwrap_or_else(|| serde_json::json!({})))
+                }
+                codex_rmcp_client::ElicitationAction::Accept => response.content,
+                _ => None,
+            };
             codex_rmcp_client::ElicitationResponse {
                 action,
                 content,
@@ -1791,12 +1867,11 @@ async fn on_mcp_server_elicitation_response(
     server_name: String,
     request_id: codex_protocol::mcp::RequestId,
     pending_request_id: Option<RequestId>,
-    receiver: oneshot::Receiver<ClientRequestResult>,
+    response: McpServerElicitationRequestResponse,
     conversation: Arc<CodexThread>,
     thread_state: Arc<Mutex<ThreadState>>,
     permission_guard: ThreadWatchActiveGuard,
 ) {
-    let response = receiver.await;
     if let Some(pending_request_id) = pending_request_id
         && let Err(error) =
             resolve_server_request_on_thread_listener(&thread_state, pending_request_id).await
@@ -1807,7 +1882,6 @@ async fn on_mcp_server_elicitation_response(
         );
     }
     drop(permission_guard);
-    let response = mcp_server_elicitation_response_from_client_result(response);
 
     if let Err(err) = conversation
         .submit(Op::ResolveElicitation {
@@ -1823,13 +1897,58 @@ async fn on_mcp_server_elicitation_response(
     }
 }
 
+#[derive(Clone, Copy)]
+enum McpElicitationResponseMode {
+    Form,
+    Url,
+    OpenAiForm,
+}
+
+impl From<&codex_protocol::approvals::ElicitationRequest> for McpElicitationResponseMode {
+    fn from(request: &codex_protocol::approvals::ElicitationRequest) -> Self {
+        use codex_protocol::approvals::ElicitationRequest;
+
+        match request {
+            ElicitationRequest::Form { .. } => Self::Form,
+            ElicitationRequest::Url { .. } => Self::Url,
+            ElicitationRequest::OpenAiForm { .. } => Self::OpenAiForm,
+        }
+    }
+}
+
+impl McpElicitationResponseMode {
+    fn validate_response(
+        self,
+        response: &McpServerElicitationRequestResponse,
+    ) -> Result<(), &'static str> {
+        if matches!(self, Self::OpenAiForm) {
+            return Ok(());
+        }
+        if response.meta.as_ref().is_some_and(|meta| !meta.is_object()) {
+            return Err("MCP elicitation _meta must be an object");
+        }
+        if let Some(content) = &response.content {
+            if matches!(self, Self::Url) {
+                return Err("MCP URL elicitation responses cannot contain form content");
+            }
+            if !content.is_object() {
+                return Err("MCP elicitation form content must be an object");
+            }
+        }
+        Ok(())
+    }
+}
+
 fn mcp_server_elicitation_response_from_client_result(
     response: std::result::Result<ClientRequestResult, oneshot::error::RecvError>,
+    mode: McpElicitationResponseMode,
 ) -> McpServerElicitationRequestResponse {
     match response {
         Ok(Ok(value)) => serde_json::from_value::<McpServerElicitationRequestResponse>(value)
-            .unwrap_or_else(|err| {
-                error!("failed to deserialize McpServerElicitationRequestResponse: {err}");
+            .map_err(|_| "invalid response envelope")
+            .and_then(|response| mode.validate_response(&response).map(|()| response))
+            .unwrap_or_else(|reason| {
+                error!(reason, "invalid MCP server elicitation response from client");
                 McpServerElicitationRequestResponse {
                     action: McpServerElicitationAction::Decline,
                     content: None,
@@ -1916,7 +2035,7 @@ struct PendingRequestPermissionsResponse {
     request_cwd: PathUri,
     pending_request_id: Option<RequestId>,
     outgoing: ThreadScopedOutgoingMessageSender,
-    receiver: oneshot::Receiver<ClientRequestResult>,
+    receiver: PendingClientRequest,
     request_permissions_guard: ThreadWatchActiveGuard,
 }
 
@@ -1987,7 +2106,7 @@ fn map_file_change_approval_decision(decision: FileChangeApprovalDecision) -> Re
 async fn on_file_change_request_approval_response(
     item_id: String,
     pending_request_id: Option<RequestId>,
-    receiver: oneshot::Receiver<ClientRequestResult>,
+    receiver: PendingClientRequest,
     codex: Arc<CodexThread>,
     thread_state: Arc<Mutex<ThreadState>>,
     permission_guard: ThreadWatchActiveGuard,
@@ -2045,7 +2164,7 @@ async fn on_command_execution_request_approval_response(
     item_id: String,
     completion_item: Option<CommandExecutionCompletionItem>,
     pending_request_id: Option<RequestId>,
-    receiver: oneshot::Receiver<ClientRequestResult>,
+    receiver: PendingClientRequest,
     conversation: Arc<CodexThread>,
     outgoing: ThreadScopedOutgoingMessageSender,
     thread_state: Arc<Mutex<ThreadState>>,

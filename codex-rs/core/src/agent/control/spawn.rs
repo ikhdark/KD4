@@ -9,6 +9,7 @@ use codex_protocol::protocol::DiagnosticOrigins;
 use tracing::Instrument;
 
 const AGENT_NAMES: &str = include_str!("../agent_names.txt");
+const V2_COLD_LOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 struct SpawnAgentThreadInheritance {
     environments: Option<TurnEnvironmentSnapshot>,
@@ -23,7 +24,6 @@ struct SpawnAgentThreadInheritance {
 /// releases every reservation exactly once.
 pub(crate) struct PreparedTypedSpawn {
     multi_agent_version: MultiAgentVersion,
-    execution_guard: Option<AgentExecutionGuard>,
     reservation: crate::agent::registry::SpawnReservation,
     session_source: SessionSource,
     agent_metadata: AgentMetadata,
@@ -40,7 +40,6 @@ impl std::fmt::Debug for PreparedTypedSpawn {
 /// Revalidated logical capacity consumed immediately before durable assignment creation.
 pub(crate) struct ConsumedTypedSpawn {
     multi_agent_version: MultiAgentVersion,
-    execution_guard: Option<AgentExecutionGuard>,
     reservation: crate::agent::registry::SpawnReservation,
     session_source: SessionSource,
     agent_metadata: AgentMetadata,
@@ -90,7 +89,6 @@ impl PreparedTypedSpawn {
         }
         Ok(ConsumedTypedSpawn {
             multi_agent_version: self.multi_agent_version,
-            execution_guard: self.execution_guard,
             reservation: self.reservation,
             session_source: self.session_source,
             agent_metadata: self.agent_metadata,
@@ -164,21 +162,6 @@ struct PendingSpawnCapacity {
     residency_slot: Option<super::residency::V2ResidencySlot>,
 }
 
-impl PendingSpawnCapacity {
-    fn retain_until_confirmed_detach(self, child_thread: Arc<crate::CodexThread>) {
-        tokio::spawn(async move {
-            let result = child_thread
-                .retire_stopped_generation()
-                .await
-                .and_then(|_| AgentControl::confirm_stopped_v2_residency(&child_thread));
-            if let Err(error) = result {
-                warn!(%error, "retaining pending spawn capacity after an unconfirmed detach");
-                std::mem::forget(self);
-            }
-        });
-    }
-}
-
 // Bound process-wide custody, including admitted spawns that have not yet
 // exposed a child, queued rollback, and cleanup still waiting for retirement.
 const MAX_ADMITTED_SPAWN_CLEANUPS: usize = 64;
@@ -196,9 +179,9 @@ struct PendingSpawnCleanupAdmission {
 impl PendingSpawnCleanupAdmission {
     fn try_reserve() -> CodexResult<Self> {
         let permit = SPAWN_CLEANUP_ADMISSION.try_acquire().map_err(|_| {
-            CodexErr::AgentLimitReached {
-                max_threads: MAX_ADMITTED_SPAWN_CLEANUPS,
-            }
+            CodexErr::InvalidRequest(format!(
+                "agent cleanup capacity is full ({MAX_ADMITTED_SPAWN_CLEANUPS} admitted); wait for an existing cleanup to retire"
+            ))
         })?;
         let mut runtime = SPAWN_CLEANUP_RUNTIME
             .lock()
@@ -255,6 +238,9 @@ struct PendingSpawnCleanupJob {
     control: AgentControl,
     child_thread: Arc<crate::CodexThread>,
     child_thread_id: ThreadId,
+    runtime: tokio::runtime::Handle,
+    rollback_pending: bool,
+    release_logical_identity: bool,
     _capacity: PendingSpawnCapacity,
     _permit: tokio::sync::SemaphorePermit<'static>,
 }
@@ -267,90 +253,80 @@ enum PendingSpawnCleanupAction {
     ConfirmDetach,
 }
 
-// Dropped tasks and failed retirement observers cannot release admission or
-// child capacity. Keep the exact generation and its charges in that case.
+// The process-owned runtime carries the admitted charge through positive
+// retirement. Even an unwound observer hands the exact job back to that owner.
 struct PendingSpawnCleanupCustody(Option<PendingSpawnCleanupJob>);
 
 impl Drop for PendingSpawnCleanupCustody {
     fn drop(&mut self) {
         if let Some(job) = self.0.take() {
-            warn!(child_thread_id = %job.child_thread_id,
-                "retaining spawn cleanup custody without confirmed retirement");
-            std::mem::forget(job);
+            let runtime = job.runtime.clone();
+            let action = if job.rollback_pending {
+                PendingSpawnCleanupAction::Rollback { error: CodexErr::TurnAborted, result: None }
+            } else {
+                PendingSpawnCleanupAction::ConfirmDetach
+            };
+            runtime.spawn(Box::pin(Self(Some(job)).run(action)));
         }
     }
 }
 
 impl PendingSpawnCleanupCustody {
     async fn run(mut self, action: PendingSpawnCleanupAction) {
-        let Some(job) = self.0.as_ref() else {
+        let Some(job) = self.0.as_mut() else {
             return;
         };
-        let confirm_detach = match action {
-            PendingSpawnCleanupAction::Rollback { error, result } => {
-                // Keep subtree rollback concurrency separate from retirement:
-                // a child draining accepted work must not occupy a rollback slot.
-                let Ok(rollback) = SPAWN_CLEANUP_ROLLBACKS.acquire().await else {
-                    return;
-                };
-                let (error, confirm_detach) = match job.control.upgrade() {
-                    Ok(state) => {
-                        let is_current = state
-                            .with_current_thread_generation(
-                                job.child_thread_id,
-                                &job.child_thread,
-                                |_| (),
-                            )
-                            .await
-                            .is_some();
-                        if is_current {
-                            let error = job
-                                .control
-                                .rollback_failed_initial_submission(
-                                    job.child_thread.as_ref(),
-                                    job.child_thread_id,
-                                    error,
-                                )
-                                .await;
-                            (error, false)
-                        } else {
-                            // Do not start ID-keyed rollback for an already
-                            // superseded generation.
-                            (error, true)
-                        }
-                    }
-                    Err(manager_error) => (
-                        CodexErr::Fatal(format!(
-                            "initial submission to spawned agent {} failed ({error}); cleanup was incomplete: failed to access thread manager for spawn rollback: {manager_error}",
-                            job.child_thread_id,
-                        )),
-                        true,
-                    ),
-                };
-                drop(rollback);
-                if let Some(result) = result {
-                    let _ = result.send(error);
-                } else if !matches!(error, CodexErr::TurnAborted) {
-                    warn!(child_thread_id = %job.child_thread_id, %error,
-                        "cancelled agent spawn cleanup was incomplete");
-                }
-                confirm_detach
+        if let PendingSpawnCleanupAction::Rollback { error, result } = action {
+            let Ok(rollback) = SPAWN_CLEANUP_ROLLBACKS.acquire().await else {
+                return;
+            };
+            let cleanup = match job.control.upgrade() {
+                Ok(state) => job.control
+                    .rollback_current_agent_tree(&state, job.child_thread_id, &job.child_thread)
+                    .await,
+                Err(error) => Err(error),
+            };
+            job.rollback_pending = false;
+            drop(rollback);
+            let error = match cleanup {
+                Ok(()) => error,
+                Err(cleanup) => CodexErr::Fatal(format!(
+                    "initial submission to spawned agent {} failed ({error}); cleanup was incomplete: {cleanup}",
+                    job.child_thread_id,
+                )),
+            };
+            if let Some(result) = result {
+                let _ = result.send(error);
+            } else if !matches!(error, CodexErr::TurnAborted) {
+                warn!(child_thread_id = %job.child_thread_id, %error, "cancelled agent spawn cleanup was incomplete");
             }
-            PendingSpawnCleanupAction::ConfirmDetach => true,
-        };
-        let retirement = if confirm_detach {
-            job.child_thread
-                .retire_stopped_generation()
-                .await
-                .and_then(|_| AgentControl::confirm_stopped_v2_residency(&job.child_thread))
-        } else {
-            job.child_thread.wait_until_drained().await
-        };
-        match retirement {
-            Ok(()) => drop(self.0.take()),
-            Err(error) => warn!(child_thread_id = %job.child_thread_id, %error,
-                "could not confirm retirement of a pending agent spawn"),
         }
+        let mut delay = std::time::Duration::from_secs(1);
+        loop {
+            let retirement = async {
+                let receipt = job.child_thread.retire_stopped_generation().await?;
+                AgentControl::confirm_stopped_v2_residency(&job.child_thread)?;
+                if job.release_logical_identity && let Ok(state) = job.control.upgrade() {
+                    state.remove_stopped_thread_if_same(
+                        job.child_thread_id,
+                        &job.child_thread,
+                        &receipt,
+                        || job.control.state.release_spawned_thread(job.child_thread_id),
+                    ).await?;
+                }
+                CodexResult::Ok(())
+            }.await;
+            match retirement {
+                Ok(()) => break,
+                Err(error) => {
+                    warn!(child_thread_id = %job.child_thread_id, %error,
+                        "pending agent spawn retirement remains unconfirmed; custody retained for retry");
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(std::time::Duration::from_secs(30));
+                }
+            }
+        }
+        drop(self.0.take());
     }
 }
 
@@ -359,7 +335,7 @@ impl PendingSpawnCleanup {
         control: AgentControl,
         child_thread: Arc<crate::CodexThread>,
         child_thread_id: ThreadId,
-        reservation: crate::agent::registry::SpawnReservation,
+        reservation: Option<crate::agent::registry::SpawnReservation>,
         residency_slot: Option<super::residency::V2ResidencySlot>,
         admission: PendingSpawnCleanupAdmission,
     ) -> Self {
@@ -369,7 +345,7 @@ impl PendingSpawnCleanup {
             child_thread_id,
             admission: Some(admission),
             capacity: PendingSpawnCapacity {
-                reservation: Some(reservation),
+                reservation,
                 residency_slot,
             },
         }
@@ -393,10 +369,14 @@ impl PendingSpawnCleanup {
         let Some(PendingSpawnCleanupAdmission { runtime, permit }) = self.admission.take() else {
             return;
         };
+        let rollback_pending = matches!(action, PendingSpawnCleanupAction::Rollback { .. });
         let custody = PendingSpawnCleanupCustody(Some(PendingSpawnCleanupJob {
             control: self.control.clone(),
             child_thread: Arc::clone(&self.child_thread),
             child_thread_id: self.child_thread_id,
+            runtime: runtime.clone(),
+            rollback_pending,
+            release_logical_identity: rollback_pending,
             _capacity: PendingSpawnCapacity {
                 reservation: self.capacity.reservation.take(),
                 residency_slot: self.capacity.residency_slot.take(),
@@ -405,7 +385,7 @@ impl PendingSpawnCleanup {
         }));
         // Spawn uses the process-owned runtime and does not depend on the
         // caller's runtime during Drop. Every submitted future is precharged.
-        runtime.spawn(custody.run(action));
+        runtime.spawn(Box::pin(custody.run(action)));
     }
 
     fn disarm(&mut self) {
@@ -528,7 +508,7 @@ fn keep_forked_rollout_item(item: &RolloutItem, preserve_reference_context_item:
         RolloutItem::InterAgentCommunication(_)
         | RolloutItem::InterAgentCommunicationMetadata { .. } => false,
         RolloutItem::ToolManifest(_) => false,
-        // Full-history forks preserve the cached prompt prefix and can keep diffing
+        // Full-history forks retain the inherited context baseline and can keep diffing
         // from the parent's durable baseline. Truncated forks drop part of that prompt,
         // so they must rebuild context on their first child turn.
         RolloutItem::TurnContext(_) | RolloutItem::WorldState(_) => preserve_reference_context_item,
@@ -709,8 +689,7 @@ impl AgentControl {
             ));
         }
         let cleanup_admission = PendingSpawnCleanupAdmission::try_reserve()?;
-        let execution_guard =
-            self.reserve_execution_capacity(multi_agent_version, &requested_source)?;
+        self.check_execution_capacity(multi_agent_version, &requested_source)?;
         // V2 residency owns the configured resident limit. The registry token still reserves
         // identity/path state, but must not apply that same bound a second time.
         let mut reservation = self.state.reserve_spawn_slot(/*max_threads*/ None)?;
@@ -738,7 +717,6 @@ impl AgentControl {
         );
         Ok(PreparedTypedSpawn {
             multi_agent_version,
-            execution_guard,
             reservation,
             session_source: prepared_source,
             agent_metadata,
@@ -833,6 +811,21 @@ impl AgentControl {
     }
 
     async fn ensure_v2_agent_loaded_with_history(
+        &self,
+        config: Config,
+        thread_id: ThreadId,
+        history: Option<(InitialHistory, SessionSource, Option<ThreadId>)>,
+    ) -> CodexResult<()> {
+        // A timeout ends observation, never an owner that may have published a runtime.
+        tokio::time::timeout(
+            V2_COLD_LOAD_TIMEOUT,
+            self.observe_v2_agent_load(config, thread_id, history),
+        ).await.map_err(|_| CodexErr::InvalidRequest(format!(
+            "timed out observing V2 agent {thread_id} load after {V2_COLD_LOAD_TIMEOUT:?}; any in-flight load retains ownership"
+        )))?
+    }
+
+    async fn observe_v2_agent_load(
         &self,
         config: Config,
         thread_id: ThreadId,
@@ -1060,13 +1053,16 @@ impl AgentControl {
         let (initial_history, stored_source, stored_parent_thread_id) = match loaded_history {
             Some(history) => history,
             None => {
-                let stored_thread = state
-                    .read_stored_thread(ReadThreadParams {
+                let stored_thread = tokio::time::timeout(
+                    V2_COLD_LOAD_TIMEOUT,
+                    state.read_stored_thread(ReadThreadParams {
                         thread_id,
                         include_archived: true,
                         include_history: true,
-                    })
-                    .await?;
+                    }),
+                ).await.map_err(|_| CodexErr::InvalidRequest(format!(
+                    "timed out reading stored history for V2 agent {thread_id}"
+                )))??;
                 let stored_source = stored_thread.source.clone();
                 let stored_parent_thread_id = stored_thread.parent_thread_id;
                 let history = stored_thread
@@ -1084,6 +1080,7 @@ impl AgentControl {
         if initial_history.get_multi_agent_version() != Some(MultiAgentVersion::V2) {
             return Err(CodexErr::ThreadNotFound(thread_id));
         }
+        let cleanup_admission = PendingSpawnCleanupAdmission::try_reserve()?;
         let residency_slot = self
             .reserve_v2_residency_slot(state, &config, Some(thread_id))
             .await?;
@@ -1119,11 +1116,14 @@ impl AgentControl {
                     )
                     .await;
                 if let Some(slot) = residency_slot {
-                    PendingSpawnCapacity {
-                        reservation: None,
-                        residency_slot: Some(slot),
-                    }
-                    .retain_until_confirmed_detach(reloaded_thread.thread);
+                    PendingSpawnCleanup::new(
+                        self.clone(),
+                        reloaded_thread.thread,
+                        thread_id,
+                        None,
+                        Some(slot),
+                        cleanup_admission,
+                    ).dispatch(PendingSpawnCleanupAction::ConfirmDetach);
                     if self.use_loaded_v2_agent_or_clear_stopped(state, thread_id).await? {
                         return Ok(());
                     }
@@ -1224,7 +1224,6 @@ impl AgentControl {
         }
         let (
             multi_agent_version,
-            execution_guard,
             reservation,
             session_source,
             mut agent_metadata,
@@ -1234,7 +1233,6 @@ impl AgentControl {
             validate_typed_binding_path(&options, &consumed.agent_metadata)?;
             (
                 consumed.multi_agent_version,
-                consumed.execution_guard,
                 consumed.reservation,
                 Some(consumed.session_source),
                 consumed.agent_metadata,
@@ -1251,11 +1249,9 @@ impl AgentControl {
                     &config,
                 )
                 .await;
-            let execution_guard = if let Some(session_source) = session_source.as_ref() {
-                self.reserve_execution_capacity(multi_agent_version, session_source)?
-            } else {
-                None
-            };
+            if let Some(session_source) = session_source.as_ref() {
+                self.check_execution_capacity(multi_agent_version, session_source)?;
+            }
             let agent_max_threads = config.effective_agent_max_threads(multi_agent_version);
             let spawn_uses_v2_residency = multi_agent_version == MultiAgentVersion::V2
                 && session_source
@@ -1308,7 +1304,6 @@ impl AgentControl {
             };
             (
                 multi_agent_version,
-                execution_guard,
                 reservation,
                 session_source,
                 agent_metadata,
@@ -1373,7 +1368,7 @@ impl AgentControl {
             self.clone(),
             Arc::clone(&new_thread.thread),
             new_thread.thread_id,
-            reservation,
+            Some(reservation),
             residency_slot,
             cleanup_admission,
         );
@@ -1411,12 +1406,16 @@ impl AgentControl {
         }
 
         if let Some(binding) = options.agent_job_binding.as_ref() {
+            // Publish the exact candidate before awaiting the binding: an error
+            // can return after SQLite has committed the assignment.
+            let _ = binding.spawned_thread.set(new_thread.thread_id);
             let spawned_thread_id = new_thread.thread_id.to_string();
             let bound = binding
                 .state_db
                 .mark_agent_job_item_running_with_thread(
                     binding.job_id.as_str(),
                     binding.item_id.as_str(),
+                    binding.pending_attempt,
                     spawned_thread_id.as_str(),
                 )
                 .await;
@@ -1514,51 +1513,12 @@ impl AgentControl {
             .and_then(|binding| binding.runtime_timeout)
             .and_then(|timeout| execution_started_at.checked_add(timeout));
         let finish_spawn = async {
-            let initial_submission_result = match initial_input {
-                SpawnInitialInput::UserInput(input) => {
-                    self.send_input_with_preview(
-                        new_thread.thread_id,
-                        &state,
-                        input,
-                        execution_guard,
-                        initial_last_task_message.clone(),
-                    )
-                    .await
-                }
-                SpawnInitialInput::InterAgentCommunication(communication, context) => {
-                    self.submit_inter_agent_communication_with_preview(
-                        new_thread.thread_id,
-                        &state,
-                        communication,
-                        context,
-                        execution_guard,
-                        initial_last_task_message.clone(),
-                    )
-                    .await
-                }
-                SpawnInitialInput::TaskCapsule(canonical_payload) => {
-                    let rendered = TaskCapsuleFragment::new(canonical_payload).render();
-                    self.send_input_after_capacity_check(
-                        new_thread.thread_id,
-                        &state,
-                        vec![UserInput::Text {
-                            text: rendered,
-                            text_elements: Vec::new(),
-                        }],
-                        execution_guard,
-                    )
-                    .await
-                }
-            };
-            if let Err(err) = initial_submission_result {
-                return Err(pending_cleanup.rollback(err).await);
-            }
-            if let Some((turn, execution, at)) = &causal_spawn {
-                turn.record_causal_agent("spawn", &new_thread.thread_id.to_string(), execution, *at);
-            }
-            agent_metadata.last_task_message = initial_last_task_message;
+            agent_metadata.last_task_message = initial_last_task_message.clone();
             let has_residency_slot = pending_cleanup.capacity.residency_slot.is_some();
             let mut publish = |lease: Option<&crate::thread_manager::ThreadRegistryLease>| {
+                let execution_guard = notification_source.as_ref().map(|source| {
+                    self.reserve_execution_capacity(multi_agent_version, source)
+                }).transpose()?.flatten();
                 #[expect(
                     clippy::expect_used,
                     reason = "PendingSpawnCleanup owns the reservation until this commit consumes it"
@@ -1575,21 +1535,18 @@ impl AgentControl {
                 {
                     slot.commit(lease, new_thread.thread_id, &new_thread.thread);
                 }
-                CodexResult::Ok(())
+                CodexResult::Ok(execution_guard)
             };
-            let published = if has_residency_slot {
-                state
-                    .with_current_thread_generation(
-                        new_thread.thread_id,
-                        &new_thread.thread,
-                        |lease| publish(Some(lease)),
-                    )
-                    .await
-            } else {
-                Some(publish(None))
-            };
-            match published {
-                Some(Ok(())) => {}
+            // Publish identity and its rooted lineage before delivering initial
+            // input. Once admitted, a concurrent close can find and stop this
+            // exact child; a parent already closing never receives new work.
+            let published = state.with_current_thread_generation(
+                new_thread.thread_id,
+                &new_thread.thread,
+                |lease| publish(has_residency_slot.then_some(lease)),
+            ).await;
+            let execution_guard = match published {
+                Some(Ok(guard)) => guard,
                 Some(Err(err)) => return Err(pending_cleanup.rollback(err).await),
                 None => {
                     // The old generation may have been replaced under the same
@@ -1600,8 +1557,37 @@ impl AgentControl {
                         new_thread.thread_id
                     )));
                 }
-            }
+            };
 
+            let initial_submission_result = match initial_input {
+                SpawnInitialInput::UserInput(input) => new_thread.thread
+                    .submit_with_preacquired_execution_guard(input.into(), execution_guard).await,
+                SpawnInitialInput::InterAgentCommunication(communication, context) => {
+                    self.submit_inter_agent_communication_with_preview(
+                        new_thread.thread_id,
+                        &state,
+                        &new_thread.thread,
+                        communication,
+                        context,
+                        execution_guard,
+                        initial_last_task_message,
+                    ).await
+                }
+                SpawnInitialInput::TaskCapsule(canonical_payload) => {
+                    let input = vec![UserInput::Text {
+                        text: TaskCapsuleFragment::new(canonical_payload).render(),
+                        text_elements: Vec::new(),
+                    }];
+                    new_thread.thread
+                        .submit_with_preacquired_execution_guard(input.into(), execution_guard).await
+                }
+            };
+            if let Err(error) = initial_submission_result {
+                return Err(pending_cleanup.rollback(error).await);
+            }
+            if let Some((turn, execution, at)) = &causal_spawn {
+                turn.record_causal_agent("spawn", &new_thread.thread_id.to_string(), execution, *at);
+            }
             // Notify only after the initial work is queued and the child becomes path-addressable.
             state
                 .notify_thread_created(new_thread.thread_id, &new_thread.thread)
@@ -1683,50 +1669,6 @@ impl AgentControl {
                 })
         } else {
             finish_spawn.await
-        }
-    }
-
-    pub(crate) async fn rollback_failed_initial_submission(
-        &self,
-        child_thread: &crate::CodexThread,
-        child_thread_id: ThreadId,
-        submission_error: CodexErr,
-    ) -> CodexErr {
-        let mut cleanup_failures = Vec::new();
-        match self.upgrade() {
-            Ok(state) => {
-                if !child_thread.config_snapshot().await.ephemeral
-                    && let Some(agent_graph_store) = state.agent_graph_store()
-                    && let Err(err) = agent_graph_store
-                        .set_thread_spawn_edge_status(
-                            child_thread_id,
-                            codex_agent_graph_store::ThreadSpawnEdgeStatus::Closed,
-                        )
-                        .await
-                {
-                    cleanup_failures
-                        .push(format!("failed to persist closed spawn-edge status: {err}"));
-                }
-            }
-            Err(err) => cleanup_failures.push(format!(
-                "failed to access thread manager for spawn rollback: {err}"
-            )),
-        }
-
-        match Box::pin(self.shutdown_agent_tree(child_thread_id)).await {
-            Ok(_) | Err(CodexErr::ThreadNotFound(_)) | Err(CodexErr::InternalAgentDied) => {}
-            Err(err) => {
-                cleanup_failures.push(format!("failed to shut down spawned subtree: {err}"))
-            }
-        }
-
-        if cleanup_failures.is_empty() {
-            submission_error
-        } else {
-            CodexErr::Fatal(format!(
-                "initial submission to spawned agent {child_thread_id} failed ({submission_error}); cleanup was incomplete: {}",
-                cleanup_failures.join("; ")
-            ))
         }
     }
 

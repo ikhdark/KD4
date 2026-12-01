@@ -1,35 +1,66 @@
+use std::sync::Arc;
+use std::time::Duration;
+
 use codex_api::ImageEditRequest;
 use codex_api::ImageGenerationRequest;
 use codex_api::ImageResponse;
 use codex_api::ImagesClient;
 use codex_api::ReqwestTransport;
+use codex_api::TransportError;
 use codex_http_client::RouteAwareClientPool;
 use codex_model_provider::SharedModelProvider;
 use http::HeaderMap;
-use std::sync::Arc;
+use http::StatusCode;
 
 struct ImageRequestTelemetry {
     span: tracing::Span,
+}
+
+impl ImageRequestTelemetry {
+    fn record_attempt(
+        &self,
+        attempt: u64,
+        status: Option<StatusCode>,
+        transport_failed: bool,
+        cancelled: bool,
+        duration: Duration,
+    ) {
+        let http_failed = status.map(|status| !status.is_success());
+        let attempt_duration_ms = duration.as_millis().min(u128::from(u64::MAX)) as u64;
+        self.span.in_scope(|| {
+            tracing::info!(
+                event.name = "codex.image_api_request",
+                attempt,
+                status = status.map(|status| status.as_u16()),
+                failed = transport_failed || cancelled || http_failed == Some(true),
+                transport_failed,
+                http_failed,
+                cancelled,
+                // This can include per-attempt auth and body collection, not just headers.
+                attempt_duration_ms,
+                // Compatibility alias for older log readers; not a header-only measurement.
+                headers_duration_ms = attempt_duration_ms,
+                "standalone image HTTP attempt settled"
+            )
+        });
+    }
 }
 
 impl codex_api::RequestTelemetry for ImageRequestTelemetry {
     fn on_request(
         &self,
         attempt: u64,
-        status: Option<http::StatusCode>,
-        error: Option<&codex_api::TransportError>,
-        duration: std::time::Duration,
+        status: Option<StatusCode>,
+        error: Option<&TransportError>,
+        duration: Duration,
     ) {
-        self.span.in_scope(|| {
-            tracing::info!(
-                event.name = "codex.image_api_request",
-                attempt,
-                status = status.map(|status| status.as_u16()),
-                failed = error.is_some(),
-                headers_duration_ms = duration.as_millis().min(u128::from(u64::MAX)) as u64,
-                "standalone image HTTP attempt settled"
-            )
-        });
+        let transport_failed =
+            error.is_some_and(|error| !matches!(error, TransportError::Http { .. }));
+        self.record_attempt(attempt, status, transport_failed, false, duration);
+    }
+
+    fn on_request_cancelled(&self, attempt: u64, duration: Duration) {
+        self.record_attempt(attempt, None, false, true, duration);
     }
 }
 

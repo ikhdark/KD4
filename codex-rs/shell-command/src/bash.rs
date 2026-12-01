@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use tree_sitter::Node;
 use tree_sitter::Parser;
 use tree_sitter::Tree;
+use tree_sitter::TreeCursor;
 use tree_sitter_bash::LANGUAGE as BASH;
 
 use crate::shell_detect::ShellType;
@@ -36,13 +37,23 @@ pub fn try_parse_shell(shell_lc_arg: &str) -> Option<Tree> {
 /// (parentheses, redirections, substitutions, control flow, etc.). Otherwise
 /// returns `None`.
 pub fn try_parse_word_only_commands_sequence(tree: &Tree, src: &str) -> Option<Vec<Vec<String>>> {
-    try_parse_word_only_commands_with_operators(tree, src).map(|(commands, _)| commands)
+    parse_word_only_commands(tree, src, /*operators*/ None)
 }
 
 pub(crate) fn try_parse_word_only_commands_with_operators(
     tree: &Tree,
     src: &str,
 ) -> Option<(Vec<Vec<String>>, Vec<String>)> {
+    let mut operators = Vec::new();
+    let commands = parse_word_only_commands(tree, src, Some(&mut operators))?;
+    Some((commands, operators))
+}
+
+fn parse_word_only_commands(
+    tree: &Tree,
+    src: &str,
+    operators: Option<&mut Vec<String>>,
+) -> Option<Vec<Vec<String>>> {
     if tree.root_node().has_error() {
         return None;
     }
@@ -69,9 +80,9 @@ pub(crate) fn try_parse_word_only_commands_with_operators(
 
     let root = tree.root_node();
     let mut cursor = root.walk();
-    let mut stack = vec![root];
     let mut command_nodes = Vec::new();
-    while let Some(node) = stack.pop() {
+    loop {
+        let node = cursor.node();
         let kind = node.kind();
         if node.is_named() {
             if !ALLOWED_KINDS.contains(&kind) {
@@ -91,30 +102,41 @@ pub(crate) fn try_parse_word_only_commands_with_operators(
                 return None;
             }
         }
-        for child in node.children(&mut cursor) {
-            stack.push(child);
+        if !advance_preorder(&mut cursor) {
+            break;
         }
     }
 
-    // Walk uses a stack (LIFO), so re-sort by position to restore source order.
-    command_nodes.sort_by_key(Node::start_byte);
-
-    let operators = command_nodes
-        .windows(2)
-        .map(|nodes| {
-            let gap = src[nodes[0].end_byte()..nodes[1].start_byte()].trim();
-            if gap.is_empty() {
-                ";".to_string()
-            } else {
-                gap.to_string()
-            }
-        })
-        .collect();
-    let mut commands = Vec::new();
-    for node in command_nodes {
-        commands.push(parse_plain_command_from_node(node, src)?);
+    let mut operators = operators;
+    if let Some(operators) = operators.as_deref_mut() {
+        operators.reserve(command_nodes.len().saturating_sub(1));
     }
-    Some((commands, operators))
+    for nodes in command_nodes.windows(2) {
+        let gap = src.get(nodes[0].end_byte()..nodes[1].start_byte())?;
+        if let Some(operators) = operators.as_deref_mut() {
+            let gap = gap.trim();
+            operators.push(if gap.is_empty() { ";" } else { gap }.to_owned());
+        }
+    }
+    command_nodes
+        .into_iter()
+        .map(|node| parse_plain_command_from_node(node, src))
+        .collect()
+}
+
+// The tree cursor visits children in source order, including unnamed nodes.
+fn advance_preorder(cursor: &mut TreeCursor<'_>) -> bool {
+    if cursor.goto_first_child() {
+        return true;
+    }
+    loop {
+        if cursor.goto_next_sibling() {
+            return true;
+        }
+        if !cursor.goto_parent() {
+            return false;
+        }
+    }
 }
 
 /// Parses a shell script consisting only of plain commands joined by safe operators.
@@ -193,13 +215,13 @@ pub fn parse_shell_lc_single_command_prefix(command: &[String]) -> Option<Vec<St
         return None;
     }
     let mut cursor = root.walk();
-    let statements: Vec<_> = root
+    let mut statements = root
         .named_children(&mut cursor)
-        .filter(|node| node.kind() != "comment")
-        .collect();
-    let [statement] = statements.as_slice() else {
+        .filter(|node| node.kind() != "comment");
+    let statement = statements.next()?;
+    if statements.next().is_some() {
         return None;
-    };
+    }
     if !matches!(statement.kind(), "command" | "redirected_statement") {
         return None;
     }
@@ -212,19 +234,7 @@ pub fn parse_shell_lc_single_command_prefix(command: &[String]) -> Option<Vec<St
             return None;
         }
     }
-    if !has_named_descendant_kind(root, "heredoc_redirect") {
-        return None;
-    }
-    if !has_only_clearly_quoted_heredoc_delimiters(root, script) {
-        return None;
-    }
-    if has_named_descendant_kind(root, "file_redirect")
-        || has_named_descendant_kind(root, "herestring_redirect")
-    {
-        return None;
-    }
-
-    let command_node = find_single_command_node(root)?;
+    let command_node = find_single_quoted_heredoc_command(root, script)?;
     parse_heredoc_command_words(command_node, script)
 }
 
@@ -354,67 +364,46 @@ fn is_allowed_heredoc_attachment_kind(kind: &str) -> bool {
     )
 }
 
-fn has_only_clearly_quoted_heredoc_delimiters(root: Node<'_>, src: &str) -> bool {
+fn find_single_quoted_heredoc_command<'tree>(root: Node<'tree>, src: &str) -> Option<Node<'tree>> {
     let mut stack = vec![root];
-    let mut found = false;
+    let mut command = None;
+    let mut found_redirect = false;
+    let mut found_delimiter = false;
     while let Some(node) = stack.pop() {
-        if node.kind() == "heredoc_start" {
-            found = true;
-            let Ok(text) = node.utf8_text(src.as_bytes()) else {
-                return false;
-            };
-            let text = text.trim();
-            let delimiter = text
-                .strip_prefix("<<-")
-                .or_else(|| text.strip_prefix("<<"))
-                .unwrap_or(text)
-                .trim();
-            let quoted = (delimiter.starts_with('\'') && delimiter.ends_with('\''))
-                || (delimiter.starts_with('"') && delimiter.ends_with('"'));
-            if delimiter.len() < 2 || !quoted {
-                return false;
+        match node.kind() {
+            "command" => {
+                if command.replace(node).is_some() {
+                    return None;
+                }
             }
+            "file_redirect" | "herestring_redirect" => return None,
+            "heredoc_redirect" => found_redirect = true,
+            "heredoc_start" => {
+                found_delimiter = true;
+                let text = node.utf8_text(src.as_bytes()).ok()?;
+                let text = text.trim();
+                let delimiter = text
+                    .strip_prefix("<<-")
+                    .or_else(|| text.strip_prefix("<<"))
+                    .unwrap_or(text)
+                    .trim();
+                let quoted = (delimiter.starts_with('\'') && delimiter.ends_with('\''))
+                    || (delimiter.starts_with('"') && delimiter.ends_with('"'));
+                if delimiter.len() < 2 || !quoted {
+                    return None;
+                }
+            }
+            _ => {}
         }
 
         let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            stack.push(child);
-        }
+        stack.extend(node.named_children(&mut cursor));
     }
-    found
-}
-
-fn find_single_command_node(root: Node<'_>) -> Option<Node<'_>> {
-    let mut stack = vec![root];
-    let mut single_command = None;
-    while let Some(node) = stack.pop() {
-        if node.kind() == "command" {
-            if single_command.is_some() {
-                return None;
-            }
-            single_command = Some(node);
-        }
-
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            stack.push(child);
-        }
+    if found_redirect && found_delimiter {
+        command
+    } else {
+        None
     }
-    single_command
-}
-
-fn has_named_descendant_kind(node: Node<'_>, kind: &str) -> bool {
-    let mut stack = vec![node];
-    while let Some(current) = stack.pop() {
-        if current.kind() == kind {
-            return true;
-        }
-        let mut cursor = current.walk();
-        for child in current.named_children(&mut cursor) {
-            stack.push(child);
-        }
-    }
-    false
 }
 
 fn parse_double_quoted_string(node: Node, src: &str) -> Option<String> {

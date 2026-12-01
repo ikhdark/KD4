@@ -2,6 +2,8 @@
 use codex_tools::FunctionCallError;
 use sha2::Digest;
 
+const SMALL_BINARY_SNAPSHOT_BYTES: usize = 64 * 1024;
+
 pub struct DecodedSource {
     pub encoding: &'static str,
     pub sha256: String,
@@ -12,26 +14,41 @@ pub async fn decode(
     bytes: Vec<u8>,
     max_bytes: usize,
 ) -> Result<DecodedFile, FunctionCallError> {
+    let source_encoding = bom_encoding(&bytes);
+    if !matches!(source_encoding, Some("utf-16le" | "utf-16be")) {
+        return Ok(decode_source(bytes, source_encoding, max_bytes));
+    }
+    // Decode, hash and classify UTF-16 on its existing blocking worker.
+    // Valid UTF-8 keeps its fast path without a new scheduling hop.
+    tokio::task::spawn_blocking(move || decode_source(bytes, source_encoding, max_bytes))
+        .await
+        .map_err(|err| {
+            FunctionCallError::RespondToModel(format!("UTF-16 decoding worker failed: {err}"))
+        })
+}
+
+fn decode_source(
+    bytes: Vec<u8>,
+    source_encoding: Option<&'static str>,
+    max_bytes: usize,
+) -> DecodedFile {
     // Recognized encodings precede byte heuristics: UTF-16 zero bytes are
     // code units, not binary evidence.
-    let source_encoding = bom_encoding(&bytes);
     if matches!(source_encoding, Some("utf-32le" | "utf-32be")) {
-        return Ok(DecodedFile::Unsupported(Classification::unsupported(
+        return DecodedFile::Unsupported(Classification::unsupported(
             decoding_error("read_file does not decode UTF-32; use encoding:hex or encoding:base64 for original bytes", &bytes).to_string(),
             source_encoding,
-        ), None));
+        ), None);
     }
     let little_endian = match source_encoding {
         Some("utf-16le") => true,
         Some("utf-16be") => false,
         _ => {
-            return Ok(match String::from_utf8(bytes) {
-                Ok(text) => decoded_text(text, None),
+            return match String::from_utf8(bytes) {
+                Ok(text) => decoded_text(text, None, None),
                 Err(error) => {
                     let mut classification =
-                        classify_page(error.as_bytes(), false).unwrap_or_else(|| {
-                            Classification::unsupported("unknown text encoding".into(), None)
-                        });
+                        control_classification(error.as_bytes()).unwrap_or_else(unknown_page_encoding);
                     classification.reason.push_str("; ");
                     classification.reason.push_str(
                         &decoding_error(
@@ -41,33 +58,26 @@ pub async fn decode(
                         .to_string(),
                     );
                     let snapshot = (classification.kind == "likely_binary"
-                        && error.as_bytes().len() <= 64 * 1024)
+                        && error.as_bytes().len() <= SMALL_BINARY_SNAPSHOT_BYTES)
                         .then(|| error.into_bytes());
                     DecodedFile::Unsupported(classification, snapshot)
                 }
-            });
+            };
         }
     };
-    // Decoding and hashing up to 8 MiB stays off async workers, like selection.
-    let result =
-        tokio::task::spawn_blocking(move || decode_utf16(&bytes, little_endian, max_bytes))
-            .await
-            .map_err(|err| {
-                FunctionCallError::RespondToModel(format!("UTF-16 decoding worker failed: {err}"))
-            })?;
-    Ok(match result {
-        Ok((text, source)) => decoded_text(text, source),
+    match decode_utf16(&bytes, little_endian, max_bytes) {
+        Ok((text, source)) => decoded_text(text, Some(source), Some(bytes)),
         Err(error) => DecodedFile::Unsupported(Classification::unsupported(
             error.to_string(),
             source_encoding,
         ), None),
-    })
+    }
 }
 fn decode_utf16(
     bytes: &[u8],
     little_endian: bool,
     max_bytes: usize,
-) -> Result<(String, Option<DecodedSource>), FunctionCallError> {
+) -> Result<(String, DecodedSource), FunctionCallError> {
     let error = |message: &str| FunctionCallError::RespondToModel(message.into());
     let payload = &bytes[2..];
     let (units, remainder) = payload.as_chunks::<2>();
@@ -97,7 +107,7 @@ fn decode_utf16(
     }
     Ok((
         text,
-        Some(DecodedSource {
+        DecodedSource {
             encoding: if little_endian {
                 "utf-16le"
             } else {
@@ -105,7 +115,7 @@ fn decode_utf16(
             },
             sha256: hex::encode(sha2::Sha256::digest(bytes)),
             bytes: bytes.len(),
-        }),
+        },
     ))
 }
 
@@ -154,42 +164,75 @@ fn bom_encoding(bytes: &[u8]) -> Option<&'static str> {
     .find_map(|(bom, encoding)| bytes.starts_with(bom).then_some(encoding))
 }
 
-fn decoded_text(text: String, source: Option<DecodedSource>) -> DecodedFile {
-    if let Some(mut classification) = classify_page(text.as_bytes(), false) {
+fn decoded_text(
+    text: String,
+    source: Option<DecodedSource>,
+    original_bytes: Option<Vec<u8>>,
+) -> DecodedFile {
+    if let Some(mut classification) = control_classification(text.as_bytes()) {
         classification.encoding = Some(source.as_ref().map_or("utf-8", |source| source.encoding));
-        DecodedFile::Unsupported(classification, None)
+        let original_bytes = original_bytes.unwrap_or_else(|| text.into_bytes());
+        let snapshot = (original_bytes.len() <= SMALL_BINARY_SNAPSHOT_BYTES).then_some(original_bytes);
+        DecodedFile::Unsupported(classification, snapshot)
     } else {
         DecodedFile::Text(text, source)
     }
 }
 
-/// A local byte-range observation, not a whole-file verdict. Original-byte
-/// ranges never implicitly decode recognized encodings or split UTF-8.
-pub fn classify_page(bytes: &[u8], at_file_start: bool) -> Option<Classification> {
-    if at_file_start && let Some(encoding) = bom_encoding(bytes) {
-        return Some(Classification::unsupported(
-            "recognized encoded text in an original-byte range; no implicit decoding".into(),
-            Some(encoding),
-        ));
-    }
-    if bytes
-        .iter()
-        .any(|byte| matches!(byte, 0..=8 | 11 | 14..=31 | 127))
-    {
-        return Some(Classification {
+fn control_classification(bytes: &[u8]) -> Option<Classification> {
+    bytes.iter().any(|byte| matches!(byte, 0..=8 | 11 | 14..=31 | 127))
+        .then(|| Classification {
             kind: "likely_binary",
             confidence: "medium",
             reason: "non-display control bytes; binary content is likely, not proven".into(),
             encoding: None,
-        });
+        })
+}
+
+fn unknown_page_encoding() -> Classification {
+    Classification::unsupported(
+        "invalid or split UTF-8; unknown text encoding or binary content, not proven binary".into(),
+        None,
+    )
+}
+
+pub enum DisplayPage<'a> {
+    Text(&'a str),
+    Unsupported(Classification),
+}
+
+/// A local byte-range observation, not a whole-file verdict. Original-byte
+/// ranges never decode recognized encodings. A budget-generated cutoff may
+/// leave a split character to the next page rather than encoding the prefix.
+pub fn display_page(bytes: &[u8], at_file_start: bool, budget_cutoff: bool) -> DisplayPage<'_> {
+    if at_file_start && let Some(encoding) = bom_encoding(bytes) {
+        return DisplayPage::Unsupported(Classification::unsupported(
+            "recognized encoded text in an original-byte range; no implicit decoding".into(),
+            Some(encoding),
+        ));
     }
-    std::str::from_utf8(bytes).err().map(|_| {
-        Classification::unsupported(
-            "invalid or split UTF-8; unknown text encoding or binary content, not proven binary"
-                .into(),
-            None,
-        )
-    })
+    if let Some(classification) = control_classification(bytes) {
+        return DisplayPage::Unsupported(classification);
+    }
+
+    match std::str::from_utf8(bytes) {
+        Ok(text) => DisplayPage::Text(text),
+        Err(error) if budget_cutoff && error.error_len().is_none() && error.valid_up_to() > 0 => {
+            // Only the exceptional boundary case uses a second validation;
+            // the ordinary text route borrows the first validation's result.
+            let valid = std::str::from_utf8(&bytes[..error.valid_up_to()])
+                .expect("UTF-8 validator identified a valid prefix");
+            DisplayPage::Text(valid)
+        }
+        Err(_) => DisplayPage::Unsupported(unknown_page_encoding()),
+    }
+}
+
+pub fn classify_page(bytes: &[u8], at_file_start: bool) -> Option<Classification> {
+    match display_page(bytes, at_file_start, false) {
+        DisplayPage::Text(_) => None,
+        DisplayPage::Unsupported(classification) => Some(classification),
+    }
 }
 
 /// UTF-8 is the default: its canonical bytes are the source bytes, so only a

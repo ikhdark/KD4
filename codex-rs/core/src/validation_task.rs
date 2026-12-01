@@ -121,6 +121,7 @@ pub(crate) async fn reserve_policy(
     environment_id: &str,
     cwd: &codex_utils_path_uri::PathUri,
     command: &[String],
+    allow_interruption_retry: bool,
     environment: &std::collections::HashMap<String, String>,
     fs: &dyn codex_exec_server::ExecutorFileSystem,
 ) -> Result<Option<codex_command_analysis::command_preflight::FullSuitePermit>, Box<dyn codex_tools::ToolOutput>> {
@@ -137,23 +138,41 @@ pub(crate) async fn reserve_policy(
     {
         closed_syntax_inputs(command, cwd, environment, fs, &sandbox).await
     } else { None };
-    let revision = if let Some(paths) = closed {
+    let (revision, may_reuse) = if let Some(paths) = closed {
         let named = paths;
         let fingerprints = compilation_reuse_fingerprints(fs, &sandbox, &named).await;
+        // A regular-file check or checksum can fail independently for either
+        // input. A matching subset on return does not prove a closed launch.
+        let closed = named.iter().all(|path| fingerprints.contains_key(path));
         let scope = serde_json::json!([environment_id, execution_scope, command, sandbox]).to_string();
         let revision = turn.full_suite_budget.compilation_revision(
-            &scope, environment_id, &named, true, fingerprints,
+            &scope, environment_id, &named, closed, fingerprints,
         );
-        turn.full_suite_budget.bind_compilation_reuse(
+        match turn.full_suite_budget.bind_compilation_reuse(
             &revision, &scope, environment_id, command, before_observation,
-        ).unwrap_or(revision)
+        ) {
+            Some(bound) => (bound, true),
+            None => (revision, false),
+        }
     } else if classification == Class::TargetedCompilation {
         // Cache invalidation is not source-change evidence. Keep it for other
         // command observations, but use exact edits/named inputs for repairs.
         let source_selection = codex_command_analysis::validation::compilation_source_selection(&selection);
-        let scope = serde_json::json!([environment_id, execution_scope, source_selection]).to_string();
         let unambiguous = command.split_first().is_some_and(|(program, args)|
             codex_shell_command::validation::validation_resource_cwd_is_unambiguous(program, args));
+        let wrapper_context = if unambiguous {
+            codex_command_analysis::validation::compilation_wrapper_context(command)
+        } else { Vec::new() };
+        let scope = if wrapper_context.is_empty() {
+            serde_json::json!([environment_id, execution_scope, source_selection])
+        } else {
+            use sha2::Digest as _;
+            // Inline env assignments may contain secrets. Persist only a digest.
+            let context_hash = hex::encode(sha2::Sha256::digest(
+                serde_json::json!(wrapper_context).to_string().as_bytes(),
+            ));
+            serde_json::json!([environment_id, execution_scope, source_selection, context_hash])
+        }.to_string();
         let native_cwd = (environment_id == codex_exec_server::LOCAL_ENVIRONMENT_ID)
             .then(|| cwd.to_abs_path().ok()).flatten();
         let explicit_inputs = if !unambiguous { Some(Vec::new()) } else {
@@ -166,7 +185,7 @@ pub(crate) async fn reserve_policy(
                 }).collect::<Vec<_>>())
         };
         let mut paths = explicit_inputs.clone().unwrap_or_default();
-        let mut fingerprints = if native_cwd.is_some() && unambiguous {
+        let mut fingerprints = if native_cwd.is_some() && !paths.is_empty() {
             let paths = paths.clone();
             tokio::task::spawn_blocking(move || crate::git_workspace::compilation_input_fingerprints(paths))
                 .await.unwrap_or_default()
@@ -191,15 +210,17 @@ pub(crate) async fn reserve_policy(
                 fingerprints = current;
             }
         }
-        turn.full_suite_budget.compilation_revision(
+        // These fingerprints can establish a repair, not reusable success.
+        // Do not deserialize the potentially large graph just to reject reuse.
+        (turn.full_suite_budget.compilation_revision(
             &scope, environment_id, &paths, explicit_inputs.is_some(), fingerprints,
-        )
+        ), false)
     } else {
         let epoch = session.services.command_execution
             .observe_repository_revision(&turn.sub_id, 0).await;
-        serde_json::json!([source_revision, epoch]).to_string()
+        (serde_json::json!([source_revision, epoch]).to_string(), false)
     };
-    if classification == Class::TargetedCompilation
+    if may_reuse
         && let Some(evidence) = turn.full_suite_budget.reusable_compilation_evidence(&revision)
     {
         let signal = serde_json::json!({
@@ -227,6 +248,7 @@ pub(crate) async fn reserve_policy(
         reservation_owner(session, turn, call_id),
         serde_json::json!([execution_scope, selection]).to_string(), revision,
         classification == Class::TargetedCompilation,
+        allow_interruption_retry.then_some(command),
     ).map(Some).map_err(|reason| crate::tools::context::boxed_tool_output(policy_refusal(turn, reason)))
 }
 
@@ -245,6 +267,9 @@ async fn closed_syntax_inputs(
     if !tool.is_absolute() || !tool.file_name()?.to_str()?.eq_ignore_ascii_case("node.exe")
         || !matches!(flag.as_str(), "--check" | "-c")
         || environment.iter().any(|(key, value)| !value.is_empty()
+            // This is Codex's Node REPL browser trust metadata, not a Node.js
+            // startup setting. Do not disable proof on an ordinary agent launch.
+            && !key.eq_ignore_ascii_case("NODE_REPL_TRUSTED_BROWSER_CLIENT_SHA256S")
             && (key.to_ascii_uppercase().starts_with("NODE_")
                 || key.eq_ignore_ascii_case("OPENSSL_CONF")))
     { return None; }
@@ -298,86 +323,180 @@ async fn compilation_reuse_fingerprints(
     result
 }
 
-pub(crate) async fn retain_exec_compilation(
-    session: &Session, turn: &TurnContext, call_id: &str,
-    response: &mut crate::tools::context::ExecCommandToolOutput,
-    environment: &crate::session::turn_context::TurnEnvironment,
-    validation_targets: Option<Vec<codex_agent_task_store::AttemptId>>,
-) {
-    if response.exit_code != Some(0) || !response.process_exited || response.error.is_some()
-        || response.process_id.is_some()
-        || !response.process_output.as_ref().is_some_and(|output|
-            output.output_closed && output.aggregated_output_is_exact)
-        || turn.full_suite_budget.compilation_evidence_inputs(
-            &reservation_owner(session, turn, call_id),
-        ).is_none()
-    { return; }
-    if !response.raw_output_artifact.as_ref().is_some_and(|artifact| artifact.capture_finalized_complete())
-        && let Some(output) = response.process_output.as_ref()
-    {
-        response.raw_output_artifact = Some(crate::tools::command_output_artifact::create_raw_output_artifact(
-            turn.config.codex_home.as_path(), &session.thread_id().to_string(),
-            &output.aggregated_output,
-        ).await);
-    }
-    let reference = crate::tools::command_output_artifact::RawOutputArtifact::output_reference(
-        response.raw_output_artifact.as_ref(),
-    );
-    if reference["capture_complete"] == true {
-        let owner = reservation_owner(session, turn, call_id);
-        let Some(paths) = turn.full_suite_budget.compilation_evidence_inputs(&owner) else { return; };
-        let sandbox = turn.file_system_sandbox_context(None, environment.cwd());
-        let current = compilation_reuse_fingerprints(
-            environment.environment.get_filesystem().as_ref(), &sandbox, &paths,
-        ).await;
-        let receipt = serde_json::json!({
-            "call_id": call_id, "exit_code": 0, "output_reference": reference,
-            "incarnation": response.session_capabilities.as_ref().map(|caps| caps.incarnation),
-        });
-        turn.full_suite_budget.record_compilation_success(&owner, current.clone(), receipt);
-        let Some(validation_targets) = validation_targets else { return; };
-        let Some(settled) = turn.full_suite_budget.owned_compilation_success(&owner) else { return; };
-        let Some(argv) = settled.get("argv").cloned()
-            .and_then(|value| serde_json::from_value::<Vec<String>>(value).ok()) else { return; };
-        let proof = codex_agent_task_store::NativeCommandResult {
-            kind: "native_command_execution_v1".into(), argv, call_id: call_id.into(),
-            status: codex_agent_task_store::ValidationCallStatus::Succeeded,
-            duration_ms: response.wall_time.as_millis().min(u128::from(u64::MAX)) as u64,
-            input_fingerprints: current,
-        };
-        let canonical = codex_tools::CanonicalToolResult::json(serde_json::json!(proof));
-        let artifact = crate::tools::command_output_artifact::create_durable_receipt_artifact(
-            turn.config.codex_home.as_path(), &session.thread_id().to_string(), &canonical,
-        ).await;
-        if artifact.complete {
-            response.validation_receipt_id = artifact.artifact_id();
-            if !validation_targets.is_empty()
-                && let Some(store) = session.services.agent_control.task_coordinator().store()
-            {
-                let mut references = Vec::new();
-                let root = session.thread_id().to_string();
-                for attempt_id in validation_targets {
-                    match store.record_native_validation_evidence(&root, attempt_id, proof.clone()).await {
-                        Ok(Some(reference)) => references.push(reference),
-                        Ok(None) | Err(codex_agent_task_store::StoreError::AttemptNotActive(_)) => {},
-                        Err(error) => tracing::warn!(%error, "parent validation proof was not retained for the assigned attempt"),
-                    }
-                }
-                if references.len() == 1 {
-                    response.criterion_evidence = references.pop();
-                }
+pub(crate) enum NativeValidationTarget {
+    Parent(codex_agent_task_store::AttemptId),
+    Worker(codex_agent_task_store::AgentTaskBinding),
+}
+
+/// The direct handler keeps custody until the exact process is promoted into
+/// the managed store. Then its exit watcher is the only proof producer.
+pub(crate) enum ExecValidationOwner {
+    Direct(Option<Vec<NativeValidationTarget>>),
+    Watcher,
+}
+
+impl ExecValidationOwner {
+    pub(crate) fn transfer_to_watcher(&mut self) -> Option<Vec<NativeValidationTarget>> {
+        match self {
+            Self::Direct(Some(_)) => {
+                let Self::Direct(targets) = std::mem::replace(self, Self::Watcher) else {
+                    unreachable!("only direct validation ownership can transfer");
+                };
+                targets
             }
+            Self::Direct(None) | Self::Watcher => None,
         }
     }
 }
 
-pub(crate) async fn native_validation_targets(session: &Session) -> Vec<codex_agent_task_store::AttemptId> {
-    let root = session.thread_id().to_string();
+pub(crate) struct ExecCompilationProof {
+    receipt_id: String,
+    criterion_evidence: Option<codex_agent_task_store::CriterionEvidenceRef>,
+    raw_output_artifact: crate::tools::command_output_artifact::RawOutputArtifact,
+}
+
+impl ExecCompilationProof {
+    pub(crate) fn attach(&self, response: &mut crate::tools::context::ExecCommandToolOutput) {
+        response.validation_receipt_id = Some(self.receipt_id.clone());
+        response.criterion_evidence.clone_from(&self.criterion_evidence);
+        response.raw_output_artifact = Some(self.raw_output_artifact.clone());
+    }
+}
+
+pub(crate) async fn retain_exec_compilation(
+    session: &Session,
+    turn: &TurnContext,
+    call_id: &str,
+    response: &mut crate::tools::context::ExecCommandToolOutput,
+    environment: &crate::session::turn_context::TurnEnvironment,
+    cwd: &codex_utils_path_uri::PathUri,
+    validation_targets: Option<Vec<NativeValidationTarget>>,
+) {
+    if response.exit_code != Some(0) || !response.process_exited || response.error.is_some()
+        || response.process_id.is_some()
+    {
+        return;
+    }
+    let Some(output) = response.process_output.as_deref() else { return; };
+    if let Some(proof) = retain_compilation_success(
+        session, turn, call_id, environment, cwd, output, &mut response.raw_output_artifact,
+        response.session_capabilities.as_ref().map(|caps| caps.incarnation),
+        response.wall_time, validation_targets, || true,
+    ).await {
+        proof.attach(response);
+    }
+}
+
+/// Finalize only on the direct response or the launch's exclusive exit watcher.
+/// The original reservation supplies the argv and pre-launch source/binary
+/// fingerprints. Neither an observer's turn nor a claimed command can bind proof.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn retain_compilation_success(
+    session: &Session,
+    turn: &TurnContext,
+    call_id: &str,
+    environment: &crate::session::turn_context::TurnEnvironment,
+    cwd: &codex_utils_path_uri::PathUri,
+    output: &crate::unified_exec::ProcessOutputSnapshot,
+    raw_output_artifact: &mut Option<crate::tools::command_output_artifact::RawOutputArtifact>,
+    incarnation: Option<uuid::Uuid>,
+    duration: std::time::Duration,
+    validation_targets: Option<Vec<NativeValidationTarget>>,
+    still_passed: impl Fn() -> bool,
+) -> Option<ExecCompilationProof> {
+    if !output.output_closed || !output.aggregated_output_is_exact || !still_passed() {
+        return None;
+    }
+    let owner = reservation_owner(session, turn, call_id);
+    let paths = turn.full_suite_budget.compilation_evidence_inputs(&owner)?;
+    if !raw_output_artifact.as_ref().is_some_and(|artifact| artifact.capture_finalized_complete()) {
+        *raw_output_artifact = Some(crate::tools::command_output_artifact::create_raw_output_artifact(
+            turn.config.codex_home.as_path(), &session.thread_id().to_string(),
+            &output.aggregated_output,
+        ).await);
+    }
+    let raw_artifact = raw_output_artifact.as_ref()?;
+    let reference = crate::tools::command_output_artifact::RawOutputArtifact::output_reference(
+        Some(raw_artifact),
+    );
+    if reference["capture_complete"] != true {
+        return None;
+    }
+    let sandbox = turn.file_system_sandbox_context(None, cwd);
+    let current = compilation_reuse_fingerprints(
+        environment.environment.get_filesystem().as_ref(), &sandbox, &paths,
+    ).await;
+    if !still_passed() {
+        return None;
+    }
+    let receipt = serde_json::json!({
+        "call_id": call_id, "exit_code": 0, "output_reference": reference, "incarnation": incarnation,
+    });
+    turn.full_suite_budget.record_compilation_success(&owner, current.clone(), receipt);
+    let validation_targets = validation_targets?;
+    let settled = turn.full_suite_budget.owned_compilation_success(&owner)?;
+    let argv = settled.get("argv").cloned()
+        .and_then(|value| serde_json::from_value::<Vec<String>>(value).ok())?;
+    let proof = codex_agent_task_store::NativeCommandResult {
+        kind: "native_command_execution_v1".into(), argv, call_id: call_id.into(),
+        status: codex_agent_task_store::ValidationCallStatus::Succeeded,
+        duration_ms: duration.as_millis().min(u128::from(u64::MAX)) as u64,
+        input_fingerprints: current,
+    };
+    let canonical = codex_tools::CanonicalToolResult::json(serde_json::json!(proof));
+    let thread = session.thread_id().to_string();
+    let artifact = crate::tools::command_output_artifact::create_durable_receipt_artifact(
+        turn.config.codex_home.as_path(), &thread, &canonical,
+    ).await;
+    if !artifact.complete || !still_passed() {
+        return None;
+    }
+    let receipt_id = artifact.artifact_id()?;
+    let mut references = Vec::new();
+    if !validation_targets.is_empty()
+        && let Some(store) = session.services.agent_control.task_coordinator().store()
+    {
+        for target in &validation_targets {
+            let (root, worker, attempt) = match target {
+                NativeValidationTarget::Parent(attempt) => (thread.as_str(), None, *attempt),
+                NativeValidationTarget::Worker(binding) => (
+                    binding.root_session_id.as_str(), Some(thread.as_str()), binding.attempt_id,
+                ),
+            };
+            match store.record_native_validation_evidence(root, worker, attempt, proof.clone()).await {
+                Ok(Some(reference)) => references.push(reference),
+                Ok(None) | Err(codex_agent_task_store::StoreError::AttemptNotActive(_)) => {},
+                Err(error) => tracing::warn!(%error, "native validation proof was not retained for the assigned attempt"),
+            }
+        }
+    }
+    Some(ExecCompilationProof {
+        receipt_id,
+        criterion_evidence: if references.len() == 1 { references.pop() } else { None },
+        raw_output_artifact: raw_artifact.clone(),
+    })
+}
+
+pub(crate) async fn native_validation_targets(
+    session: &Session,
+    turn: &TurnContext,
+) -> Vec<NativeValidationTarget> {
+    let thread = session.thread_id().to_string();
     let coordinator = session.services.agent_control.task_coordinator();
-    if coordinator.root_session_id().as_deref() != Some(&root) { return Vec::new(); }
+    let Some(root) = coordinator.root_session_id() else { return Vec::new(); };
+    if root != thread {
+        // A worker can only settle the attempt captured for this turn. Never
+        // enumerate siblings or follow a replacement binding after launch.
+        return coordinator.binding_for_turn(turn)
+            .filter(|binding| binding.root_session_id == root
+                && binding.thread_id.as_deref() == Some(thread.as_str()))
+            .map(NativeValidationTarget::Worker)
+            .into_iter()
+            .collect();
+    }
     let Some(store) = coordinator.store() else { return Vec::new(); };
     match store.native_validation_targets(&root).await {
-        Ok(targets) => targets,
+        Ok(targets) => targets.into_iter().map(NativeValidationTarget::Parent).collect(),
         Err(error) => {
             tracing::warn!(%error, "cannot bind parent workload to active attempts");
             Vec::new()
@@ -479,6 +598,27 @@ async fn settle_policy_attempt_not_spawned(
             %call_id,
             "failed to persist the validation attempt as not spawned"
         );
+    }
+}
+
+/// Only the original command's terminal owner may publish retry eligibility.
+#[expect(
+    clippy::await_holding_invalid_type,
+    reason = "Serializes confirmed interruption with validation launch checkpoints"
+)]
+pub(crate) async fn policy_attempt_interrupted(
+    session: &Session,
+    turn: &std::sync::Arc<TurnContext>,
+    call_id: &str,
+) {
+    let _checkpoint = turn.full_suite_budget.checkpoint_guard().await;
+    let owner = reservation_owner(session, turn, call_id);
+    if turn.full_suite_budget.confirm_compilation_interruption(&owner) {
+        let root_result = session.services.agent_control.persist_root_validation_checkpoint(turn).await;
+        let local_result = persist_local_policy_checkpoint(session, turn).await;
+        for error in [root_result, local_result].into_iter().filter_map(Result::err) {
+            tracing::warn!(%error, %call_id, "failed to persist confirmed validation interruption");
+        }
     }
 }
 

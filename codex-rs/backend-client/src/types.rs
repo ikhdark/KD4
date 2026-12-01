@@ -17,6 +17,7 @@ use codex_protocol::protocol::RateLimitSnapshot;
 use serde::Deserialize;
 use serde::de::Deserializer;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -163,7 +164,7 @@ struct RawAccountsCheckResponse {
 #[serde(untagged)]
 enum RawAccounts {
     List(Vec<AccountEntry>),
-    Map(HashMap<String, ChatGptAccountEntry>),
+    Map(BTreeMap<String, ChatGptAccountEntry>),
 }
 
 impl Default for RawAccounts {
@@ -190,6 +191,20 @@ struct ChatGptAccountInfo {
     structure: String,
 }
 
+impl ChatGptAccountInfo {
+    fn into_account_entry(self) -> Option<AccountEntry> {
+        Some(AccountEntry {
+            id: self.account_id?,
+            plan_type: self.plan_type,
+            workspace_backend_origin: None,
+            account_routing_override: None,
+            name: self.name,
+            profile_picture_url: self.profile_picture_url,
+            structure: self.structure,
+        })
+    }
+}
+
 impl<'de> Deserialize<'de> for AccountsCheckResponse {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -198,22 +213,20 @@ impl<'de> Deserialize<'de> for AccountsCheckResponse {
         let raw = RawAccountsCheckResponse::deserialize(deserializer)?;
         let accounts = match raw.accounts {
             RawAccounts::List(accounts) => accounts,
-            RawAccounts::Map(mut accounts) => raw
-                .account_ordering
-                .iter()
-                .filter_map(|account_id| {
-                    let account = accounts.remove(account_id)?.account;
-                    Some(AccountEntry {
-                        id: account.account_id?,
-                        plan_type: account.plan_type,
-                        workspace_backend_origin: None,
-                        account_routing_override: None,
-                        name: account.name,
-                        profile_picture_url: account.profile_picture_url,
-                        structure: account.structure,
-                    })
-                })
-                .collect(),
+            RawAccounts::Map(mut accounts) => {
+                let mut ordered = Vec::with_capacity(accounts.len());
+                ordered.extend(raw.account_ordering.iter().filter_map(|key| {
+                    accounts.remove(key)?.account.into_account_entry()
+                }));
+                // Ordering is partial metadata. Append unlisted accounts in map-key order,
+                // but always take account identity from the nested account.
+                ordered.extend(
+                    accounts
+                        .into_values()
+                        .filter_map(|entry| entry.account.into_account_entry()),
+                );
+                ordered
+            }
         };
         Ok(Self {
             accounts,
@@ -423,24 +436,34 @@ impl Turn {
         self.output_items.iter().find_map(TurnItem::diff_text)
     }
 
+    /// Collapse only a fully mirrored assistant transcript. The backend model
+    /// provides no cross-representation message identity, so partially
+    /// matching transcripts are kept rather than dropping distinct messages.
     pub fn message_texts(&self) -> Vec<String> {
-        let mut out: Vec<String> = self
+        let output: Vec<_> = self
             .output_items
             .iter()
             .filter(|item| item.kind == "message")
             .filter(|item| item.role.as_deref().is_none_or(|role| role == "assistant"))
-            .flat_map(TurnItem::text_values)
+            .filter_map(|item| message_text_parts(&item.content))
+            .collect();
+        let worklog: Vec<_> = self
+            .worklog
+            .iter()
+            .flat_map(|log| &log.messages)
+            .filter(|message| message.is_assistant())
+            .filter_map(|message| message_text_parts(&message.content.as_ref()?.parts))
             .collect();
 
-        if let Some(log) = &self.worklog {
-            for message in &log.messages {
-                if message.is_assistant() {
-                    out.extend(message.text_values());
-                }
-            }
-        }
-
-        out
+        // Compare complete, ordered message groups, including repetition.
+        // Equal fragments in different or complementary messages are not IDs.
+        let mirrored = output == worklog;
+        output
+            .into_iter()
+            .chain(worklog.into_iter().filter(|_| !mirrored))
+            .flatten()
+            .map(str::to_owned)
+            .collect()
     }
 
     fn user_prompt(&self) -> Option<String> {
@@ -481,19 +504,11 @@ impl WorklogMessage {
             .map(|role| role.eq_ignore_ascii_case("assistant"))
             .unwrap_or(false)
     }
+}
 
-    fn text_values(&self) -> Vec<String> {
-        self.content
-            .as_ref()
-            .map(|content| {
-                content
-                    .parts
-                    .iter()
-                    .filter_map(|fragment| fragment.text().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
+fn message_text_parts(parts: &[ContentFragment]) -> Option<Vec<&str>> {
+    let text: Vec<_> = parts.iter().filter_map(ContentFragment::text).collect();
+    (!text.is_empty()).then_some(text)
 }
 
 impl TurnError {

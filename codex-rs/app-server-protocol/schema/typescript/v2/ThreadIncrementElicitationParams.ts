@@ -8,6 +8,8 @@
 export type ThreadIncrementElicitationParams = {
 /**
  * Thread on which a connection-owned out-of-band elicitation lease should be acquired.
+ * A new request acquires a distinct lease. If the result cannot be recovered,
+ * close the logical connection to release its leases before trying again.
  */
 threadId: string,
 /**

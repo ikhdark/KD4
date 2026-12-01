@@ -8,6 +8,10 @@ const REMOTE_FEATURED_PLUGIN_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 pub enum RemotePluginFetchError {
+    /// The same fetch failed for more than one concurrent cache reader.
+    #[error(transparent)]
+    Shared(std::sync::Arc<Self>),
+
     #[error("failed to build remote featured plugin HTTP client: {0}")]
     HttpClient(#[from] codex_login::BuildLoginHttpClientError),
 

@@ -36,7 +36,7 @@ use http::header::IF_NONE_MATCH;
 use tokio::time::timeout;
 
 use crate::auth::agent_identity_telemetry;
-use crate::auth::resolve_provider_auth;
+use crate::auth::resolve_catalog_provider_auth;
 
 // Command-backed auth retains its separately configured deadline. This bounds transport setup and HTTP only.
 const MODELS_NETWORK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -143,7 +143,12 @@ impl OpenAiModelsEndpoint {
                 })?,
             );
         }
-        let auth = self.auth().await;
+        let (auth, api_auth) = resolve_catalog_provider_auth(
+            &self.provider_info,
+            self.auth_manager.as_ref(),
+            expected_identity.is_some(),
+        )
+        .await?;
         let request_identity = self.cache_identity_for_auth_identity(
             crate::auth::provider_cache_auth_identity_for_auth(
                 auth.as_ref(),
@@ -157,7 +162,6 @@ impl OpenAiModelsEndpoint {
         }
         let auth_mode = auth.as_ref().map(CodexAuth::auth_mode);
         let api_provider = crate::provider::request_api_provider(&self.provider_info, auth_mode)?;
-        let api_auth = resolve_provider_auth(auth.as_ref(), &self.provider_info)?;
         let request_url =
             ModelsClient::<ReqwestTransport>::request_url(&api_provider, client_version);
         let auth_telemetry = auth_header_telemetry(api_auth.as_ref());

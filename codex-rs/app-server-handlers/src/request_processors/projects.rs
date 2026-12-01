@@ -37,6 +37,7 @@ use codex_thread_store::StoredProjectRoot;
 use codex_thread_store::ThreadStore;
 use codex_thread_store::ThreadStoreError;
 use codex_thread_store::UpdateProjectParams as StoreUpdateProjectParams;
+use tokio::sync::OwnedRwLockWriteGuard;
 use tokio_util::task::TaskTracker;
 use tracing::Instrument;
 
@@ -150,8 +151,8 @@ impl ProjectRequestProcessor {
             params.idempotency_key,
         )
         .await?;
-        self.run_mutation("project/create", move |processor| async move {
-            processor.project_create_inner(params).await
+        self.run_mutation("project/create", move |processor, permit| async move {
+            processor.project_create_inner(params, permit).await
         })
         .await
     }
@@ -159,8 +160,10 @@ impl ProjectRequestProcessor {
     async fn project_create_inner(
         &self,
         params: StoreCreateProjectParams,
+        permit: OwnedRwLockWriteGuard<()>,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         let (project, created, _) = self.create_project(params, "project/create").await?;
+        drop(permit);
         if created {
             self.notify_project_changed(&project.id, ProjectChangeType::Created)
                 .await;
@@ -180,8 +183,8 @@ impl ProjectRequestProcessor {
             params.idempotency_key,
         )
         .await?;
-        self.run_mutation("project/import", move |processor| async move {
-            processor.project_import_inner(params).await
+        self.run_mutation("project/import", move |processor, permit| async move {
+            processor.project_import_inner(params, permit).await
         })
         .await
     }
@@ -189,8 +192,10 @@ impl ProjectRequestProcessor {
     async fn project_import_inner(
         &self,
         params: StoreCreateProjectParams,
+        permit: OwnedRwLockWriteGuard<()>,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         let (project, created, thread_ids) = self.create_project(params, "project/import").await?;
+        drop(permit);
         if created {
             self.notify_project_changed(&project.id, ProjectChangeType::Created)
                 .await;
@@ -215,8 +220,8 @@ impl ProjectRequestProcessor {
             roots,
             metadata: params.metadata,
         };
-        self.run_mutation("project/update", move |processor| async move {
-            processor.project_update_inner(params).await
+        self.run_mutation("project/update", move |processor, permit| async move {
+            processor.project_update_inner(params, permit).await
         })
         .await
     }
@@ -224,6 +229,7 @@ impl ProjectRequestProcessor {
     async fn project_update_inner(
         &self,
         params: StoreUpdateProjectParams,
+        permit: OwnedRwLockWriteGuard<()>,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         let project_id = params.project_id.clone();
         let updated = self
@@ -233,6 +239,7 @@ impl ProjectRequestProcessor {
             .map_err(|error| project_store_error("project/update", error))?
             .ok_or_else(|| invalid_params(format!("project not found: {project_id}")))?;
         let project = api_project(updated.project)?;
+        drop(permit);
         if updated.changed {
             self.notify_project_changed(&project.id, ProjectChangeType::Updated)
                 .await;
@@ -244,8 +251,8 @@ impl ProjectRequestProcessor {
         &self,
         params: ProjectMoveParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        self.run_mutation("project/move", move |processor| async move {
-            processor.project_move_inner(params).await
+        self.run_mutation("project/move", move |processor, permit| async move {
+            processor.project_move_inner(params, permit).await
         })
         .await
     }
@@ -253,6 +260,7 @@ impl ProjectRequestProcessor {
     async fn project_move_inner(
         &self,
         params: ProjectMoveParams,
+        permit: OwnedRwLockWriteGuard<()>,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         let project_id = params.project_id;
         let outcome = self
@@ -264,6 +272,7 @@ impl ProjectRequestProcessor {
             .await
             .map_err(|error| project_store_error("project/move", error))?
             .ok_or_else(|| invalid_params(format!("project not found: {project_id}")))?;
+        drop(permit);
         if outcome == ProjectMoveOutcome::Moved {
             self.notify_project_changed(&project_id, ProjectChangeType::Updated)
                 .await;
@@ -275,8 +284,8 @@ impl ProjectRequestProcessor {
         &self,
         params: ProjectDeleteParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        self.run_mutation("project/delete", move |processor| async move {
-            processor.project_delete_inner(params).await
+        self.run_mutation("project/delete", move |processor, permit| async move {
+            processor.project_delete_inner(params, permit).await
         })
         .await
     }
@@ -284,6 +293,7 @@ impl ProjectRequestProcessor {
     async fn project_delete_inner(
         &self,
         params: ProjectDeleteParams,
+        permit: OwnedRwLockWriteGuard<()>,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         let mut deleted = self
             .thread_store
@@ -298,6 +308,7 @@ impl ProjectRequestProcessor {
         );
         deleted.affected_active_thread_ids.sort();
         deleted.affected_active_thread_ids.dedup();
+        drop(permit);
         self.notify_project_changed(&params.project_id, ProjectChangeType::Deleted)
             .await;
         self.notify_thread_projects(deleted.affected_active_thread_ids, /*project_id*/ None)
@@ -369,12 +380,13 @@ impl ProjectRequestProcessor {
         mutation: F,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError>
     where
-        F: FnOnce(Self) -> Fut + Send + 'static,
+        F: FnOnce(Self, OwnedRwLockWriteGuard<()>) -> Fut + Send + 'static,
         Fut: Future<Output = Result<Option<ClientResponsePayload>, JSONRPCErrorError>> + Send + 'static,
     {
         // Preparation and waiting admission remain cancellable. Once admitted,
-        // keep mutation, volatile state repair and notifications under the existing task owner
-        // and gate even when the originating RPC connection disappears.
+        // keep mutation, volatile state repair and ordered notifications under
+        // the existing task owner even when the originating RPC disconnects.
+        let delivery = self.thread_list_state_permit.acquire_mutation_delivery().await;
         let permit = Arc::clone(&self.thread_list_state_permit)
             .acquire_owned()
             .await;
@@ -382,8 +394,8 @@ impl ProjectRequestProcessor {
         self.background_tasks
             .spawn(
                 async move {
-                    let _thread_list_state_permit = permit;
-                    mutation(processor).await
+                    let _delivery = delivery;
+                    mutation(processor, permit).await
                 }
                 .instrument(tracing::Span::current()),
             )

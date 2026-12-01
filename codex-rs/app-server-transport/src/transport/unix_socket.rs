@@ -2,6 +2,7 @@ use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::io::Result as IoResult;
 use std::path::Path;
+use std::sync::Arc;
 
 use super::ControlReserveSender;
 use super::TransportEvent;
@@ -44,7 +45,7 @@ pub async fn start_control_socket_acceptor(
     };
     tokio::pin!(cutoff);
 
-    let _endpoint_lock = tokio::select! {
+    let endpoint_lock = tokio::select! {
         biased;
         error = &mut cutoff => return Err(error),
         result = prepare_control_socket_endpoint(&socket_path) => result?,
@@ -53,14 +54,16 @@ pub async fn start_control_socket_acceptor(
         return Err(timed_out());
     }
 
-    // The async wrapper delegates to a native blocking bind. Once polled,
-    // dropping it would give up the only path to pin and retire a late bind.
-    // Keep the endpoint lock (and the caller's home lock) until it settles.
+    // Keep startup admission through the final deadline check. A second
+    // reference crosses the blocking bind boundary so rollback remains
+    // serialized even if this entire startup future is abandoned.
+    let endpoint_lock = Arc::new(endpoint_lock);
     let bind_started = std::sync::atomic::AtomicBool::new(false);
     let bind = async {
         bind_started.store(true, std::sync::atomic::Ordering::Relaxed);
-        let listener = UnixListener::bind(socket_path.as_path()).await?;
-        let endpoint = codex_uds::SocketFile::open(socket_path.as_path())?;
+        let (listener, endpoint) =
+            UnixListener::bind_with_socket_file(socket_path.as_path(), Arc::clone(&endpoint_lock))
+                .await?;
         Ok::<_, std::io::Error>(ControlSocketCandidate {
             listener,
             socket_guard: ControlSocketFileGuard {

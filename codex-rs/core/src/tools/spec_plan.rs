@@ -928,7 +928,15 @@ fn build_code_mode_executors(
                         "resume_filter",
                         "revision",
                     ],
-                    "read_tool_output" => &["audit_only", "cell_recovery", "source_thread_id"],
+                    // Legacy line forms stay decodable; selectors are the advertised mode.
+                    "read_tool_output" => &[
+                        "audit_only",
+                        "cell_recovery",
+                        "source_thread_id",
+                        "start_line",
+                        "end_line",
+                        "ranges",
+                    ],
                     "exec_command" => &["login", "tty", "stall_timeout_ms", "shell"],
                     "update_plan" => &[
                         "measurements",
@@ -958,6 +966,40 @@ fn build_code_mode_executors(
                             properties.remove("environment_id");
                         }
                     }
+                    // Argument alternatives (update_plan's checklist and report_blocked
+                    // branches) declare their own properties. A branch that requires a
+                    // withdrawn field is reachable only through it, so it is not advertised.
+                    for combinator in ["oneOf", "anyOf"] {
+                        let Some(branches) = schema
+                            .get_mut(combinator)
+                            .and_then(serde_json::Value::as_array_mut)
+                        else {
+                            continue;
+                        };
+                        branches.retain(|branch| {
+                            !branch
+                                .get("required")
+                                .and_then(serde_json::Value::as_array)
+                                .is_some_and(|required| {
+                                    required.iter().any(|name| {
+                                        name.as_str().is_some_and(|name| withdrawn.contains(&name))
+                                    })
+                                })
+                        });
+                        for branch in branches.iter_mut() {
+                            if let Some(properties) = branch
+                                .get_mut("properties")
+                                .and_then(serde_json::Value::as_object_mut)
+                            {
+                                for field in withdrawn {
+                                    properties.remove(*field);
+                                }
+                            }
+                        }
+                        if branches.is_empty() {
+                            schema.remove(combinator);
+                        }
+                    }
                     if &*definition.name == "read_file" {
                         // `path` is the only advertised locator once its alias is withdrawn.
                         schema.remove("oneOf");
@@ -985,7 +1027,7 @@ fn build_code_mode_executors(
                     definition.description = if hidden_description {
                         "Nested apply_patch is available: await tools.apply_patch(patchText). Result: {success, operation_id, outcome, text, changes, changes_exact, environment_id, diagnostics, tool_failure?, retry?}; outcome is committed/unchanged/failed/unknown, independently of success; multi_file_atomic is false. changes[].write_receipt hashes exact committed bytes, not current freshness; a rejected patch returns success:false instead of throwing.".to_string()
                     } else if needs_environment {
-                        format!("{}\nPut `*** Environment ID: <id>` immediately after `*** Begin Patch` to select the target execution environment; it is required when multiple environments are available.", codex_prompts::APPLY_PATCH_EAGER_INSTRUCTIONS.trim_end())
+                        format!("{}\nFor ordinary hunks, put `*** Environment ID: <id>` after `*** Begin Patch` and any Operation ID/Evidence Review headers; it is required when multiple environments are available. Omit it for `*** Retry Patch:`; the retained receipt supplies the original scope.", codex_prompts::APPLY_PATCH_EAGER_INSTRUCTIONS.trim_end())
                     } else {
                         codex_prompts::APPLY_PATCH_EAGER_INSTRUCTIONS.trim_end().to_string()
                     }

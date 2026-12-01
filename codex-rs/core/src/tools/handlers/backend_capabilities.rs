@@ -194,12 +194,24 @@ impl ToolExecutor<ToolInvocation> for BackendCapabilitiesHandler {
                 &turn.model_info,
             );
             configuration["service_tier"] = json!(turn.model_info.service_tier_for_request(service_tier));
-            let output = JsonToolOutput::new(effective_snapshot(
+            let value = effective_snapshot(
                 &environment, environment.cwd(),
                 turn.file_system_sandbox_context(None, environment.cwd()),
                 configuration, query, args.preflight,
                 &invocation.cancellation_token,
-            ).await?);
+            ).await?;
+            // The operations map already enumerates known methods or answers
+            // the requested IDs. Keep the complete manifest for native consumers.
+            let mut model_value = value.clone();
+            let output = if let Some(manifest) = model_value
+                .pointer_mut("/capabilities/manifest")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                manifest.remove("methods");
+                JsonToolOutput::new(value).with_model_value(model_value)
+            } else {
+                JsonToolOutput::new(value)
+            };
             crate::tools::context::ensure_exact_model_delivery(&output, &invocation)?;
             Ok(boxed_tool_output(output))
         };

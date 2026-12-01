@@ -1,7 +1,9 @@
 //! Line-based tag block parsing for streamed text.
 //!
-//! The parser buffers each line until it can disprove that the line is a tag,
-//! which is required for tags that must appear alone on a line.
+//! A tag must appear alone on a line and outside a Markdown code fence. Only
+//! still-ambiguous tag lines are buffered; ordinary text is emitted as slices.
+
+const MAX_REUSABLE_TAG_BUFFER_CAPACITY: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TagSpec<T> {
@@ -10,12 +12,12 @@ pub(crate) struct TagSpec<T> {
     pub(crate) tag: T,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum TaggedLineSegment<T> {
-    Normal(String),
+pub(crate) enum TaggedLineSegment<'a, T> {
+    Normal(&'a str),
     TagStart(T),
-    TagDelta(T, String),
+    TagDelta(T, &'a str),
     TagEnd(T),
+    TagUnterminated(T),
 }
 
 /// Stateful line parser that splits input into normal text vs tag blocks.
@@ -29,6 +31,8 @@ where
     detect_tag: bool,
     line_buffer: String,
     slug_start: usize,
+    fence: Option<Fence>,
+    fence_line: FenceLine,
 }
 
 impl<T> TaggedLineParser<T>
@@ -42,126 +46,111 @@ where
             detect_tag: true,
             line_buffer: String::new(),
             slug_start: 0,
+            fence: None,
+            fence_line: FenceLine::Indent(0),
         }
     }
 
-    pub(crate) fn parse(&mut self, delta: &str) -> Vec<TaggedLineSegment<T>> {
-        let mut segments = Vec::new();
-        let mut run = String::new();
+    pub(crate) fn parse(&mut self, delta: &str, mut emit: impl FnMut(TaggedLineSegment<'_, T>)) {
+        for line in delta.split_inclusive('\n') {
+            let without_newline = line.strip_suffix('\n');
+            self.fence_line.observe(without_newline.unwrap_or(line), self.fence);
 
-        for ch in delta.chars() {
-            if self.detect_tag {
-                if !run.is_empty() {
-                    self.push_text(std::mem::take(&mut run), &mut segments);
-                }
-                self.line_buffer.push(ch);
-                if ch == '\n' {
-                    self.finish_line(&mut segments);
-                    continue;
-                }
-                if ch.is_whitespace() {
-                    if self.slug_start + ch.len_utf8() == self.line_buffer.len() {
-                        self.slug_start = self.line_buffer.len();
-                        continue;
-                    }
-                    let before_whitespace =
-                        &self.line_buffer[self.slug_start..self.line_buffer.len() - ch.len_utf8()];
-                    // Only complete tags may have trailing whitespace. Once its first
-                    // character is accepted, check the tail without rescanning padding.
-                    if before_whitespace.ends_with(char::is_whitespace)
-                        || self.match_open(before_whitespace).is_some()
-                        || self.match_close(before_whitespace).is_some()
-                    {
-                        continue;
-                    }
-                }
-                let slug = &self.line_buffer[self.slug_start..];
-                if self.is_tag_prefix(slug) {
-                    continue;
-                }
-                let buffered = std::mem::take(&mut self.line_buffer);
-                self.slug_start = 0;
-                self.detect_tag = false;
-                self.push_text(buffered, &mut segments);
-                continue;
+            if self.detect_tag && self.fence.is_none() {
+                self.parse_tag_line_chunk(line, &mut emit);
+            } else {
+                self.emit_text(line, &mut emit);
             }
 
-            run.push(ch);
-            if ch == '\n' {
-                self.push_text(std::mem::take(&mut run), &mut segments);
+            if without_newline.is_some() {
+                self.fence = self.fence_line.finish(self.fence);
+                self.fence_line = FenceLine::Indent(0);
                 self.detect_tag = true;
             }
         }
-
-        if !run.is_empty() {
-            self.push_text(run, &mut segments);
-        }
-
-        segments
     }
 
-    pub(crate) fn finish(&mut self) -> Vec<TaggedLineSegment<T>> {
-        let mut segments = Vec::new();
+    pub(crate) fn finish(&mut self, mut emit: impl FnMut(TaggedLineSegment<'_, T>)) {
         if !self.line_buffer.is_empty() {
-            let buffered = std::mem::take(&mut self.line_buffer);
-            let without_newline = buffered.strip_suffix('\n').unwrap_or(&buffered);
-            let slug = without_newline.trim_start().trim_end();
-
-            if let Some(tag) = self.match_open(slug)
-                && self.active_tag.is_none()
-            {
-                push_segment(&mut segments, TaggedLineSegment::TagStart(tag));
-                self.active_tag = Some(tag);
-            } else if let Some(tag) = self.match_close(slug)
-                && self.active_tag == Some(tag)
-            {
-                push_segment(&mut segments, TaggedLineSegment::TagEnd(tag));
-                self.active_tag = None;
-            } else {
-                self.push_text(buffered, &mut segments);
-            }
+            self.finish_tag_line(&mut emit);
         }
         if let Some(tag) = self.active_tag.take() {
-            push_segment(&mut segments, TaggedLineSegment::TagEnd(tag));
+            emit(TaggedLineSegment::TagUnterminated(tag));
         }
         self.detect_tag = true;
-        self.slug_start = 0;
-        segments
+        self.fence = None;
+        self.fence_line = FenceLine::Indent(0);
     }
 
-    fn finish_line(&mut self, segments: &mut Vec<TaggedLineSegment<T>>) {
-        let line = std::mem::take(&mut self.line_buffer);
-        self.slug_start = 0;
-        let without_newline = line.strip_suffix('\n').unwrap_or(&line);
-        let slug = without_newline.trim_start().trim_end();
+    fn parse_tag_line_chunk(&mut self, line: &str, emit: &mut impl FnMut(TaggedLineSegment<'_, T>)) {
+        let carried_bytes = self.line_buffer.len();
+        for ch in line.chars() {
+            self.line_buffer.push(ch);
+            if ch == '\n' {
+                self.finish_tag_line(emit);
+                return;
+            }
+            if ch.is_whitespace() {
+                let before_char = self.line_buffer.len() - ch.len_utf8();
+                if self.slug_start == before_char {
+                    self.slug_start = self.line_buffer.len();
+                    continue;
+                }
+                let before_whitespace = &self.line_buffer[self.slug_start..before_char];
+                // Only complete tags may have trailing whitespace. Once its first
+                // character is accepted, check the tail without rescanning padding.
+                if before_whitespace.ends_with(char::is_whitespace)
+                    || self.match_open(before_whitespace).is_some()
+                    || self.match_close(before_whitespace).is_some()
+                {
+                    continue;
+                }
+            }
+            if self.is_tag_prefix(&self.line_buffer[self.slug_start..]) {
+                continue;
+            }
+            self.emit_text(&self.line_buffer[..carried_bytes], emit);
+            self.emit_text(line, emit);
+            self.reset_tag_line();
+            self.detect_tag = false;
+            return;
+        }
+    }
 
+    fn finish_tag_line(&mut self, emit: &mut impl FnMut(TaggedLineSegment<'_, T>)) {
+        let slug = self.line_buffer.trim();
         if let Some(tag) = self.match_open(slug)
             && self.active_tag.is_none()
         {
-            push_segment(segments, TaggedLineSegment::TagStart(tag));
+            emit(TaggedLineSegment::TagStart(tag));
             self.active_tag = Some(tag);
-            self.detect_tag = true;
-            return;
-        }
-
-        if let Some(tag) = self.match_close(slug)
+        } else if let Some(tag) = self.match_close(slug)
             && self.active_tag == Some(tag)
         {
-            push_segment(segments, TaggedLineSegment::TagEnd(tag));
+            emit(TaggedLineSegment::TagEnd(tag));
             self.active_tag = None;
-            self.detect_tag = true;
-            return;
+        } else {
+            self.emit_text(&self.line_buffer, emit);
         }
-
-        self.detect_tag = true;
-        self.push_text(line, segments);
+        self.reset_tag_line();
     }
 
-    fn push_text(&self, text: String, segments: &mut Vec<TaggedLineSegment<T>>) {
-        if let Some(tag) = self.active_tag {
-            push_segment(segments, TaggedLineSegment::TagDelta(tag, text));
+    fn reset_tag_line(&mut self) {
+        // Reuse small candidates without retaining unusually long indentation or padding.
+        if self.line_buffer.capacity() > MAX_REUSABLE_TAG_BUFFER_CAPACITY {
+            self.line_buffer = String::new();
         } else {
-            push_segment(segments, TaggedLineSegment::Normal(text));
+            self.line_buffer.clear();
+        }
+        self.slug_start = 0;
+    }
+
+    fn emit_text(&self, text: &str, emit: &mut impl FnMut(TaggedLineSegment<'_, T>)) {
+        if !text.is_empty() {
+            emit(match self.active_tag {
+                Some(tag) => TaggedLineSegment::TagDelta(tag, text),
+                None => TaggedLineSegment::Normal(text),
+            });
         }
     }
 
@@ -186,35 +175,69 @@ where
     }
 }
 
-fn push_segment<T>(segments: &mut Vec<TaggedLineSegment<T>>, segment: TaggedLineSegment<T>)
-where
-    T: Copy + Eq,
-{
-    match segment {
-        TaggedLineSegment::Normal(delta) => {
-            if delta.is_empty() {
-                return;
-            }
-            if let Some(TaggedLineSegment::Normal(existing)) = segments.last_mut() {
-                existing.push_str(&delta);
-                return;
-            }
-            segments.push(TaggedLineSegment::Normal(delta));
-        }
-        TaggedLineSegment::TagDelta(tag, delta) => {
-            if delta.is_empty() {
-                return;
-            }
-            if let Some(TaggedLineSegment::TagDelta(existing_tag, existing)) = segments.last_mut()
-                && *existing_tag == tag
+#[derive(Debug, Clone, Copy)]
+struct Fence {
+    marker: u8,
+    len: usize,
+}
+
+/// Fence-line syntax at the current text level (no Markdown container parsing).
+/// Carries only enough state to recognize a fence across input chunk boundaries.
+#[derive(Debug, Clone, Copy)]
+enum FenceLine {
+    Indent(u8),
+    Run(Fence),
+    Tail(Fence),
+    ClosingCr(Fence),
+    Invalid,
+}
+
+impl FenceLine {
+    fn observe(&mut self, text: &str, active: Option<Fence>) {
+        for byte in text.bytes() {
+            *self = match *self {
+                Self::Indent(n) if byte == b' ' && n < 3 => Self::Indent(n + 1),
+                Self::Indent(_) if (byte == b'`' || byte == b'~')
+                    && active.is_none_or(|fence| fence.marker == byte) =>
+                {
+                    Self::Run(Fence { marker: byte, len: 1 })
+                }
+                Self::Run(fence) if byte == fence.marker => Self::Run(Fence {
+                    len: fence.len.saturating_add(1),
+                    ..fence
+                }),
+                Self::Run(fence) | Self::Tail(fence) => match active {
+                    Some(open) if fence.len < open.len => Self::Invalid,
+                    Some(_) => match byte {
+                        b' ' | b'\t' => Self::Tail(fence),
+                        b'\r' => Self::ClosingCr(fence),
+                        _ => Self::Invalid,
+                    },
+                    None if fence.len < 3 || (fence.marker == b'`' && byte == b'`') => {
+                        Self::Invalid
+                    }
+                    None => Self::Tail(fence),
+                },
+                Self::Indent(_) | Self::ClosingCr(_) | Self::Invalid => Self::Invalid,
+            };
+            if matches!(self, Self::Invalid)
+                || (active.is_none() && matches!(self, Self::Tail(Fence { marker: b'~', .. })))
             {
-                existing.push_str(&delta);
-                return;
+                // A tilde opener's info string has no delimiter restriction.
+                break;
             }
-            segments.push(TaggedLineSegment::TagDelta(tag, delta));
         }
-        TaggedLineSegment::TagStart(tag) => segments.push(TaggedLineSegment::TagStart(tag)),
-        TaggedLineSegment::TagEnd(tag) => segments.push(TaggedLineSegment::TagEnd(tag)),
+    }
+
+    fn finish(self, active: Option<Fence>) -> Option<Fence> {
+        match self {
+            Self::Run(fence) | Self::Tail(fence) | Self::ClosingCr(fence)
+                if fence.len >= active.map_or(3, |open| open.len) =>
+            {
+                active.is_none().then_some(fence)
+            }
+            _ => active,
+        }
     }
 }
 

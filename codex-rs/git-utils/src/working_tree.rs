@@ -1,6 +1,6 @@
 //! Advisory wakeups followed by bounded, read-only Git and content observations.
-use std::collections::BTreeMap;
-use std::io::Read;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -9,7 +9,10 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
-use crate::historical::{ReadCancellation, read_git, read_git_command, relative_git_path};
+use crate::historical::{
+    git_diagnostic, read_git, read_git_command, relative_git_path, spawn_git_read,
+    strip_git_line_ending, valid_oid,
+};
 use crate::inspection::repository_root;
 use crate::operations::GitCommandControl;
 use crate::status::{GitStatus, inspect_status_with_identity};
@@ -17,6 +20,7 @@ use crate::status::{GitStatus, inspect_status_with_identity};
 pub struct ObservedFile {
     pub path: PathBuf,
     /// Raw file bytes, not normalized Git blob content. None means missing.
+    /// Whole-state captures also use tagged identities for links and directories.
     pub sha256: Option<String>,
 }
 
@@ -35,9 +39,191 @@ pub struct WorkingTreeObservation {
     watch_routes: Vec<PathBuf>,
 }
 
+impl WorkingTreeObservation {
+    /// Apply the displayed-path boundary to a whole-state capture before
+    /// handing identities to the process-local ownership journal.
+    pub fn ownership_files(&self) -> Vec<(PathBuf, Option<String>)> {
+        let paths = displayed_paths(&self.status)
+            .into_iter()
+            .map(|path| self.status.repository_root.join(path))
+            .collect::<BTreeSet<_>>();
+        self.files
+            .iter()
+            .filter(|file| paths.contains(&file.path))
+            .map(|file| (file.path.clone(), file.sha256.clone()))
+            .collect()
+    }
+}
+
+/// Observe just the ownership candidates from one displayed status capture.
+/// There is deliberately no baseline identity: undisplayed content, refs and
+/// watch routes are not observed by this additional ownership capture.
+pub async fn inspect_status_with_ownership_candidates(
+    cwd: PathBuf,
+    paths: Vec<String>,
+    max_files: usize,
+) -> Result<(GitStatus, Vec<ObservedFile>), String> {
+    let mut status = crate::status::inspect_status(cwd, paths, max_files).await?;
+    let mut names = displayed_paths(&status)
+        .into_iter()
+        // Do not traverse embedded repository directory records for hints.
+        .filter(|name| !name.ends_with('/'))
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
+    let before_validation = names.len();
+    names.retain(|name| validate_observed_name(name).is_ok());
+    let invalid = before_validation - names.len();
+    let root = status.repository_root.clone();
+    let (files, unavailable) = if names.is_empty() {
+        (Vec::new(), invalid)
+    } else {
+        let count = names.len() + invalid;
+        match spawn_git_read(move |control| {
+            observe_ownership_candidates(&root, &names, invalid, control)
+        })
+        .await
+        {
+            Ok(hints) => hints,
+            // Without trustworthy path classification, no identities from
+            // this enrichment pass can be attributed. Keep the status.
+            Err(_) => (Vec::new(), count),
+        }
+    };
+    if unavailable != 0 {
+        status.push_warning(&format!(
+            "Ownership hints unavailable for {unavailable} displayed path(s); the Git status was retained."
+        ));
+    }
+    Ok((status, files))
+}
+
+fn observe_ownership_candidates(
+    root: &Path,
+    names: &BTreeSet<String>,
+    mut unavailable: usize,
+    control: &GitCommandControl,
+) -> Result<(Vec<ObservedFile>, usize), String> {
+    let physical_root = root.canonicalize().map_err(|error| error.to_string())?;
+    let candidates = names.iter().map(String::as_str).collect();
+    let gitlinks = candidate_gitlinks(root, &candidates, control)?;
+    let mut budget = 64 * 1024 * 1024u64;
+    let mut files = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        if control.check().is_err() {
+            unavailable += names.len() - i;
+            break;
+        }
+        if gitlinks.contains(name)
+            || name.match_indices('/').any(|(end, _)| gitlinks.contains(&name[..end]))
+        {
+            continue;
+        }
+        let sha256 = match file_identity(&physical_root.join(name), &mut budget, Some(&physical_root)) {
+            Ok(FileIdentity::Missing) => None,
+            Ok(FileIdentity::Raw(hash)) => Some(hash),
+            Ok(FileIdentity::NonRegular(_) | FileIdentity::Skipped) => continue,
+            Err(_) => {
+                unavailable += 1;
+                continue;
+            }
+        };
+        files.push(ObservedFile {
+            path: root.join(name),
+            sha256,
+        });
+    }
+    Ok((files, unavailable))
+}
+
+fn displayed_paths(status: &GitStatus) -> BTreeSet<&str> {
+    [&status.staged, &status.unstaged, &status.untracked, &status.conflicted]
+        .into_iter()
+        .flat_map(|view| &view.files)
+        .flat_map(|entry| std::iter::once(entry.path.as_str()).chain(entry.original_path.as_deref()))
+        .collect()
+}
+
+fn candidate_gitlinks(
+    root: &Path,
+    candidates: &BTreeSet<&str>,
+    control: &GitCommandControl,
+) -> Result<BTreeSet<String>, String> {
+    // Use only the displayed names for index classification; don't discover
+    // untracked files again. Limit batches for Windows command-line escaping.
+    const MAX_ARGUMENT_BYTES: usize = 12_000;
+    const PREFIX: [&str; 8] = [
+        "--literal-pathspecs",
+        "ls-files",
+        "--stage",
+        "--cached",
+        "--full-name",
+        "--no-recurse-submodules",
+        "-z",
+        "--",
+    ];
+    let mut args = PREFIX.to_vec();
+    let mut arg_bytes = 0;
+    let mut gitlinks = BTreeSet::new();
+    let mut collect = |args: &[&str]| {
+        let listing = read_git(root, args, 8 * 1024 * 1024, control)?;
+        for entry in listing.split_terminator('\0') {
+            let (header, name) = entry.split_once('\t').ok_or("invalid index entry")?;
+            if header.starts_with("160000 ") {
+                gitlinks.insert(name.to_owned());
+            }
+        }
+        Ok::<_, String>(())
+    };
+    for &name in candidates {
+        let bytes = name.len() + 3;
+        if bytes > MAX_ARGUMENT_BYTES {
+            return Err("displayed Git path exceeds ownership classification limit".into());
+        }
+        if arg_bytes + bytes > MAX_ARGUMENT_BYTES {
+            collect(&args)?;
+            args.truncate(PREFIX.len());
+            arg_bytes = 0;
+        }
+        args.push(name);
+        arg_bytes += bytes;
+    }
+    if args.len() > PREFIX.len() {
+        collect(&args)?;
+    }
+    Ok(gitlinks)
+}
+
+fn validate_observed_name(name: &str) -> Result<(), String> {
+    // Git output already uses '/' on Windows. Never reinterpret a native
+    // separator, drive/stream name or traversal as another candidate.
+    if name.contains(['\\', ':', '\0'])
+        || name.split('/').any(|part| {
+            matches!(part, "" | "." | "..") || part.eq_ignore_ascii_case(".git")
+        })
+    {
+        return Err("invalid repository-relative working-tree path".into());
+    }
+    Ok(())
+}
+
+/// Diagnostic boundaries of a positive-timeout working-tree observation.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug)]
+pub enum WorkingTreeWaitObservation {
+    /// The subscription is active and the initial capture matched the baseline.
+    Ready,
+    /// The actual subscription supplied a wakeup, prior to the next capture.
+    Notification { rescan_required: bool },
+    /// The wait ended and its final capture is starting.
+    DeadlineCapture,
+    /// The final status read completed, before reading the rest of the state.
+    DeadlineStatusCaptured,
+}
+
 /// Zero timeout captures a baseline. A positive timeout subscribes BEFORE
 /// capture, compares an optional earlier baseline immediately, then rechecks
-/// after every wakeup. Duplicate events with identical state are not changes.
+/// after wakeups. Wakeups following an unchanged recheck can share a capture;
+/// identical observations are not changes.
 /// Overflow returns an explicit rescan observation even if the state is equal.
 /// Dropping this future cancels Git children and releases native subscriptions.
 pub async fn observe_working_tree(
@@ -46,6 +232,20 @@ pub async fn observe_working_tree(
     max_files: usize,
     baseline: Option<String>,
     timeout: Duration,
+) -> Result<WorkingTreeObservation, String> {
+    observe_working_tree_with_wait_observer(cwd, paths, max_files, baseline, timeout, |_| {}).await
+}
+
+/// Like observe_working_tree, with synchronous diagnostic callbacks. The
+/// observer runs inline and must return promptly; it does not extend the
+/// idle deadline and must not block waiting for this capture.
+pub async fn observe_working_tree_with_wait_observer(
+    cwd: PathBuf,
+    paths: Vec<String>,
+    max_files: usize,
+    baseline: Option<String>,
+    timeout: Duration,
+    mut observer: impl FnMut(WorkingTreeWaitObservation) + Send,
 ) -> Result<WorkingTreeObservation, String> {
     if paths.len() > 64 || !(1..=1000).contains(&max_files) {
         return Err(
@@ -66,16 +266,18 @@ pub async fn observe_working_tree(
         .collect::<Result<Vec<_>, _>>()?;
     paths.sort();
     paths.dedup();
-    let control = GitCommandControl::new();
-    let _cancellation = ReadCancellation(control.clone());
-    let context = tokio::task::spawn_blocking(move || {
-        let root = repository_root(&cwd, &control)?;
-        let routes = watch_routes(&root, &control)?;
-        Ok::<_, String>((root, routes))
+    let (root, routes) = spawn_git_read(move |control| {
+        let root = repository_root(&cwd, control)?;
+        let routes = if timeout.is_zero() {
+            // A baseline has no subscription to compare against. The full
+            // capture still reads current routes for its state identity.
+            Vec::new()
+        } else {
+            watch_routes(&root, control)?
+        };
+        Ok((root, routes))
     })
-    .await
-    .map_err(|error| error.to_string())??;
-    let (root, routes) = context;
+    .await?;
     let mut watches = paths
         .iter()
         .map(|path| WatchPath {
@@ -135,7 +337,7 @@ pub async fn observe_working_tree(
                 .map_err(|error| error.to_string())?,
         )
     };
-    let mut observed = capture(root.clone(), paths.clone(), max_files).await?;
+    let mut observed = capture(root.clone(), paths.clone(), max_files, || {}).await?;
     let baseline = baseline.unwrap_or_else(|| observed.state_sha256.clone());
     observed.change_detected = observed.state_sha256 != baseline;
     observed.rescan_required = !timeout.is_zero() && observed.watch_routes != routes;
@@ -148,22 +350,61 @@ pub async fn observe_working_tree(
     let subscription = subscription
         .as_mut()
         .ok_or("working-tree subscription unavailable")?;
+    observer(WorkingTreeWaitObservation::Ready);
+    const UNCHANGED_CAPTURE_INTERVAL: Duration = Duration::from_millis(25);
+    let mut next_capture = Instant::now(); // The first wakeup need not wait.
     loop {
         let event = match tokio::time::timeout_at(deadline, subscription.recv()).await {
             Ok(event) => Some(event.map_err(|error| error.to_string())?),
             Err(_) => None,
         };
-        // A queued event can win at expiry. Fold it into the one final fresh
-        // capture (including a rescan hint), rather than restarting the watch.
+        let mut rescan_required = event.as_ref().is_some_and(|event| event.rescan_required);
+        if let Some(event) = &event {
+            observer(WorkingTreeWaitObservation::Notification {
+                rescan_required: event.rescan_required,
+            });
+        }
+        let mut subscription_error = None;
+        let coalesce_until = next_capture.min(deadline);
+        while event.is_some() && !rescan_required && Instant::now() < coalesce_until {
+            // This window never moves when a notification arrives. Check the
+            // clock on each iteration even if the receiver is always ready.
+            match tokio::time::timeout_at(coalesce_until, subscription.recv()).await {
+                Ok(Ok(event)) => {
+                    rescan_required |= event.rescan_required;
+                    observer(WorkingTreeWaitObservation::Notification {
+                        rescan_required: event.rescan_required,
+                    });
+                }
+                Ok(Err(error)) => {
+                    subscription_error = Some(error);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
         let final_capture = event.is_none() || Instant::now() >= deadline;
-        observed = capture(root.clone(), paths.clone(), max_files).await?;
+        // A queued event can win at expiry. Fold its rescan hint into the
+        // one final fresh capture instead of restarting the watch.
+        if final_capture {
+            observer(WorkingTreeWaitObservation::DeadlineCapture);
+        }
+        observed = capture(root.clone(), paths.clone(), max_files, || {
+            if final_capture {
+                observer(WorkingTreeWaitObservation::DeadlineStatusCaptured);
+            }
+        })
+        .await?;
         observed.change_detected = observed.state_sha256 != baseline;
-        observed.rescan_required = event.is_some_and(|event| event.rescan_required)
-            || observed.watch_routes != routes;
+        observed.rescan_required = rescan_required || observed.watch_routes != routes;
         if observed.change_detected || observed.rescan_required || final_capture {
             observed.timed_out = final_capture && !observed.change_detected && !observed.rescan_required;
             return Ok(observed);
         }
+        if let Some(error) = subscription_error {
+            return Err(error.to_string());
+        }
+        next_capture = Instant::now() + UNCHANGED_CAPTURE_INTERVAL;
     }
 }
 
@@ -171,12 +412,12 @@ async fn capture(
     root: PathBuf,
     paths: Vec<String>,
     max_files: usize,
+    after_status: impl FnOnce() + Send,
 ) -> Result<WorkingTreeObservation, String> {
     let status = inspect_status_with_identity(root.clone(), paths.clone(), max_files).await?;
+    after_status();
     let status_sha256 = status.status_sha256.clone();
-    let control = GitCommandControl::new();
-    let _cancellation = ReadCancellation(control.clone());
-    let (state_sha256, files, routes) = tokio::task::spawn_blocking(move || {
+    let (state_sha256, files, routes) = spawn_git_read(move |control| {
         let mut digest = Sha256::new();
         let mut field = |bytes: &[u8]| {
             digest.update((bytes.len() as u64).to_le_bytes());
@@ -189,7 +430,7 @@ async fn capture(
             field(path.as_bytes());
         }
         field(status_sha256.as_bytes());
-        let routes = watch_routes(&root, &control)?;
+        let routes = watch_routes(&root, control)?;
         for route in &routes {
             field(route.as_os_str().as_encoded_bytes());
         }
@@ -198,7 +439,7 @@ async fn capture(
             &root,
             &["rev-parse", "--verify", "--quiet", "HEAD"],
             1024,
-            &control,
+            control,
         )?;
         if !head.status.success() && head.status.code() != Some(1) {
             return Err("cannot resolve HEAD for working-tree observation".into());
@@ -208,7 +449,7 @@ async fn capture(
             &root,
             &["symbolic-ref", "--quiet", "HEAD"],
             32 * 1024,
-            &control,
+            control,
         )?;
         if !symbolic.status.success() && symbolic.status.code() != Some(1) {
             return Err("cannot resolve symbolic HEAD".into());
@@ -222,7 +463,7 @@ async fn capture(
                     "--format=%(refname) %(objectname) %(symref)",
                 ],
                 8 * 1024 * 1024,
-                &control,
+                control,
             )?
             .as_bytes(),
         );
@@ -235,14 +476,18 @@ async fn capture(
             "--",
         ];
         args.extend(paths.iter().map(String::as_str));
-        let listing = read_git(&root, &args, 8 * 1024 * 1024, &control)?;
+        let listing = read_git(&root, &args, 8 * 1024 * 1024, control)?;
         field(listing.as_bytes());
         let mut names = BTreeMap::new();
         for entry in listing.split_terminator('\0') {
             let (header, name) = entry.split_once('\t').ok_or("invalid index entry")?;
-            let gitlink = header.starts_with("160000 ");
+            let kind = if header.starts_with("160000 ") {
+                ObservedPath::Gitlink
+            } else {
+                ObservedPath::File
+            };
             relative_git_path(name)?;
-            names.insert(name.to_owned(), gitlink);
+            names.insert(name.to_owned(), kind);
             if names.len() > 10_000 {
                 return Err(
                     "working-tree observation exceeds 10000 selected files; narrow paths".into(),
@@ -260,31 +505,50 @@ async fn capture(
             "--",
         ];
         args.extend(paths.iter().map(String::as_str));
-        let untracked = read_git(&root, &args, 8 * 1024 * 1024, &control)?;
+        let untracked = read_git(&root, &args, 8 * 1024 * 1024, control)?;
         field(untracked.as_bytes());
         for name in untracked.split_terminator('\0') {
-            relative_git_path(name)?;
-            names.insert(name.to_owned(), false);
+            let kind = if let Some(directory) = name.strip_suffix('/') {
+                relative_git_path(directory)?;
+                ObservedPath::EmbeddedRepository
+            } else {
+                relative_git_path(name)?;
+                ObservedPath::File
+            };
+            // Keep the slash in the inventory key: a tracked file replaced
+            // by an embedded repo can have both a file and a directory record.
+            names.insert(name.to_owned(), kind);
             if names.len() > 10_000 {
                 return Err(
                     "working-tree observation exceeds 10000 selected files; narrow paths".into(),
                 );
             }
         }
+        let physical_root = root.canonicalize().map_err(|error| error.to_string())?;
         let mut budget = 64 * 1024 * 1024u64;
         let mut files = Vec::new();
-        for (name, gitlink) in names {
+        for (record, kind) in names {
             control.check().map_err(|error| error.to_string())?;
-            let path = root.join(&name);
-            field(name.as_bytes());
-            if gitlink {
-                // Do not recurse into nested worktrees. Git status already
-                // observes their checked-out commit, not dirty nested files.
-                let submodule = status_entry_identity(&path, &control)?;
-                field(submodule.as_bytes());
+            let name = if kind == ObservedPath::EmbeddedRepository {
+                record.strip_suffix('/').ok_or("invalid embedded repository record")?
+            } else {
+                record.as_str()
+            };
+            validate_observed_name(name)?;
+            let path = root.join(name);
+            let physical_path = physical_root.join(name);
+            field(record.as_bytes());
+            if kind != ObservedPath::File {
+                // Observe the nested checkout without traversing its files.
+                let nested = nested_checkout_identity(&physical_path, kind, control)?;
+                field(nested.as_bytes());
                 continue;
             }
-            let identity = file_identity(&path, &mut budget)?;
+            let identity = match file_identity(&physical_path, &mut budget, None)? {
+                FileIdentity::Missing => None,
+                FileIdentity::Raw(hash) | FileIdentity::NonRegular(hash) => Some(hash),
+                FileIdentity::Skipped => return Err("incomplete whole-state file capture".into()),
+            };
             field(identity.as_deref().unwrap_or("missing").as_bytes());
             files.push(ObservedFile {
                 path,
@@ -293,8 +557,7 @@ async fn capture(
         }
         Ok::<_, String>((hex(digest.finalize()), files, routes))
     })
-    .await
-    .map_err(|error| error.to_string())??;
+    .await?;
     Ok(WorkingTreeObservation {
         status,
         state_sha256,
@@ -307,6 +570,34 @@ async fn capture(
 }
 
 fn watch_routes(root: &Path, control: &GitCommandControl) -> Result<Vec<PathBuf>, String> {
+    const MAX_ROUTE_BYTES: usize = 32 * 1024;
+    // These queries print in argument order and can share a process. Their
+    // line framing is not escaped; preserve the old per-query behavior for
+    // paths containing line breaks and other ambiguous framing.
+    match read_git(
+        root,
+        &["rev-parse", "--absolute-git-dir", "--git-common-dir", "--git-path", "index"],
+        MAX_ROUTE_BYTES * 3,
+        control,
+    ) {
+        Ok(output) => {
+            let records: Vec<_> = output.split_inclusive('\n').collect();
+            if records.len() == 3
+                && records.iter().all(|record| {
+                    record.len() <= MAX_ROUTE_BYTES
+                        && record.ends_with('\n')
+                        && !strip_git_line_ending(record).is_empty()
+                })
+            {
+                return Ok(records
+                    .into_iter()
+                    .map(|record| root.join(strip_git_line_ending(record)))
+                    .collect());
+            }
+        }
+        Err(error) if control.check().is_err() => return Err(error),
+        Err(_) => {}
+    }
     [
         ["rev-parse", "--absolute-git-dir"].as_slice(),
         ["rev-parse", "--git-common-dir"].as_slice(),
@@ -314,35 +605,173 @@ fn watch_routes(root: &Path, control: &GitCommandControl) -> Result<Vec<PathBuf>
     ]
     .into_iter()
     .map(|args| {
-        read_git(root, args, 32 * 1024, control)
-            .map(|text| root.join(text.trim_end_matches(['\r', '\n'])))
+        read_git(root, args, MAX_ROUTE_BYTES, control)
+            .map(|text| root.join(strip_git_line_ending(&text)))
     })
     .collect()
 }
 
-fn status_entry_identity(path: &Path, control: &GitCommandControl) -> Result<String, String> {
-    let marker = path.join(".git");
-    if !marker.try_exists().map_err(|error| format!("cannot observe {}: {error}", marker.display()))? {
-        return Ok("uninitialized_gitlink".into());
-    }
-    read_git(path, &["rev-parse", "--verify", "HEAD"], 1024, control)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ObservedPath {
+    File,
+    Gitlink,
+    EmbeddedRepository,
 }
 
-fn file_identity(path: &Path, budget: &mut u64) -> Result<Option<String>, String> {
-    let metadata = match std::fs::symlink_metadata(path) {
+fn nested_checkout_identity(
+    path: &Path,
+    kind: ObservedPath,
+    control: &GitCommandControl,
+) -> Result<String, String> {
+    let missing = if kind == ObservedPath::Gitlink {
+        "uninitialized_gitlink"
+    } else {
+        "missing_embedded_repository"
+    };
+    // Never use a linked replacement directory as the cwd of a Git child.
+    let _directories = match codex_file_system::lock_directory_chain(path) {
+        Ok(directories) => directories,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Ok(missing.into());
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    let marker = path.join(".git");
+    let _marker_guard = match marker.symlink_metadata() {
+        Ok(metadata) if is_redirect(&metadata) => {
+            return Err(format!("Git link marker redirects at {}", marker.display()));
+        }
+        Ok(metadata) if metadata.is_dir() => {
+            codex_file_system::lock_directory_chain(&marker).map_err(|error| error.to_string())?
+        }
+        Ok(_) => vec![
+            codex_file_system::open_regular_file_no_follow(&marker)
+                .map_err(|error| error.to_string())?,
+        ],
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Ok(missing.into());
+        }
+        Err(error) => return Err(format!("cannot observe {}: {error}", marker.display())),
+    };
+    if kind == ObservedPath::Gitlink {
+        return read_git(path, &["rev-parse", "--verify", "HEAD"], 1024, control);
+    }
+    // Let ordinary discovery apply safe.directory to a nested repository
+    // before naming its Git dir explicitly. Then anchor HEAD resolution to
+    // the marker so a removed embedded repository cannot use the outer HEAD.
+    let discovered = repository_root(path, control)?;
+    if discovered.canonicalize().map_err(|error| error.to_string())? != path {
+        return Err("embedded repository discovery resolved a different worktree".into());
+    }
+    let head = read_git_command(
+        path,
+        &["--git-dir=.git", "rev-parse", "--verify", "--quiet", "HEAD"],
+        1024,
+        control,
+    )?;
+    if head.status.success() {
+        let oid = std::str::from_utf8(&head.stdout)
+            .map_err(|_| "invalid embedded repository HEAD")?
+            .trim();
+        if !valid_oid(oid) {
+            return Err("invalid embedded repository HEAD".into());
+        }
+        return Ok(format!("embedded_repository:head:{oid}"));
+    }
+    if head.status.code() != Some(1) {
+        return Err(format!(
+            "cannot resolve embedded repository HEAD: {}",
+            git_diagnostic(&head.stderr)
+        ));
+    }
+    let branch = read_git(
+        path,
+        &["--git-dir=.git", "symbolic-ref", "--quiet", "HEAD"],
+        32 * 1024,
+        control,
+    )?;
+    Ok(format!(
+        "embedded_repository:unborn:{}",
+        branch.trim_end_matches(['\r', '\n'])
+    ))
+}
+
+enum FileIdentity {
+    Missing,
+    Raw(String),
+    NonRegular(String),
+    Skipped,
+}
+
+fn is_redirect(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+fn file_identity(
+    path: &Path,
+    budget: &mut u64,
+    ownership_root: Option<&Path>,
+) -> Result<FileIdentity, String> {
+    if ownership_root.is_none() {
+        // Regular files are the common full-state case. Their native opener
+        // already pins and checks the whole directory chain. Classify links,
+        // directories or other refusals under a separate pinned lookup.
+        match codex_file_system::open_regular_file_no_follow(path) {
+            Ok(file) => return hash_regular_file(file, path, budget),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(FileIdentity::Missing),
+            Err(_) => {}
+        }
+    }
+    let parent = path.parent().ok_or("invalid working-tree path")?;
+    let _directories = match codex_file_system::lock_directory_chain(parent) {
+        Ok(directories) => directories,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(FileIdentity::Missing),
+        Err(error) if ownership_root.is_some() && error.kind() == ErrorKind::PermissionDenied => {
+            return Ok(FileIdentity::Skipped);
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    if let Some(root) = ownership_root {
+        for directory in parent.ancestors().take_while(|directory| *directory != root) {
+            match directory.join(".git").symlink_metadata() {
+                Ok(_) => return Ok(FileIdentity::Skipped),
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+    }
+    let metadata = match path.symlink_metadata() {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(FileIdentity::Missing),
         Err(error) => return Err(format!("cannot observe {}: {error}", path.display())),
     };
+    if ownership_root.is_some() && (!metadata.is_file() || is_redirect(&metadata)) {
+        return Ok(FileIdentity::Skipped);
+    }
     if metadata.file_type().is_symlink() {
         let target = std::fs::read_link(path).map_err(|error| error.to_string())?;
-        return Ok(Some(format!(
+        return Ok(FileIdentity::NonRegular(format!(
             "symlink:{}",
             hex(Sha256::digest(target.as_os_str().as_encoded_bytes()))
         )));
     }
+    if is_redirect(&metadata) {
+        return Err(format!(
+            "working-tree observation refuses reparse point {}",
+            path.display()
+        ));
+    }
     if metadata.is_dir() {
-        return Ok(Some("directory".into()));
+        return Ok(FileIdentity::NonRegular("directory".into()));
     }
     if !metadata.is_file() {
         return Err(format!(
@@ -350,23 +779,40 @@ fn file_identity(path: &Path, budget: &mut u64) -> Result<Option<String>, String
             path.display()
         ));
     }
+    let file =
+        codex_file_system::open_regular_file_no_follow(path).map_err(|error| error.to_string())?;
+    if ownership_root.is_some()
+        && codex_file_system::resolved_file_path(&file).map_err(|error| error.to_string())? != path
+    {
+        // A rename source can still resolve through a case alias to the
+        // destination on Windows. Do not claim that either spelling is absent.
+        return Ok(FileIdentity::Skipped);
+    }
+    hash_regular_file(file, path, budget)
+}
+
+fn hash_regular_file(
+    file: std::fs::File,
+    path: &Path,
+    budget: &mut u64,
+) -> Result<FileIdentity, String> {
     let limit = (*budget).min(8 * 1024 * 1024);
-    if metadata.len() > limit {
+    if file.metadata().map_err(|error| error.to_string())?.len() > limit {
         return Err(format!(
             "working-tree capture exceeds 8 MiB/file or 64 MiB total at {}; narrow paths",
             path.display()
         ));
     }
-    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
     let mut bytes = Vec::new();
-    file.take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| error.to_string())?;
+    let read = file.take(limit + 1).read_to_end(&mut bytes);
+    // An unsuccessful ownership hash may be followed by other candidates.
+    // Charge bytes actually read even when this file won't provide a hint.
+    *budget = budget.saturating_sub(bytes.len() as u64);
+    read.map_err(|error| error.to_string())?;
     if bytes.len() as u64 > limit {
         return Err("working-tree file grew beyond capture limit".into());
     }
-    *budget -= bytes.len() as u64;
-    Ok(Some(hex(Sha256::digest(&bytes))))
+    Ok(FileIdentity::Raw(hex(Sha256::digest(&bytes))))
 }
 
 pub(crate) fn hex(bytes: impl AsRef<[u8]>) -> String {

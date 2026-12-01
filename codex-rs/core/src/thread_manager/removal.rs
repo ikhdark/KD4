@@ -7,24 +7,26 @@ pub struct ThreadRemovalGuard {
     state: Arc<ThreadManagerState>,
     ids: HashSet<ThreadId>,
     closing: HashMap<usize, AgentTreeClosingGuard>,
-    committed: HashSet<ThreadId>,
 }
 
 impl ThreadRemovalGuard {
     pub fn commit(&mut self, deleted_ids: &[ThreadId]) {
         // A reparent may have removed an earlier discovered member before the
         // final plan. Retire only the exact committed deletion receipt.
-        self.committed.extend(deleted_ids.iter().copied());
+        let mut removing = self.state.removing_threads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        removing.extend(deleted_ids.iter().map(|id| (*id, ThreadRemovalPhase::Committed)));
     }
 
     pub fn commit_thread(&mut self, id: ThreadId) {
-        self.committed.insert(id);
+        self.commit(&[id]);
     }
 
     async fn mark(&mut self, ids: &[ThreadId]) -> CodexResult<()> {
         // Publication uses the same lock order: thread map, then removal set.
         // Neither lock spans persistence or runtime shutdown.
-        let threads = self.state.threads.write().await;
+        let threads = self.state.threads.read().await;
         let mut removing = self
             .state
             .removing_threads
@@ -32,13 +34,15 @@ impl ThreadRemovalGuard {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if ids
             .iter()
-            .any(|id| removing.contains(id) && !self.ids.contains(id))
+            .any(|id| removing.contains_key(id) && !self.ids.contains(id))
         {
             return Err(CodexErr::InvalidRequest(
                 "overlapping subtree removal".into(),
             ));
         }
-        removing.extend(ids.iter().copied());
+        for &id in ids {
+            removing.entry(id).or_insert(ThreadRemovalPhase::Preparing);
+        }
         self.ids.extend(ids.iter().copied());
         drop(removing);
         for thread in threads.values() {
@@ -61,8 +65,10 @@ impl Drop for ThreadRemovalGuard {
             .removing_threads
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for id in self.ids.difference(&self.committed) {
-            removing.remove(id);
+        for id in &self.ids {
+            if removing.get(id) == Some(&ThreadRemovalPhase::Preparing) {
+                removing.remove(id);
+            }
         }
         // Registry closing guards retain pending failed admissions until cleanup drains.
     }
@@ -97,7 +103,6 @@ impl ThreadManager {
             state: Arc::clone(&self.state),
             ids: HashSet::new(),
             closing: HashMap::new(),
-            committed: HashSet::new(),
         };
         guard.mark(&[root]).await?;
         loop {

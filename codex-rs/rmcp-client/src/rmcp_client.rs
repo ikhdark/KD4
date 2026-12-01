@@ -5,6 +5,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
+use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -115,14 +116,23 @@ enum PendingTransport {
 }
 
 enum ClientState {
-    Connecting {
-        transport: Option<PendingTransport>,
-    },
+    Connecting { transport: PendingTransport },
+    Initializing(Arc<AtomicBool>),
     Ready {
         service: Arc<RunningService<RoleClient, ElicitationClientService>>,
         oauth: Option<OAuthPersistor>,
     },
     Closed,
+}
+
+// The transport is single-use. A dropped handshake must not leave an active
+// initializer marker behind, even when it cannot restore that transport.
+struct InitializationAttempt(Arc<AtomicBool>);
+
+impl Drop for InitializationAttempt {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 type SharedOAuthRuntime =
@@ -363,12 +373,16 @@ enum ClientOperationError {
         #[source]
         source: anyhow::Error,
     },
-    #[error("timed out awaiting {label} after {duration:.0?}{}", if .label == "tools/call" {
+    #[error("timed out awaiting {label} after {duration:.0?}{}", if *completion_unknown {
         "; execution may have completed; check its state before retrying"
     } else {
         ""
     })]
-    Timeout { label: String, duration: Duration },
+    Timeout {
+        label: String,
+        duration: Duration,
+        completion_unknown: bool,
+    },
     #[error(
         "MCP server did not answer a liveness ping within {probe:.0?} after an earlier request to it timed out; this tools/call was not sent"
     )]
@@ -379,13 +393,42 @@ enum ClientOperationError {
 
 /// Upper bound for the liveness ping that gates a call after a timeout.
 const LIVENESS_PROBE_MAX: Duration = Duration::from_secs(10);
-// The low bit records suspicion; the other bits track the timeout generation.
-const LIVENESS_SUSPECT: u64 = 1;
 
-fn mark_liveness_timeout(state: &AtomicU64) {
-    let _ = state.try_update(Ordering::Release, Ordering::Relaxed, |state| {
-        Some(state.wrapping_add(2) | LIVENESS_SUSPECT)
-    });
+/// Limit detached recovery even for clients that opted out of a startup timeout.
+const DEFAULT_RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy)]
+enum LivenessProbeOutcome {
+    Responsive,
+    TimedOut,
+    Failed,
+}
+
+type LivenessObservation = watch::Receiver<Option<LivenessProbeOutcome>>;
+
+// This state belongs to one physical session, not to its replaceable client.
+// Keep old completions and timeout observations from touching a new session.
+#[derive(Default)]
+pub(crate) struct SessionLiveness {
+    epoch: u64,
+    suspect: bool,
+    probe: Option<LivenessObservation>,
+}
+
+impl SessionLiveness {
+    fn mark_timeout(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.suspect = true;
+        self.probe = None;
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{operation:#}; OAuth credential durability is unconfirmed: {durability}")]
+struct OperationAndDurabilityError {
+    #[source]
+    operation: anyhow::Error,
+    durability: anyhow::Error,
 }
 
 /// Optional observations owned by the tool-call caller.
@@ -398,21 +441,16 @@ pub struct ToolCallObservation<'a> {
     pub on_dispatch: Option<&'a (dyn Fn() + Sync)>,
 }
 
-/// Only an incomplete transport attempt is evidence of a wall timeout.
+/// Only a pending SDK request (not pre-dispatch waits) is evidence of a timeout.
 struct WallTimeoutGuard<'a> {
     expired: &'a AtomicBool,
-    attempted: &'a AtomicBool,
-    liveness_state: &'a AtomicU64,
-    pending: bool,
+    tracker: OperationRequestTracker,
 }
 
 impl Drop for WallTimeoutGuard<'_> {
     fn drop(&mut self) {
-        if self.pending
-            && self.attempted.load(Ordering::Acquire)
-            && self.expired.load(Ordering::Relaxed)
-        {
-            mark_liveness_timeout(self.liveness_state);
+        if self.expired.load(Ordering::Relaxed) {
+            self.tracker.mark_pending_timeout();
         }
     }
 }
@@ -465,8 +503,25 @@ impl InitializeBudget {
     }
 }
 
+fn operation_service_error(error: &anyhow::Error) -> Option<&rmcp::service::ServiceError> {
+    // The transparent wrapper exposes its inner error's source, not the
+    // ServiceError itself, so inspect the wrapper as well as direct errors.
+    error.chain().find_map(|source| {
+        if let Some(ClientOperationError::Service(error)) =
+            source.downcast_ref::<ClientOperationError>()
+        {
+            Some(error)
+        } else {
+            source.downcast_ref::<rmcp::service::ServiceError>()
+        }
+    })
+}
+
 pub fn is_timeout_error(error: &anyhow::Error) -> bool {
-    error.chain().any(|source| {
+    matches!(
+        operation_service_error(error),
+        Some(rmcp::service::ServiceError::Timeout { .. })
+    ) || error.chain().any(|source| {
         source
             .downcast_ref::<ClientOperationError>()
             .is_some_and(|error| matches!(error, ClientOperationError::Timeout { .. }))
@@ -486,11 +541,11 @@ struct TrackedRequest {
 struct OperationRequestTracker {
     current: Arc<StdMutex<Option<TrackedRequest>>>,
     pause_state: ElicitationPauseState,
-    pause_registry: ElicitationPauseRegistry,
+    pause_registry: Option<ElicitationPauseRegistry>,
 }
 
 impl OperationRequestTracker {
-    fn new(pause_registry: ElicitationPauseRegistry) -> Self {
+    fn new(pause_registry: Option<ElicitationPauseRegistry>) -> Self {
         Self {
             current: Arc::default(),
             pause_state: ElicitationPauseState::new(),
@@ -513,6 +568,20 @@ impl OperationRequestTracker {
         if current.as_ref().is_some_and(|request| &request.id == id) {
             *current = None;
         }
+    }
+
+    fn mark_pending_timeout(&self) -> bool {
+        let current = self
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(request) = current.as_ref() else {
+            return false;
+        };
+        request.service.service().liveness().lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mark_timeout();
+        true
     }
 
     async fn cancel_current(&self, reason: &str) {
@@ -586,7 +655,6 @@ async fn send_tracked_request_observed(
     attempted: Option<&AtomicBool>,
     on_dispatch: Option<&(dyn Fn() + Sync)>,
 ) -> std::result::Result<ServerResult, rmcp::service::ServiceError> {
-    let _pause_registration = tracker.pause_registry.register(tracker.pause_state.clone());
     let item_token = options
         .meta
         .as_ref()
@@ -601,6 +669,10 @@ async fn send_tracked_request_observed(
         Some(_) => Some(routes.registration.lock().await),
         None => None,
     };
+    let _pause_registration = tracker
+        .pause_registry
+        .as_ref()
+        .map(|registry| registry.register(tracker.pause_state.clone()));
     if let Some(attempted) = attempted {
         // From here a transport error or future drop does not prove no send.
         attempted.store(true, Ordering::Release);
@@ -618,6 +690,11 @@ async fn send_tracked_request_observed(
     let id = handle.id.clone();
     tracker.register(service, id.clone());
     let response = handle.await_response().await;
+    if tracker.pause_registry.is_some()
+        && matches!(&response, Err(rmcp::service::ServiceError::Timeout { .. }))
+    {
+        tracker.mark_pending_timeout();
+    }
     tracker.clear(&id);
     response
 }
@@ -704,6 +781,11 @@ pub struct ListToolsWithConnectorIdResult {
 type RecoveryOutcome = std::result::Result<(), Arc<anyhow::Error>>;
 type RecoveryObservation = watch::Receiver<Option<RecoveryOutcome>>;
 
+struct InFlightRecovery {
+    failed_service: Weak<RunningClientService>,
+    observation: RecoveryObservation,
+}
+
 #[derive(Debug)]
 struct SharedRecoveryError(Arc<anyhow::Error>);
 
@@ -725,20 +807,26 @@ impl SharedRecoveryError {
     }
 }
 
-// A leader dropped by its caller's deadline must wake its existing waiters,
-// not leave an in-flight marker behind or cause every waiter to reconnect.
-struct RecoveryOwner<'a> {
-    slot: &'a StdMutex<Option<RecoveryObservation>>,
+// Only the detached recovery owner clears the in-flight slot. A short-lived
+// observer can leave without cancelling the handshake or waking other waiters.
+struct RecoveryOwner {
+    slot: Arc<StdMutex<Option<InFlightRecovery>>>,
     sender: watch::Sender<Option<RecoveryOutcome>>,
+    observation: RecoveryObservation,
 }
 
-impl Drop for RecoveryOwner<'_> {
+impl Drop for RecoveryOwner {
     fn drop(&mut self) {
         let mut slot = self
             .slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        slot.take();
+        if slot
+            .as_ref()
+            .is_some_and(|active| active.observation.same_channel(&self.observation))
+        {
+            slot.take();
+        }
         self.sender.send_if_modified(|outcome| {
             if outcome.is_some() {
                 return false;
@@ -752,14 +840,13 @@ impl Drop for RecoveryOwner<'_> {
 /// MCP client implemented on top of the official `rmcp` SDK.
 /// https://github.com/modelcontextprotocol/rust-sdk
 pub struct RmcpClient {
-    state: Mutex<ClientState>,
+    state: Arc<Mutex<ClientState>>,
     stdio_process: Option<StdioServerProcessHandle>,
-    transport_recipe: TransportRecipe,
-    initialize_context: Mutex<Option<InitializeContext>>,
-    session_recovery: StdMutex<Option<RecoveryObservation>>,
-    session_generation: AtomicU64,
+    transport_recipe: Arc<TransportRecipe>,
+    initialize_context: Arc<Mutex<Option<InitializeContext>>>,
+    session_recovery: Arc<StdMutex<Option<InFlightRecovery>>>,
+    session_generation: Arc<AtomicU64>,
     elicitation_pause_state: ElicitationPauseRegistry,
-    liveness_state: AtomicU64,
 }
 
 impl RmcpClient {
@@ -771,8 +858,26 @@ impl RmcpClient {
         cwd: Option<String>,
         launcher: Arc<dyn StdioServerLauncher>,
     ) -> io::Result<Self> {
+        Self::new_stdio_client_with_startup_deadline(
+            program, args, env, env_vars, cwd, launcher, None,
+        )
+        .await
+    }
+
+    /// Use the manager's startup deadline for local executable lookup. The
+    /// launch owner retains custody of any process that has already started.
+    pub async fn new_stdio_client_with_startup_deadline(
+        program: OsString,
+        args: Vec<OsString>,
+        env: Option<HashMap<OsString, OsString>>,
+        env_vars: &[McpServerEnvVar],
+        cwd: Option<String>,
+        launcher: Arc<dyn StdioServerLauncher>,
+        startup_deadline: Option<Instant>,
+    ) -> io::Result<Self> {
         let transport_recipe = TransportRecipe::Stdio {
-            command: StdioServerCommand::new(program, args, env, env_vars.to_vec(), cwd),
+            command: StdioServerCommand::new(program, args, env, env_vars.to_vec(), cwd)
+                .with_startup_deadline(startup_deadline),
             launcher,
         };
         let transport = Self::create_pending_transport(&transport_recipe)
@@ -785,16 +890,13 @@ impl RmcpClient {
         };
 
         Ok(Self {
-            state: Mutex::new(ClientState::Connecting {
-                transport: Some(transport),
-            }),
+            state: Arc::new(Mutex::new(ClientState::Connecting { transport })),
             stdio_process,
-            transport_recipe,
-            initialize_context: Mutex::new(None),
-            session_recovery: StdMutex::new(None),
-            session_generation: AtomicU64::new(0),
+            transport_recipe: Arc::new(transport_recipe),
+            initialize_context: Arc::default(),
+            session_recovery: Arc::default(),
+            session_generation: Arc::default(),
             elicitation_pause_state: ElicitationPauseRegistry::default(),
-            liveness_state: AtomicU64::new(0),
         })
     }
 
@@ -828,17 +930,28 @@ impl RmcpClient {
         };
         let transport = Self::create_pending_transport(&transport_recipe).await?;
         Ok(Self {
-            state: Mutex::new(ClientState::Connecting {
-                transport: Some(transport),
-            }),
+            state: Arc::new(Mutex::new(ClientState::Connecting { transport })),
             stdio_process: None,
-            transport_recipe,
-            initialize_context: Mutex::new(None),
-            session_recovery: StdMutex::new(None),
-            session_generation: AtomicU64::new(0),
+            transport_recipe: Arc::new(transport_recipe),
+            initialize_context: Arc::default(),
+            session_recovery: Arc::default(),
+            session_generation: Arc::default(),
             elicitation_pause_state: ElicitationPauseRegistry::default(),
-            liveness_state: AtomicU64::new(0),
         })
+    }
+
+    // Give internal work custody of session state without exposing a new
+    // public client-cloning contract.
+    fn background_client(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+            stdio_process: self.stdio_process.clone(),
+            transport_recipe: Arc::clone(&self.transport_recipe),
+            initialize_context: Arc::clone(&self.initialize_context),
+            session_recovery: Arc::clone(&self.session_recovery),
+            session_generation: Arc::clone(&self.session_generation),
+            elicitation_pause_state: self.elicitation_pause_state.clone(),
+        }
     }
 
     /// Perform the initialization handshake with the MCP server.
@@ -946,16 +1059,28 @@ impl RmcpClient {
             send_resource_changed,
             self.elicitation_pause_state.clone(),
         );
-        let pending_transport = {
+        let (pending_transport, _attempt) = {
             let mut guard = InitializeBudget::observe(budget, self.state.lock()).await?;
-            match &mut *guard {
-                ClientState::Connecting { transport } => match transport.take() {
-                    Some(transport) => transport,
-                    None => return Err(anyhow!("client already initializing")),
-                },
+            match &*guard {
+                ClientState::Connecting { .. } => {}
+                ClientState::Initializing(active) if active.load(Ordering::Acquire) => {
+                    return Err(anyhow!("MCP client is already initializing"));
+                }
+                ClientState::Initializing(_) => {
+                    return Err(anyhow!(
+                        "MCP initialization previously failed or was cancelled; the transport was consumed"
+                    ));
+                }
                 ClientState::Ready { .. } => return Err(anyhow!("client already initialized")),
                 ClientState::Closed => return Err(anyhow!("MCP client is shut down")),
             }
+            let active = Arc::new(AtomicBool::new(true));
+            let ClientState::Connecting { transport } = std::mem::replace(
+                &mut *guard, ClientState::Initializing(Arc::clone(&active)),
+            ) else {
+                unreachable!("initialization checked the state under the same lock");
+            };
+            (transport, InitializationAttempt(active))
         };
 
         let (service, oauth_persistor) = self
@@ -1002,14 +1127,9 @@ impl RmcpClient {
             self.session_generation.fetch_add(1, Ordering::AcqRel);
         }
 
-        if let Some(runtime) = oauth_persistor {
-            // The persistence layer owns an admitted write even if observation
-            // reaches the startup deadline.
-            InitializeBudget::observe(budget, runtime.persist_if_needed()).await??;
-        }
-        if let Some(budget) = budget {
-            budget.ensure_open()?;
-        }
+        // Publishing Ready is the successful handshake boundary. Durability
+        // has separate custody and cannot turn this success into a timeout.
+        Self::start_initialize_persistence(oauth_persistor);
 
         Ok(initialize_result)
     }
@@ -1278,11 +1398,13 @@ impl RmcpClient {
         expected_generation: Option<u64>,
         observation: ToolCallObservation<'_>,
     ) -> Result<CallToolResult> {
+        let setup_started = Instant::now();
         let arguments = match arguments {
             Some(Value::Object(map)) => Some(map),
             Some(other) => {
                 return Err(anyhow!(
-                    "MCP tool arguments must be a JSON object, got {other}"
+                    "MCP tool arguments must be a JSON object, got {}",
+                    json_type(&other),
                 ));
             }
             None => None,
@@ -1291,21 +1413,35 @@ impl RmcpClient {
             Some(Value::Object(map)) => Some(RequestMetaObject::from(map)),
             Some(other) => {
                 return Err(anyhow!(
-                    "MCP tool request _meta must be a JSON object, got {other}"
+                    "MCP tool request _meta must be a JSON object, got {}",
+                    json_type(&other),
                 ));
             }
             None => None,
         };
-        self.confirm_liveness_after_timeout(timeout).await?;
+        // The public timeout covers noninteractive setup and the shared
+        // liveness probe. Only elicitation during the request pauses it.
+        let setup = self.confirm_liveness_after_timeout(timeout, expected_generation);
+        if let Some(duration) = timeout {
+            let remaining = duration.saturating_sub(setup_started.elapsed());
+            if remaining.is_zero() {
+                return Err(Self::tool_setup_timeout(duration));
+            }
+            time::timeout(remaining, setup)
+                .await
+                .map_err(|_| Self::tool_setup_timeout(duration))??;
+        } else {
+            setup.await?;
+        }
+        let active_timeout = timeout.map(|duration| duration.saturating_sub(setup_started.elapsed()));
         let mut rmcp_params = CallToolRequestParams::new(name);
         rmcp_params.arguments = arguments;
         let attempted = AtomicBool::new(false);
         let attempted = observation.dispatch_started.unwrap_or(&attempted);
-        let liveness_state = &self.liveness_state;
         let result = self
             .run_service_operation_with_timing(
                 "tools/call",
-                timeout,
+                active_timeout,
                 expected_generation,
                 move |service, tracker| {
                     let rmcp_params = rmcp_params.clone();
@@ -1313,12 +1449,10 @@ impl RmcpClient {
                     async move {
                         let mut options = rmcp::service::PeerRequestOptions::no_options();
                         options.meta = meta;
-                        let mut wall_guard =
+                        let _wall_guard =
                             observation.wall_timed_out.map(|expired| WallTimeoutGuard {
                                 expired,
-                                attempted,
-                                liveness_state,
-                                pending: true,
+                                tracker: tracker.clone(),
                             });
                         let result = send_tracked_request_observed(
                             service,
@@ -1331,9 +1465,6 @@ impl RmcpClient {
                             observation.on_dispatch,
                         )
                         .await;
-                        if let Some(guard) = &mut wall_guard {
-                            guard.pending = false;
-                        }
                         match result? {
                             ServerResult::CallToolResult(result) => Ok(result),
                             _ => Err(rmcp::service::ServiceError::UnexpectedResponse),
@@ -1343,11 +1474,20 @@ impl RmcpClient {
                 },
             )
             .await;
-        let result = self
-            .finish_oauth_operation(result.map(|(result, _)| result))
-            .await;
-        result.map_err(|source| {
-            if attempted.load(std::sync::atomic::Ordering::Acquire) && !is_timeout_error(&source) {
+        // An already received answer must not be lost to a slow disk/keyring
+        // observer (including an outer wall-time deadline). OAuth persistence
+        // retains responsibility without waiting in the response path.
+        self.observe_tool_oauth_in_background();
+        result.map(|(result, _)| result).map_err(|source| {
+            let received_response = matches!(
+                operation_service_error(&source),
+                Some(
+                    rmcp::service::ServiceError::McpError(_)
+                        | rmcp::service::ServiceError::UnexpectedResponse
+                        | rmcp::service::ServiceError::InputRequiredRoundsExceeded { .. }
+                )
+            );
+            if attempted.load(Ordering::Acquire) && !received_response && !is_timeout_error(&source) {
                 ClientOperationError::CompletionUnknown { source }.into()
             } else {
                 source
@@ -1355,61 +1495,116 @@ impl RmcpClient {
         })
     }
 
-    /// After an earlier request timed out, require a bounded ping answer
-    /// before sending another call that would otherwise wait a full timeout
-    /// on a hung peer. A response, including a JSON-RPC error, proves the
-    /// peer reads requests. A timeout or transport failure refuses the call
-    /// before dispatch and leaves the peer marked suspect.
-    async fn confirm_liveness_after_timeout(&self, call_timeout: Option<Duration>) -> Result<()> {
-        let probed_state = self.liveness_state.load(Ordering::Acquire);
-        if probed_state & LIVENESS_SUSPECT == 0 {
-            return Ok(());
+    fn tool_setup_timeout(duration: Duration) -> anyhow::Error {
+        ClientOperationError::Timeout {
+            label: "MCP tools/call setup; no call was sent".to_owned(),
+            duration,
+            completion_unknown: false,
         }
+        .into()
+    }
+
+    /// Share a hard-bounded probe among observers of the same suspect session
+    /// epoch. Elicitation cannot pause a ping, which never needs user input.
+    async fn confirm_liveness_after_timeout(
+        &self,
+        call_timeout: Option<Duration>,
+        expected_generation: Option<u64>,
+    ) -> Result<()> {
+        let service = self.service_for_generation(expected_generation).await?;
+        let liveness = Arc::clone(service.service().liveness());
+        let mut observation = {
+            let mut state = liveness
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !state.suspect {
+                return Ok(());
+            }
+            if let Some(observation) = &state.probe {
+                observation.clone()
+            } else {
+                let (sender, observation) = watch::channel(None);
+                state.probe = Some(observation.clone());
+                let client = self.background_client();
+                let epoch = state.epoch;
+                let liveness = Arc::clone(&liveness);
+                tokio::spawn(async move {
+                    let outcome = client.run_liveness_probe(service).await;
+                    let mut state = liveness
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if state.epoch == epoch {
+                        state.probe = None;
+                        if matches!(outcome, LivenessProbeOutcome::Responsive) {
+                            state.suspect = false;
+                        }
+                    }
+                    sender.send_replace(Some(outcome));
+                });
+                observation
+            }
+        };
         let probe = call_timeout.map_or(LIVENESS_PROBE_MAX, |timeout| {
             (timeout / 4).min(LIVENESS_PROBE_MAX)
         });
-        let result = self
-            .run_service_operation("ping", Some(probe), |service, tracker| {
-                async move {
-                    send_tracked_request(
-                        service,
-                        tracker,
-                        ClientRequest::PingRequest(PingRequest {
-                            method: Default::default(),
-                            extensions: Default::default(),
-                        }),
-                        rmcp::service::PeerRequestOptions::no_options(),
-                    )
-                    .await
+        let outcome = time::timeout(probe, async {
+            loop {
+                if let Some(outcome) = *observation.borrow_and_update() {
+                    return outcome;
                 }
-                .boxed()
-            })
-            .await;
-        match result {
-            Err(error) if is_timeout_error(&error) => {
+                if observation.changed().await.is_err() {
+                    return LivenessProbeOutcome::Failed;
+                }
+            }
+        })
+        .await;
+        match outcome {
+            Ok(LivenessProbeOutcome::Responsive) => Ok(()),
+            Ok(LivenessProbeOutcome::Failed) => Err(ClientOperationError::LivenessProbeFailed.into()),
+            Ok(LivenessProbeOutcome::TimedOut) | Err(_) => {
                 Err(ClientOperationError::Unresponsive { probe }.into())
             }
-            Err(error)
-                if !matches!(
-                    error.downcast_ref::<ClientOperationError>(),
-                    Some(ClientOperationError::Service(
-                        rmcp::service::ServiceError::McpError(_)
-                    ))
-                ) =>
-            {
-                Err(ClientOperationError::LivenessProbeFailed.into())
+        }
+    }
+
+    async fn run_liveness_probe(&self, service: Arc<RunningClientService>) -> LivenessProbeOutcome {
+        let tracker = OperationRequestTracker::new(None);
+        let mut cancel = OperationCancellationGuard::new(tracker.clone());
+        let ping = |service, tracker| async move {
+            send_tracked_request(
+                service,
+                tracker,
+                ClientRequest::PingRequest(PingRequest {
+                    method: Default::default(),
+                    extensions: Default::default(),
+                }),
+                rmcp::service::PeerRequestOptions::no_options(),
+            )
+            .await
+        };
+        match time::timeout(
+            LIVENESS_PROBE_MAX,
+            self.run_on_service_with_recovery(service, "ping", tracker, &ping),
+        )
+        .await
+        {
+            Ok(result) => {
+                cancel.disarm();
+                match result {
+                    Ok(_) => LivenessProbeOutcome::Responsive,
+                    Err(error) if is_timeout_error(&error) => LivenessProbeOutcome::TimedOut,
+                    Err(error)
+                        if matches!(
+                            operation_service_error(&error),
+                            Some(rmcp::service::ServiceError::McpError(_))
+                        ) =>
+                    {
+                        LivenessProbeOutcome::Responsive
+                    }
+                    Err(_) => LivenessProbeOutcome::Failed,
+                }
             }
-            _ => {
-                // A later timeout must still gate the next call, even if
-                // this probe got an answer for the current caller.
-                let _ = self.liveness_state.compare_exchange(
-                    probed_state,
-                    probed_state & !LIVENESS_SUSPECT,
-                    Ordering::Release,
-                    Ordering::Relaxed,
-                );
-                Ok(())
-            }
+            Err(_) => LivenessProbeOutcome::TimedOut,
         }
     }
 
@@ -1483,7 +1678,9 @@ impl RmcpClient {
         }
         match &*guard {
             ClientState::Ready { service, .. } => Ok(Arc::clone(service)),
-            ClientState::Connecting { .. } => Err(anyhow!("MCP client not initialized")),
+            ClientState::Connecting { .. } | ClientState::Initializing(_) => {
+                Err(anyhow!("MCP client not initialized"))
+            }
             ClientState::Closed => Err(anyhow!("MCP client is shut down")),
         }
     }
@@ -1549,7 +1746,7 @@ impl RmcpClient {
 
     /// Match transport auth precedence without reading/minting any credentials.
     pub fn managed_auth_scope_is_current(&self) -> bool {
-        match &self.transport_recipe {
+        match self.transport_recipe.as_ref() {
             TransportRecipe::StreamableHttp {
                 active_auth_provider, ..
             } => {
@@ -1616,20 +1813,59 @@ impl RmcpClient {
     /// under the shared authorization-manager lock, so concurrent operations
     /// near expiry share one token-endpoint call inside their timeouts.
     async fn finish_oauth_operation<T>(&self, result: Result<T>) -> Result<T> {
-        if let Some(runtime) = self.oauth_persistor().await {
-            let durability = runtime.observe_after_operation().await;
-            if let Err(error) = durability {
-                return match result {
-                    Ok(_) => Err(error.context(
-                        "MCP operation completed, but credential durability is unconfirmed; do not replay the operation",
-                    )),
-                    Err(operation_error) => Err(error.context(format!(
-                        "MCP operation also failed: {operation_error:#}"
-                    ))),
-                };
-            }
+        if let Some(runtime) = self.oauth_persistor().await
+            && let Err(durability) = runtime.observe_after_operation().await
+        {
+            return match result {
+                Ok(value) => {
+                    warn!(error = ?durability, "MCP operation completed; OAuth credential durability is unconfirmed");
+                    Ok(value)
+                }
+                Err(operation) => Err(OperationAndDurabilityError { operation, durability }.into()),
+            };
         }
         result
+    }
+
+    fn observe_tool_oauth_in_background(&self) {
+        let TransportRecipe::StreamableHttp { oauth_runtime, .. } = self.transport_recipe.as_ref()
+        else {
+            return;
+        };
+        // Reconnects share this runtime, which remains available even if
+        // shutdown retires the Ready state before this observer gets polled.
+        let runtime = match oauth_runtime.try_lock() {
+            Ok(runtime) => runtime.as_ref().map(|(_, persistor)| persistor.clone()),
+            Err(_) => {
+                let oauth_runtime = Arc::clone(oauth_runtime);
+                tokio::spawn(async move {
+                    let runtime = oauth_runtime.lock().await.as_ref().map(|(_, p)| p.clone());
+                    Self::observe_tool_oauth(runtime).await;
+                });
+                return;
+            }
+        };
+        if runtime.is_some() {
+            tokio::spawn(Self::observe_tool_oauth(runtime));
+        }
+    }
+
+    async fn observe_tool_oauth(runtime: Option<OAuthPersistor>) {
+        if let Some(runtime) = runtime
+            && let Err(error) = runtime.observe_after_operation().await
+        {
+            warn!(?error, "OAuth credential durability after MCP tool call is unconfirmed");
+        }
+    }
+
+    fn start_initialize_persistence(runtime: Option<OAuthPersistor>) {
+        if let Some(runtime) = runtime {
+            tokio::spawn(async move {
+                if let Err(error) = runtime.persist_if_needed().await {
+                    warn!(?error, "MCP session is ready; OAuth credential durability is unconfirmed");
+                }
+            });
+        }
     }
 
     #[expect(
@@ -1900,11 +2136,8 @@ impl RmcpClient {
                     // handle leaves the owned write running to completion.
                     let _ = InitializeBudget::observe(budget, persistence).await;
                 }
-                // Persistence can consume the remaining observation budget even
-                // when the handshake failed in time.
-                if let Some(budget) = budget {
-                    budget.ensure_open()?;
-                }
+                // Keep the handshake error even when the separate persistence
+                // observer uses up the rest of the initialization budget.
                 return Err(error);
             }
         };
@@ -1947,7 +2180,7 @@ impl RmcpClient {
         F: Fn(Arc<RunningClientService>, OperationRequestTracker) -> Fut,
         Fut: std::future::Future<Output = std::result::Result<T, rmcp::service::ServiceError>>,
     {
-        let tracker = OperationRequestTracker::new(self.elicitation_pause_state.clone());
+        let tracker = OperationRequestTracker::new(Some(self.elicitation_pause_state.clone()));
         let started = tracker.pause_state.timing.borrow().active_time();
         let mut cancellation_guard = OperationCancellationGuard::new(tracker.clone());
         let operation_future = self.run_service_operation_with_recovery(
@@ -1966,7 +2199,7 @@ impl RmcpClient {
             {
                 Ok(result) => result,
                 Err(()) => {
-                    mark_liveness_timeout(&self.liveness_state);
+                    let request_was_pending = tracker.mark_pending_timeout();
                     let tracker = tracker.clone();
                     tokio::spawn(async move {
                         tracker.cancel_current("request timeout").await;
@@ -1974,6 +2207,7 @@ impl RmcpClient {
                     Err(ClientOperationError::Timeout {
                         label: label.to_string(),
                         duration,
+                        completion_unknown: label == "tools/call" && request_was_pending,
                     }
                     .into())
                 }
@@ -2002,6 +2236,20 @@ impl RmcpClient {
         Fut: std::future::Future<Output = std::result::Result<T, rmcp::service::ServiceError>>,
     {
         let service = self.service_for_generation(expected_generation).await?;
+        self.run_on_service_with_recovery(service, label, tracker, operation).await
+    }
+
+    async fn run_on_service_with_recovery<T, F, Fut>(
+        &self,
+        service: Arc<RunningClientService>,
+        label: &str,
+        tracker: OperationRequestTracker,
+        operation: &F,
+    ) -> Result<T>
+    where
+        F: Fn(Arc<RunningClientService>, OperationRequestTracker) -> Fut,
+        Fut: std::future::Future<Output = std::result::Result<T, rmcp::service::ServiceError>>,
+    {
         match Self::run_service_operation_with_transient_retries(
             Arc::clone(&service),
             label,
@@ -2118,37 +2366,45 @@ impl RmcpClient {
         &self,
         failed_service: &Arc<RunningService<RoleClient, ElicitationClientService>>,
     ) -> Result<()> {
-        if !Arc::ptr_eq(&self.service().await?, failed_service) {
-            return Ok(());
-        }
-        let (mut observation, owner) = {
+        let mut observation = {
+            // Check the current service and admit its replacement under one
+            // state snapshot, so a failure on the new session cannot join the
+            // already-published previous generation's outcome.
+            let state = self.state.lock().await;
+            let ClientState::Ready { service, .. } = &*state else {
+                return Err(anyhow!("MCP client is no longer ready"));
+            };
+            if !Arc::ptr_eq(service, failed_service) {
+                return Ok(());
+            }
+            let failed = Arc::downgrade(failed_service);
             let mut slot = self
                 .session_recovery
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(observation) = slot.as_ref() {
-                (observation.clone(), None)
+            if let Some(active) = slot.as_ref().filter(|active| active.failed_service.ptr_eq(&failed)) {
+                active.observation.clone()
             } else {
                 let (sender, observation) = watch::channel(None);
-                *slot = Some(observation.clone());
-                (
-                    observation,
-                    Some(RecoveryOwner {
-                        slot: &self.session_recovery,
-                        sender,
-                    }),
-                )
+                *slot = Some(InFlightRecovery {
+                    failed_service: failed,
+                    observation: observation.clone(),
+                });
+                let owner = RecoveryOwner {
+                    slot: Arc::clone(&self.session_recovery),
+                    sender,
+                    observation: observation.clone(),
+                };
+                let client = self.background_client();
+                let failed_service = Arc::clone(failed_service);
+                tokio::spawn(async move {
+                    let outcome = client.reinitialize_session(&failed_service).await.map_err(Arc::new);
+                    owner.sender.send_replace(Some(outcome));
+                    drop(owner);
+                });
+                observation
             }
         };
-        if let Some(owner) = owner {
-            let outcome = self
-                .reinitialize_session(failed_service)
-                .await
-                .map_err(Arc::new);
-            owner.sender.send_replace(Some(outcome.clone()));
-            drop(owner);
-            return outcome.map_err(SharedRecoveryError::into_anyhow);
-        }
         loop {
             if let Some(outcome) = observation.borrow_and_update().clone() {
                 return outcome.map_err(SharedRecoveryError::into_anyhow);
@@ -2171,7 +2427,7 @@ impl RmcpClient {
                     return Ok(());
                 }
                 ClientState::Ready { .. } => {}
-                ClientState::Connecting { .. } => {
+                ClientState::Connecting { .. } | ClientState::Initializing(_) => {
                     return Err(anyhow!("MCP client not initialized"));
                 }
                 ClientState::Closed => {
@@ -2186,9 +2442,8 @@ impl RmcpClient {
             .await
             .clone()
             .ok_or_else(|| anyhow!("MCP client cannot recover before initialize succeeds"))?;
-        let budget = initialize_context
-            .timeout
-            .map(InitializeBudget::from_timeout);
+        let timeout = initialize_context.timeout.unwrap_or(DEFAULT_RECOVERY_TIMEOUT);
+        let budget = Some(InitializeBudget::from_timeout(timeout));
         let pending_transport = InitializeBudget::observe(
             budget,
             Self::create_pending_transport(&self.transport_recipe),
@@ -2215,18 +2470,27 @@ impl RmcpClient {
             self.session_generation.fetch_add(1, Ordering::AcqRel);
         }
 
-        // Reinitialization is a new negotiated catalog, even without a server
-        // tools/list_changed notification. The existing coalescing owner fills it.
-        client_service.notify_session_changed().await;
-
-        if let Some(runtime) = oauth_persistor {
-            InitializeBudget::observe(budget, runtime.persist_if_needed()).await??;
-        }
-        if let Some(budget) = budget {
-            budget.ensure_open()?;
-        }
+        // The new generation is authoritative now. Notify the catalog owner
+        // without making session usability depend on callback completion.
+        tokio::spawn(async move {
+            if time::timeout(timeout, client_service.notify_session_changed()).await.is_err() {
+                warn!("MCP session was replaced, but its catalog-change callback timed out");
+            }
+        });
+        Self::start_initialize_persistence(oauth_persistor);
 
         Ok(())
+    }
+}
+
+fn json_type(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
     }
 }
 

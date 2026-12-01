@@ -6,7 +6,6 @@ use serde::Serialize;
 use serde::de::Error as SerdeError;
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::marker::PhantomData;
 use std::path::Display;
 use std::path::Path;
 use std::path::PathBuf;
@@ -329,10 +328,8 @@ fn canonicalize_with_symlink_policy(
 
 fn should_preserve_logical_path(logical: &Path) -> bool {
     logical.ancestors().any(|ancestor| {
-        let Ok(metadata) = std::fs::symlink_metadata(ancestor) else {
-            return false;
-        };
-        metadata.file_type().is_symlink() && ancestor.parent().and_then(Path::parent).is_some()
+        ancestor.parent().and_then(Path::parent).is_some()
+            && std::fs::symlink_metadata(ancestor).is_ok_and(|metadata| metadata.is_symlink())
     })
 }
 
@@ -390,16 +387,16 @@ impl TryFrom<String> for AbsolutePathBuf {
 }
 
 thread_local! {
-    static ABSOLUTE_PATH_BASE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    static ABSOLUTE_PATH_BASES: RefCell<Vec<Rc<Path>>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Ensure this guard is held while deserializing `AbsolutePathBuf` values to
 /// provide a base path for resolving relative paths. Because this relies on
 /// thread-local storage, the deserialization must be single-threaded and
-/// occur on the same thread that created the guard.
+/// occur on the same thread that created the guard. The most recently created
+/// guard that is still alive supplies the base.
 pub struct AbsolutePathBufGuard {
-    previous_base: Option<PathBuf>,
-    _same_thread: PhantomData<Rc<()>>,
+    base: Rc<Path>,
 }
 
 impl AbsolutePathBufGuard {
@@ -413,19 +410,19 @@ impl AbsolutePathBufGuard {
             base_path.is_absolute(),
             "deserialization base must be absolute"
         );
-        let previous_base =
-            ABSOLUTE_PATH_BASE.with(|cell| cell.replace(Some(base_path.to_path_buf())));
-        Self {
-            previous_base,
-            _same_thread: PhantomData,
-        }
+        let base: Rc<Path> = Rc::from(base_path);
+        ABSOLUTE_PATH_BASES.with(|bases| bases.borrow_mut().push(Rc::clone(&base)));
+        Self { base }
     }
 }
 
 impl Drop for AbsolutePathBufGuard {
     fn drop(&mut self) {
-        ABSOLUTE_PATH_BASE.with(|cell| {
-            *cell.borrow_mut() = self.previous_base.take();
+        let _ = ABSOLUTE_PATH_BASES.try_with(|bases| {
+            let mut bases = bases.borrow_mut();
+            if let Some(index) = bases.iter().rposition(|base| Rc::ptr_eq(base, &self.base)) {
+                bases.remove(index);
+            }
         });
     }
 }
@@ -436,15 +433,16 @@ impl<'de> Deserialize<'de> for AbsolutePathBuf {
         D: Deserializer<'de>,
     {
         let path = PathBuf::deserialize(deserializer)?;
-        ABSOLUTE_PATH_BASE.with(|cell| match cell.borrow().as_deref() {
-            Some(base) => Ok(Self::resolve_path_against_base(path, base)),
+        let base = ABSOLUTE_PATH_BASES.with(|bases| bases.borrow().last().cloned());
+        match base {
+            Some(base) => Ok(Self::resolve_path_against_base(path, &base)),
             None if path.is_absolute() => {
                 Self::from_absolute_path(path).map_err(SerdeError::custom)
             }
             None => Err(SerdeError::custom(
                 "AbsolutePathBuf deserialized without a base path",
             )),
-        })
+        }
     }
 }
 

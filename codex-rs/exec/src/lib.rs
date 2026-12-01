@@ -20,6 +20,7 @@ use codex_app_server_client::DEFAULT_IN_PROCESS_CHANNEL_CAPACITY;
 use codex_app_server_client::EnvironmentManager;
 use codex_app_server_client::ExecServerRuntimePaths;
 use codex_app_server_client::InProcessAppServerClient;
+use codex_app_server_client::InProcessAppServerRequestHandle;
 use codex_app_server_client::InProcessClientStartArgs;
 use codex_app_server_client::InProcessServerEvent;
 use codex_app_server_client::ThreadLifecycleOverrides;
@@ -32,6 +33,7 @@ use codex_app_server_protocol::McpServerElicitationRequestResponse;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::ServerRequest;
+use codex_app_server_protocol::SortDirection;
 use codex_app_server_protocol::Thread as AppServerThread;
 use codex_app_server_protocol::ThreadItem as AppServerThreadItem;
 use codex_app_server_protocol::ThreadListParams;
@@ -44,12 +46,17 @@ use codex_app_server_protocol::ThreadSortKey;
 use codex_app_server_protocol::ThreadSourceKind;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
+use codex_app_server_protocol::ThreadTurnsListParams;
+use codex_app_server_protocol::ThreadTurnsListResponse;
 use codex_app_server_protocol::ThreadUnsubscribeParams;
 use codex_app_server_protocol::ThreadUnsubscribeResponse;
+use codex_app_server_protocol::TurnCompletedNotification;
 use codex_app_server_protocol::TurnInterruptParams;
 use codex_app_server_protocol::TurnInterruptResponse;
+use codex_app_server_protocol::TurnItemsView;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStartResponse;
+use codex_app_server_protocol::TurnStatus;
 use codex_arg0::Arg0DispatchPaths;
 use codex_cloud_config::cloud_config_bundle_loader_for_storage;
 use codex_config::CloudConfigBundleLoader;
@@ -580,7 +587,7 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
     if let Some(context) = traceparent_context_from_env() {
         set_parent_from_context(&exec_span, context);
     }
-    let turn_failed = run_exec_session(ExecRunArgs {
+    let turn_result = run_exec_session(ExecRunArgs {
         arg0_paths,
         cli_overrides: run_cli_overrides,
         loader_overrides: run_loader_overrides,
@@ -601,11 +608,15 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         stderr_with_ansi,
     })
     .instrument(exec_span)
-    .await?;
-    if turn_failed {
-        // The failure was already reported. `exit` skips destructors, so flush the
-        // failed run's spans and metrics first.
-        drop(otel);
+    .await;
+    // Drain the last attempt and root span before returning or exiting.
+    if let Some(otel) = otel {
+        let report = otel.shutdown().await;
+        if !report.is_complete() {
+            warn!(target: "otel_shutdown", ?report, "OpenTelemetry shutdown incomplete");
+        }
+    }
+    if turn_result? {
         std::process::exit(1);
     }
     Ok(())
@@ -1029,6 +1040,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> {
                 event_processor.record_server_notification_received();
                 recovery_state.backfill_complete_stream(&mut notification);
                 if should_backfill_turn_completed_items(thread_ephemeral, &notification) {
+                    let page_request_id = request_ids.next();
                     let read_request_id = request_ids.next();
                     let read_handle = client.request_handle();
                     // Keep the recovery future alive while polling the same interrupt
@@ -1040,17 +1052,14 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> {
                         &task_id,
                         streamed_final_message_seen,
                         &mut notification,
-                        async |thread_id| {
-                            read_handle
-                                .request_typed::<ThreadReadResponse>(ClientRequest::ThreadRead {
-                                    request_id: read_request_id,
-                                    params: ThreadReadParams {
-                                        thread_id,
-                                        include_turns: true,
-                                    },
-                                })
-                                .await
-                                .map_err(|error| format!("thread/read: {error}"))
+                        async |completion| {
+                            recover_completed_turn_items(
+                                &read_handle,
+                                page_request_id,
+                                read_request_id,
+                                completion,
+                            )
+                            .await
                         },
                     );
                     let request_handle = client.request_handle();
@@ -1448,7 +1457,8 @@ async fn prepare_server_notification(
     turn_id: &str,
     streamed_final_message_seen: bool,
     notification: &mut ServerNotification,
-    read_thread: impl AsyncFnOnce(String) -> Result<ThreadReadResponse, String>,
+    recover_items: impl AsyncFnOnce(&TurnCompletedNotification)
+        -> Result<Vec<AppServerThreadItem>, String>,
 ) -> Result<bool, String> {
     // Filter before opening history: attached agents' completions are not ours to recover.
     if !should_process_notification(notification, thread_id, turn_id) {
@@ -1461,17 +1471,7 @@ async fn prepare_server_notification(
         return Ok(true);
     };
     // Terminal notifications can survive queue pressure that drops item completions.
-    let recovered = read_thread(payload.thread_id.clone())
-        .await
-        .and_then(|response| {
-            turn_items_for_thread(response.thread, &payload.turn.id).ok_or_else(|| {
-                format!(
-                    "thread/read did not contain completed turn {}",
-                    payload.turn.id
-                )
-            })
-        });
-    match recovered {
+    match recover_items(payload).await {
         Ok(items) => payload.turn.items = items,
         Err(error) => {
             let message = format!("failed to recover completed turn output: {error}");
@@ -1486,6 +1486,93 @@ async fn prepare_server_notification(
         }
     }
     Ok(true)
+}
+
+async fn recover_completed_turn_items(
+    handle: &InProcessAppServerRequestHandle,
+    page_request_id: RequestId,
+    read_request_id: RequestId,
+    completion: &TurnCompletedNotification,
+) -> Result<Vec<AppServerThreadItem>, String> {
+    let terminal = &completion.turn;
+    let timing = completion.timing.as_ref().or(terminal.timing.as_ref());
+    let surfaced_result = completion
+        .surfaced_result
+        .as_ref()
+        .or(terminal.surfaced_result.as_ref());
+
+    // Exec's in-process turn/start has no caller-supplied turn ID or replay key,
+    // so this is a freshly reserved core ID, not a historical explicit turn ID.
+    // Item pages alone cannot distinguish attempts or prove terminal settlement.
+    // Accept one complete turn page only when it matches the terminal receipt.
+    if let Some(timing) = timing
+        && matches!(
+            terminal.status,
+            TurnStatus::Completed | TurnStatus::Failed | TurnStatus::Interrupted
+        )
+        && terminal.completed_at.is_some()
+        && Uuid::parse_str(&terminal.id).is_ok_and(|id| id.get_version_num() == 7)
+        && event_processor::authoritative_final_message(completion).is_some()
+        && let Ok(mut page) = handle
+            .request_typed::<ThreadTurnsListResponse>(ClientRequest::ThreadTurnsList {
+                request_id: page_request_id,
+                params: ThreadTurnsListParams {
+                    thread_id: completion.thread_id.clone(),
+                    cursor: None,
+                    limit: Some(1),
+                    sort_direction: Some(SortDirection::Desc),
+                    items_view: Some(TurnItemsView::Full),
+                },
+            })
+            .await
+        && page.data.len() == 1
+        && let Some(turn) = page.data.pop()
+        && turn.id == terminal.id
+        && turn.items_view == TurnItemsView::Full
+        && !turn.items.is_empty()
+        && turn.status == terminal.status
+        && turn.error == terminal.error
+        && turn.started_at == terminal.started_at
+        && turn.completed_at == terminal.completed_at
+        && turn.duration_ms == terminal.duration_ms
+        && turn.timing.as_ref() == Some(timing)
+        && turn.surfaced_result.as_ref() == surfaced_result
+        && timing
+            .final_answer
+            .as_ref()
+            .and_then(|answer| answer.message.as_ref())
+            .is_none_or(|message| {
+                turn.items.iter().any(|item| {
+                    matches!(
+                        item,
+                        AppServerThreadItem::AgentMessage {
+                            id,
+                            text,
+                            interruption: None,
+                            ..
+                        } | AppServerThreadItem::Plan { id, text, .. }
+                            if id == &message.item_id && text == &message.text
+                    )
+                })
+            })
+    {
+        return Ok(turn.items);
+    }
+
+    // Keep the established lookup for legacy output without a final receipt
+    // and when the bounded page is missing, stale, or unavailable.
+    let response = handle
+        .request_typed::<ThreadReadResponse>(ClientRequest::ThreadRead {
+            request_id: read_request_id,
+            params: ThreadReadParams {
+                thread_id: completion.thread_id.clone(),
+                include_turns: true,
+            },
+        })
+        .await
+        .map_err(|error| format!("thread/read: {error}"))?;
+    turn_items_for_thread(response.thread, &terminal.id)
+        .ok_or_else(|| format!("thread/read did not contain completed turn {}", terminal.id))
 }
 
 /// Returns true only when `exec` can safely recover missing turn items from

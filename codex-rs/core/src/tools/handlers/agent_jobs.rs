@@ -431,8 +431,9 @@ async fn run_agent_job_loop(
         if active_items.len() < options.max_concurrency {
             // A rolling initializer set shares the configured total worker limit.
             // Reserving row identities before polling prevents duplicate admission.
+            type SpawnResult = (String, i64, Option<ThreadId>, Result<crate::agent::control::LiveAgent, CodexErr>);
             let make_spawn = |item: codex_state::AgentJobItem, prompt: String|
-                -> futures::future::BoxFuture<'static, (String, Result<crate::agent::control::LiveAgent, CodexErr>)> {
+                -> futures::future::BoxFuture<'static, SpawnResult> {
                 let session = session.clone();
                 let db = db.clone();
                 let job_id = job_id.clone();
@@ -441,15 +442,18 @@ async fn run_agent_job_loop(
                 let cancellation = cancellation_token.clone();
                 let parent_turn_id = turn.sub_id.clone();
                 Box::pin(async move {
+                    let pending_attempt = item.attempt_count;
                     if cancellation.is_cancelled() {
-                        return (item.item_id, Err(CodexErr::TurnAborted));
+                        return (item.item_id, pending_attempt, None, Err(CodexErr::TurnAborted));
                     }
                     match db.agent_job_is_owned_running(&job_id).await {
                         Ok(true) => {}
-                        Ok(false) => return (item.item_id, Err(CodexErr::TurnAborted)),
+                        Ok(false) => return (item.item_id, pending_attempt, None, Err(CodexErr::TurnAborted)),
                         Err(error) => {
                             return (
                                 item.item_id,
+                                pending_attempt,
+                                None,
                                 Err(CodexErr::Fatal(format!(
                                     "failed to check agent job ownership before spawn: {error}"
                                 ))),
@@ -457,8 +461,9 @@ async fn run_agent_job_loop(
                         }
                     }
                     if cancellation.is_cancelled() {
-                        return (item.item_id, Err(CodexErr::TurnAborted));
+                        return (item.item_id, pending_attempt, None, Err(CodexErr::TurnAborted));
                     }
+                    let spawned_thread = Arc::new(std::sync::OnceLock::new());
                     let result = session
                         .services
                         .agent_control
@@ -480,26 +485,24 @@ async fn run_agent_job_loop(
                                     state_db: db,
                                     job_id,
                                     item_id: item.item_id.clone(),
+                                    pending_attempt,
+                                    spawned_thread: Arc::clone(&spawned_thread),
                                     runtime_timeout: Some(runtime_timeout),
                                 }),
                                 ..Default::default()
                             },
                         )
                         .await;
-                    (item.item_id, result)
+                    (item.item_id, pending_attempt, spawned_thread.get().copied(), result)
                 })
             };
-            let mut spawns: FuturesUnordered<
-                futures::future::BoxFuture<
-                    'static,
-                    (String, Result<crate::agent::control::LiveAgent, CodexErr>),
-                >,
-            > = FuturesUnordered::new();
+            let mut spawns: FuturesUnordered<futures::future::BoxFuture<'static, SpawnResult>> =
+                FuturesUnordered::new();
             let mut reserved_rows = HashSet::new();
-            let mut failed_spawns = std::collections::VecDeque::<(String, CodexErr)>::new();
+            let mut failed_spawns = std::collections::VecDeque::new();
             let mut capacity_limited = false;
             loop {
-                if let Some((item_id, error)) = failed_spawns.pop_front() {
+                if let Some((item_id, pending_attempt, spawned_thread, error)) = failed_spawns.pop_front() {
                     if matches!(error, CodexErr::AgentLimitReached { .. }) {
                         capacity_limited = true;
                         reserved_rows.remove(&item_id);
@@ -511,13 +514,15 @@ async fn run_agent_job_loop(
                             return anyhow::Ok(false);
                         }
                         let message = format!("failed to spawn worker: {error}");
-                        if !db.mark_agent_job_item_spawn_failed(&job_id, &item_id, &message).await? {
-                            if !db.agent_job_is_owned_running(&job_id).await? {
-                                return Ok(false);
-                            }
-                            anyhow::bail!("{message}; item was no longer pending or bound to the worker");
+                        let spawned_thread = spawned_thread.map(|id: ThreadId| id.to_string());
+                        if db.mark_agent_job_item_spawn_failed(
+                            &job_id, &item_id, pending_attempt, spawned_thread.as_deref(), &message,
+                        ).await? {
+                            return Ok(true);
                         }
-                        Ok(true)
+                        // Another transition won. Do not fail the job or the new
+                        // attempt using this initializer's obsolete result.
+                        db.agent_job_is_owned_running(&job_id).await
                     };
                     tokio::pin!(settle);
                     let mut completed = Vec::new();
@@ -529,7 +534,7 @@ async fn run_agent_job_loop(
                         }
                     };
                     let mut subscribe = Vec::new();
-                    for (completed_id, result) in completed {
+                    for (completed_id, attempt, thread, result) in completed {
                         match result {
                             Ok(agent) => {
                                 reserved_rows.remove(&completed_id);
@@ -538,7 +543,7 @@ async fn run_agent_job_loop(
                                 });
                                 subscribe.push(agent.thread_id);
                             }
-                            Err(error) => failed_spawns.push_back((completed_id, error)),
+                            Err(error) => failed_spawns.push_back((completed_id, attempt, thread, error)),
                         }
                     }
                     reserved_rows.remove(&item_id);
@@ -572,7 +577,7 @@ async fn run_agent_job_loop(
                         }
                     };
                     let mut subscribe = Vec::new();
-                    for (item_id, result) in completed {
+                    for (item_id, attempt, thread, result) in completed {
                         match result {
                             Ok(agent) => {
                                 reserved_rows.remove(&item_id);
@@ -582,7 +587,7 @@ async fn run_agent_job_loop(
                                 subscribe.push(agent.thread_id);
                                 progressed = true;
                             }
-                            Err(error) => failed_spawns.push_back((item_id, error)),
+                            Err(error) => failed_spawns.push_back((item_id, attempt, thread, error)),
                         }
                     }
                     // Register every successful handoff even if admission failed.
@@ -638,7 +643,7 @@ async fn run_agent_job_loop(
                                 }
                             };
                             let mut subscribe = Vec::new();
-                            for (item_id, result) in completed {
+                            for (item_id, attempt, thread, result) in completed {
                                 match result {
                                     Ok(agent) => {
                                         reserved_rows.remove(&item_id);
@@ -648,7 +653,7 @@ async fn run_agent_job_loop(
                                         subscribe.push(agent.thread_id);
                                         progressed = true;
                                     }
-                                    Err(error) => failed_spawns.push_back((item_id, error)),
+                                    Err(error) => failed_spawns.push_back((item_id, attempt, thread, error)),
                                 }
                             }
                             // Register successes before either the error or stop path.
@@ -669,12 +674,12 @@ async fn run_agent_job_loop(
                         }
                     }
                 };
-                let Some((item_id, spawn_result)) = completion else {
+                let Some((item_id, attempt, thread, spawn_result)) = completion else {
                     break;
                 };
                 match spawn_result {
                     Err(error) => {
-                        failed_spawns.push_back((item_id, error));
+                        failed_spawns.push_back((item_id, attempt, thread, error));
                         continue;
                     }
                     Ok(agent) => {

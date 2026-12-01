@@ -553,8 +553,8 @@ async fn run_list(config: &Config, list_args: ListArgs) -> Result<()> {
         let json_entries: Vec<_> = entries
             .into_iter()
             .map(|(name, cfg)| {
-                let auth_status = auth_statuses
-                    .get(name.as_str())
+                let auth_entry = auth_statuses.get(name.as_str());
+                let auth_status = auth_entry
                     .map(|entry| McpAuthStatus::from(entry.auth_state))
                     .unwrap_or(McpAuthStatus::Unsupported);
                 let transport = match &cfg.transport {
@@ -588,7 +588,7 @@ async fn run_list(config: &Config, list_args: ListArgs) -> Result<()> {
                     }
                 };
 
-                serde_json::json!({
+                let mut entry = serde_json::json!({
                     "name": name,
                     "enabled": cfg.enabled,
                     "environment_id": cfg.environment_id,
@@ -604,7 +604,11 @@ async fn run_list(config: &Config, list_args: ListArgs) -> Result<()> {
                         .tool_timeout_sec
                         .map(|timeout| timeout.as_secs_f64()),
                     "auth_status": auth_status,
-                })
+                });
+                if let Some(error) = auth_entry.and_then(|entry| entry.auth_error()) {
+                    entry["auth_error"] = serde_json::Value::String(error.to_owned());
+                }
+                entry
             })
             .collect();
         let output = serde_json::to_string_pretty(&json_entries)?;
@@ -641,11 +645,11 @@ async fn run_list(config: &Config, list_args: ListArgs) -> Result<()> {
                     .filter(|value| !value.is_empty())
                     .unwrap_or_else(|| "-".to_string());
                 let status = format_mcp_status(cfg);
-                let auth_status = auth_statuses
-                    .get(name.as_str())
-                    .map(|entry| McpAuthStatus::from(entry.auth_state))
-                    .unwrap_or(McpAuthStatus::Unsupported)
-                    .to_string();
+                let auth_status = match auth_statuses.get(name.as_str()) {
+                    Some(entry) if entry.auth_error().is_some() => "Unavailable".to_string(),
+                    Some(entry) => McpAuthStatus::from(entry.auth_state).to_string(),
+                    None => McpAuthStatus::Unsupported.to_string(),
+                };
                 stdio_rows.push([
                     name.clone(),
                     command.clone(),
@@ -662,11 +666,11 @@ async fn run_list(config: &Config, list_args: ListArgs) -> Result<()> {
                 ..
             } => {
                 let status = format_mcp_status(cfg);
-                let auth_status = auth_statuses
-                    .get(name.as_str())
-                    .map(|entry| McpAuthStatus::from(entry.auth_state))
-                    .unwrap_or(McpAuthStatus::Unsupported)
-                    .to_string();
+                let auth_status = match auth_statuses.get(name.as_str()) {
+                    Some(entry) if entry.auth_error().is_some() => "Unavailable".to_string(),
+                    Some(entry) => McpAuthStatus::from(entry.auth_state).to_string(),
+                    None => McpAuthStatus::Unsupported.to_string(),
+                };
                 let bearer_token_display =
                     bearer_token_env_var.as_deref().unwrap_or("-").to_string();
                 http_rows.push([

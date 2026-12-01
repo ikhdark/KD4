@@ -23,6 +23,10 @@ pub struct ErrorLocation {
 
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error("policy source exceeds the 64 MiB limit")]
+    SourceTooLarge,
+    #[error("policy evaluation exceeds the limit of {0} Starlark ticks")]
+    EvaluationTooExpensive(u64),
     #[error("invalid decision: {0}")]
     InvalidDecision(String),
     #[error("invalid pattern element: {0}")]
@@ -32,8 +36,9 @@ pub enum Error {
     #[error("invalid rule: {0}")]
     InvalidRule(String),
     #[error(
-        "expected every example to match at least one rule. rules: {rules:?}; unmatched examples: \
-         {examples:?}"
+        "expected every example to match at least one rule. {}; first unmatched example: {}",
+        .rules.join(", "),
+        .examples.join(", ")
     )]
     ExampleDidNotMatch {
         rules: Vec<String>,

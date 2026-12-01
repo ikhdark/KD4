@@ -3,6 +3,9 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use codex_file_system::ExecutorFileSystem;
 use codex_file_system::FindUpErrorPolicy;
@@ -19,6 +22,7 @@ use tokio::time::timeout;
 
 use crate::DISABLED_HOOKS_PATH;
 use crate::GitSha;
+use crate::historical::GIT_ROUTING_ENV;
 pub use codex_protocol::protocol::GitInfo;
 
 /// Return `true` if the project folder specified by the `Config` is inside a
@@ -66,6 +70,8 @@ pub async fn get_git_repo_root_with_fs(
 
 /// Timeout for git commands to prevent freezing on large repositories
 const GIT_COMMAND_TIMEOUT: TokioDuration = TokioDuration::from_secs(5);
+const GIT_REMOTE_WORKFLOW_TIMEOUT: TokioDuration = TokioDuration::from_secs(30);
+const MAX_RECENT_COMMITS: usize = 1_000;
 const UNTRACKED_DIFF_CONCURRENCY: usize = 8;
 const MAX_DIFF_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
@@ -106,9 +112,9 @@ pub async fn collect_git_info(cwd: &Path) -> Option<GitInfo> {
 /// Discover a small repository context for callers that naturally own it.
 /// Standalone callers should continue to use [`collect_git_info`].
 pub async fn discover_repository_context(cwd: &Path) -> Option<RepositoryContext> {
-    // Starting git costs 20-30 ms on Windows, on every new thread outside a
-    // repository. Only GIT_DIR can make it succeed without a marker on the path.
-    if get_git_repo_root(cwd).is_none() && std::env::var_os("GIT_DIR").is_none() {
+    // Avoid starting Git outside a checkout; inspection ignores inherited
+    // repository-routing variables, including GIT_DIR.
+    if get_git_repo_root(cwd).is_none() {
         return None;
     }
     let output = run_git_command_with_timeout(
@@ -124,17 +130,31 @@ pub async fn discover_repository_context(cwd: &Path) -> Option<RepositoryContext
     if !output.status.success() {
         return None;
     }
-    let stdout = String::from_utf8(output.stdout).ok()?;
+    // Git writes raw path bytes with a newline delimiter. Keep the common
+    // one-process query; paths containing newlines require separate records.
+    let paths = output
+        .stdout
+        .split_inclusive(|byte| *byte == b'\n')
+        .map(parse_git_path_record)
+        .collect::<Option<Vec<_>>>();
+    let (repo_root, common_dir, worktree_git_dir) = match paths.as_deref() {
+        Some([root, common, worktree]) => (root.clone(), common.clone(), worktree.clone()),
+        _ => {
+            let (root, common, worktree) = tokio::join!(
+                read_git_identity_path(cwd, "--show-toplevel"),
+                read_git_identity_path(cwd, "--git-common-dir"),
+                read_git_identity_path(cwd, "--git-dir"),
+            );
+            (root?, common?, worktree?)
+        }
+    };
     let native_cwd = cwd.to_path_buf();
     let (repo_root, common_dir, worktree_git_dir) = tokio::task::spawn_blocking(move || {
-        let mut lines = stdout.lines();
-        let repo_root = resolve_git_identity_path(&native_cwd, lines.next()?)?;
-        let common_dir = resolve_git_identity_path(&native_cwd, lines.next()?)?;
-        let worktree_git_dir = resolve_git_identity_path(&native_cwd, lines.next()?)?;
-        if lines.next().is_some() {
-            return None;
-        }
-        Some((repo_root, common_dir, worktree_git_dir))
+        Some((
+            resolve_git_identity_path(&native_cwd, repo_root)?,
+            resolve_git_identity_path(&native_cwd, common_dir)?,
+            resolve_git_identity_path(&native_cwd, worktree_git_dir)?,
+        ))
     })
     .await
     .ok()??;
@@ -147,8 +167,23 @@ pub async fn discover_repository_context(cwd: &Path) -> Option<RepositoryContext
     })
 }
 
-fn resolve_git_identity_path(cwd: &Path, output: &str) -> Option<PathBuf> {
-    let path = PathBuf::from(output.trim());
+async fn read_git_identity_path(cwd: &Path, flag: &str) -> Option<PathBuf> {
+    let output = run_git_command_with_timeout(&["rev-parse", flag], cwd).await?;
+    output.status.success().then_some(())?;
+    parse_git_path_record(&output.stdout)
+}
+
+fn parse_git_path_record(output: &[u8]) -> Option<PathBuf> {
+    let path = output.strip_suffix(b"\n")?;
+    #[cfg(windows)]
+    let path = path.strip_suffix(b"\r").unwrap_or(path);
+    if path.is_empty() {
+        return None;
+    }
+    os_string_from_git_bytes(path).map(PathBuf::from)
+}
+
+fn resolve_git_identity_path(cwd: &Path, path: PathBuf) -> Option<PathBuf> {
     let path = if path.is_absolute() {
         path
     } else {
@@ -407,22 +442,29 @@ pub struct CommitLogEntry {
     pub subject: String,
 }
 
-/// Return the last `limit` commits reachable from HEAD for the current branch.
+/// Return at most `limit` (capped at 1,000) commits reachable from HEAD.
 /// Each entry contains the SHA, commit timestamp (seconds), and subject line.
-/// Returns an empty vector if not in a git repo or on error/timeout.
+/// Returns an empty vector for a zero limit, outside a repository, or on error/timeout.
 pub async fn recent_commits(cwd: &Path, limit: usize) -> Vec<CommitLogEntry> {
-    let fmt = "%H%x1f%ct%x1f%s"; // <sha> <US> <commit_time> <US> <subject>
-    let limit_arg = (limit > 0).then(|| limit.to_string());
-    let mut args: Vec<String> = vec!["log".to_string()];
-    if let Some(n) = &limit_arg {
-        args.push("-n".to_string());
-        args.push(n.clone());
+    if limit == 0 {
+        return Vec::new();
     }
-    args.push(format!("--pretty=format:{fmt}"));
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    // The captured log result already supplies the quiet repository/error
-    // discriminator, without a separate membership subprocess.
-    let Some(log_out) = run_git_command_with_timeout(&arg_refs, cwd).await else {
+    let limit = limit.min(MAX_RECENT_COMMITS).to_string();
+    let args = [
+        "log",
+        "-n",
+        &limit,
+        "--no-show-signature",
+        "--no-notes",
+        "--no-decorate",
+        "--no-color",
+        "--no-patch",
+        "--encoding=UTF-8",
+        "--pretty=format:%H%x1f%ct%x1f%s",
+    ];
+    // The log result supplies the repository/error discriminator without a
+    // separate membership subprocess.
+    let Some(log_out) = run_git_command_with_timeout(&args, cwd).await else {
         return Vec::new();
     };
     if !log_out.status.success() {
@@ -451,20 +493,45 @@ pub async fn recent_commits(cwd: &Path, limit: usize) -> Vec<CommitLogEntry> {
 }
 
 /// Returns the closest git sha to HEAD that is on a remote as well as the diff to that sha.
+/// Configured clean filters and submodule worktree-dirtiness checks are disabled;
+/// Git's built-in normalization and submodule commit differences still apply.
+/// If the complete patch exceeds the capture limit, returns `None` rather than a partial patch.
 pub async fn git_diff_to_remote(cwd: &Path) -> Option<GitDiffToRemote> {
+    git_diff_to_remote_result(cwd).await.ok()
+}
+
+/// Distinguish bounded omission and timeout from an unavailable comparison.
+pub async fn git_diff_to_remote_result(cwd: &Path) -> Result<GitDiffToRemote, &'static str> {
+    timeout(GIT_REMOTE_WORKFLOW_TIMEOUT, git_diff_to_remote_inner(cwd))
+        .await
+        .map_err(|_| "Git remote comparison exceeded its operation deadline; no diff returned")?
+}
+
+async fn git_diff_to_remote_inner(cwd: &Path) -> Result<GitDiffToRemote, &'static str> {
     // Tracked diffs cover the whole repository with root-relative paths, while untracked
     // listings cover only the command directory with paths relative to it. Run from the root.
-    let root = get_git_repo_root(cwd)?;
+    let cwd = cwd.to_path_buf();
+    let root = tokio::task::spawn_blocking(move || get_git_repo_root(&cwd))
+        .await
+        .ok()
+        .flatten()
+        .ok_or("Git repository root unavailable")?;
+    let remotes = get_git_remotes(&root).await.ok_or("Git remote inventory unavailable")?;
+    let base_sha = find_closest_sha(&root, &remotes)
+        .await
+        .ok_or("Git remote comparison base unavailable")?;
+    let capture_limit_hit = AtomicBool::new(false);
+    let diff = diff_against_sha(&root, &base_sha, &capture_limit_hit)
+        .await
+        .ok_or_else(|| {
+            if capture_limit_hit.load(Ordering::Relaxed) {
+                "Git remote patch exceeded its bounded capture (16 MiB total patch or per-command diagnostics); no partial diff returned"
+            } else {
+                "Git remote patch unavailable; no diff returned"
+            }
+        })?;
 
-    let remotes = get_git_remotes(&root).await?;
-    let branches = branch_ancestry(&root, &remotes).await;
-    let base_sha = find_closest_sha(&root, &branches, &remotes).await?;
-    let diff = diff_against_sha(&root, &base_sha).await?;
-
-    Some(GitDiffToRemote {
-        sha: base_sha,
-        diff,
-    })
+    Ok(GitDiffToRemote { sha: base_sha, diff })
 }
 
 /// Run a git command with a timeout to prevent blocking on large repositories
@@ -525,31 +592,114 @@ async fn run_git_command_with_timeout_os_from(
     cwd: &Path,
     fsmonitor: crate::FsmonitorOverride,
 ) -> Option<std::process::Output> {
-    run_git_command_with_timeout_os_from_limited(
-        git, args, cwd, fsmonitor, crate::operations::DEFAULT_GIT_OUTPUT_LIMIT,
-    ).await
+    run_git_command_with_options(
+        git,
+        args,
+        cwd,
+        fsmonitor,
+        crate::operations::DEFAULT_GIT_OUTPUT_LIMIT,
+        GitInspectionOptions::default(),
+    )
+    .await
 }
 
-async fn run_git_command_with_timeout_os_from_limited(
+#[derive(Clone, Copy, Default)]
+struct GitInspectionOptions<'a> {
+    index: Option<&'a Path>,
+    config: &'a [(OsString, &'static str)],
+    safe_directory: Option<&'a Path>,
+    stdout_budget: Option<&'a AtomicUsize>,
+    capture_limit_hit: Option<&'a AtomicBool>,
+}
+
+async fn run_git_command_with_options(
     git: &Path,
     args: &[OsString],
     cwd: &Path,
     fsmonitor: crate::FsmonitorOverride,
     stdout_limit: usize,
+    options: GitInspectionOptions<'_>,
 ) -> Option<std::process::Output> {
-    let command_args = git_inspection_args_os(args, fsmonitor, None);
-    let output = run_git_command_attempt(git, &command_args, cwd, fsmonitor, stdout_limit).await?;
-    let Some(retry_args) = safe_directory_retry_args_os(
-        args,
-        cwd,
-        fsmonitor,
-        output.status.success(),
-        &output.stderr,
-    ) else {
-        return Some(output);
-    };
+    let command_args = git_inspection_args_os(args, fsmonitor, options.safe_directory);
+    let mut reservation = GitOutputReservation::new(options.stdout_budget);
+    let mut output = run_git_command_attempt_with_options(
+        git, &command_args, cwd, fsmonitor, stdout_limit, options, &mut reservation,
+    )
+    .await?;
+    if options.safe_directory.is_none()
+        && let Some(retry_args) = safe_directory_retry_args_os(
+            args,
+            cwd,
+            fsmonitor,
+            output.status.success(),
+            &output.stderr,
+        )
+    {
+        drop(output);
+        reservation.release();
+        output = run_git_command_attempt_with_options(
+            git, &retry_args, cwd, fsmonitor, stdout_limit, options, &mut reservation,
+        )
+        .await?;
+    }
+    reservation.commit();
+    Some(output)
+}
 
-    run_git_command_attempt(git, &retry_args, cwd, fsmonitor, stdout_limit).await
+// Hold aggregate stdout capacity while bytes are captured. An abandoned
+// attempt returns its reservation; a returned result is counted until the
+// operation drops the shared counter.
+struct GitOutputReservation<'a> {
+    remaining: Option<&'a AtomicUsize>,
+    covered: usize,
+}
+
+impl<'a> GitOutputReservation<'a> {
+    fn new(remaining: Option<&'a AtomicUsize>) -> Self {
+        Self {
+            remaining,
+            covered: 0,
+        }
+    }
+
+    fn cover_size(&mut self, total: usize) -> std::io::Result<()> {
+        let extra = total.saturating_sub(self.covered);
+        if extra != 0 {
+            if let Some(remaining) = self.remaining {
+                remaining
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                        left.checked_sub(extra)
+                    })
+                    .map_err(|_| git_output_limit_error())?;
+            }
+            self.covered = total;
+        }
+        Ok(())
+    }
+
+    fn release(&mut self) {
+        let covered = std::mem::take(&mut self.covered);
+        if let Some(remaining) = self.remaining {
+            remaining.fetch_add(covered, Ordering::Relaxed);
+        }
+    }
+
+    fn commit(&mut self) {
+        self.covered = 0;
+    }
+}
+
+impl Drop for GitOutputReservation<'_> {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+fn git_output_limit_error() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "Git output exceeds the supported capture limit",
+    )
 }
 
 fn safe_directory_retry_args_os(
@@ -637,29 +787,66 @@ async fn run_git_command_attempt(
     fsmonitor: crate::FsmonitorOverride,
     stdout_limit: usize,
 ) -> Option<std::process::Output> {
+    let mut reservation = GitOutputReservation::new(None);
+    run_git_command_attempt_with_options(
+        git,
+        args,
+        cwd,
+        fsmonitor,
+        stdout_limit,
+        GitInspectionOptions::default(),
+        &mut reservation,
+    )
+    .await
+}
+
+async fn run_git_command_attempt_with_options(
+    git: &Path,
+    args: &[OsString],
+    cwd: &Path,
+    fsmonitor: crate::FsmonitorOverride,
+    stdout_limit: usize,
+    options: GitInspectionOptions<'_>,
+    reservation: &mut GitOutputReservation<'_>,
+) -> Option<std::process::Output> {
     let mut command = Command::new(git);
-    for name in [
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CEILING_DIRECTORIES", "GIT_COMMON_DIR",
-        "GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_DIR",
-        "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_GRAFT_FILE", "GIT_IMPLICIT_WORK_TREE",
-        "GIT_INDEX_FILE", "GIT_NAMESPACE", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX",
-        "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE", "GIT_WORK_TREE",
-    ] {
+    for &name in GIT_ROUTING_ENV {
         command.env_remove(name);
+    }
+    if let Some(index) = options.index {
+        command.env("GIT_INDEX_FILE", index);
+    }
+    if !options.config.is_empty() {
+        // Unlike -c key=value, the numbered environment keys preserve a
+        // driver name containing '='.
+        for (slot, (key, value)) in options.config.iter().enumerate() {
+            command.env(format!("GIT_CONFIG_KEY_{slot}"), key);
+            command.env(format!("GIT_CONFIG_VALUE_{slot}"), value);
+        }
+        command.env("GIT_CONFIG_COUNT", options.config.len().to_string());
     }
     command
         .env("GIT_OPTIONAL_LOCKS", "0")
         .args(args)
         .current_dir(cwd)
-        .kill_on_drop(true);
-    command
+        .kill_on_drop(true)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let result = timeout(GIT_COMMAND_TIMEOUT, run_git_child(command, fsmonitor, stdout_limit)).await;
+    let result = timeout(
+        GIT_COMMAND_TIMEOUT,
+        run_git_child(command, fsmonitor, stdout_limit, reservation),
+    )
+    .await;
 
     match result {
         Ok(Ok(output)) => Some(output),
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::InvalidData => {
+            if let Some(limit_hit) = options.capture_limit_hit {
+                limit_hit.store(true, Ordering::Relaxed);
+            }
+            None
+        }
         _ => None, // Timeout or error
     }
 }
@@ -691,12 +878,13 @@ impl Drop for GitInspectionRoot {
 
 /// Runs the prepared Git child inside a Windows Job so descendants such as
 /// clean filters and remote helpers end with the command on timeout or
-/// cancellation. Other platforms keep the plain kill-on-drop child.
+/// cancellation.
 #[cfg(windows)]
 async fn run_git_child(
     mut command: Command,
     fsmonitor: crate::FsmonitorOverride,
     stdout_limit: usize,
+    reservation: &mut GitOutputReservation<'_>,
 ) -> std::io::Result<std::process::Output> {
     command.creation_flags(codex_utils_pty::WINDOWS_CREATE_SUSPENDED);
     let managed = codex_utils_pty::ManagedRootProcess::reserve_with_reclaim().await?;
@@ -748,8 +936,22 @@ async fn run_git_child(
             status = child.wait() => break status?,
             _ = tokio::time::sleep(TokioDuration::from_millis(10)) => {
                 crate::operations::check_git_output_limits(&stdout, &stderr, stdout_limit)?;
+                if reservation.remaining.is_some() {
+                    reservation.cover_size(stdout.metadata()?.len() as usize)?;
+                }
             }
         }
+    };
+    let stdout_limit = if reservation.remaining.is_some() {
+        crate::operations::check_git_output_limits(&stdout, &stderr, stdout_limit)?;
+        let captured = stdout.metadata()?.len();
+        if captured > stdout_limit as u64 {
+            return Err(git_output_limit_error());
+        }
+        reservation.cover_size(captured as usize)?;
+        reservation.covered
+    } else {
+        stdout_limit
     };
     let output = tokio::task::spawn_blocking(move || {
         crate::operations::read_git_output(stdout, stderr, status, stdout_limit)
@@ -773,13 +975,103 @@ async fn run_git_child(
     Ok(output)
 }
 
+#[cfg(unix)]
+struct UnixGitGroup(Option<u32>);
+
+#[cfg(unix)]
+impl Drop for UnixGitGroup {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0.take() {
+            let _ = codex_utils_pty::process_group::kill_process_group(pid);
+        }
+    }
+}
+
 #[cfg(not(windows))]
 async fn run_git_child(
     mut command: Command,
-    _fsmonitor: crate::FsmonitorOverride,
-    _stdout_limit: usize,
+    fsmonitor: crate::FsmonitorOverride,
+    stdout_limit: usize,
+    reservation: &mut GitOutputReservation<'_>,
 ) -> std::io::Result<std::process::Output> {
-    command.output().await
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command.spawn()?;
+    // Declare after the child so a cancelled future signals the group before
+    // Tokio drops/kills/reaps the owned child.
+    #[cfg(unix)]
+    let mut group = UnixGitGroup(child.id());
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::other("missing Git stdout"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| std::io::Error::other("missing Git stderr"))?;
+    let mut stderr_reservation = GitOutputReservation::new(None);
+    let stdout = read_git_pipe(stdout, stdout_limit, reservation);
+    let stderr = read_git_pipe(stderr, 1024 * 1024, &mut stderr_reservation);
+
+    #[cfg(unix)]
+    let (status, stdout, stderr) = {
+        let pid = group
+            .0
+            .ok_or_else(|| std::io::Error::other("missing Git process id"))?;
+        let observe = async {
+            let result = codex_utils_pty::process_group::wait_for_exit_without_reaping(pid).await;
+            if result.is_err() {
+                // An unobservable PID is no longer safe to signal numerically.
+                group.0 = None;
+            }
+            result
+        };
+        let ((), stdout, stderr) = tokio::try_join!(observe, stdout, stderr)?;
+        if fsmonitor == crate::FsmonitorOverride::BuiltIn {
+            // A completed capture may have started Git's built-in daemon.
+            // Cancellation and limit failures never reach this point.
+            group.0 = None;
+        }
+        // Finish any remaining ordinary descendants before releasing the PID.
+        drop(group);
+        (child.wait().await?, stdout, stderr)
+    };
+    #[cfg(not(unix))]
+    let (status, stdout, stderr) = {
+        let _ = fsmonitor;
+        tokio::try_join!(child.wait(), stdout, stderr)?
+    };
+
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+#[cfg(not(windows))]
+async fn read_git_pipe(
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+    limit: usize,
+    reservation: &mut GitOutputReservation<'_>,
+) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+
+    let mut bytes = Vec::new();
+    let mut chunk = [0_u8; 8192];
+    loop {
+        let available = chunk.len().min(limit.saturating_sub(bytes.len()) + 1);
+        let len = reader.read(&mut chunk[..available]).await?;
+        if len == 0 {
+            return Ok(bytes);
+        }
+        let total = bytes.len() + len;
+        if total > limit {
+            return Err(git_output_limit_error());
+        }
+        reservation.cover_size(total)?;
+        bytes.extend_from_slice(&chunk[..len]);
+    }
 }
 
 async fn get_git_remotes(cwd: &Path) -> Option<Vec<String>> {
@@ -841,8 +1133,13 @@ async fn get_default_branch(cwd: &Path, remotes: &[String]) -> Option<String> {
 /// `master`. Returns `None` when the information cannot be determined, for
 /// example when the current directory is not inside a Git repository.
 pub async fn default_branch_name(cwd: &Path) -> Option<String> {
-    let remotes = get_git_remotes(cwd).await.unwrap_or_default();
-    get_default_branch(cwd, &remotes).await
+    timeout(GIT_REMOTE_WORKFLOW_TIMEOUT, async {
+        let remotes = get_git_remotes(cwd).await.unwrap_or_default();
+        get_default_branch(cwd, &remotes).await
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Attempt to determine the repository's default branch name from local branches.
@@ -867,229 +1164,360 @@ async fn get_default_branch_local(cwd: &Path) -> Option<String> {
     None
 }
 
-/// Build an ancestry of branches starting at the current branch and ending at the
-/// repository's default branch (if determinable)..
-async fn branch_ancestry(cwd: &Path, remotes: &[String]) -> Vec<String> {
-    // Discover current branch (ignore detached HEAD by treating it as None)
-    let current_branch = run_git_command_with_timeout(&["rev-parse", "--abbrev-ref", "HEAD"], cwd)
-        .await
-        .and_then(|o| {
-            if o.status.success() {
-                String::from_utf8(o.stdout).ok()
-            } else {
-                None
-            }
-        })
-        .map(|s| s.trim().to_string())
-        .filter(|s| s != "HEAD");
-
-    // Discover default branch
-    let default_branch = get_default_branch(cwd, remotes).await;
-
-    let mut ancestry: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    if let Some(cb) = current_branch.clone() {
-        seen.insert(cb.clone());
-        ancestry.push(cb);
-    }
-    if let Some(db) = default_branch
-        && !seen.contains(&db)
-    {
-        seen.insert(db.clone());
-        ancestry.push(db);
-    }
-
-    // Expand candidates: include any remote branches that already contain HEAD.
-    // This addresses cases where we're on a new local-only branch forked from a
-    // remote branch that isn't the repository default. We prioritize remotes in
-    // the order returned by get_git_remotes (origin first).
-    for remote in remotes {
-        if let Some(output) = run_git_command_with_timeout(
-            &[
-                "for-each-ref",
-                "--format=%(refname:short)",
-                "--contains=HEAD",
-                &format!("refs/remotes/{remote}"),
-            ],
-            cwd,
-        )
-        .await
-            && output.status.success()
-            && let Ok(text) = String::from_utf8(output.stdout)
-        {
-            for line in text.lines() {
-                let short = line.trim();
-                // Expect format like: "origin/feature"; extract the branch path after "remote/"
-                if let Some(stripped) = short.strip_prefix(&format!("{remote}/"))
-                    && !stripped.is_empty()
-                    && stripped != "HEAD"
-                    && !seen.contains(stripped)
-                {
-                    seen.insert(stripped.to_string());
-                    ancestry.push(stripped.to_string());
-                }
-            }
-        }
-    }
-
-    ancestry
-}
-
-// Helper for a single branch: return its merge base with the first matching
-// remote ref and the number of local commits since that base. The first item
-// is None if the branch is not present on any remote. Returns None if Git could
-// not be queried because of process errors or timeouts.
-async fn branch_merge_base_and_distance(
+/// Discover configured remote branches that contain or are reachable from the
+/// pinned HEAD. Ask Git once per ancestry direction rather than once per remote.
+async fn remote_refs_by_ancestry(
     cwd: &Path,
-    branch: &str,
-    remotes: &[String],
-) -> Option<(Option<GitSha>, usize)> {
-    if branch == "HEAD" {
-        return Some((None, 0));
+    head: &str,
+    relation: &str,
+) -> Option<BTreeMap<String, String>> {
+    let relation = format!("--{relation}={head}");
+    let output = run_git_command_with_timeout(
+        &[
+            "for-each-ref",
+            "--sort=refname",
+            "--format=%(refname)%09%(objectname)",
+            &relation,
+            "refs/remotes",
+        ],
+        cwd,
+    )
+    .await?;
+    if !output.status.success() {
+        return None;
     }
-
-    // Try the first remote ref that exists for this branch (origin prioritized
-    // by the caller) and shares history with HEAD.
-    for remote in remotes {
-        let remote_ref = format!("refs/remotes/{remote}/{branch}");
-        // merge-base already rejects missing refs and unrelated histories.
-        // Avoid a separate process that verifies the same ref first.
-        let merge_base_output =
-            run_git_command_with_timeout(&["merge-base", "HEAD", &remote_ref], cwd).await?;
-        if !merge_base_output.status.success() {
-            continue;
-        }
-        let Ok(merge_base_text) = String::from_utf8(merge_base_output.stdout) else {
-            return None;
-        };
-        let merge_base = GitSha::new(merge_base_text.trim());
-
-        let range = format!("{}..HEAD", merge_base.0);
-        let count_output =
-            run_git_command_with_timeout(&["rev-list", "--count", &range], cwd).await?;
-        if !count_output.status.success() {
-            return None;
-        }
-        let Ok(distance_text) = String::from_utf8(count_output.stdout) else {
-            return None;
-        };
-        let Ok(distance) = distance_text.trim().parse::<usize>() else {
-            return None;
-        };
-
-        return Some((Some(merge_base), distance));
-    }
-
-    Some((None, 0))
+    String::from_utf8(output.stdout)
+        .ok()?
+        .lines()
+        .map(|line| {
+            let (reference, oid) = line.split_once('\t')?;
+            crate::historical::valid_oid(oid).then(|| (reference.to_string(), oid.to_string()))
+        })
+        .collect()
 }
 
-// Finds the closest merge base between HEAD and any matching remote branch.
-async fn find_closest_sha(cwd: &Path, branches: &[String], remotes: &[String]) -> Option<GitSha> {
-    // A sha and how many commits away from HEAD it is.
-    let mut closest_sha: Option<(GitSha, usize)> = None;
-    for branch in branches {
-        let Some((maybe_remote_sha, distance)) =
-            branch_merge_base_and_distance(cwd, branch, remotes).await
-        else {
-            continue;
-        };
-        let Some(remote_sha) = maybe_remote_sha else {
-            // Preserve existing behavior: skip branches that are not present on a remote.
-            continue;
-        };
-        // Distances cannot be negative, and ties retain the first branch.
-        // No later candidate can improve a zero-distance result.
-        if distance == 0 {
-            return Some(remote_sha);
-        }
-        match &closest_sha {
-            None => closest_sha = Some((remote_sha, distance)),
-            Some((_, best_distance)) if distance < *best_distance => {
-                closest_sha = Some((remote_sha, distance));
-            }
-            _ => {}
-        }
-    }
-    closest_sha.map(|(sha, _)| sha)
+fn branch_on_remote<'a>(reference: &'a str, prefix: &str) -> Option<&'a str> {
+    let branch = reference.strip_prefix(prefix)?;
+    (!branch.is_empty() && branch != "HEAD").then_some(branch)
 }
 
-async fn diff_against_sha(cwd: &Path, sha: &GitSha) -> Option<String> {
-    let git = crate::git_executable_async().await;
-    let fsmonitor = detect_local_fsmonitor_override(git, cwd).await;
-    let diff_args = ["diff", "--no-textconv", "--no-ext-diff", &sha.0]
-        .into_iter().map(OsString::from).collect::<Vec<_>>();
-    let untracked_args = ["ls-files", "-z", "--others", "--exclude-standard"]
-        .into_iter().map(OsString::from).collect::<Vec<_>>();
-    // Independent read-only prerequisites share the existing bounded runner.
-    // Both complete before ordered patch assembly; neither observation is cached.
-    let (output, untracked_output) = tokio::join!(
-        run_git_command_with_timeout_os_from_limited(git, &diff_args, cwd, fsmonitor, MAX_DIFF_OUTPUT_BYTES),
-        run_git_command_with_timeout_os_from_limited(git, &untracked_args, cwd, fsmonitor, MAX_DIFF_OUTPUT_BYTES),
+// Keep current branch, default, then additional branches; remotes stay
+// origin-first within a branch. Strictly smaller distance wins, preserving
+// deterministic preference for equal-distance merge bases.
+async fn find_closest_sha(cwd: &Path, remotes: &[String]) -> Option<GitSha> {
+    if remotes.is_empty() {
+        return None;
+    }
+    let output = run_git_command_with_timeout(
+        &["rev-parse", "HEAD", "--abbrev-ref", "HEAD"],
+        cwd,
+    )
+    .await?;
+    output.status.success().then_some(())?;
+    let head_info = String::from_utf8(output.stdout).ok()?;
+    let mut head_fields = head_info.lines();
+    let head = head_fields.next()?;
+    let current_branch = head_fields.next()?.trim();
+    if !crate::historical::valid_oid(head) || head_fields.next().is_some() {
+        return None;
+    }
+
+    let prefixes = remotes
+        .iter()
+        .map(|remote| format!("refs/remotes/{remote}/"))
+        .collect::<Vec<_>>();
+    let containing = remote_refs_by_ancestry(cwd, head, "contains").await?;
+    if containing.keys().any(|reference| {
+        prefixes
+            .iter()
+            .any(|prefix| branch_on_remote(reference, prefix).is_some())
+    }) {
+        // The pinned HEAD is itself the merge base. All zero-distance
+        // candidates return the same SHA; no branch tie or walk remains.
+        return Some(GitSha::new(head));
+    }
+
+    let (default_branch, merged) = tokio::join!(
+        get_default_branch(cwd, remotes),
+        remote_refs_by_ancestry(cwd, head, "merged"),
     );
-    let output = output?;
-    // 0 is success and no diff.
-    // 1 is success but there is a diff.
-    let exit_ok = output.status.code().is_some_and(|c| c == 0 || c == 1);
-    if !exit_ok {
-        return None;
+    let merged = merged?;
+    let mut branches = Vec::new();
+    let mut seen = HashSet::new();
+    let mut add_branch = |branch: &str| {
+        if !branch.is_empty() && branch != "HEAD" && seen.insert(branch.to_string()) {
+            branches.push(branch.to_string());
+        }
+    };
+    add_branch(current_branch);
+    if let Some(default_branch) = default_branch.as_deref() {
+        add_branch(default_branch);
     }
-    if output.stdout.len() > MAX_DIFF_OUTPUT_BYTES {
-        return None;
-    }
-    let mut diff = String::from_utf8(output.stdout).ok()?;
-
-    let untracked_output = untracked_output?;
-    if !untracked_output.status.success() {
-        return None;
-    }
-    if untracked_output.stdout.len() > MAX_DIFF_OUTPUT_BYTES {
-        return None;
-    }
-    let untracked = parse_nul_terminated_paths(untracked_output.stdout)?;
-
-    if !untracked.is_empty() {
-        // Use platform-appropriate null device and guard paths with `--`.
-        let null_device = OsString::from("NUL");
-        let futures = untracked.into_iter().map(|file| {
-            let args = vec![
-                OsString::from("diff"),
-                OsString::from("--no-textconv"),
-                OsString::from("--no-ext-diff"),
-                OsString::from("--binary"),
-                OsString::from("--no-index"),
-                // -- ensures that filenames that start with - are not treated as options.
-                OsString::from("--"),
-                null_device.clone(),
-                file,
-            ];
-            async move {
-                run_git_command_with_timeout_os_from_limited(
-                    git, &args, cwd, fsmonitor, MAX_DIFF_OUTPUT_BYTES,
-                ).await
-            }
-        });
-        let mut results = stream::iter(futures).buffered(UNTRACKED_DIFF_CONCURRENCY);
-        while let Some(extra) = results.next().await {
-            let extra = extra?;
-            if !extra
-                .status
-                .code()
-                .is_some_and(|code| code == 0 || code == 1)
-            {
-                return None;
-            }
-            let new_len = diff.len().checked_add(extra.stdout.len())?;
-            if new_len > MAX_DIFF_OUTPUT_BYTES {
-                return None;
-            }
-            diff.push_str(&String::from_utf8(extra.stdout).ok()?);
+    for prefix in &prefixes {
+        for (reference, _) in merged.range(prefix.clone()..) {
+            let Some(branch) = reference.strip_prefix(prefix.as_str()) else {
+                break;
+            };
+            add_branch(branch);
         }
     }
 
+    let mut closest = None::<(String, usize)>;
+    let mut distances = BTreeMap::<String, usize>::new();
+    for branch in branches {
+        for prefix in &prefixes {
+            let reference = format!("{prefix}{branch}");
+            let base = match merged.get(&reference) {
+                Some(ancestor) => ancestor.clone(),
+                None => {
+                    let Some(output) =
+                        run_git_command_with_timeout(&["merge-base", head, &reference], cwd).await
+                    else {
+                        continue;
+                    };
+                    if !output.status.success() {
+                        // The branch may be absent or have unrelated history.
+                        continue;
+                    }
+                    let text = String::from_utf8(output.stdout).ok()?;
+                    let oid = text.trim();
+                    if !crate::historical::valid_oid(oid) {
+                        return None;
+                    }
+                    oid.to_string()
+                }
+            };
+            // A ref can move since the containment query; compare the actual
+            // merge base with the original HEAD before counting distance.
+            if base == head {
+                return Some(GitSha::new(head));
+            }
+            let distance = if let Some(distance) = distances.get(&base) {
+                *distance
+            } else {
+                let range = format!("{base}..{head}");
+                let Some(output) =
+                    run_git_command_with_timeout(&["rev-list", "--count", &range], cwd).await
+                else {
+                    continue;
+                };
+                if !output.status.success() {
+                    continue;
+                }
+                let text = String::from_utf8(output.stdout).ok()?;
+                let distance = text.trim().parse::<usize>().ok()?;
+                distances.insert(base.clone(), distance);
+                distance
+            };
+            if closest.as_ref().is_none_or(|(_, best)| distance < *best) {
+                closest = Some((base, distance));
+            }
+        }
+    }
+    closest.map(|(sha, _)| GitSha::new(&sha))
+}
+
+async fn remote_diff_filter_config(git: &Path, cwd: &Path) -> Option<Vec<(OsString, &'static str)>> {
+    let args = [
+        "config",
+        "--null",
+        "--includes",
+        "--get-regexp",
+        r"^filter\..*\.(clean|process|required)$",
+    ]
+    .map(OsString::from);
+    // A raw config query can otherwise silently omit a dubious repository's
+    // local configuration. Match the exact checkout that passive inspection
+    // is already allowed to read; never use a global safe.directory wildcard.
+    let safe_directory = std::path::absolute(cwd).ok()?;
+    let output = run_git_command_with_options(
+        git,
+        &args,
+        cwd,
+        crate::FsmonitorOverride::Disabled,
+        1024 * 1024,
+        GitInspectionOptions {
+            safe_directory: Some(&safe_directory),
+            ..GitInspectionOptions::default()
+        },
+    )
+    .await?;
+    if output.status.code() == Some(1) && output.stdout.is_empty() && output.stderr.is_empty() {
+        return Some(Vec::new());
+    }
+    if !output.status.success() {
+        return None;
+    }
+    let config = output.stdout.strip_suffix(b"\0")?;
+    let mut overrides = BTreeMap::new();
+    for entry in config.split(|byte| *byte == 0) {
+        let key = entry.split(|byte| *byte == b'\n').next()?;
+        let value = if key.ends_with(b".required") {
+            "false"
+        } else if key.ends_with(b".clean") || key.ends_with(b".process") {
+            ""
+        } else {
+            return None;
+        };
+        overrides.insert(os_string_from_git_bytes(key)?, value);
+    }
+    Some(overrides.into_iter().collect())
+}
+
+async fn remote_diff_private_index(
+    git: &Path,
+    cwd: &Path,
+) -> Option<(tempfile::TempDir, PathBuf)> {
+    let output = run_git_command_with_options(
+        git,
+        &["rev-parse", "--git-path", "index"].map(OsString::from),
+        cwd,
+        crate::FsmonitorOverride::Disabled,
+        32 * 1024,
+        GitInspectionOptions::default(),
+    )
+    .await?;
+    output.status.success().then_some(())?;
+    let live = cwd.join(parse_git_path_record(&output.stdout)?);
+    tokio::task::spawn_blocking(move || {
+        let directory = tempfile::tempdir().ok()?;
+        let copy = directory.path().join("index");
+        match std::fs::File::open(live) {
+            Ok(mut source) => {
+                let modified = source.metadata().ok()?.modified().ok()?;
+                let mut target = std::fs::File::create(&copy).ok()?;
+                std::io::copy(&mut source, &mut target).ok()?;
+                // Git uses the index mtime to identify racily-clean entries.
+                target
+                    .set_times(std::fs::FileTimes::new().set_modified(modified))
+                    .ok()?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+        Some((directory, copy))
+    })
+    .await
+    .ok()?
+}
+
+async fn diff_against_sha(
+    cwd: &Path,
+    sha: &GitSha,
+    capture_limit_hit: &AtomicBool,
+) -> Option<String> {
+    let git = crate::git_executable_async().await;
+    let (fsmonitor, filters, private_index) = tokio::join!(
+        detect_local_fsmonitor_override(git, cwd),
+        remote_diff_filter_config(git, cwd),
+        remote_diff_private_index(git, cwd),
+    );
+    let mut filters = filters?;
+    // Never publish shared-index objects from a private rewrite; EOL
+    // warnings alone are not part of the returned patch.
+    filters.push((OsString::from("core.splitIndex"), "false"));
+    filters.push((OsString::from("core.safecrlf"), "false"));
+    let (_private_directory, private_index) = private_index?;
+    let remaining = AtomicUsize::new(MAX_DIFF_OUTPUT_BYTES);
+    let patch_options = GitInspectionOptions {
+        index: Some(&private_index),
+        config: &filters,
+        stdout_budget: Some(&remaining),
+        capture_limit_hit: Some(capture_limit_hit),
+        ..GitInspectionOptions::default()
+    };
+    let tracked_args = [
+        "diff",
+        "--no-textconv",
+        "--no-ext-diff",
+        "--no-color",
+        // Do not run a submodule's own worktree inspection and filters.
+        "--ignore-submodules=dirty",
+        &sha.0,
+        "--",
+    ]
+    .map(OsString::from);
+    let untracked_args = ["ls-files", "-z", "--others", "--exclude-standard"].map(OsString::from);
+    let (tracked, untracked) = tokio::join!(
+        run_git_command_with_options(
+            git,
+            &tracked_args,
+            cwd,
+            fsmonitor,
+            MAX_DIFF_OUTPUT_BYTES,
+            patch_options,
+        ),
+        run_git_command_with_options(
+            git,
+            &untracked_args,
+            cwd,
+            fsmonitor,
+            MAX_DIFF_OUTPUT_BYTES,
+            GitInspectionOptions {
+                index: patch_options.index,
+                ..GitInspectionOptions::default()
+            },
+        ),
+    );
+    let tracked = tracked?;
+    if !capture_diff_succeeded(&tracked) {
+        return None;
+    }
+    let mut diff = String::from_utf8(tracked.stdout).ok()?;
+
+    let untracked = untracked?;
+    if !untracked.status.success() {
+        return None;
+    }
+    let untracked = parse_nul_terminated_paths(untracked.stdout)?;
+    let futures = untracked.into_iter().enumerate().map(|(index, file)| async move {
+        let args = [
+            OsString::from("diff"),
+            OsString::from("--no-textconv"),
+            OsString::from("--no-ext-diff"),
+            OsString::from("--no-color"),
+            OsString::from("--binary"),
+            OsString::from("--no-index"),
+            OsString::from("--"),
+            OsString::from(DISABLED_HOOKS_PATH),
+            if file == "-" { OsString::from("./-") } else { file },
+        ];
+        let output = run_git_command_with_options(
+            git,
+            &args,
+            cwd,
+            fsmonitor,
+            MAX_DIFF_OUTPUT_BYTES,
+            patch_options,
+        )
+        .await?;
+        capture_diff_succeeded(&output).then_some((index, output.stdout))
+    });
+    // Admit later paths as soon as any child settles, but keep the original
+    // ls-files order in the assembled patch.
+    let mut captures = stream::iter(futures).buffer_unordered(UNTRACKED_DIFF_CONCURRENCY);
+    let mut parts = Vec::new();
+    while let Some(capture) = captures.next().await {
+        parts.push(capture?);
+    }
+    parts.sort_unstable_by_key(|(index, _)| *index);
+    let captured_bytes = MAX_DIFF_OUTPUT_BYTES - remaining.load(Ordering::Relaxed);
+    diff.reserve_exact(captured_bytes.checked_sub(diff.len())?);
+    for (_, bytes) in parts {
+        diff.push_str(str::from_utf8(&bytes).ok()?);
+    }
     Some(diff)
 }
 
+fn capture_diff_succeeded(output: &std::process::Output) -> bool {
+    output.status.success()
+        || (output.status.code() == Some(1) && output.stderr.is_empty())
+}
+
 fn parse_nul_terminated_paths(output: Vec<u8>) -> Option<Vec<OsString>> {
+    if !output.is_empty() && output.last() != Some(&0) {
+        return None;
+    }
     output
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())
@@ -1098,7 +1526,15 @@ fn parse_nul_terminated_paths(output: Vec<u8>) -> Option<Vec<OsString>> {
 }
 
 fn os_string_from_git_bytes(bytes: &[u8]) -> Option<OsString> {
-    String::from_utf8(bytes.to_vec()).ok().map(OsString::from)
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(std::ffi::OsStr::from_bytes(bytes).to_os_string())
+    }
+    #[cfg(not(unix))]
+    {
+        str::from_utf8(bytes).ok().map(OsString::from)
+    }
 }
 
 /// Resolve the path that should be used for trust checks. Similar to

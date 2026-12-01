@@ -4,6 +4,7 @@ use crate::ApplyPatchError;
 use crate::SourceHashRef;
 use crate::UpdateFileChunk;
 use crate::UpdateLineKind;
+use crate::json_edit::bounded_json_error;
 use codex_utils_path_uri::PathUri;
 use serde::Deserialize;
 use sha2::Digest;
@@ -24,11 +25,12 @@ pub(crate) fn is_anchor_chunk(chunk: &UpdateFileChunk) -> bool {
         .is_some_and(|context| context == "codex-anchor" || context.starts_with("codex-anchor "))
 }
 
-pub(crate) fn replace(
+pub(crate) fn edit(
     path: &PathUri,
     source: &str,
     chunks: &[UpdateFileChunk],
-) -> Result<String, ApplyPatchError> {
+    materialize: bool,
+) -> Result<Option<String>, ApplyPatchError> {
     let exact = chunks.iter().any(is_exact_chunk);
     let form = if exact { EXACT } else { "codex-anchor" };
     let invalid = |message: &str| {
@@ -78,7 +80,12 @@ pub(crate) fn replace(
             "expected one + line containing a JSON object with {fields} strings"
         )));
     }
-    let bad_fields = |_| invalid(&format!("expected a JSON object with only {fields} strings"));
+    let bad_fields = |error| {
+        invalid(&format!(
+            "expected a JSON object with only {fields} strings: {}",
+            bounded_json_error(&error)
+        ))
+    };
     let (edit, expected) = if exact {
         let ExactAnchorReplacement { before, expected, after, replacement } =
             serde_json::from_str(&chunk.new_lines[0]).map_err(bad_fields)?;
@@ -125,9 +132,11 @@ pub(crate) fn replace(
     }
     // Retain both anchors and every other byte outside the selected interior,
     // including BOM, mixed line endings and the final-newline state.
-    let mut result = source.to_owned();
-    result.replace_range(start..end, &edit.replacement);
-    Ok(result)
+    Ok(materialize.then(|| {
+        let mut result = source.to_owned();
+        result.replace_range(start..end, &edit.replacement);
+        result
+    }))
 }
 
 #[derive(Deserialize)]

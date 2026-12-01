@@ -1,4 +1,5 @@
 use super::cache::ModelsCacheManager;
+use super::cache::ModelsCacheSnapshot;
 use crate::ModelsManagerConfig;
 use crate::collaboration_mode_presets::builtin_collaboration_mode_presets;
 use crate::model_info;
@@ -344,6 +345,11 @@ pub trait ModelsManager: fmt::Debug + Send + Sync {
         )
     }
 
+    /// Submit an inference hint without joining the coalescing worker's lifetime.
+    fn hint_etag(self: Arc<Self>, etag: String, http_client_factory: HttpClientFactory) {
+        drop(tokio::spawn(self.notify_etag(etag, http_client_factory)));
+    }
+
     /// Refresh models if the provided ETag differs from the cached ETag.
     ///
     /// Uses `Online` strategy to fetch latest models when ETags differ and resolves when the
@@ -434,7 +440,7 @@ pub struct OpenAiModelsManager {
     state: RwLock<ModelState>,
     // Serialize cache loads and remote refreshes through publication and persistence.
     // Acquire before `state` or `etag_refresh`; readers do not need this gate.
-    refresh_gate: tokio::sync::Mutex<Option<ModelsRefreshFailure>>,
+    refresh_gate: tokio::sync::Mutex<ModelsRefreshState>,
     cache_manager: ModelsCacheManager,
     endpoint_client: SharedModelsEndpointClient,
     auth_manager: Option<Arc<AuthManager>>,
@@ -445,11 +451,77 @@ pub struct OpenAiModelsManager {
     model_catalog_activity: Arc<ModelCatalogActivity>,
 }
 
+#[derive(Debug, Default)]
+struct ModelsRefreshState {
+    // Invalidate a disk observation carried across the auth eligibility check
+    // if another refresh could have written the cache in the meantime.
+    request_generation: u64,
+    failure: Option<ModelsRefreshFailure>,
+}
+
+struct DiskCacheObservation {
+    scope: CatalogScope,
+    request_generation: u64,
+    snapshot: Option<ModelsCacheSnapshot>,
+}
+
 #[derive(Debug)]
 struct ModelsRefreshFailure {
-    identity: String,
+    scope: CatalogScope,
+    request_etag: Option<String>,
+    notice_etag: Option<String>,
+    cache_file_was_missing: bool,
+    http_client_factory: HttpClientFactory,
     retry_at: Instant,
     error: Arc<CodexErr>,
+}
+
+impl ModelsRefreshFailure {
+    fn matches(
+        &self,
+        scope: &CatalogScope,
+        request_etag: Option<&str>,
+        notice_etag: Option<&str>,
+        http_client_factory: &HttpClientFactory,
+    ) -> bool {
+        &self.scope == scope
+            && self.request_etag.as_deref() == request_etag
+            && &self.http_client_factory == http_client_factory
+            && Instant::now() < self.retry_at
+            && (notice_etag.is_none()
+                || self.notice_etag.is_none()
+                || self.notice_etag.as_deref() == notice_etag)
+    }
+}
+
+enum CatalogPersistence {
+    Save {
+        models: Vec<ModelInfo>,
+        etag: Option<String>,
+    },
+    Renew {
+        etag: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CatalogScope {
+    identity: String,
+    generation: u64,
+}
+
+fn missing_request_validator() -> CodexErr {
+    CodexErr::InvalidRequest(
+        "model discovery returned Not Modified without a request validator".into(),
+    )
+}
+
+fn catalog_scope_changed() -> CodexErr {
+    std::io::Error::new(
+        std::io::ErrorKind::Interrupted,
+        "model catalog identity changed during refresh",
+    )
+    .into()
 }
 
 #[derive(Debug)]
@@ -459,6 +531,7 @@ struct ModelState {
     available_models: AvailableModelPresets,
     etag: Option<String>,
     active_cache_identity: String,
+    identity_generation: u64,
     fresh_until: Option<Instant>,
 }
 
@@ -477,8 +550,31 @@ impl ModelState {
             available_models,
             etag,
             active_cache_identity,
+            identity_generation: 0,
             fresh_until: None,
         }
+    }
+
+    fn scope(&self) -> CatalogScope {
+        CatalogScope {
+            identity: self.active_cache_identity.clone(),
+            generation: self.identity_generation,
+        }
+    }
+
+    fn is_in_scope(&self, scope: &CatalogScope) -> bool {
+        self.identity_generation == scope.generation && self.active_cache_identity == scope.identity
+    }
+
+    fn install_catalog(
+        &mut self,
+        catalog: NormalizedModelCatalog,
+        etag: Option<String>,
+        fresh_until: Option<Instant>,
+    ) {
+        self.replace_catalog(catalog);
+        self.etag = etag;
+        self.fresh_until = fresh_until;
     }
 
     fn select_model_info(&self, model: &str) -> Result<Option<ModelInfo>, ()> {
@@ -518,6 +614,7 @@ impl ModelState {
         self.etag = None;
         self.fresh_until = None;
         self.active_cache_identity = cache_identity;
+        self.identity_generation += 1;
         true
     }
 }
@@ -528,7 +625,24 @@ struct EtagRefreshState {
     active_etag: Option<String>,
     pending: Option<EtagRefreshNotice>,
     worker_running: bool,
-    failed_hint: Option<(String, String, Instant)>,
+}
+
+impl EtagRefreshState {
+    /// A superseded request can still have returned the newest hinted catalog.
+    /// Consume that notice under the same lock used to commit the publication.
+    fn accept_response(&mut self, notice: &EtagRefreshNotice, response_etag: Option<&str>) -> bool {
+        if self.generation == notice.generation {
+            return true;
+        }
+        if let Some(pending) = self.pending.as_ref()
+            && response_etag == Some(pending.etag.as_str())
+        {
+            self.active_etag = Some(pending.etag.clone());
+            self.pending = None;
+            return true;
+        }
+        false
+    }
 }
 
 #[derive(Debug)]
@@ -605,7 +719,7 @@ impl OpenAiModelsManager {
         };
         Self {
             state: RwLock::new(ModelState::new(remote_models, None, active_cache_identity)),
-            refresh_gate: tokio::sync::Mutex::new(None),
+            refresh_gate: tokio::sync::Mutex::new(ModelsRefreshState::default()),
             cache_manager,
             endpoint_client,
             auth_manager,
@@ -624,16 +738,7 @@ impl StaticModelsManager {
         // An authoritative catalog keeps the prompts it authors. One copied
         // from the bundled file has neither a base nor a template for local-policy
         // models. Only those promptless records take the local policy.
-        for model in &mut remote_models {
-            if model.base_instructions.is_empty()
-                && model
-                    .model_messages
-                    .as_ref()
-                    .is_none_or(|messages| messages.instructions_template.is_none())
-            {
-                crate::prompt_resolver::apply_prompt_policy(std::slice::from_mut(model));
-            }
-        }
+        crate::prompt_resolver::apply_prompt_policy_to_promptless_models(&mut remote_models);
         let available_models = AvailableModelPresets::from_normalized(&remote_models);
         Self {
             remote_models,
@@ -673,6 +778,7 @@ impl ModelsManager for OpenAiModelsManager {
         Box::pin(async move {
             self.refresh_available_models(RefreshStrategy::Online, &http_client_factory)
                 .await
+                .map(|_| ())
         })
     }
 
@@ -696,18 +802,21 @@ impl ModelsManager for OpenAiModelsManager {
     ) -> ModelsManagerFuture<'_, CoreResult<Arc<Vec<ModelPreset>>>> {
         Box::pin(async move {
             self.note_catalog_activity(refresh_strategy).await;
-            self.refresh_available_models(refresh_strategy, &http_client_factory)
+            let refreshed = self
+                .refresh_available_models(refresh_strategy, &http_client_factory)
                 .await?;
-            self.ensure_current_cache_identity().await;
-            let uses_codex_backend = self
-                .auth_manager()
-                .is_some_and(AuthManager::current_auth_uses_codex_backend);
-            Ok(self
-                .state
-                .read()
-                .await
-                .available_models
-                .for_auth(uses_codex_backend))
+            let (scope, models) = self
+                .current_snapshot(|state| {
+                    (
+                        state.scope(),
+                        state.available_models.for_auth(self.uses_codex_catalog()),
+                    )
+                })
+                .await;
+            if refresh_strategy != RefreshStrategy::Offline && scope != refreshed {
+                return Err(catalog_scope_changed());
+            }
+            Ok(models)
         })
     }
 
@@ -721,34 +830,31 @@ impl ModelsManager for OpenAiModelsManager {
         Box::pin(
             async move {
                 self.note_catalog_activity(refresh_strategy).await;
-                let refresh_error = self
+                let refreshed = self
                     .refresh_available_models(refresh_strategy, &http_client_factory)
-                    .await
-                    .err();
+                    .await;
                 loop {
-                    let snapshot = {
-                        let state = self.state.read().await;
-                        let uses_codex_backend = self
-                            .auth_manager()
-                            .is_some_and(AuthManager::current_auth_uses_codex_backend);
-                        self.cache_manager
-                            .identity_is_current(&state.active_cache_identity)
-                            .then(|| {
-                                (
-                                    state.active_cache_identity.clone(),
-                                    state.select_model_info(model),
-                                    state.available_models.for_auth(uses_codex_backend),
-                                )
-                            })
-                    };
-                    let Some((identity, selected, available_models)) = snapshot else {
-                        self.ensure_current_cache_identity().await;
-                        continue;
-                    };
+                    let (scope, selected, available_models) = self
+                        .current_snapshot(|state| {
+                            (
+                                state.scope(),
+                                state.select_model_info(model),
+                                state.available_models.for_auth(self.uses_codex_catalog()),
+                            )
+                        })
+                        .await;
                     let model_info = self.construct_model_info(model, selected, config).await;
-                    // Descriptor construction may await local policy I/O. On a scope
-                    // change, recapture current memory without repeating the refresh.
-                    if self.cache_manager.identity_is_current(&identity) {
+                    if self.scope_is_current(&scope).await {
+                        let refresh_error = match refreshed {
+                            Err(error) => Some(error),
+                            Ok(refreshed)
+                                if refresh_strategy != RefreshStrategy::Offline
+                                    && refreshed != scope =>
+                            {
+                                Some(catalog_scope_changed())
+                            }
+                            Ok(_) => None,
+                        };
                         return ModelCatalogSelection {
                             model_info,
                             available_models,
@@ -780,28 +886,21 @@ impl ModelsManager for OpenAiModelsManager {
     fn get_remote_models(&self) -> ModelsManagerFuture<'_, Vec<ModelInfo>> {
         Box::pin(async move {
             self.note_catalog_activity(RefreshStrategy::Offline).await;
-            self.ensure_current_cache_identity().await;
-            self.state.read().await.remote_models.clone()
+            self.current_snapshot(|state| state.remote_models.clone())
+                .await
         })
     }
 
     fn try_get_remote_models(&self) -> Result<Vec<ModelInfo>, TryLockError> {
         self.model_catalog_activity.note_activity_without_waiting();
-        self.try_ensure_current_cache_identity()?;
-        Ok(self.state.try_read()?.remote_models.clone())
+        self.try_current_snapshot(|state| state.remote_models.clone())
     }
 
     fn try_list_models_shared(&self) -> Result<Arc<Vec<ModelPreset>>, TryLockError> {
         self.model_catalog_activity.note_activity_without_waiting();
-        self.try_ensure_current_cache_identity()?;
-        let uses_codex_backend = self
-            .auth_manager()
-            .is_some_and(AuthManager::current_auth_uses_codex_backend);
-        Ok(self
-            .state
-            .try_read()?
-            .available_models
-            .for_auth(uses_codex_backend))
+        self.try_current_snapshot(|state| {
+            state.available_models.for_auth(self.uses_codex_catalog())
+        })
     }
 
     fn get_model_info<'a>(
@@ -812,9 +911,15 @@ impl ModelsManager for OpenAiModelsManager {
         Box::pin(
             async move {
                 self.note_catalog_activity(RefreshStrategy::Offline).await;
-                self.ensure_current_cache_identity().await;
-                let selected = self.state.read().await.select_model_info(model);
-                self.construct_model_info(model, selected, config).await
+                loop {
+                    let (scope, selected) = self
+                        .current_snapshot(|state| (state.scope(), state.select_model_info(model)))
+                        .await;
+                    let info = self.construct_model_info(model, selected, config).await;
+                    if self.scope_is_current(&scope).await {
+                        return info;
+                    }
+                }
             }
             .instrument(tracing::info_span!("get_model_info", model = model)),
         )
@@ -826,6 +931,10 @@ impl ModelsManager for OpenAiModelsManager {
 
     fn list_collaboration_modes(&self) -> Vec<CollaborationModeMask> {
         builtin_collaboration_mode_presets()
+    }
+
+    fn hint_etag(self: Arc<Self>, etag: String, http_client_factory: HttpClientFactory) {
+        self.submit_etag_notice(etag, http_client_factory);
     }
 
     fn notify_etag(
@@ -844,20 +953,30 @@ impl OpenAiModelsManager {
         refresh_strategy: RefreshStrategy,
         http_client_factory: HttpClientFactory,
     ) -> CoreResult<ModelsResponse> {
-        self.refresh_available_models(refresh_strategy, &http_client_factory)
+        let refreshed = self
+            .refresh_available_models(refresh_strategy, &http_client_factory)
             .await?;
-        Ok(ModelsResponse {
-            models: self.get_remote_models().await,
-        })
+        let (scope, models) = self
+            .current_snapshot(|state| (state.scope(), state.remote_models.clone()))
+            .await;
+        if refresh_strategy != RefreshStrategy::Offline && scope != refreshed {
+            return Err(catalog_scope_changed());
+        }
+        Ok(ModelsResponse { models })
     }
 
     /// Seed provider-owned discovery before sharing this manager with consumers.
     pub fn with_discovered_catalog(mut self, models: Vec<ModelInfo>, remaining: Duration) -> Self {
         if self.endpoint_client.has_authoritative_catalog() {
+            let nonempty = !models.is_empty();
             let normalized = normalize_model_catalog_with_rejections(models);
-            let state = self.state.get_mut();
-            state.replace_catalog(normalized);
-            state.fresh_until = Some(Instant::now() + remaining.min(self.cache_manager.ttl()));
+            if nonempty && normalized.models.is_empty() {
+                tracing::warn!("ignoring nonempty discovery seed with no usable definitions");
+            } else {
+                let state = self.state.get_mut();
+                state.replace_catalog(normalized);
+                state.fresh_until = Some(Instant::now() + remaining.min(self.cache_manager.ttl()));
+            }
         }
         self
     }
@@ -918,175 +1037,157 @@ impl OpenAiModelsManager {
 
     #[expect(
         clippy::await_holding_invalid_type,
-        reason = "Serializes model catalog and cache refresh transactions across network and disk awaits"
+        reason = "Serializes model catalog refresh transactions across network awaits"
     )]
     async fn run_etag_refresh_worker(self: Arc<Self>, mut exit_guard: EtagRefreshWorkerExitGuard) {
         loop {
+            {
+                let mut state = self
+                    .etag_refresh
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.active_etag = None;
+                if state.pending.is_none() {
+                    state.worker_running = false;
+                    exit_guard.disarm();
+                    drop(state);
+                    self.etag_refresh_idle.notify_waiters();
+                    return;
+                }
+            }
+
+            // Leave the notice replaceable while queued behind another refresh.
+            let mut transaction = self.refresh_gate.lock().await;
             let notice = {
                 let mut state = self
                     .etag_refresh
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let notice = state.pending.take();
-                if let Some(notice) = &notice {
-                    state.active_etag = Some(notice.etag.clone());
-                } else {
-                    state.active_etag = None;
-                    state.worker_running = false;
-                    exit_guard.disarm();
-                }
+                let notice = state
+                    .pending
+                    .take()
+                    .expect("only this worker takes pending hints");
+                state.active_etag = Some(notice.etag.clone());
                 notice
             };
-            let Some(notice) = notice else {
-                self.etag_refresh_idle.notify_waiters();
-                return;
-            };
+            self.handle_etag_notice(&notice, &mut transaction).await;
+        }
+    }
 
-            let _refresh = self.refresh_gate.lock().await;
-            let refresh_identity = self.ensure_current_cache_identity().await;
-            let current_etag = self.get_etag().await;
-            let cooling_down = self.etag_refresh.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .failed_hint.as_ref().is_some_and(|(identity, etag, retry_at)| {
-                    identity == &refresh_identity && etag == &notice.etag && Instant::now() < *retry_at
-                });
-            if cooling_down {
-                // Drop this hint, not the worker or any newer pending hint.
-                // Explicit refreshes retain their existing independent policy.
-                continue;
+    fn is_latest_etag_notice(&self, notice: &EtagRefreshNotice) -> bool {
+        self.etag_refresh
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation == notice.generation
+    }
+
+    async fn handle_etag_notice(
+        &self,
+        notice: &EtagRefreshNotice,
+        transaction: &mut ModelsRefreshState,
+    ) {
+        let (scope, current_etag) = self
+            .current_snapshot(|state| (state.scope(), state.etag.clone()))
+            .await;
+        // Inference hints carry no frozen request authority. Equal opaque
+        // validators are not a reason to renew freshness.
+        if !self.is_latest_etag_notice(notice)
+            || current_etag.as_deref() == Some(notice.etag.as_str())
+        {
+            return;
+        }
+
+        if transaction.failure.as_ref().is_some_and(|failure| {
+            failure.matches(
+                &scope,
+                current_etag.as_deref(),
+                Some(&notice.etag),
+                &notice.http_client_factory,
+            )
+        }) {
+            return;
+        }
+
+        let client_version = crate::client_version_to_whole();
+        let write_basis = self.capture_write_basis(&client_version, &scope).await;
+        if !self.scope_is_current(&scope).await || !self.is_latest_etag_notice(notice) {
+            return;
+        }
+        transaction.request_generation += 1;
+        match self.refresh_for_etag_notice(notice, &scope, current_etag.as_deref()).await {
+            Ok(Some(persistence)) => {
+                self.commit_catalog_persistence(&scope, client_version, write_basis, persistence)
+                    .await;
+                transaction.failure = None;
             }
-            // Inference hints carry no frozen request authority. Equal opaque
-            // validators cannot confirm current-scope freshness after an auth switch.
-            if current_etag.as_deref() == Some(notice.etag.as_str()) {
-                // Keep the existing expiry; only scoped /models responses renew it.
-            } else {
-                let write_basis = match self
-                    .cache_manager
-                    .write_basis_for_identity(&refresh_identity)
-                    .await
-                {
-                    Ok(basis) => Some(basis),
-                    Err(err) => {
-                        error!("failed to capture models cache revision before refresh: {err}");
-                        None
-                    }
-                };
-                match self
-                    .fetch_models(
-                        &notice.http_client_factory,
-                        current_etag.as_deref(),
-                        &refresh_identity,
-                    )
-                    .await
-                {
-                    Ok(ModelsFetchResult::Modified { models, etag }) => {
-                        if !self.cache_manager.identity_is_current(&refresh_identity) {
-                            self.ensure_current_cache_identity().await;
-                            continue;
-                        }
-                        let merged_models = self.merged_remote_models(models.clone()).await;
-                        let (should_apply, identity_is_current) = {
-                            let mut model_state = self.state.write().await;
-                            let refresh_state = self
-                                .etag_refresh
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            let identity_is_current = model_state.active_cache_identity
-                                == refresh_identity
-                                && self.cache_manager.identity_is_current(&refresh_identity);
-                            if refresh_state.generation == notice.generation && identity_is_current
-                            {
-                                model_state.replace_catalog(merged_models);
-                                model_state.etag = etag.clone();
-                                model_state.fresh_until =
-                                    Some(Instant::now() + self.cache_manager.ttl());
-                                (true, true)
-                            } else {
-                                (false, identity_is_current)
-                            }
-                        };
-                        if !identity_is_current {
-                            self.ensure_current_cache_identity().await;
-                            continue;
-                        }
-                        if should_apply
-                            && let Some(write_basis) = write_basis.as_ref()
-                            && self
-                                .cache_manager
-                                .persist_cache_for_identity_outcome(
-                                    &models,
-                                    etag,
-                                    crate::client_version_to_whole(),
-                                    &refresh_identity,
-                                    write_basis,
-                                )
-                                .await
-                                == crate::cache::CacheWriteOutcome::RevisionConflict
-                        {
-                            self.mark_memory_unconfirmed().await;
-                        }
-                    }
-                    Ok(ModelsFetchResult::NotModified) => {
-                        let (should_renew, identity_is_current) = {
-                            let mut model_state = self.state.write().await;
-                            let refresh_state = self
-                                .etag_refresh
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            let identity_is_current = model_state.active_cache_identity
-                                == refresh_identity
-                                && self.cache_manager.identity_is_current(&refresh_identity);
-                            // An identity reset can discard the snapshot while
-                            // the conditional request is in flight.
-                            let should_renew = current_etag.is_some()
-                                && model_state.etag == current_etag
-                                && refresh_state.generation == notice.generation
-                                && identity_is_current;
-                            if should_renew {
-                                model_state.fresh_until =
-                                    Some(Instant::now() + self.cache_manager.ttl());
-                            }
-                            (should_renew, identity_is_current)
-                        };
-                        if !identity_is_current {
-                            self.ensure_current_cache_identity().await;
-                            continue;
-                        }
-                        if should_renew
-                            && let (Some(etag), Some(write_basis)) =
-                                (current_etag, write_basis.as_ref())
-                            && let Err(err) = self
-                                .cache_manager
-                                .renew_cache_ttl_for_identity_if_unchanged(
-                                    &crate::client_version_to_whole(),
-                                    &etag,
-                                    &refresh_identity,
-                                    write_basis,
-                                )
-                                .await
-                        {
-                            error!("failed to renew cache TTL after conditional refresh: {err}");
-                            if err.kind() == std::io::ErrorKind::InvalidData {
-                                self.mark_memory_unconfirmed().await;
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        self.etag_refresh.lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .failed_hint = Some((refresh_identity, notice.etag,
-                                Instant::now() + MODEL_REFRESH_FAILURE_COOLDOWN));
-                        error!("failed to refresh available models: {err}");
-                    }
+            Ok(None) => {}
+            Err(err) => {
+                if self.scope_is_current(&scope).await {
+                    error!("failed to refresh available models: {err}");
+                    transaction.failure = Some(ModelsRefreshFailure {
+                        scope,
+                        request_etag: current_etag,
+                        notice_etag: Some(notice.etag.clone()),
+                        cache_file_was_missing: false,
+                        http_client_factory: notice.http_client_factory.clone(),
+                        retry_at: Instant::now() + MODEL_REFRESH_FAILURE_COOLDOWN,
+                        error: Arc::new(err),
+                    });
                 }
             }
-
-            let mut state = self
-                .etag_refresh
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.active_etag = None;
         }
+    }
+
+    async fn refresh_for_etag_notice(
+        &self,
+        notice: &EtagRefreshNotice,
+        scope: &CatalogScope,
+        current_etag: Option<&str>,
+    ) -> CoreResult<Option<CatalogPersistence>> {
+        match self
+            .fetch_models(&notice.http_client_factory, current_etag, &scope.identity)
+            .await?
+        {
+            ModelsFetchResult::Modified { models, etag } => {
+                if !self.scope_is_current(scope).await {
+                    return Ok(None);
+                }
+                let catalog = self.prepare_catalog(models.clone()).await?;
+                let mut model = self.state.write().await;
+                let mut refresh = self
+                    .etag_refresh
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if self.scope_matches(&model, scope)
+                    && refresh.accept_response(notice, etag.as_deref())
+                {
+                    model.install_catalog(
+                        catalog,
+                        etag.clone(),
+                        Some(Instant::now() + self.cache_manager.ttl()),
+                    );
+                    return Ok(Some(CatalogPersistence::Save { models, etag }));
+                }
+            }
+            ModelsFetchResult::NotModified => {
+                let etag = current_etag.ok_or_else(missing_request_validator)?;
+                let mut model = self.state.write().await;
+                let mut refresh = self
+                    .etag_refresh
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if self.scope_matches(&model, scope)
+                    && model.etag.as_deref() == Some(etag)
+                    && refresh.accept_response(notice, Some(etag))
+                {
+                    model.fresh_until = Some(Instant::now() + self.cache_manager.ttl());
+                    return Ok(Some(CatalogPersistence::Renew {
+                        etag: etag.to_owned(),
+                    }));
+                }
+            }
+        }
+        Ok(None)
     }
 
     async fn construct_model_info(
@@ -1113,71 +1214,94 @@ impl OpenAiModelsManager {
         &self,
         refresh_strategy: RefreshStrategy,
         http_client_factory: &HttpClientFactory,
-    ) -> CoreResult<()> {
-        self.ensure_current_cache_identity().await;
-        if refresh_strategy != RefreshStrategy::Online && self.memory_is_fresh().await {
-            return Ok(());
+    ) -> CoreResult<CatalogScope> {
+        if refresh_strategy != RefreshStrategy::Online
+            && let Some(scope) = self.fresh_scope().await
+        {
+            return Ok(scope);
         }
-        let mut probed_cache_identity = None;
+        let mut cache_observation = None;
         if refresh_strategy == RefreshStrategy::OnlineIfUncached
             && !self.endpoint_client.has_authoritative_catalog()
             && !self.endpoint_client.has_command_auth()
+            && let Ok(refresh) = self.refresh_gate.try_lock()
         {
-            // A fresh disk snapshot needs no request authentication. Probe only
-            // when the transaction is free: an ineligible consumer must never
-            // queue behind a network refresh. Release before resolving auth on a miss.
-            if let Ok(_refresh) = self.refresh_gate.try_lock() {
-                let identity = self.ensure_current_cache_identity().await;
-                let result = self.try_load_cache_locked_for_identity(&identity).await;
-                if !matches!(&result,
-                    Err(codex_protocol::error::CodexErr::Io(error))
-                        if error.kind() == std::io::ErrorKind::WouldBlock)
-                {
-                    probed_cache_identity = Some(identity);
+            // Fresh disk hits need no request authentication. Do not hold the
+            // gate across the auth eligibility check for a cache miss.
+            if let Some(scope) = self.fresh_scope().await {
+                return Ok(scope);
+            }
+            let (scope, etag) = self
+                .current_snapshot(|state| (state.scope(), state.etag.clone()))
+                .await;
+            if !refresh.failure.as_ref().is_some_and(|failure| {
+                failure.cache_file_was_missing
+                    && failure.matches(&scope, etag.as_deref(), None, http_client_factory)
+            }) {
+                let mut snapshot = match self.load_disk_candidate(&scope, etag.is_none()).await {
+                    Ok(snapshot) => snapshot,
+                    Err(err) => {
+                        error!("models cache unavailable before auth eligibility: {err}");
+                        None
+                    }
+                };
+                if let Some(snapshot) = snapshot.as_mut() {
+                    match self.apply_fresh_disk_candidate(&scope, snapshot).await {
+                        Ok(true) => return Ok(scope),
+                        Ok(false) => {}
+                        Err(err) => error!("models cache catalog rejected: {err}"),
+                    }
                 }
-                match result {
-                    Ok(true) => return Ok(()),
-                    Ok(false) => {}
-                    Err(err) => error!("models cache unavailable before auth eligibility: {err}"),
-                }
+                cache_observation = Some(DiskCacheObservation {
+                    scope,
+                    request_generation: refresh.request_generation,
+                    snapshot,
+                });
             }
         }
         if refresh_strategy == RefreshStrategy::Offline || !self.should_refresh_models().await {
-            if refresh_strategy != RefreshStrategy::Online {
-                // Offline snapshot readers must not wait behind a network transaction.
-                // A completed miss/error is a request-local snapshot, not a
-                // persistent negative cache. Probe again only for a new scope
-                // or when the refresh/file-lock gate could not run.
-                let identity = self.ensure_current_cache_identity().await;
-                if probed_cache_identity.as_deref() != Some(identity.as_str())
-                    && let Ok(_refresh) = self.refresh_gate.try_lock()
-                    && let Err(err) = self.try_load_cache_locked().await
-                {
-                    error!("models cache unavailable; retaining eligible memory catalog: {err}");
-                }
+            let scope = self.current_snapshot(ModelState::scope).await;
+            if refresh_strategy != RefreshStrategy::Online
+                && let Ok(refresh) = self.refresh_gate.try_lock()
+                && !cache_observation.as_ref().is_some_and(|observation| {
+                    observation.scope == scope
+                        && observation.request_generation == refresh.request_generation
+                })
+                && let Err(err) = self.try_load_fresh_cache(&scope).await
+            {
+                error!("models cache unavailable; retaining eligible memory catalog: {err}");
             }
-            return Ok(());
+            return Ok(scope);
         }
         self.fetch_and_update_models(
             http_client_factory,
             refresh_strategy == RefreshStrategy::OnlineIfUncached,
+            cache_observation,
         )
         .await
     }
 
-    async fn mark_memory_unconfirmed(&self) {
+    async fn mark_memory_unconfirmed(&self, scope: &CatalogScope) {
         let mut state = self.state.write().await;
-        state.fresh_until = None;
-        state.etag = None;
+        if self.scope_matches(&state, scope) {
+            state.fresh_until = None;
+            state.etag = None;
+        }
+    }
+
+    async fn fresh_scope(&self) -> Option<CatalogScope> {
+        let state = self.state.read().await;
+        (state
+            .fresh_until
+            .is_some_and(|deadline| Instant::now() < deadline)
+            && self
+                .cache_manager
+                .identity_is_current(&state.active_cache_identity))
+        .then(|| state.scope())
     }
 
     async fn memory_is_fresh(&self) -> bool {
-        let state = self.state.read().await;
-        self.cache_manager
-            .identity_is_current(&state.active_cache_identity)
-            && state
-                .fresh_until
-                .is_some_and(|deadline| Instant::now() < deadline)
+        self.fresh_scope().await.is_some()
     }
 
     #[expect(
@@ -1206,10 +1330,11 @@ impl OpenAiModelsManager {
             // transaction. Without an active gate there is nothing to bypass:
             // read-only metadata lookups must remain free of disk I/O and
             // exclusive state publication, even when memory is not fresh.
-            if let Ok(_refresh) = self.refresh_gate.try_lock()
-                && let Err(err) = self.try_load_cache_locked().await
-            {
-                error!("models cache unavailable before initial refresh: {err}");
+            if let Ok(_refresh) = self.refresh_gate.try_lock() {
+                let scope = self.current_snapshot(ModelState::scope).await;
+                if let Err(err) = self.try_load_fresh_cache(&scope).await {
+                    error!("models cache unavailable before initial refresh: {err}");
+                }
             }
         }
         if strategy != RefreshStrategy::Online && self.memory_is_fresh().await {
@@ -1219,13 +1344,19 @@ impl OpenAiModelsManager {
         }
     }
 
-    async fn mark_memory_fresh(&self, identity: &str, remaining: Duration) {
+    async fn publish_catalog(
+        &self,
+        scope: &CatalogScope,
+        catalog: NormalizedModelCatalog,
+        etag: Option<String>,
+        fresh_until: Option<Instant>,
+    ) -> bool {
         let mut state = self.state.write().await;
-        if state.active_cache_identity == identity
-            && self.cache_manager.identity_is_current(identity)
-        {
-            state.fresh_until = Some(Instant::now() + remaining);
+        if !self.scope_matches(&state, scope) {
+            return false;
         }
+        state.install_catalog(catalog, etag, fresh_until);
+        true
     }
 
     #[expect(
@@ -1236,125 +1367,274 @@ impl OpenAiModelsManager {
         &self,
         http_client_factory: &HttpClientFactory,
         use_cache: bool,
-    ) -> CoreResult<()> {
+        cache_observation: Option<DiskCacheObservation>,
+    ) -> CoreResult<CatalogScope> {
         let mut refresh = self.refresh_gate.lock().await;
-        if use_cache {
-            if self.memory_is_fresh().await {
-                return Ok(());
-            }
-            match self.try_load_cache_locked().await {
-                Ok(true) => return Ok(()),
-                Ok(false) => {}
+        if use_cache && let Some(scope) = self.fresh_scope().await {
+            return Ok(scope);
+        }
+        // Command auth may populate or rotate the identity on a cold refresh.
+        // Resolve it before selecting an identity-scoped body or ETag; the
+        // endpoint then fences dispatch against this identity without reloading.
+        if self.endpoint_client.has_command_auth()
+            && let Some(auth_manager) = self.auth_manager()
+        {
+            let _ = auth_manager.auth().await;
+        }
+        let (scope, mut current_etag) = self
+            .current_snapshot(|state| (state.scope(), state.etag.clone()))
+            .await;
+        let client_version = crate::client_version_to_whole();
+        let mut disk_catalog = None;
+        let mut write_basis = None;
+        let mut cache_file_was_missing = false;
+        let cache_observation = cache_observation.filter(|observation| {
+            observation.scope == scope
+                && observation.request_generation == refresh.request_generation
+        });
+        if use_cache
+            && cache_observation.is_none()
+            && let Some(failure) = refresh.failure.as_ref()
+            && failure.cache_file_was_missing
+            && failure.matches(&scope, current_etag.as_deref(), None, http_client_factory)
+            && self.cache_manager.cache_file_still_missing(&scope.identity).await
+            && self.scope_is_current(&scope).await
+            && Instant::now() < failure.retry_at
+        {
+            return Err(std::io::Error::other(Arc::clone(&failure.error)).into());
+        }
+        // Explicit Online ignores disk freshness, but can still revalidate the
+        // matching persisted body. Keep expired entries private until a 304.
+        let inspect_disk = use_cache || current_etag.is_none();
+        if inspect_disk {
+            let snapshot = match cache_observation {
+                Some(observation) => Ok(observation.snapshot),
+                None => self.load_disk_candidate(&scope, current_etag.is_none()).await,
+            };
+            match snapshot {
+                Ok(Some(snapshot)) => {
+                    cache_file_was_missing = snapshot.file_was_missing();
+                    write_basis = Some(snapshot.write_basis);
+                    let fresh_until = snapshot
+                        .remaining_freshness
+                        .map(|remaining| Instant::now() + remaining);
+                    if let Some(cache) = snapshot.cache
+                        && ((use_cache && fresh_until.is_some())
+                            || (current_etag.is_none() && cache.etag.is_some()))
+                    {
+                        let disk_etag = cache.etag;
+                        match self.prepare_catalog(cache.models).await {
+                            Ok(catalog) if use_cache && fresh_until.is_some() => {
+                                if !self
+                                    .publish_catalog(
+                                        &scope,
+                                        catalog,
+                                        disk_etag.clone(),
+                                        fresh_until,
+                                    )
+                                    .await
+                                {
+                                    return Err(catalog_scope_changed());
+                                }
+                                if fresh_until.is_some_and(|deadline| Instant::now() < deadline) {
+                                    return Ok(scope);
+                                }
+                                // It aged out during preparation, but that exact
+                                // representation is retained for revalidation.
+                                current_etag = disk_etag;
+                            }
+                            Ok(catalog) if disk_etag.is_some() => {
+                                current_etag = disk_etag;
+                                disk_catalog = Some(catalog);
+                            }
+                            Ok(_) => {}
+                            Err(err) => error!("models cache catalog rejected: {err}"),
+                        }
+                    }
+                }
+                Ok(None) => {}
                 Err(err) => error!("models cache unavailable; fetching remote models: {err}"),
             }
         }
-        let fetch_identity = self.ensure_current_cache_identity().await;
+
         if use_cache
-            && let Some(failure) = refresh.as_ref()
-            && failure.identity == fetch_identity
+            && let Some(failure) = refresh.failure.as_ref()
+            && failure.matches(&scope, current_etag.as_deref(), None, http_client_factory)
+            && self.scope_is_current(&scope).await
             && Instant::now() < failure.retry_at
         {
-            // Catalog consumers surface an error, not a successful stale result.
-            // Keep the original error as the shared I/O error's source.
             return Err(std::io::Error::other(Arc::clone(&failure.error)).into());
         }
-        let client_version = crate::client_version_to_whole();
-        let current_etag = self.get_etag().await;
-        let write_basis = match self
+        if !inspect_disk {
+            write_basis = self.capture_write_basis(&client_version, &scope).await;
+        }
+        if !self.scope_is_current(&scope).await {
+            return Err(catalog_scope_changed());
+        }
+        refresh.request_generation += 1;
+        let result = async {
+            match self
+                .fetch_models(
+                    http_client_factory,
+                    current_etag.as_deref(),
+                    &scope.identity,
+                )
+                .await?
+            {
+                ModelsFetchResult::Modified { models, etag } => {
+                    if !self.scope_is_current(&scope).await {
+                        return Err(catalog_scope_changed());
+                    }
+                    let catalog = self.prepare_catalog(models.clone()).await?;
+                    if !self
+                        .publish_catalog(
+                            &scope,
+                            catalog,
+                            etag.clone(),
+                            Some(Instant::now() + self.cache_manager.ttl()),
+                        )
+                        .await
+                    {
+                        return Err(catalog_scope_changed());
+                    }
+                    Ok(CatalogPersistence::Save { models, etag })
+                }
+                ModelsFetchResult::NotModified => {
+                    let etag = current_etag.as_ref().ok_or_else(missing_request_validator)?;
+                    if !self.accept_not_modified(&scope, etag, disk_catalog).await {
+                        return Err(catalog_scope_changed());
+                    }
+                    Ok(CatalogPersistence::Renew { etag: etag.clone() })
+                }
+            }
+        }
+        .await;
+        match result {
+            Ok(persistence) => {
+                self.commit_catalog_persistence(&scope, client_version, write_basis, persistence)
+                    .await;
+                refresh.failure = None;
+                if self.scope_is_current(&scope).await {
+                    Ok(scope)
+                } else {
+                    Err(catalog_scope_changed())
+                }
+            }
+            Err(error) => {
+                if !self.scope_is_current(&scope).await {
+                    return Err(catalog_scope_changed());
+                }
+                let error = Arc::new(error);
+                refresh.failure = Some(ModelsRefreshFailure {
+                    scope,
+                    request_etag: current_etag,
+                    notice_etag: None,
+                    cache_file_was_missing,
+                    http_client_factory: http_client_factory.clone(),
+                    retry_at: Instant::now() + MODEL_REFRESH_FAILURE_COOLDOWN,
+                    error: Arc::clone(&error),
+                });
+                Err(std::io::Error::other(error).into())
+            }
+        }
+    }
+
+    async fn accept_not_modified(
+        &self,
+        scope: &CatalogScope,
+        etag: &str,
+        disk_catalog: Option<NormalizedModelCatalog>,
+    ) -> bool {
+        let mut state = self.state.write().await;
+        if !self.scope_matches(&state, scope) {
+            return false;
+        }
+        let fresh_until = Some(Instant::now() + self.cache_manager.ttl());
+        if let Some(catalog) = disk_catalog {
+            state.install_catalog(catalog, Some(etag.to_owned()), fresh_until);
+        } else if state.etag.as_deref() == Some(etag) {
+            state.fresh_until = fresh_until;
+        } else {
+            return false;
+        }
+        true
+    }
+
+    async fn capture_write_basis(
+        &self,
+        version: &str,
+        scope: &CatalogScope,
+    ) -> Option<crate::cache::CacheWriteBasis> {
+        match self
             .cache_manager
-            .write_basis_for_identity(&fetch_identity)
+            .write_basis_for_identity(version, &scope.identity)
             .await
         {
             Ok(basis) => Some(basis),
             Err(err) => {
-                error!("failed to capture models cache revision before fetch: {err}");
+                error!("failed to capture models cache revision before refresh: {err}");
                 None
             }
+        }
+    }
+
+    async fn commit_catalog_persistence(
+        &self,
+        scope: &CatalogScope,
+        client_version: String,
+        write_basis: Option<crate::cache::CacheWriteBasis>,
+        persistence: CatalogPersistence,
+    ) {
+        let Some(write_basis) = write_basis else {
+            return;
         };
-        let result = match self
-            .fetch_models(
-                http_client_factory,
-                current_etag.as_deref(),
-                &fetch_identity,
-            )
-            .await
-        {
-            Ok(result) => result,
-            Err(error) => {
-                let error = Arc::new(error);
-                *refresh = Some(ModelsRefreshFailure {
-                    identity: fetch_identity,
-                    retry_at: Instant::now() + MODEL_REFRESH_FAILURE_COOLDOWN,
-                    error: Arc::clone(&error),
-                });
-                return Err(std::io::Error::other(error).into());
-            }
-        };
-        *refresh = None;
-        match result {
-            ModelsFetchResult::Modified { models, etag } => {
-                if !self.cache_manager.identity_is_current(&fetch_identity) {
-                    self.ensure_current_cache_identity().await;
-                    return Ok(());
-                }
-                if !self
-                    .apply_remote_models_and_etag_for_identity(
-                        models.clone(),
-                        etag.clone(),
-                        &fetch_identity,
-                        /*fresh_until*/ None,
-                    )
-                    .await
-                {
-                    self.ensure_current_cache_identity().await;
-                    return Ok(());
-                }
-                self.mark_memory_fresh(&fetch_identity, self.cache_manager.ttl())
+        match persistence {
+            CatalogPersistence::Save { models, etag } => {
+                self.persist_catalog(scope, &models, etag, client_version, &write_basis)
                     .await;
-                if let Some(write_basis) = write_basis
-                    && self
-                        .cache_manager
-                        .persist_cache_for_identity_outcome(
-                            &models,
-                            etag,
-                            client_version,
-                            &fetch_identity,
-                            &write_basis,
-                        )
-                        .await
-                        == crate::cache::CacheWriteOutcome::RevisionConflict
-                {
-                    self.mark_memory_unconfirmed().await;
-                }
             }
-            ModelsFetchResult::NotModified => {
-                if !self.cache_manager.identity_is_current(&fetch_identity) {
-                    self.ensure_current_cache_identity().await;
-                    return Ok(());
-                }
-                if current_etag.is_some() {
-                    self.mark_memory_fresh(&fetch_identity, self.cache_manager.ttl())
-                        .await;
-                }
-                if let (Some(etag), Some(write_basis)) = (current_etag, write_basis.as_ref())
-                    && let Err(err) = self
-                        .cache_manager
-                        .renew_cache_ttl_for_identity_if_unchanged(
-                            &client_version,
-                            &etag,
-                            &fetch_identity,
-                            write_basis,
-                        )
-                        .await
-                {
-                    error!("failed to renew cache TTL after conditional refresh: {err}");
-                    if err.kind() == std::io::ErrorKind::InvalidData {
-                        self.mark_memory_unconfirmed().await;
-                    }
-                }
+            CatalogPersistence::Renew { etag } => {
+                self.renew_catalog(scope, &etag, &client_version, &write_basis)
+                    .await;
             }
         }
-        Ok(())
+    }
+
+    async fn persist_catalog(
+        &self,
+        scope: &CatalogScope,
+        models: &[ModelInfo],
+        etag: Option<String>,
+        version: String,
+        write_basis: &crate::cache::CacheWriteBasis,
+    ) {
+        if self
+            .cache_manager
+            .persist_cache_for_identity_outcome(models, etag, version, &scope.identity, write_basis)
+            .await
+            == crate::cache::CacheWriteOutcome::RevisionConflict
+        {
+            self.mark_memory_unconfirmed(scope).await;
+        }
+    }
+
+    async fn renew_catalog(
+        &self,
+        scope: &CatalogScope,
+        etag: &str,
+        version: &str,
+        write_basis: &crate::cache::CacheWriteBasis,
+    ) {
+        if let Err(err) = self
+            .cache_manager
+            .renew_cache_ttl_for_identity_if_unchanged(version, etag, &scope.identity, write_basis)
+            .await
+        {
+            error!("failed to renew cache TTL after conditional refresh: {err}");
+            if err.kind() == std::io::ErrorKind::InvalidData {
+                self.mark_memory_unconfirmed(scope).await;
+            }
+        }
     }
 
     async fn fetch_models(
@@ -1372,8 +1652,16 @@ impl OpenAiModelsManager {
                 expected_identity,
             )
             .await?;
-        if let ModelsFetchResult::Modified { models, .. } = &result {
-            validate_catalog_capabilities(models).map_err(CodexErr::InvalidRequest)?;
+        match &result {
+            ModelsFetchResult::Modified { models, .. } => {
+                validate_catalog_capabilities(models).map_err(CodexErr::InvalidRequest)?;
+            }
+            ModelsFetchResult::NotModified if etag.is_none() => {
+                return Err(CodexErr::InvalidRequest(
+                    "model discovery returned Not Modified without a request validator".into(),
+                ));
+            }
+            ModelsFetchResult::NotModified => {}
         }
         Ok(result)
     }
@@ -1386,6 +1674,63 @@ impl OpenAiModelsManager {
 
     async fn get_etag(&self) -> Option<String> {
         self.state.read().await.etag.clone()
+    }
+
+    fn uses_codex_catalog(&self) -> bool {
+        self.auth_manager()
+            .is_some_and(AuthManager::current_auth_uses_codex_backend)
+    }
+
+    async fn current_snapshot<T>(&self, snapshot: impl Fn(&ModelState) -> T) -> T {
+        loop {
+            {
+                let state = self.state.read().await;
+                if self
+                    .cache_manager
+                    .identity_is_current(&state.active_cache_identity)
+                {
+                    let value = snapshot(&state);
+                    if self
+                        .cache_manager
+                        .identity_is_current(&state.active_cache_identity)
+                    {
+                        return value;
+                    }
+                }
+            }
+            self.ensure_current_cache_identity().await;
+        }
+    }
+
+    fn try_current_snapshot<T>(
+        &self,
+        snapshot: impl Fn(&ModelState) -> T,
+    ) -> Result<T, TryLockError> {
+        loop {
+            self.try_ensure_current_cache_identity()?;
+            let state = self.state.try_read()?;
+            if self
+                .cache_manager
+                .identity_is_current(&state.active_cache_identity)
+            {
+                let value = snapshot(&state);
+                if self
+                    .cache_manager
+                    .identity_is_current(&state.active_cache_identity)
+                {
+                    return Ok(value);
+                }
+            }
+        }
+    }
+
+    fn scope_matches(&self, state: &ModelState, scope: &CatalogScope) -> bool {
+        state.is_in_scope(scope) && self.cache_manager.identity_is_current(&scope.identity)
+    }
+
+    async fn scope_is_current(&self, scope: &CatalogScope) -> bool {
+        let state = self.state.read().await;
+        self.scope_matches(&state, scope)
     }
 
     /// Reset identity-scoped in-memory state when the authoritative auth scope changes.
@@ -1432,31 +1777,16 @@ impl OpenAiModelsManager {
         Ok(())
     }
 
-    /// Replace the identity-scoped catalog and validator from an accepted fetch or cache entry.
-    async fn apply_remote_models_and_etag_for_identity(
-        &self,
-        models: Vec<ModelInfo>,
-        etag: Option<String>,
-        expected_identity: &str,
-        fresh_until: Option<Instant>,
-    ) -> bool {
-        let merged_models = self.merged_remote_models(models).await;
-        let mut state = self.state.write().await;
-        if state.active_cache_identity != expected_identity
-            || !self.cache_manager.identity_is_current(expected_identity)
-        {
-            return false;
-        }
-        state.replace_catalog(merged_models);
-        state.etag = etag;
-        state.fresh_until = fresh_until;
-        true
-    }
-
-    async fn merged_remote_models(&self, models: Vec<ModelInfo>) -> NormalizedModelCatalog {
+    async fn prepare_catalog(&self, models: Vec<ModelInfo>) -> CoreResult<NormalizedModelCatalog> {
+        let nonempty = !models.is_empty();
         let normalized = normalize_model_catalog_with_rejections(models);
         if self.endpoint_client.has_authoritative_catalog() {
-            return normalized;
+            if nonempty && normalized.models.is_empty() {
+                return Err(CodexErr::InvalidRequest(
+                    "nonempty model discovery catalog contained no usable definitions".into(),
+                ));
+            }
+            return Ok(normalized);
         }
         let rejected_slugs = normalized.rejected_slugs;
         let mut models = normalized.models;
@@ -1487,7 +1817,7 @@ impl OpenAiModelsManager {
                     .auth_mode()
                     .is_some_and(AuthMode::has_chatgpt_account)
             });
-        if should_use_remote_models_only {
+        Ok(if should_use_remote_models_only {
             NormalizedModelCatalog {
                 models,
                 rejected_slugs,
@@ -1513,71 +1843,59 @@ impl OpenAiModelsManager {
             let mut merged = normalize_model_catalog_with_rejections(existing_models);
             merged.rejected_slugs.extend(rejected_slugs);
             merged
-        }
+        })
     }
 
-
-    async fn try_load_cache_locked(&self) -> CoreResult<bool> {
-        let load_identity = self.ensure_current_cache_identity().await;
-        self.try_load_cache_locked_for_identity(&load_identity).await
-    }
-
-    async fn try_load_cache_locked_for_identity(&self, load_identity: &str) -> CoreResult<bool> {
-        if self.memory_is_fresh().await {
-            return Ok(true);
-        }
+    async fn load_disk_candidate(
+        &self,
+        scope: &CatalogScope,
+        allow_expired: bool,
+    ) -> CoreResult<Option<crate::cache::ModelsCacheSnapshot>> {
         let _timer =
             codex_otel::start_global_timer("codex.remote_models.load_cache.duration_ms", &[]);
         let client_version = crate::client_version_to_whole();
-        info!(client_version, "models cache: evaluating cache eligibility");
-        let cache = match self
+        Ok(self
             .cache_manager
-            .load_fresh_for_identity(&client_version, load_identity)
-            .await?
-        {
-            Some(cache) => cache,
-            None => {
-                info!("models cache: no usable cache entry");
-                return Ok(false);
-            }
-        };
-        if !self.cache_manager.identity_is_current(load_identity) {
-            self.ensure_current_cache_identity().await;
-            return Ok(false);
+            .load_snapshot_for_identity(&client_version, &scope.identity, allow_expired)
+            .await?)
+    }
+
+    async fn try_load_fresh_cache(&self, scope: &CatalogScope) -> CoreResult<bool> {
+        if self.fresh_scope().await.as_ref() == Some(scope) {
+            return Ok(true);
         }
-        // Carry the disk entry's deadline across policy preparation and the
-        // publication lock. Time spent there must not extend its freshness.
-        let now = Instant::now();
-        let Ok(age) = (chrono::Utc::now() - cache.fetched_at).to_std() else {
-            info!("models cache: cache timestamp is in the future");
+        let Some(mut snapshot) = self
+            .load_disk_candidate(scope, /*allow_expired*/ false)
+            .await?
+        else {
             return Ok(false);
         };
-        let fresh_until = now + self.cache_manager.ttl().saturating_sub(age);
+        self.apply_fresh_disk_candidate(scope, &mut snapshot).await
+    }
+
+    async fn apply_fresh_disk_candidate(
+        &self,
+        scope: &CatalogScope,
+        snapshot: &mut ModelsCacheSnapshot,
+    ) -> CoreResult<bool> {
+        let Some(remaining) = snapshot.remaining_freshness.take() else {
+            return Ok(false);
+        };
+        let Some(cache) = snapshot.cache.take() else {
+            return Ok(false);
+        };
+        // Carry the disk deadline across policy preparation and publication.
+        let deadline = Instant::now() + remaining;
         let models_count = cache.models.len();
+        let catalog = self.prepare_catalog(cache.models).await?;
         if !self
-            .apply_remote_models_and_etag_for_identity(
-                cache.models,
-                cache.etag.clone(),
-                load_identity,
-                Some(fresh_until),
-            )
+            .publish_catalog(scope, catalog, cache.etag.clone(), Some(deadline))
             .await
         {
-            self.ensure_current_cache_identity().await;
             return Ok(false);
         }
-        if !self.cache_manager.identity_is_current(load_identity) {
-            self.ensure_current_cache_identity().await;
-            return Ok(false);
-        }
-        info!(
-            models_count,
-            etag = ?cache.etag,
-            "models cache: cache entry applied"
-        );
-        // Keep the snapshot available to non-waiting readers even if it aged
-        // out during preparation; online-if-uncached callers must still refresh.
-        Ok(Instant::now() < fresh_until)
+        info!(models_count, etag = ?cache.etag, "models cache: cache entry applied");
+        Ok(Instant::now() < deadline)
     }
 }
 
@@ -1599,7 +1917,7 @@ impl ModelsManager for StaticModelsManager {
         _http_client_factory: HttpClientFactory,
     ) -> ModelsManagerFuture<'_, CoreResult<Vec<ModelPreset>>> {
         Box::pin(async move {
-            self.model_catalog_activity.note_activity().await;
+            self.model_catalog_activity.note_activity_without_waiting();
             let uses_codex_backend = self
                 .auth_manager()
                 .is_some_and(AuthManager::current_auth_uses_codex_backend);
@@ -1617,7 +1935,7 @@ impl ModelsManager for StaticModelsManager {
         _http_client_factory: HttpClientFactory,
     ) -> ModelsManagerFuture<'_, CoreResult<Arc<Vec<ModelPreset>>>> {
         Box::pin(async move {
-            self.model_catalog_activity.note_activity().await;
+            self.model_catalog_activity.note_activity_without_waiting();
             let uses_codex_backend = self
                 .auth_manager()
                 .is_some_and(AuthManager::current_auth_uses_codex_backend);
@@ -1699,7 +2017,6 @@ impl ModelsManager for StaticModelsManager {
         _http_client_factory: HttpClientFactory,
     ) -> ModelsManagerFuture<'_, CoreResult<ModelsResponse>> {
         Box::pin(async move {
-            self.model_catalog_activity.note_activity().await;
             Ok(ModelsResponse {
                 models: self.get_remote_models().await,
             })
@@ -1708,7 +2025,7 @@ impl ModelsManager for StaticModelsManager {
 
     fn get_remote_models(&self) -> ModelsManagerFuture<'_, Vec<ModelInfo>> {
         Box::pin(async {
-            self.model_catalog_activity.note_activity().await;
+            self.model_catalog_activity.note_activity_without_waiting();
             self.remote_models.clone()
         })
     }
@@ -1733,7 +2050,7 @@ impl ModelsManager for StaticModelsManager {
     ) -> ModelsManagerFuture<'a, ModelInfo> {
         Box::pin(
             async move {
-                self.model_catalog_activity.note_activity().await;
+                self.model_catalog_activity.note_activity_without_waiting();
                 let selected =
                     select_model_info_with_rejections(model, &self.remote_models, &self.rejected_slugs)
                         .map(|info| info.cloned());
@@ -1750,6 +2067,8 @@ impl ModelsManager for StaticModelsManager {
     fn list_collaboration_modes(&self) -> Vec<CollaborationModeMask> {
         builtin_collaboration_mode_presets()
     }
+
+    fn hint_etag(self: Arc<Self>, _etag: String, _http_client_factory: HttpClientFactory) {}
 
     fn notify_etag(
         self: Arc<Self>,
@@ -1913,6 +2232,14 @@ async fn construct_model_info_from_selected(
         tracing::warn!(%model, "using explicit fallback for quarantined model metadata");
         None
     });
+    if let Some(instructions) = &config.base_instructions {
+        let mut info = remote.unwrap_or_else(|| {
+            model_info::model_info_from_slug_with_base_instructions(model, instructions.clone())
+        });
+        info.slug = model.to_owned();
+        return model_info::with_config_overrides(info, config);
+    }
+
     // Fallback and default-backed descriptors may read an explicit policy file
     // override. The worker receives only the selected model, not the catalog guard.
     let mut info = match remote {

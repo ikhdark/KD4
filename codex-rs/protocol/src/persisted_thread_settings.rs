@@ -53,6 +53,9 @@ impl PersistedThreadSettings {
     /// Remove reconstructed values for fields supplied explicitly by a caller.
     /// The caller's already-loaded config therefore has final precedence.
     pub fn remove_explicit_overrides(&mut self, mask: &PersistedThreadSettingsOverrideMask) {
+        if mask.subagent_settings {
+            self.subagent_settings = None;
+        }
         if mask.model {
             self.model = None;
         }
@@ -107,6 +110,7 @@ impl PersistedThreadSettings {
 /// Persistent settings supplied explicitly by a resume/fork request or startup CLI.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PersistedThreadSettingsOverrideMask {
+    pub subagent_settings: bool,
     pub model: bool,
     pub model_provider_id: bool,
     pub service_tier: bool,
@@ -217,7 +221,9 @@ impl PersistedThreadSettingsReducer {
 
     fn apply_turn_context(&mut self, turn_context: &TurnContextItem) {
         self.settings.model = Some(turn_context.model.clone());
-        self.settings.reasoning_effort = Some(turn_context.effort.clone());
+        if let Some(effort) = turn_context.effort.as_ref() {
+            self.settings.reasoning_effort = Some(effort.clone());
+        }
         self.settings.approval_policy = Some(turn_context.approval_policy);
         self.settings.permission_profile = Some(turn_context.permission_profile());
         self.settings.sandbox_policy = Some(turn_context.sandbox_policy.clone());
@@ -230,13 +236,15 @@ impl PersistedThreadSettingsReducer {
         if let Some(workspace_roots) = turn_context.workspace_roots.clone() {
             self.settings.workspace_roots = Some(workspace_roots);
         }
-        self.settings.personality = Some(turn_context.personality);
+        if let Some(personality) = turn_context.personality {
+            self.settings.personality = Some(personality);
+        }
         if let Some(collaboration_mode) = turn_context.collaboration_mode.clone() {
             self.settings.collaboration_mode = Some(collaboration_mode);
         } else if let Some(collaboration_mode) = self.settings.collaboration_mode.clone() {
             self.settings.collaboration_mode = Some(collaboration_mode.with_updates(
                 Some(turn_context.model.clone()),
-                Some(turn_context.effort.clone()),
+                turn_context.effort.clone(),
                 /*developer_instructions*/ None,
             ));
         }

@@ -150,8 +150,10 @@ impl<T: Send + Sync> Constrained<T> {
     where
         T: Clone,
     {
-        let candidate = self.normalize(candidate.clone());
-        (self.validator)(&candidate)
+        match &self.normalizer {
+            Some(normalizer) => (self.validator)(&normalizer(candidate.clone())),
+            None => (self.validator)(candidate),
+        }
     }
 
     /// Composes an additional validator onto the current constraint.

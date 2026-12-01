@@ -245,7 +245,7 @@ impl ToolHistoryPersistenceQueue {
         let thread_id = thread_id.to_string();
         // Replay deduplicates sequence numbers per writer, so queue restarts must
         // not reuse an identity even when the clock repeats or moves backwards.
-        let writer_id = uuid::Uuid::new_v4().to_string();
+        let mut writer_id = uuid::Uuid::new_v4().to_string();
         // This channel only wakes the worker; state.pending owns every command.
         // Multiple enqueues can share a wakeup because the worker drains the batch.
         let (wake_tx, mut wake_rx) = mpsc::channel(/*buffer*/ 1);
@@ -391,6 +391,13 @@ impl ToolHistoryPersistenceQueue {
                             }
                             Err(err) => {
                                 tracing::warn!("failed to persist {description}: {err}");
+                                // An append error may leave a committed prefix. The
+                                // checkpoint publishes the full mirror and the old
+                                // writer's durable boundary, which may be ahead of
+                                // our acknowledgement. Resume with a fresh identity
+                                // only after that checkpoint barrier succeeds.
+                                writer_id = uuid::Uuid::new_v4().to_string();
+                                journal_sequence = 0;
                                 checkpoint_required = true;
                             }
                         }
@@ -786,6 +793,7 @@ pub(crate) struct Session {
     pub(crate) terminal_tasks: tokio_util::task::TaskTracker,
     /// Writer retirement can outlive the loop's bounded shutdown observation.
     pub(crate) persistence_tasks: tokio_util::task::TaskTracker,
+    pub(crate) materialize_rollout_on_shutdown: std::sync::atomic::AtomicBool,
     pub(crate) persistence_retirement_result: std::sync::Mutex<Option<Result<(), String>>>,
     /// The submission loop exits after its bounded observation, without
     /// waiting for terminal work that can still outlive the observation.
@@ -2045,6 +2053,7 @@ impl Session {
                 persisted_freshness_notice_digests: Default::default(),
                 terminal_tasks: tokio_util::task::TaskTracker::new(),
                 persistence_tasks: tokio_util::task::TaskTracker::new(),
+                materialize_rollout_on_shutdown: Default::default(),
                 persistence_retirement_result: Default::default(),
                 submission_loop_termination: Default::default(),
                 shutdown_observation: Default::default(),
@@ -2146,8 +2155,8 @@ impl Session {
                 cancel_token
             };
             let codex_apps_auth_manager = Some(Arc::clone(&sess.services.auth_manager));
-            let elicitation_router = codex_mcp::ElicitationRequestRouter::default();
-            let _startup_route = elicitation_router.startup_route(thread_id);
+            let startup_route =
+                codex_mcp::ElicitationRequestRouter::default().startup_route(thread_id);
             let mcp_connection_manager = McpConnectionManager::new(
                 &mcp_servers,
                 config.mcp_oauth_credentials_store_mode,
@@ -2175,7 +2184,7 @@ impl Session {
                 auth,
                 codex_apps_auth_manager,
                 Some(sess.mcp_elicitation_lifecycle()),
-                elicitation_router,
+                startup_route.router(),
                 /*previous_manager*/ None,
             )
             .instrument(info_span!(

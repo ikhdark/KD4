@@ -21,9 +21,12 @@ pub(super) struct Capture {
     attempts: BTreeMap<String, Value>,
     outputs: BTreeMap<String, Value>,
     annotations: BTreeMap<String, Value>,
+    next_annotation_ordering_gaps: u64,
     dependency_annotations: BTreeMap<String, Value>,
     nested_dependencies: BTreeMap<String, Value>,
     nested_cell_parents: BTreeMap<String, ToolExecutionId>,
+    nested_parent_joins: BTreeMap<String, Value>,
+    actual_nested_parent_joins: u64,
     causal_agents: Vec<Value>,
     dropped_causal_records: u64,
     recovery_evidence: Option<Value>,
@@ -100,9 +103,16 @@ impl Capture {
         self.actual_attempts = self.actual_attempts.saturating_add(1);
         if self.annotations.get("next").is_some_and(|row| row["afterRequestId"].as_str() != Some(request))
             && let Some(mut annotation) = self.annotations.remove("next") {
-            annotation["samplingRequestId"] = json!(request);
-            if let Some(fields) = annotation.as_object_mut() { fields.remove("afterRequestId"); }
-            self.annotations.insert(request.to_owned(), annotation);
+            if annotation["workKind"] != "rework"
+                || annotation["revision"]["implementedAtMs"].as_u64().is_some_and(|milestone| milestone <= at_ms)
+            {
+                annotation["samplingRequestId"] = json!(request);
+                if let Some(fields) = annotation.as_object_mut() { fields.remove("afterRequestId"); }
+                self.annotations.insert(request.to_owned(), annotation);
+            } else {
+                // This is the actual target, not a later retry or request.
+                self.next_annotation_ordering_gaps = self.next_annotation_ordering_gaps.saturating_add(1);
+            }
         }
         if self.attempts.len() >= LIMIT {
             self.dropped_attempts = self.dropped_attempts.saturating_add(1);
@@ -138,6 +148,22 @@ impl Capture {
                     row["no_output"] = json!(true);
                 }
             }
+        }
+    }
+
+    pub(super) fn record_attempt_usage(
+        &mut self, request: &str, attempt: &str, usage: &TokenUsage,
+    ) {
+        let Some(row) = self.attempts.get_mut(attempt) else { return; };
+        if row["request_id"].as_str() != Some(request) || row.get("input_tokens").is_some() {
+            return;
+        }
+        row["input_tokens"] = json!(usage.known_input());
+        row["cached_tokens"] = json!(usage.known_cached_input());
+        row["output_tokens"] = json!(usage.known_output());
+        row["reasoning_tokens"] = json!(usage.known_reasoning_output());
+        if usage.known_output() == Some(0) {
+            row["no_output"] = json!(true);
         }
     }
 
@@ -219,6 +245,7 @@ impl Capture {
         }
         let mut attempts = self.attempts.values().cloned().collect::<Vec<_>>();
         let mut events = Vec::new();
+        let mut physical_retry_events = BTreeMap::new();
         for attempt in &mut attempts {
             if let Some(first) = attempt["first_token_time"].as_f64() {
                 if attempt["no_output"] == true
@@ -272,6 +299,11 @@ impl Capture {
                 } else if attempt["outcome"] == "failed" || attempt["outcome"] == "cancelled" {
                     event["outcome"] = json!("failed");
                 }
+                if let Some(attempt_id) = attempt["attempt_id"].as_str() {
+                    physical_retry_events.entry(attempt_id.to_owned())
+                        .and_modify(|index| *index = None)
+                        .or_insert(Some(events.len()));
+                }
                 events.push(event);
             }
         }
@@ -287,8 +319,8 @@ impl Capture {
                     decision["actual_backoff_ns"].clone()
                 };
                 let target = decision["executed_physical_attempt_id"].as_str();
-                let matching = target.and_then(|target| events.iter_mut()
-                    .find(|event| event["event_id"].as_str() == Some(format!("retry:{target}").as_str())));
+                let matching = target.and_then(|target| physical_retry_events.get(target).copied().flatten())
+                    .and_then(|index| events.get_mut(index));
                 if let Some(event) = matching {
                     event["start_time"] = decision["start_time"].clone();
                     event["recovery_reason"] = decision["trigger"].clone();
@@ -322,10 +354,22 @@ impl Capture {
                 "eventScope":"physical_model_retry_activity; other recovery mechanisms and causal delay require referenced evidence"}
         });
         if let Some(evidence) = &self.recovery_evidence {
-            if let Some(labels) = evidence.get("events").and_then(Value::as_array) {
+            if let Some(labels) = evidence.get("events").and_then(Value::as_array)
+                && let Some(events) = recovery["events"].as_array_mut()
+            {
+                let mut event_indices = BTreeMap::new();
+                for (index, event) in events.iter().enumerate() {
+                    if let Some(id) = event["event_id"].as_str() {
+                        event_indices.entry(id.to_owned())
+                            .and_modify(|index| *index = None)
+                            .or_insert(Some(index));
+                    }
+                }
                 for label in labels {
-                    if let Some(event) = recovery["events"].as_array_mut().and_then(|events| events.iter_mut()
-                        .find(|event| event["event_id"] == label["event_id"])) {
+                    if let Some(event) = label["event_id"].as_str()
+                        .and_then(|id| event_indices.get(id).copied().flatten())
+                        .and_then(|index| events.get_mut(index))
+                    {
                         if let (Some(target), Some(source)) = (event.as_object_mut(), label.as_object()) {
                             for key in ["outcome","progress_evidence_ref","necessity","unnecessary","necessity_evidence_ref",
                                         "operation_id","duplicate_of"] {
@@ -359,6 +403,16 @@ impl Capture {
                     }
                     row
                 }).collect::<Vec<_>>()},
+            "nestedParentJoins":{"schemaVersion":1,
+                "complete":self.nested_parent_joins.len() as u64 == self.actual_nested_parent_joins,
+                "actualCount":self.actual_nested_parent_joins,
+                "rows":self.nested_parent_joins.iter().map(|(cell, row)| {
+                    let mut row = row.clone();
+                    if let Some(parent) = self.nested_cell_parents.get(cell) {
+                        row["parentExecutionId"] = json!(parent.0);
+                    }
+                    row
+                }).collect::<Vec<_>>()},
             "causalAgents":{"complete":self.dropped_causal_records == 0,
                 "rows":self.causal_agents},
             "providerQuotaWindows": {"schemaVersion":1,
@@ -366,7 +420,8 @@ impl Capture {
                 "actualCount":self.actual_quota_updates,
                 "rows":self.quota_updates.iter().map(Arc::as_ref).collect::<Vec<_>>()},
             "requests":{"complete":annotations.len() as u64 == self.actual_logical_requests,
-                        "actualCount":self.actual_logical_requests, "rows":annotations},
+                        "actualCount":self.actual_logical_requests, "rows":annotations,
+                        "nextAnnotationOrderingGaps":self.next_annotation_ordering_gaps},
             "outputs":{"complete":self.dropped_outputs == 0, "actualCount":self.actual_outputs,
                        "rows":self.outputs.values().collect::<Vec<_>>()},
             "nestedResults":{"complete":self.dropped_nested_results == 0 && self.actual_nested_results != u64::MAX,
@@ -490,6 +545,50 @@ impl TurnTimingState {
         }
     }
 
+    /// Recorded only when a host callback wakes the pending in-process
+    /// module and settles its top-level Promise in that microtask checkpoint.
+    pub fn record_nested_parent_join(
+        &self,
+        cell: &str,
+        runtime_call: &str,
+        suspended_at: std::time::Instant,
+        resumed_at: std::time::Instant,
+    ) {
+        let Some(suspended) = codex_protocol::timing::process_monotonic_ns_at(suspended_at) else {
+            return;
+        };
+        let Some(resumed) = codex_protocol::timing::process_monotonic_ns_at(resumed_at) else {
+            return;
+        };
+        if suspended >= resumed {
+            return;
+        }
+        let mut state = self.state();
+        if state.completed_snapshot.is_some() {
+            return;
+        }
+        let Some(origin) = state.started_sample.map(|sample| sample.time.monotonic_ns) else {
+            return;
+        };
+        let (Some(start), Some(end)) = (suspended.checked_sub(origin), resumed.checked_sub(origin)) else {
+            return;
+        };
+        let (Ok(start), Ok(end)) = (u64::try_from(start), u64::try_from(end)) else {
+            return;
+        };
+        let capture = &mut state.measurements;
+        capture.enabled = true;
+        capture.actual_nested_parent_joins = capture.actual_nested_parent_joins.saturating_add(1);
+        if capture.nested_parent_joins.len() >= LIMIT || capture.nested_parent_joins.contains_key(cell) {
+            return;
+        }
+        capture.nested_parent_joins.insert(cell.to_owned(), json!({
+            "basis":"runtime_top_level_promise_settled",
+            "cellId":cell, "runtimeCallId":runtime_call,
+            "suspendedAtNs":start, "resumedAtNs":end,
+        }));
+    }
+
     /// The spawn/wait owner supplies the actual child identity and execution.
     /// `at_ms` is captured before launch for forks, at observed settlement for joins.
     pub fn record_causal_agent(&self, kind: &str, child: &str, execution: &str, at_ms: u64) {
@@ -549,12 +648,16 @@ impl TurnTimingState {
         }
     }
 
-    fn terminal_observation_scope(&self) -> Option<String> {
+    fn terminal_observation_scope(&self) -> Option<std::borrow::Cow<'_, str>> {
         use codex_protocol::timing::observations;
+        use std::borrow::Cow;
         use std::sync::TryLockError;
 
         if !observations::terminal_enabled() {
             return None;
+        }
+        if let Some(scope) = self.queued_observation_scope.get() {
+            return Some(Cow::Borrowed(scope.as_str()));
         }
         let state = match self.state.try_lock() {
             Ok(state) => state,
@@ -565,7 +668,7 @@ impl TurnTimingState {
             }
         };
         let scope = &state.measurements.observation_scope;
-        (!scope.is_empty()).then(|| scope.clone())
+        (!scope.is_empty()).then(|| Cow::Owned(scope.clone()))
     }
 
     pub fn bind_runtime_observations(&self, thread: &str, turn: &str) {
@@ -746,7 +849,7 @@ impl TurnTimingState {
         drop(state);
         if self.runtime_async_observations_enabled() {
             self.observe_runtime_queued("model_logical_identity", identity.as_deref().unwrap_or_default(),
-                json!({"logical_context_sha256":hash, "basis":"full_logical_prompt_v1_before_transport_delta"}));
+                json!({"logical_context_sha256":hash, "basis":"full_logical_prompt_v2_with_text_controls_before_transport_delta"}));
         }
     }
 
@@ -833,10 +936,22 @@ impl TurnTimingState {
                     let revision = row.get("revision").ok_or("rework requires revision evidence")?;
                     let hash = revision.get("artifactSha256").and_then(Value::as_str).unwrap_or_default();
                     let at = revision.get("implementedAtMs").and_then(Value::as_u64);
+                    // A deferred annotation has no dispatch time yet. Require
+                    // an already-observed milestone, then check the actual
+                    // target's dispatch when consuming the "next" selector.
+                    let upper_bound = if next {
+                        state.elapsed_since_start(self.clock.sample().time.monotonic_ns)
+                    } else {
+                        request.dispatch_ns
+                    };
                     if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                        || !text(revision.get("evidenceRef")) || !at.zip(request.dispatch_ns)
-                            .is_some_and(|(at, dispatch)| u128::from(at) * 1_000_000 <= dispatch) {
-                        return Err("rework requires an implemented artifact SHA256, referenced attribution and a pre-dispatch implementation milestone".into());
+                        || !text(revision.get("evidenceRef")) || !at.zip(upper_bound)
+                            .is_some_and(|(at, bound)| u128::from(at) * NANOS_PER_MILLISECOND <= bound) {
+                        return Err(if next {
+                            "rework for next requires an implemented artifact SHA256, referenced attribution and an already-observed implementation milestone"
+                        } else {
+                            "rework requires an implemented artifact SHA256, referenced attribution and a pre-dispatch implementation milestone"
+                        }.into());
                     }
                 }
                 if let Some(unnecessary) = row.get("unnecessary") {

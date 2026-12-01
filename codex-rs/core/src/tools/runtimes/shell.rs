@@ -226,42 +226,43 @@ impl ToolRuntime<ShellRequest, ExecToolCallOutput> for ShellRuntime {
         attempt: &SandboxAttempt<'_>,
         ctx: &ToolCtx,
     ) -> Result<ExecToolCallOutput, ToolError> {
-        let session_shell = ctx
-            .session
-            .shell_for_environment(&req.turn_environment)
-            .await
-            .map_err(|error| ToolError::Rejected(error.to_string()))?;
-        let selected_shell =
-            req.shell_type
-                .filter(|_| req.shell_wrapper_is_owned)
-                .map(|shell_type| crate::shell::Shell {
-                    shell_type,
-                    shell_path: std::path::PathBuf::from(&req.command[0]),
-                });
-        let shell = selected_shell.as_ref().unwrap_or(session_shell.as_ref());
-        let shell_snapshot_location = if shell == session_shell.as_ref() {
-            req.turn_environment
-                .shell_snapshot_for_config(
-                    &codex_utils_path_uri::PathUri::from_abs_path(&req.cwd),
-                    &ctx.turn.config,
-                )
-                .await
-        } else {
-            None
-        };
         let mut env = req.env.clone();
-        let command = prepare_shell_command(ShellCommandPreparation {
-            command: &req.command,
-            command_for_approval: &req.command_for_approval,
-            shell,
-            shell_snapshot: shell_snapshot_location.as_deref(),
-            explicit_env_overrides: &req.explicit_env_overrides,
-            env: &mut env,
-            shell_type: &shell.shell_type,
-            approved_powershell_direct_argv: req.approved_powershell_direct_argv.as_ref(),
-            proof_cwd: Some(req.cwd.as_path()),
-        })
-        .await;
+        let command = if req.shell_wrapper_is_owned {
+            let session_shell = ctx
+                .session
+                .shell_for_environment(&req.turn_environment)
+                .await
+                .map_err(|error| ToolError::Rejected(error.to_string()))?;
+            let selected_shell = req.shell_type.map(|shell_type| crate::shell::Shell {
+                shell_type,
+                shell_path: std::path::PathBuf::from(&req.command[0]),
+            });
+            let shell = selected_shell.as_ref().unwrap_or(session_shell.as_ref());
+            let shell_snapshot_location = if shell == session_shell.as_ref() {
+                req.turn_environment
+                    .shell_snapshot_for_config(
+                        &codex_utils_path_uri::PathUri::from_abs_path(&req.cwd),
+                        &ctx.turn.config,
+                    )
+                    .await
+            } else {
+                None
+            };
+            prepare_shell_command(ShellCommandPreparation {
+                command: &req.command,
+                command_for_approval: &req.command_for_approval,
+                shell,
+                shell_snapshot: shell_snapshot_location.as_deref(),
+                explicit_env_overrides: &req.explicit_env_overrides,
+                env: &mut env,
+                shell_type: &shell.shell_type,
+                approved_powershell_direct_argv: req.approved_powershell_direct_argv.as_ref(),
+                proof_cwd: Some(req.cwd.as_path()),
+            })
+            .await
+        } else {
+            req.command.clone()
+        };
 
         let command = super::recheck_readonly_command_before_launch(
             &req.command_for_approval,
@@ -303,9 +304,8 @@ impl ToolRuntime<ShellRequest, ExecToolCallOutput> for ShellRuntime {
             req.explicit_env_overrides.iter().map(|(name, _)| {
                 (
                     name.clone(),
-                    env.iter()
-                        .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                        .map(|(_, value)| value.clone()),
+                    codex_utils_pty::environment_receipt::prepared_environment_value(&env, name)
+                        .map(str::to_owned),
                 )
             }),
         )

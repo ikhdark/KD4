@@ -143,6 +143,10 @@ struct RootOptions {
     #[clap(flatten)]
     shared: SharedCliOptions,
 
+    /// Attach a literal image path without comma splitting (exec and debug prompt-input).
+    #[arg(long = "image-path", value_name = "FILE", num_args = 1)]
+    image_paths: Vec<PathBuf>,
+
     /// Configure when the model requires human approval before executing a command.
     #[arg(
         long = "ask-for-approval",
@@ -331,6 +335,7 @@ struct DebugPromptInputCommand {
     prompt: Option<String>,
 
     /// Image(s) to attach to the user prompt. Repeat -i or use comma-separated paths.
+    /// For a filename containing a comma, use --image-path.
     #[arg(
         long = "image",
         short = 'i',
@@ -339,6 +344,10 @@ struct DebugPromptInputCommand {
         num_args = 1
     )]
     images: Vec<PathBuf>,
+
+    /// Attach one literal image path per occurrence, without comma splitting.
+    #[arg(long = "image-path", value_name = "FILE", num_args = 1)]
+    image_paths: Vec<PathBuf>,
 }
 
 #[derive(Debug, Parser)]
@@ -693,13 +702,6 @@ fn stage_str(stage: Stage) -> &'static str {
     }
 }
 
-fn validate_root_shared_options(shared: &SharedCliOptions) -> anyhow::Result<()> {
-    if !shared.oss && shared.oss_provider.is_some() {
-        anyhow::bail!("--local-provider requires --oss");
-    }
-    Ok(())
-}
-
 /// Parses the command line, keeping config overrides and sandbox selections
 /// at their original command levels before applying precedence.
 ///
@@ -717,16 +719,29 @@ fn try_parse_multitool_cli(
         .iter()
         .position(|arg| arg == "--")
         .is_some_and(|index| args.get(index + 1).is_some_and(|arg| arg == "setup"));
-    let command = SharedCliOptions::scope_sandbox_selection(MultitoolCli::command());
+    // Validate after parsing: integrated exec inherits its root provider and
+    // enables --oss if present at either level. Other commands still require
+    // the root options to be valid on their own.
+    let command = SharedCliOptions::scope_sandbox_selection(MultitoolCli::command())
+        .mut_arg("oss_provider", |arg| {
+            arg.requires(clap::builder::Resettable::Reset)
+        })
+        .mut_subcommands(|command| {
+            if command.get_name() == "exec" {
+                command.mut_arg("oss_provider", |arg| {
+                    arg.requires(clap::builder::Resettable::Reset)
+                })
+            } else {
+                command
+            }
+        });
     let matches = command.clone().try_get_matches_from(&args)?;
     let has_overrides = matches.get_many::<String>("raw_overrides").is_some()
         || matches.get_many::<String>("enable").is_some()
         || matches.get_many::<String>("disable").is_some();
     let config_overrides = if has_overrides {
         let scoped_command = FeatureToggles::scope_to_each_command_level(
-            CliConfigOverrides::scope_to_each_command_level(
-                SharedCliOptions::scope_sandbox_selection(MultitoolCli::command()),
-            ),
+            CliConfigOverrides::scope_to_each_command_level(command.clone()),
         );
         let scoped_matches = scoped_command.try_get_matches_from(&args)?;
         FeatureToggles::ordered_config_overrides(&scoped_matches)?
@@ -741,9 +756,56 @@ fn try_parse_multitool_cli(
     };
     let mut cli = MultitoolCli::from_arg_matches(&matches)?;
     cli.config_overrides = config_overrides;
-    if let Some(Subcommand::Exec(exec)) = &mut cli.subcommand {
-        exec.shared.apply_sandbox_selection(&matches);
+    let (oss, has_provider) = match &cli.subcommand {
+        Some(Subcommand::Exec(exec)) => (
+            cli.root.oss || exec.oss,
+            cli.root.oss_provider.is_some() || exec.oss_provider.is_some(),
+        ),
+        _ => (cli.root.oss, cli.root.oss_provider.is_some()),
+    };
+    if has_provider && !oss {
+        let mut command = if matches!(&cli.subcommand, Some(Subcommand::Exec(_))) {
+            ExecCli::command()
+        } else {
+            MultitoolCli::command()
+        };
+        return Err(command.error(
+            clap::error::ErrorKind::MissingRequiredArgument,
+            "--local-provider requires --oss",
+        ));
     }
+    match &mut cli.subcommand {
+        Some(Subcommand::Exec(exec)) => {
+            exec.shared.apply_sandbox_selection(&matches);
+            let (_, exec_matches) = matches.subcommand().expect("parsed exec subcommand");
+            exec.apply_cli_image_order(exec_matches);
+        }
+        Some(Subcommand::Debug(DebugCommand {
+            subcommand: DebugSubcommand::PromptInput(prompt),
+        })) => {
+            let (_, prompt_matches) = matches
+                .subcommand()
+                .and_then(|(_, debug_matches)| debug_matches.subcommand())
+                .expect("parsed debug prompt-input subcommand");
+            SharedCliOptions::merge_image_paths_in_arg_order(
+                prompt_matches,
+                &mut prompt.images,
+                &mut prompt.image_paths,
+            );
+        }
+        _ if !cli.root.image_paths.is_empty() => {
+            return Err(MultitoolCli::command().error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "root --image-path is supported with exec and debug prompt-input",
+            ));
+        }
+        _ => {}
+    }
+    SharedCliOptions::merge_image_paths_in_arg_order(
+        &matches,
+        &mut cli.root.shared.images,
+        &mut cli.root.image_paths,
+    );
     // Clap intentionally permits inherited global args on subcommands, so
     // args_conflicts_with_subcommands does not enforce this setup-only boundary.
     if let Some(Subcommand::Sandbox(sandbox)) = &cli.subcommand
@@ -847,8 +909,6 @@ async fn cli_main(
         root,
         subcommand,
     } = cli;
-    validate_root_shared_options(&root.shared)?;
-
     let root_strict_config = root.strict_config;
     reject_root_strict_config_for_subcommand(root_strict_config, &subcommand)?;
     if let Some(subcommand) = subcommand.as_ref() {

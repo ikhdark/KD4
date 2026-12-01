@@ -15,7 +15,7 @@ callId: string, fileChanges: { [key in string]: FileChange },
  */
 reason: string | null,
 /**
- * When set, the agent is asking the user to allow writes under this root
- * for the remainder of the session (unclear if this is honored today).
+ * Legacy hint retained for compatibility. Approving a patch does not
+ * grant directory-wide write access under this root.
  */
 grantRoot: string | null, };

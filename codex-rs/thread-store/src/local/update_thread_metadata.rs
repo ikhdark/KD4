@@ -151,18 +151,22 @@ where
     T: Send + 'static,
     F: std::future::Future<Output = ThreadStoreResult<T>> + Send + 'static,
 {
+    // Same-thread waiters have not been admitted and must not consume shared
+    // execution capacity while another publication owns their thread.
+    let order = store.lock_rollout_publication(thread_id).await;
     let permit = std::sync::Arc::clone(&store.metadata_update_slots)
         .try_acquire_owned()
         .map_err(|_| ThreadStoreError::Conflict {
             message: "metadata update capacity reached; retry after pending updates settle".into(),
         })?;
     let store = store.clone();
-    // The logical owner retains the order and writer lease through SQLite,
-    // the exact rollout operation and finalizers, even if the observer drops.
+    // There is no suspension between admission and transfer to the detached
+    // owner, which keeps the order and writer lease even if the observer drops.
     tokio::spawn(async move {
-        let _permit = permit;
         let result = tokio::spawn(async move {
-            let _order = store.lock_rollout_publication(thread_id).await;
+            let _order = order;
+            // Release execution capacity before waking the next same-thread waiter.
+            let _permit = permit;
             update(store).await
         })
         .await
@@ -200,8 +204,9 @@ async fn update_thread_metadata_owned(
     if needs_rollout_compat {
         // Reject unsupported history before persistence, the metadata patch,
         // or any compatibility append.
-        let thread = read_metadata_summary(store, thread_id, params.include_archived).await?;
-        reject_paginated_history_mode(thread.history_mode)?;
+        let history_mode =
+            read_thread::read_thread_history_mode(store, thread_id, params.include_archived).await?;
+        reject_paginated_history_mode(history_mode)?;
     }
     let require_sqlite_write = needs_rollout_compat || patch.project_id.is_some();
     if !needs_rollout_compat {
@@ -476,7 +481,6 @@ async fn apply_metadata_update_with_compatibility(
         .is_some_and(|path| rollout_path_is_archived(store.config.codex_home.as_path(), path));
     let state_db = store.state_db().await;
     let sqlite_write_result = if let Some(state_db) = state_db.as_ref() {
-        let patch = patch.clone();
         async {
             let existing =
                 state_db
@@ -875,8 +879,8 @@ pub(super) async fn recover_idle_git_compatibility(
     store: &LocalThreadStore,
     state_db: &StateDbHandle,
 ) {
-    let rows = match state_db
-        .list_pending_thread_git_compatibility_intent_ids(0, GIT_COMPATIBILITY_IDLE_BATCH)
+    let threads = match state_db
+        .list_pending_thread_git_compatibility_threads(GIT_COMPATIBILITY_IDLE_BATCH)
         .await
     {
         Ok(rows) => rows,
@@ -885,11 +889,7 @@ pub(super) async fn recover_idle_git_compatibility(
             return;
         }
     };
-    let mut seen = std::collections::HashSet::new();
-    for (_, thread_id) in rows {
-        if !seen.insert(thread_id) {
-            continue;
-        }
+    for thread_id in threads {
         // No live recorder is paused or borrowed by opportunistic startup work.
         // The exact idle writer lease is held until publication/ack settles.
         let Ok(_lease) = store.acquire_writer_lease(thread_id, false).await else {
@@ -976,15 +976,20 @@ async fn drain_git_compatibility(
             confirmed,
             error,
         };
+        // Record and checkpoint validation depend only on the intent bytes.
+        let (session_meta, checkpoint) = validate_git_compatibility_record(&intent)
+            .map_err(|error| fail(error, checkpointed, false))?;
         // One owner fences archive and staged deletion from target selection
         // through exact publication and acknowledgement. No SQLite patch
         // transaction is held while waiting for the physical append owner.
         let _moves = codex_rollout::lock_rollout_moves(&store.config.codex_home)
             .await
             .map_err(|error| fail(error, checkpointed, false))?;
-        match publish_git_compatibility(store, state_db, intent, live_path)
-            .await
-            .map_err(|error| fail(error, checkpointed, false))?
+        match publish_git_compatibility(
+            store, state_db, intent, session_meta, checkpoint, live_path,
+        )
+        .await
+        .map_err(|error| fail(error, checkpointed, false))?
         {
             DurableRolloutAppendOutcome::Appended | DurableRolloutAppendOutcome::AlreadyPresent => {
                 match state_db.acknowledge_thread_git_compatibility_intent(thread_id, sequence).await {
@@ -1007,12 +1012,9 @@ async fn drain_git_compatibility(
     unreachable!("bounded drain returns on its final iteration")
 }
 
-async fn publish_git_compatibility(
-    store: &LocalThreadStore,
-    state_db: &StateDbHandle,
-    intent: ThreadGitCompatibilityIntent,
-    live_path: Option<&Path>,
-) -> std::io::Result<DurableRolloutAppendOutcome> {
+fn validate_git_compatibility_record(
+    intent: &ThreadGitCompatibilityIntent,
+) -> std::io::Result<(SessionMetaLine, Option<RolloutAppendCheckpoint>)> {
     use std::io::Error;
 
     if intent.record_version != THREAD_GIT_COMPATIBILITY_RECORD_VERSION {
@@ -1028,6 +1030,24 @@ async fn publish_git_compatibility(
     {
         return Err(Error::other("Git compatibility record has unexpected rollout provenance"));
     }
+
+    let checkpoint = intent
+        .publication_checkpoint
+        .as_deref()
+        .map(serde_json::from_slice)
+        .transpose()?;
+    Ok((session_meta, checkpoint))
+}
+
+async fn publish_git_compatibility(
+    store: &LocalThreadStore,
+    state_db: &StateDbHandle,
+    intent: ThreadGitCompatibilityIntent,
+    session_meta: SessionMetaLine,
+    checkpoint: Option<RolloutAppendCheckpoint>,
+    live_path: Option<&Path>,
+) -> std::io::Result<DurableRolloutAppendOutcome> {
+    use std::io::Error;
 
     let metadata = state_db
         .get_thread(intent.thread_id)
@@ -1046,8 +1066,7 @@ async fn publish_git_compatibility(
         live_path,
     )
     .await?;
-    if let Some(checkpoint) = intent.publication_checkpoint {
-        let checkpoint: RolloutAppendCheckpoint = serde_json::from_slice(&checkpoint)?;
+    if let Some(checkpoint) = checkpoint {
         return Ok(replay_checkpointed_session_meta(&path, session_meta, checkpoint).await);
     }
 

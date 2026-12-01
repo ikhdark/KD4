@@ -251,6 +251,7 @@ const STDIO_COALESCED_TEXT_BYTES: usize = 64 * 1024;
 // Account for each handoff node as well as its payload. A small-message burst
 // must not retire the entire stdio session at 128 frames while bytes are free.
 const STDIO_STAGED_MESSAGE_BYTES: usize = 1024;
+const REMOTE_PREPARED_JSON_BYTES: usize = 16 * 1024;
 
 impl StdioDelivery {
     fn try_send(
@@ -630,7 +631,11 @@ async fn send_message_to_connection(
             let drained_oversized = Arc::clone(&oversized_frames);
             let shutdown = shutdown.clone();
             let remote = connection_state.remote_preview;
-            let encode_limit = if remote { 0 } else { STDIO_DELIVERY_BYTES };
+            let encode_limit = if remote {
+                REMOTE_PREPARED_JSON_BYTES
+            } else {
+                STDIO_DELIVERY_BYTES
+            };
             delivery_tasks.spawn(async move {
                 // The lease also covers dequeued frames and frames already
                 // handed to the native writer, not just this channel's length.
@@ -665,8 +670,8 @@ async fn send_message_to_connection(
                             "mobile_response_staging_dequeued", connection_id.0, &message.message,
                         );
                     }
-                    // Remote needs the wire length and credit, not an extra
-                    // encoded copy before its own envelope encoder.
+                    // Remote framing reuses prepared small JSON messages; larger
+                    // messages retain only their wire length until replay admission.
                     let encoded_bytes = match message.prepare_stdio_json(encode_limit) {
                         Ok(encoded_bytes) => encoded_bytes,
                         Err(error) => {

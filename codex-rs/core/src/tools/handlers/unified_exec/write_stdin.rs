@@ -384,7 +384,7 @@ impl WriteStdinHandler {
             && !session
                 .services
                 .unified_exec_manager
-                .terminate_process_for_poll(args.session_id)
+                .terminate_process_for_poll(args.session_id, incarnation)
                 .await
         {
             let status = super::bounded_failure_read(
@@ -624,6 +624,12 @@ impl WriteStdinHandler {
             response.wall_time = passive_wait_started.elapsed();
         }
 
+        if args.terminate || input_operation {
+            // Proof describes only the originating successful validation, not
+            // a later control request that raced completion.
+            response.validation_receipt_id = None;
+            response.criterion_evidence = None;
+        }
         if args.recover_streams {
             response.recover_terminal_streams();
         }

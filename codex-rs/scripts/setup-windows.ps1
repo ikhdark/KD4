@@ -5,7 +5,7 @@
   - Installs Rust toolchain (via winget rustup) and required components
   - Installs Visual Studio 2022 Build Tools (MSVC + Windows SDK)
   - Installs helpful CLIs used by the repo: git, ripgrep (rg), just, cmake
-  - Ensures PATH contains Cargo bin for the current session
+  - Makes Cargo, Git, CMake, and LLVM available to the setup process
   - Builds the workspace (cargo build)
 
   Usage:
@@ -14,12 +14,15 @@
         powershell -ExecutionPolicy Bypass -File scripts/setup-windows.ps1
 
   Notes:
-    - Requires winget (Windows Package Manager). Most modern Windows 10/11 have it preinstalled.
-    - The script is re-runnable; winget/cargo will skip/reinstall as appropriate.
+    - Requires winget (Windows Package Manager) when a prerequisite needs installation.
+    - Reruns reuse available tools and complete Visual Studio installations.
+    - Use -HostOnly to omit extra MSVC target toolchains; the default still
+      installs x64, ARM64, and ARM64EC support.
 #>
 
 param(
-  [switch] $SkipBuild
+  [switch] $SkipBuild,
+  [switch] $HostOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -29,14 +32,48 @@ function Ensure-Command($Name) {
   return $null -ne $exists
 }
 
+function Add-SetupPath([string] $Directory) {
+  if (-not (($env:Path -split ';') -contains $Directory)) {
+    $env:Path = if ($env:Path) { "$env:Path;$Directory" } else { $Directory }
+  }
+}
+
 function Add-CargoBinToPath() {
   # rustup installs into CARGO_HOME when it is set (for example scoop-managed homes).
   $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
   $cargoBin = Join-Path $cargoHome "bin"
-  if (Test-Path $cargoBin) {
-    if (-not ($env:Path.Split(';') -contains $cargoBin)) {
-      $env:Path = "$env:Path;$cargoBin"
+  if (Test-Path -LiteralPath $cargoBin -PathType Container) {
+    Add-SetupPath $cargoBin
+  }
+}
+
+function Resolve-SetupApplication([string] $Name, [string[]] $FallbackDirectories = @()) {
+  $application = Get-Command $Name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($application) { return $application }
+
+  # A prerequisite installer can update the registry PATH without updating this process.
+  # Import only the directory containing the requested application, not the entire PATH.
+  $directories = @()
+  foreach ($scope in 'Machine', 'User') {
+    $directories += ([Environment]::GetEnvironmentVariable('Path', $scope) -split ';')
+  }
+  foreach ($directory in ($directories + $FallbackDirectories)) {
+    if (-not $directory) { continue }
+    $directory = [Environment]::ExpandEnvironmentVariables($directory.Trim().Trim('"'))
+    if (-not [IO.Path]::IsPathRooted($directory)) { continue }
+    if (Test-Path -LiteralPath (Join-Path $directory $Name) -PathType Leaf -ErrorAction SilentlyContinue) {
+      Add-SetupPath $directory
+      $application = Get-Command $Name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+      if ($application) { return $application }
     }
+  }
+}
+
+function Get-ProgramToolDirectories([string] $Subdirectory) {
+  $roots = @($env:ProgramW6432, $env:ProgramFiles, [Environment]::GetEnvironmentVariable('ProgramFiles(x86)'))
+  if ($env:LOCALAPPDATA) { $roots += Join-Path $env:LOCALAPPDATA 'Programs' }
+  foreach ($root in ($roots | Where-Object { $_ } | Select-Object -Unique)) {
+    Join-Path $root $Subdirectory
   }
 }
 
@@ -71,6 +108,11 @@ function Assert-LastExitCode([string] $Description) {
 }
 
 function Install-WingetPackage([string] $Id, [string[]] $PackageArgs = @()) {
+  if (-not (Ensure-Command 'winget')) {
+    throw "winget is required to install $Id. Please update to the latest Windows 10/11 or install winget."
+  }
+  # Accept agreements up-front for non-interactive installs.
+  $wingetArgs = @('--accept-package-agreements', '--accept-source-agreements', '-e')
   # PowerShell 7 may otherwise throw before we can handle winget's no-op results.
   $PSNativeCommandUseErrorActionPreference = $false
   winget install @WingetArgs --id $Id @PackageArgs | Out-Host
@@ -83,133 +125,129 @@ function Install-WingetPackage([string] $Id, [string[]] $PackageArgs = @()) {
   Assert-LastExitCode "winget install $Id"
 }
 
-function Ensure-VSComponents([string[]]$Components) {
-  # Use the documented automation entry point rather than the UI launcher.
-  $vsInstaller = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\setup.exe"
-  $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-  if (-not (Test-Path $vsInstaller) -or -not (Test-Path $vswhere)) { return }
-
-  $instPath = & $vswhere -latest -products * -version "[17.0,18.0)" -requires Microsoft.VisualStudio.Workload.VCTools -property installationPath 2>$null
-  if (-not $instPath) {
-    # 2022 instance may be present without VC Tools; pick BuildTools 2022 and add components
-    $instPath = & $vswhere -latest -products Microsoft.VisualStudio.Product.BuildTools -version "[17.0,18.0)" -property installationPath 2>$null
+function Ensure-WingetApplication([string] $Id, [string] $Name, [string[]] $FallbackDirectories = @()) {
+  if (Resolve-SetupApplication $Name $FallbackDirectories) {
+    Write-Host "-- Using existing $Name" -ForegroundColor DarkCyan
+    return
   }
-  if (-not $instPath) {
-    $instPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Workload.VCTools -property installationPath 2>$null
-  }
-  if (-not $instPath) {
-    $default2022 = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools'
-    if (Test-Path $default2022) { $instPath = $default2022 }
-  }
-  if (-not $instPath) { return }
-
-  $vsDevCmd = Join-Path $instPath 'Common7\Tools\VsDevCmd.bat'
-  $verb = if (Test-Path $vsDevCmd) { 'modify' } else { 'install' }
-  $args = @($verb, '--installPath', $instPath, '--quiet', '--norestart', '--nocache')
-  if ($verb -eq 'install') { $args += @('--productId', 'Microsoft.VisualStudio.Product.BuildTools') }
-  foreach ($c in $Components) { $args += @('--add', $c) }
-  Write-Host "-- Ensuring VS components installed: $($Components -join ', ')" -ForegroundColor DarkCyan
-  $PSNativeCommandUseErrorActionPreference = $false
-  & $vsInstaller @args | Out-Host
-  if ($LASTEXITCODE -in 1641, 3010) {
-    throw "Visual Studio $verb requires a restart (exit code $LASTEXITCODE). Restart Windows and rerun setup."
-  }
-  Assert-LastExitCode "Visual Studio $verb"
+  Write-Host "-- Installing $Id" -ForegroundColor DarkCyan
+  Install-WingetPackage $Id
 }
 
-function Enter-VsDevShell() {
-  $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-  if (-not (Test-Path $vswhere)) { return }
+function Find-VSInstallation([string] $VsWhere, [string[]] $Filters, [string[]] $Components = @()) {
+  if (-not (Test-Path -LiteralPath $VsWhere -PathType Leaf)) { return }
+  $queryArgs = @($Filters)
+  if ($Components.Count -gt 0) { $queryArgs += @('-requires') + $Components }
+  $PSNativeCommandUseErrorActionPreference = $false
+  $paths = & $VsWhere @queryArgs -property installationPath
+  Assert-LastExitCode "Visual Studio discovery ($VsWhere)"
+  $paths | Where-Object { $_ }
+}
 
-  $instPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+function Select-VSInstallation([string] $VsWhere, [string[]] $Components, [string] $HostComponent, [switch] $AfterInstall) {
+  $anyVersion = @('-latest', '-products', '*')
+  $vs2022 = $anyVersion + @('-version', '[17.0,18.0)')
+  $instPath = Find-VSInstallation $VsWhere $vs2022 $Components
+  if ($instPath) { return @{ Path = $instPath; HasComponents = $true } }
+
+  # Prefer a complete instance over making changes to a partial one.
+  $instPath = Find-VSInstallation $VsWhere $anyVersion $Components
+  if ($instPath) { return @{ Path = $instPath; HasComponents = $true } }
+
+  # Preserve the preference for repairing an existing 2022 installation.
+  $instPath = Find-VSInstallation $VsWhere $vs2022 @($HostComponent)
   if (-not $instPath) {
-    # Try ARM64 components
-    $instPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath 2>$null
+    $instPath = Find-VSInstallation $VsWhere @('-latest', '-all', '-products', 'Microsoft.VisualStudio.Product.BuildTools', '-version', '[17.0,18.0)')
   }
-  if (-not $instPath) { return }
+  if ($instPath) { return @{ Path = $instPath; HasComponents = $false } }
+  if ($AfterInstall) {
+    $instPath = Find-VSInstallation $VsWhere $anyVersion @($HostComponent)
+    if ($instPath) { return @{ Path = $instPath; HasComponents = $false } }
+  }
+}
 
+function Ensure-VSComponents([string[]] $Components, [string] $HostComponent) {
+  $installerRoot = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio\Installer'
+  $vswhere = Join-Path $installerRoot 'vswhere.exe'
+  $instance = Select-VSInstallation $vswhere $Components $HostComponent
+  if (-not $instance) {
+    $vsOverride = @('--quiet', '--wait', '--norestart', '--nocache', '--add', 'Microsoft.VisualStudio.Workload.VCTools')
+    foreach ($component in $Components) { $vsOverride += @('--add', $component) }
+    Write-Host "-- Installing Visual Studio Build Tools: $($Components -join ', ')" -ForegroundColor DarkCyan
+    Install-WingetPackage 'Microsoft.VisualStudio.2022.BuildTools' -PackageArgs @('--override', ($vsOverride -join ' '))
+    if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
+      throw "Visual Studio discovery tool is missing after Build Tools setup: $vswhere"
+    }
+    $instance = Select-VSInstallation $vswhere $Components $HostComponent -AfterInstall
+  }
+  if (-not $instance) { throw 'No Visual Studio instance was found for MSVC setup.' }
+
+  $instPath = $instance.Path
   $vsDevCmd = Join-Path $instPath 'Common7\Tools\VsDevCmd.bat'
-  if (-not (Test-Path $vsDevCmd)) { return }
+  if (-not $instance.HasComponents -or -not (Test-Path -LiteralPath $vsDevCmd -PathType Leaf)) {
+    # Use the documented automation entry point rather than the UI launcher.
+    $vsInstaller = Join-Path $installerRoot 'setup.exe'
+    if (-not (Test-Path -LiteralPath $vsInstaller -PathType Leaf)) {
+      throw "Visual Studio installer is missing and cannot configure $($instPath): $vsInstaller"
+    }
+    $installerArgs = @('modify', '--installPath', ('"{0}"' -f $instPath), '--quiet', '--norestart', '--nocache')
+    foreach ($component in $Components) { $installerArgs += @('--add', $component) }
+    Write-Host "-- Ensuring VS components at $($instPath): $($Components -join ', ')" -ForegroundColor DarkCyan
+    # The setup.exe automation entry point does not support --wait.
+    $operation = Start-Process -FilePath $vsInstaller -ArgumentList $installerArgs -PassThru -Wait
+    if ($operation.ExitCode -in 1641, 3010) {
+      throw "Visual Studio modify requires a restart (exit code $($operation.ExitCode)). Restart Windows and rerun setup."
+    }
+    if ($operation.ExitCode -ne 0) { throw "Visual Studio modify failed with exit code $($operation.ExitCode)" }
+    $readyPaths = @(Find-VSInstallation $vswhere @('-products', '*') $Components)
+    if ($instPath -notin $readyPaths -or -not (Test-Path -LiteralPath $vsDevCmd -PathType Leaf)) {
+      throw "Visual Studio setup did not make the requested MSVC and SDK components available at $instPath"
+    }
+  } else {
+    Write-Host "-- Using existing Visual Studio components at $instPath" -ForegroundColor DarkCyan
+  }
+  return $instPath
+}
 
-  # Prefer ARM64 on ARM machines, otherwise x64
-  $arch = if ($env:PROCESSOR_ARCHITEW6432 -eq 'ARM64' -or $env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
-  $devCmdStr = ('"{0}" -no_logo -arch={1} -host_arch={1} & set' -f $vsDevCmd, $arch)
-  $envLines = & cmd.exe /c $devCmdStr
+function Enter-VsDevShell([string] $InstallationPath, [string] $Architecture) {
+  $vsDevCmd = Join-Path $InstallationPath 'Common7\Tools\VsDevCmd.bat'
+  if (-not (Test-Path -LiteralPath $vsDevCmd -PathType Leaf)) {
+    throw "Visual Studio developer command is missing: $vsDevCmd"
+  }
+
+  $marker = '__CODEX_VS_ENVIRONMENT__'
+  $devCmdStr = ('call "{0}" -no_logo -arch={1} -host_arch={1} && echo {2}&& set' -f $vsDevCmd, $Architecture, $marker)
+  $PSNativeCommandUseErrorActionPreference = $false
+  $envLines = & cmd.exe /d /c $devCmdStr
+  Assert-LastExitCode "Visual Studio developer command ($vsDevCmd)"
+  $foundEnvironment = $false
   foreach ($line in $envLines) {
-    if ($line -match '^(.*?)=(.*)$') {
-      $name = $matches[1]
-      $value = $matches[2]
-      try { [Environment]::SetEnvironmentVariable($name, $value, 'Process') } catch {}
+    if (-not $foundEnvironment) {
+      $foundEnvironment = ($line -eq $marker)
+      continue
+    }
+    if ($line -match '^([^=]+)=(.*)$') {
+      [Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process')
     }
   }
+
+  if (-not $foundEnvironment -or $env:VSCMD_ARG_TGT_ARCH -ne $Architecture -or
+      -not $env:VSINSTALLDIR -or $env:VSINSTALLDIR.TrimEnd('\') -ne $InstallationPath.TrimEnd('\') -or
+      -not $env:VCToolsInstallDir) {
+    throw "Visual Studio did not initialize an $Architecture developer environment for $InstallationPath"
+  }
+  $hostTools = Join-Path $env:VCToolsInstallDir "bin\Host$Architecture\$Architecture"
+  foreach ($tool in 'cl.exe', 'link.exe') {
+    $command = Get-Command $tool -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $command -or $command.Source -ne (Join-Path $hostTools $tool)) {
+      throw "The selected Visual Studio $Architecture developer environment did not make $tool available from $hostTools"
+    }
+  }
+  if (-not $env:WindowsSdkDir -or -not $env:WindowsSDKVersion -or
+      -not (Test-Path -LiteralPath (Join-Path $env:WindowsSdkDir "Lib\$($env:WindowsSDKVersion.TrimEnd('\'))\um\$Architecture\kernel32.lib") -PathType Leaf)) {
+    throw "The selected Visual Studio $Architecture developer environment did not make the Windows SDK available."
+  }
 }
-
-Write-Host "==> Installing prerequisites via winget (may take a while)" -ForegroundColor Cyan
-
-# Accept agreements up-front for non-interactive installs
-$WingetArgs = @('--accept-package-agreements', '--accept-source-agreements', '-e')
-
-if (-not (Ensure-Command 'winget')) {
-  throw "winget is required. Please update to the latest Windows 10/11 or install winget."
-}
-
-# 1) Visual Studio 2022 Build Tools (MSVC toolchain + Windows SDK)
-# The VC Tools workload brings the required MSVC toolchains; include recommended components to pick up a Windows SDK.
-Write-Host "-- Installing Visual Studio Build Tools (VC Tools workload + ARM64 toolchains)" -ForegroundColor DarkCyan
-$vsOverride = @(
-  '--quiet', '--wait', '--norestart', '--nocache',
-  '--add', 'Microsoft.VisualStudio.Workload.VCTools',
-  '--add', 'Microsoft.VisualStudio.Component.VC.Tools.ARM64',
-  '--add', 'Microsoft.VisualStudio.Component.VC.Tools.ARM64EC',
-  '--add', 'Microsoft.VisualStudio.Component.Windows11SDK.22000'
-) -join ' '
-Install-WingetPackage 'Microsoft.VisualStudio.2022.BuildTools' -PackageArgs @('--override', $vsOverride)
-
-# Ensure required VC components even if winget doesn't modify the instance
-$components = @(
-  'Microsoft.VisualStudio.Workload.VCTools',
-  'Microsoft.VisualStudio.Component.VC.Tools.ARM64',
-  'Microsoft.VisualStudio.Component.VC.Tools.ARM64EC',
-  'Microsoft.VisualStudio.Component.Windows11SDK.22000'
-)
-Ensure-VSComponents -Components $components
-
-# 2) Rustup
-Write-Host "-- Installing rustup" -ForegroundColor DarkCyan
-Install-WingetPackage 'Rustlang.Rustup'
-
-# Make cargo available in this session
-Add-CargoBinToPath
-
-# 3) Git (often present, but ensure installed)
-Write-Host "-- Installing Git" -ForegroundColor DarkCyan
-Install-WingetPackage 'Git.Git'
-
-# 4) ripgrep (rg)
-Write-Host "-- Installing ripgrep (rg)" -ForegroundColor DarkCyan
-Install-WingetPackage 'BurntSushi.ripgrep.MSVC'
-
-# 5) just
-Write-Host "-- Installing just" -ForegroundColor DarkCyan
-Install-WingetPackage 'Casey.Just'
-
-# 6) cmake (commonly needed by native crates)
-Write-Host "-- Installing CMake" -ForegroundColor DarkCyan
-Install-WingetPackage 'Kitware.CMake'
-
-# Ensure cargo is available after rustup install
-Add-CargoBinToPath
-if (-not (Ensure-Command 'cargo')) {
-  # Some shells need a re-login; attempt to source cargo.env if present
-  $cargoEnv = Join-Path $env:USERPROFILE ".cargo\env"
-  if (Test-Path $cargoEnv) { . $cargoEnv }
-  Add-CargoBinToPath
-}
-if (-not (Ensure-Command 'cargo')) {
-  throw "cargo not found in PATH after rustup install. Please open a new terminal and re-run the script."
-}
-
-Write-Host "==> Configuring Rust toolchain per rust-toolchain.toml" -ForegroundColor Cyan
 
 function Read-WorkspaceRustToolchain([string]$ManifestPath) {
   # Bootstrap has no project Python dependency. Accept the manifest's simple
@@ -242,10 +280,55 @@ function Read-WorkspaceRustToolchain([string]$ManifestPath) {
   }
   return $values
 }
+# Preflight the local manifest before any prerequisite installation can run.
 $workspaceToolchain = Read-WorkspaceRustToolchain (Join-Path $PSScriptRoot '..\rust-toolchain.toml')
 $toolchain = $workspaceToolchain['channel']
 $toolchainProfile = $workspaceToolchain['profile']
 $toolchainComponents = $workspaceToolchain['components']
+
+Write-Host "==> Ensuring Windows build prerequisites" -ForegroundColor Cyan
+
+# Default to the existing cross-toolchain support, or request just native tools.
+$arch = if ($env:PROCESSOR_ARCHITEW6432 -eq 'ARM64' -or $env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
+$x64Component = 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64'
+$arm64Component = 'Microsoft.VisualStudio.Component.VC.Tools.ARM64'
+$hostComponent = if ($arch -eq 'arm64') { $arm64Component } else { $x64Component }
+$components = @($hostComponent, 'Microsoft.VisualStudio.Component.Windows11SDK.22000')
+if (-not $HostOnly) {
+  $components += if ($arch -eq 'arm64') { $x64Component } else { $arm64Component }
+  $components += 'Microsoft.VisualStudio.Component.VC.Tools.ARM64EC'
+}
+$vsInstallation = Ensure-VSComponents $components $hostComponent
+
+Add-CargoBinToPath
+if (-not (Resolve-SetupApplication 'rustup.exe') -or -not (Resolve-SetupApplication 'cargo.exe')) {
+  Write-Host "-- Installing rustup" -ForegroundColor DarkCyan
+  Install-WingetPackage 'Rustlang.Rustup'
+  Add-CargoBinToPath
+}
+
+$gitDirectories = @(Get-ProgramToolDirectories 'Git\cmd')
+$cmakeDirectories = @(Get-ProgramToolDirectories 'CMake\bin')
+$wingetLinkDirectories = @()
+if ($env:LOCALAPPDATA) { $wingetLinkDirectories += Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Links' }
+if ($env:ProgramFiles) { $wingetLinkDirectories += Join-Path $env:ProgramFiles 'WinGet\Links' }
+Ensure-WingetApplication 'Git.Git' 'git.exe' $gitDirectories
+Ensure-WingetApplication 'BurntSushi.ripgrep.MSVC' 'rg.exe' $wingetLinkDirectories
+Ensure-WingetApplication 'Casey.Just' 'just.exe' $wingetLinkDirectories
+Ensure-WingetApplication 'Kitware.CMake' 'cmake.exe' $cmakeDirectories
+
+# Ensure rustup and cargo are both available after installation.
+if (-not (Resolve-SetupApplication 'cargo.exe')) {
+  # Some shells need a re-login; attempt to source cargo.env if present.
+  $cargoEnv = Join-Path $env:USERPROFILE ".cargo\env"
+  if (Test-Path $cargoEnv) { . $cargoEnv }
+  Add-CargoBinToPath
+}
+if (-not (Resolve-SetupApplication 'cargo.exe') -or -not (Resolve-SetupApplication 'rustup.exe')) {
+  throw "cargo or rustup not found in PATH after rustup install. Please open a new terminal and re-run the script."
+}
+
+Write-Host "==> Configuring Rust toolchain per rust-toolchain.toml" -ForegroundColor Cyan
 & rustup toolchain install $toolchain --profile $toolchainProfile | Out-Host
 Assert-LastExitCode "rustup toolchain install $toolchain"
 & rustup default $toolchain | Out-Host
@@ -253,38 +336,53 @@ Assert-LastExitCode "rustup default $toolchain"
 & rustup component add @toolchainComponents --toolchain $toolchain | Out-Host
 Assert-LastExitCode "rustup component add"
 
-# 6.5) LLVM/Clang (some crates/bindgen require clang/libclang)
-function Add-LLVMToPath() {
-  # PowerShell does not treat backslashes as escapes; this must match PATH entries exactly.
-  $llvmBin = 'C:\Program Files\LLVM\bin'
-  if (Test-Path $llvmBin) {
-    if (-not ($env:Path.Split(';') -contains $llvmBin)) {
-      $env:Path = "$env:Path;$llvmBin"
-    }
-    Ensure-UserPathContains $llvmBin
-    Ensure-EnvDefault -Name 'LIBCLANG_PATH' -Value $llvmBin
-
-    $clang = Join-Path $llvmBin 'clang.exe'
-    $clangxx = Join-Path $llvmBin 'clang++.exe'
-    if (Test-Path $clang) {
-      Ensure-EnvDefault -Name 'CC' -Value $clang
-    }
-    if (Test-Path $clangxx) {
-      Ensure-EnvDefault -Name 'CXX' -Value $clangxx
+# LLVM/Clang (some crates/bindgen require clang/libclang).
+function Find-LLVMBin([string[]] $Directories) {
+  foreach ($directory in $Directories) {
+    if ($directory -and (Test-Path -LiteralPath (Join-Path $directory 'clang.exe') -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $directory 'clang++.exe') -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $directory 'libclang.dll') -PathType Leaf)) {
+      return $directory
     }
   }
 }
 
-Write-Host "-- Installing LLVM/Clang" -ForegroundColor DarkCyan
-Install-WingetPackage 'LLVM.LLVM'
-Add-LLVMToPath
-
-# Ensure the MSVC environment is available for the workspace build.
-Enter-VsDevShell
+$llvmDirectories = @(Get-ProgramToolDirectories 'LLVM\bin')
+$clang = Resolve-SetupApplication 'clang.exe' $llvmDirectories
+$llvmBin = Find-LLVMBin ($llvmDirectories + @(if ($clang) { Split-Path -Parent $clang.Source }))
+if (-not $llvmBin) {
+  Write-Host "-- Installing LLVM/Clang" -ForegroundColor DarkCyan
+  Install-WingetPackage 'LLVM.LLVM'
+  $clang = Resolve-SetupApplication 'clang.exe' $llvmDirectories
+  $llvmBin = Find-LLVMBin ($llvmDirectories + @(if ($clang) { Split-Path -Parent $clang.Source }))
+}
+if (-not $llvmBin) {
+  # Preserve the standard install's PATH/compiler defaults even when only
+  # part of the LLVM distribution is present.
+  $llvmBin = $llvmDirectories | Where-Object { Test-Path -LiteralPath $_ -PathType Container } | Select-Object -First 1
+}
+if ($llvmBin) {
+  Add-SetupPath $llvmBin
+  if ($llvmBin -in $llvmDirectories) { Ensure-UserPathContains $llvmBin }
+  Ensure-EnvDefault -Name 'LIBCLANG_PATH' -Value $llvmBin
+  $clangExe = Join-Path $llvmBin 'clang.exe'
+  $clangxx = Join-Path $llvmBin 'clang++.exe'
+  if (Test-Path -LiteralPath $clangExe -PathType Leaf) { Ensure-EnvDefault -Name 'CC' -Value $clangExe }
+  if (Test-Path -LiteralPath $clangxx -PathType Leaf) { Ensure-EnvDefault -Name 'CXX' -Value $clangxx }
+}
 
 if ($SkipBuild) {
   Write-Host "==> Skipping cargo build (SkipBuild specified)" -ForegroundColor Yellow
   exit 0
+}
+
+# Validate the environment that this process will actually give to Cargo.
+Enter-VsDevShell $vsInstallation $arch
+if (-not (Resolve-SetupApplication 'git.exe' $gitDirectories)) {
+  throw 'git.exe is not available to the workspace build after Git setup.'
+}
+if (-not (Resolve-SetupApplication 'cmake.exe' $cmakeDirectories)) {
+  throw 'cmake.exe is not available to the workspace build after CMake setup.'
 }
 
 Write-Host "==> Building workspace (cargo build)" -ForegroundColor Cyan

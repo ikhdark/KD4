@@ -218,15 +218,27 @@ impl WalkGitignore {
             ));
             return None;
         }
-        let text = String::from_utf8_lossy(bytes);
+        let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
         let source = path.to_path_buf();
         let mut builder = GitignoreBuilder::new(directory.to_path_buf());
         // Use the selected filesystem's directory policy, not the host OS.
         let _ = builder.case_insensitive(!case_sensitive);
         let mut invalid_lines = 0usize;
         let mut first_invalid = None;
-        for (index, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
-            if let Err(error) = builder.add_line(Some(source.clone()), line) {
+        for (index, raw) in bytes.split_inclusive(|byte| *byte == b'\n').enumerate() {
+            let line = if let Some(line) = raw.strip_suffix(b"\n") {
+                line.strip_suffix(b"\r").unwrap_or(line)
+            } else {
+                raw
+            };
+            let result = std::str::from_utf8(line)
+                .map_err(|error| format!("invalid UTF-8: {error}"))
+                .and_then(|line| {
+                    builder.add_line(Some(source.clone()), line)
+                        .map(|_| ())
+                        .map_err(|error| error.to_string())
+                });
+            if let Err(error) = result {
                 invalid_lines += 1;
                 if first_invalid.is_none() {
                     first_invalid = Some(format!("line {}: {error}", index + 1));

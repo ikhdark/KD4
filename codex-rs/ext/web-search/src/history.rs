@@ -27,7 +27,11 @@ pub(crate) fn recent_input(items: &[ResponseItem]) -> Option<SearchInput> {
     let mut messages = Vec::new();
     let mut remaining = CONTEXT_BYTES - 2;
     let mut assistant_remaining = ASSISTANT_BYTES;
-    for item in items[earliest..=latest].iter().rev() {
+    for index in (earliest..=latest).rev() {
+        if remaining <= OMITTED.len() {
+            break;
+        }
+        let item = &items[index];
         let assistant = matches!(item, ResponseItem::AgentMessage { .. })
             || matches!(item, ResponseItem::Message { role, .. } if role == ASSISTANT_ROLE);
         let allowance = if assistant {
@@ -38,8 +42,9 @@ pub(crate) fn recent_input(items: &[ResponseItem]) -> Option<SearchInput> {
         if allowance <= OMITTED.len() {
             continue;
         }
-        if let Some(message) = bounded_message(item, allowance) {
-            let size = serde_json::to_vec(&message).ok()?.len() + 1;
+        // The two anchors are adjacent visible user messages by construction.
+        let visible_user = index == latest || index == earliest;
+        if let Some((message, size)) = bounded_message(item, visible_user, allowance) {
             remaining -= size;
             if assistant {
                 assistant_remaining = assistant_remaining.saturating_sub(size);
@@ -57,10 +62,18 @@ fn is_visible_user_text(item: &ResponseItem) -> bool {
     matches!(item, ResponseItem::Message { role, content, .. }
         if role == USER_ROLE
             && content.iter().any(|item| matches!(item, ContentItem::InputText { .. }))
+            && content.iter().any(|item| {
+                matches!(item, ContentItem::InputText { text } | ContentItem::OutputText { text }
+                    if !text.is_empty())
+            })
             && !is_contextual_user_message(item))
 }
 
-fn bounded_message(item: &ResponseItem, budget: usize) -> Option<ResponseItem> {
+fn bounded_message(
+    item: &ResponseItem,
+    visible_user: bool,
+    budget: usize,
+) -> Option<(ResponseItem, usize)> {
     match item {
         ResponseItem::Message {
             role,
@@ -68,7 +81,7 @@ fn bounded_message(item: &ResponseItem, budget: usize) -> Option<ResponseItem> {
             phase,
             internal_chat_message_metadata_passthrough,
             ..
-        } if role == ASSISTANT_ROLE || is_visible_user_text(item) => bounded_text_message(
+        } if role == ASSISTANT_ROLE || visible_user => bounded_text_message(
             role,
             phase.as_ref(),
             internal_chat_message_metadata_passthrough,
@@ -79,6 +92,7 @@ fn bounded_message(item: &ResponseItem, budget: usize) -> Option<ResponseItem> {
                 _ => None,
             }),
             budget,
+            /* coalesce */ false,
         ),
         ResponseItem::AgentMessage {
             author,
@@ -111,6 +125,7 @@ fn bounded_message(item: &ResponseItem, budget: usize) -> Option<ResponseItem> {
                 internal_chat_message_metadata_passthrough,
                 parts,
                 budget,
+                /* coalesce */ true,
             )
         }
         _ => None,
@@ -123,7 +138,8 @@ fn bounded_text_message<'a>(
     metadata: &Option<InternalChatMessageMetadataPassthrough>,
     parts: impl Iterator<Item = &'a str>,
     budget: usize,
-) -> Option<ResponseItem> {
+    coalesce: bool,
+) -> Option<(ResponseItem, usize)> {
     if metadata
         .as_ref()
         .and_then(|metadata| metadata.turn_id.as_ref())
@@ -151,84 +167,81 @@ fn bounded_text_message<'a>(
     let envelope = serde_json::to_vec(&make_message(Vec::new())).ok()?.len();
     let content_budget = budget.checked_sub(envelope + 1)?;
     let empty_part_size = serde_json::to_vec(&make_part(String::new())).ok()?.len();
-    let max_parts = (content_budget + 1) / (empty_part_size + 1);
     let marker_size = serde_json::to_vec(OMITTED).ok()?.len() - 2;
 
-    // Store only the prefix that could fit, even if the input has arbitrarily
-    // many empty or filtered parts. Count raw text once to preserve the old
-    // cutoffs, but no candidate should have to walk the rest of the input.
-    let mut prefix = Vec::new();
-    let mut total_text_bytes = 0usize;
-    for part in parts {
-        if prefix.len() < max_parts {
-            prefix.push(part);
+    let mut slices = Vec::new();
+    let mut size = 0;
+    // Fit the full prefix and remember the last character boundary that also
+    // leaves room for the marker. Complete messages need not reserve it.
+    let mut marked_cutoff = None;
+    let mut omitted = false;
+    for part in parts.filter(|part| !part.is_empty()) {
+        let overhead = if coalesce && !slices.is_empty() {
+            0
+        } else {
+            empty_part_size + usize::from(!slices.is_empty())
+        };
+        let mut end = 0;
+        let mut part_size = size + overhead;
+        for ch in part.chars() {
+            let next_size = part_size + json_string_char_bytes(ch);
+            if next_size > content_budget {
+                omitted = true;
+                break;
+            }
+            end += ch.len_utf8();
+            part_size = next_size;
+            if part_size + marker_size <= content_budget {
+                marked_cutoff = Some((slices.len(), end, part_size + marker_size));
+            }
         }
-        total_text_bytes = total_text_bytes.saturating_add(part.len()).min(budget + 1);
-        if total_text_bytes > budget {
+        if end != 0 {
+            slices.push(&part[..end]);
+            size = part_size;
+        }
+        if omitted {
             break;
         }
     }
 
-    let fit = |limit: usize| {
-        let mut remaining = limit;
-        let mut available = if limit < total_text_bytes {
-            content_budget.checked_sub(marker_size)?
-        } else {
-            content_budget
-        };
-        let mut slices = Vec::new();
-        for part in &prefix {
-            if remaining == 0 {
-                break;
-            }
-            let overhead = empty_part_size + usize::from(!slices.is_empty());
-            available = available.checked_sub(overhead)?;
-            let end = part.floor_char_boundary(remaining.min(part.len()));
-            let text = &part[..end];
-            // The empty part already includes the string's surrounding quotes.
-            // Check the raw lower bound before sizing the escaped JSON text.
-            if end > available {
-                return None;
-            }
-            let escaped = serde_json::to_vec(text).ok()?.len() - 2;
-            available = available.checked_sub(escaped)?;
-            remaining = if end < part.len() { 0 } else { remaining - end };
-            slices.push(text);
+    if omitted {
+        let (last, end, marked_size) = marked_cutoff?;
+        slices.truncate(last + 1);
+        slices[last] = &slices[last][..end];
+        size = marked_size;
+    }
+    if slices.is_empty() {
+        return None;
+    }
+    let content = if coalesce {
+        let mut text = slices.concat();
+        if omitted {
+            text.push_str(OMITTED);
         }
-        // If the cutoff wasn't reached, a part beyond the stored prefix would
-        // be needed; its overhead alone makes the candidate too large.
-        (remaining == 0).then_some((slices, limit < total_text_bytes))
+        vec![make_part(text)]
+    } else {
+        let last = slices.len() - 1;
+        slices
+            .into_iter()
+            .enumerate()
+            .map(|(index, part)| {
+                let mut text = part.to_string();
+                if omitted && index == last {
+                    text.push_str(OMITTED);
+                }
+                make_part(text)
+            })
+            .collect()
     };
+    Some((make_message(content), envelope + size + 1))
+}
 
-    let complete = (total_text_bytes <= budget)
-        .then(|| fit(total_text_bytes))
-        .flatten();
-    let (slices, omitted) = complete.or_else(|| {
-        let mut low = 0;
-        let mut high = budget.min(total_text_bytes.saturating_sub(1));
-        let mut best = None;
-        while low < high {
-            let mid = low.midpoint(high) + 1;
-            if let Some(candidate) = fit(mid) {
-                low = mid;
-                best = Some(candidate);
-            } else {
-                high = mid - 1;
-            }
-        }
-        best
-    })?;
-    let last = slices.len().saturating_sub(1);
-    let content = slices
-        .into_iter()
-        .enumerate()
-        .map(|(index, part)| {
-            let mut text = part.to_string();
-            if omitted && index == last {
-                text.push_str(OMITTED);
-            }
-            make_part(text)
-        })
-        .collect();
-    Some(make_message(content))
+// serde_json's compact string encoding leaves ordinary UTF-8 intact. Its
+// short escapes use two bytes; the rest of ASCII C0 uses six-byte \u00XX.
+fn json_string_char_bytes(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\u{8}' | '\t' | '\n' | '\u{c}' | '\r' => 2,
+        '\0'..='\u{1f}' => 6,
+        _ => ch.len_utf8(),
+    }
 }

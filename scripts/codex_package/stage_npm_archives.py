@@ -24,6 +24,7 @@ import shutil
 import stat
 import sys
 import tarfile
+import tempfile
 import threading
 from typing import Mapping, Sequence
 import uuid
@@ -31,6 +32,7 @@ import uuid
 from scripts.codex_package.layout import sha256_file as file_sha256
 
 COMPLETE_MARKER = ".complete"
+EXTRACTED_CACHE_VERSION = 4
 DEFAULT_GHA_DOWNLOAD_WORKERS = 8
 
 
@@ -203,7 +205,8 @@ def cached_codex_package_archive(
 ) -> Path:
     cache_root.mkdir(parents=True, exist_ok=True)
     archive_sha256 = file_sha256(archive_path)
-    cache_dir = cache_root / f"{target}-{archive_sha256}"
+    # The prior namespace could associate a valid tree with the wrong archive.
+    cache_dir = cache_root / f"{target}-v{EXTRACTED_CACHE_VERSION}-{archive_sha256}"
     marker_path = cache_dir / COMPLETE_MARKER
     if extracted_cache_is_complete(cache_dir, marker_path, archive_sha256):
         return cache_dir
@@ -219,10 +222,17 @@ def cached_codex_package_archive(
         shutil.rmtree(temp_dir, ignore_errors=True)
         temp_dir.mkdir(parents=True, exist_ok=True)
         try:
-            extract_tar_data(archive_path, temp_dir)
+            # The source path is not protected by the cache lock. Bind the
+            # cache key to the exact private bytes handed to tarfile.
+            with tempfile.TemporaryDirectory(
+                prefix=".archive-input-", dir=cache_root
+            ) as private_dir:
+                snapshot = Path(private_dir) / "archive.tar.gz"
+                copy_archive_snapshot(archive_path, snapshot, archive_sha256)
+                extract_tar_data(snapshot, temp_dir)
             tree_sha256 = cache_tree_digest(temp_dir)
             (temp_dir / COMPLETE_MARKER).write_text(
-                "version=3\n"
+                f"version={EXTRACTED_CACHE_VERSION}\n"
                 f"source={archive_path}\n"
                 f"archive_sha256={archive_sha256}\n"
                 f"tree_sha256={tree_sha256}\n",
@@ -238,6 +248,19 @@ def cached_codex_package_archive(
     return cache_dir
 
 
+def copy_archive_snapshot(
+    archive_path: Path, snapshot: Path, expected_sha256: str
+) -> None:
+    digest = hashlib.sha256()
+    with archive_path.open("rb") as source, snapshot.open("xb") as output:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            check_operation()
+            output.write(chunk)
+            digest.update(chunk)
+    if digest.hexdigest() != expected_sha256:
+        raise RuntimeError(f"Codex package archive changed while caching: {archive_path}")
+
+
 def extracted_cache_is_complete(
     cache_dir: Path, marker_path: Path, archive_sha256: str
 ) -> bool:
@@ -245,10 +268,11 @@ def extracted_cache_is_complete(
         marker = marker_path.read_text(encoding="utf-8")
     except (OSError, UnicodeError):
         return False
+    marker_lines = marker.splitlines()
     expected_tree = next(
         (
             line.removeprefix("tree_sha256=")
-            for line in marker.splitlines()
+            for line in marker_lines
             if line.startswith("tree_sha256=")
         ),
         None,
@@ -256,13 +280,13 @@ def extracted_cache_is_complete(
     expected_archive = next(
         (
             line.removeprefix("archive_sha256=")
-            for line in marker.splitlines()
+            for line in marker_lines
             if line.startswith("archive_sha256=")
         ),
         None,
     )
     if (
-        "version=3\n" not in marker
+        marker_lines[:1] != [f"version={EXTRACTED_CACHE_VERSION}"]
         or expected_tree is None
         or expected_archive != archive_sha256
     ):
@@ -275,7 +299,9 @@ def extracted_cache_is_complete(
 
 def cache_tree_digest(root: Path) -> str:
     digest = hashlib.sha256()
-    digest.update(b"codex-extracted-archive-cache-v3\0")
+    digest.update(
+        f"codex-extracted-archive-cache-v{EXTRACTED_CACHE_VERSION}\0".encode("ascii")
+    )
     for path in sorted(
         root.rglob("*"), key=lambda item: item.relative_to(root).as_posix()
     ):

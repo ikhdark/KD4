@@ -52,8 +52,9 @@ impl EffectiveMultiAgentMode {
     }
 
     pub fn needs_inactive_reset(previous: &MultiAgentMode) -> bool {
-        matches!(previous, MultiAgentMode::Proactive)
-            || matches!(previous, MultiAgentMode::Custom(text) if text == SCOPE_BASED_ROOT_MODE_TEXT)
+        // Custom includes user-configured policies and persisted built-in text
+        // from any release. Neither should survive an inactive transition.
+        matches!(previous, MultiAgentMode::Proactive | MultiAgentMode::Custom(_))
     }
 }
 

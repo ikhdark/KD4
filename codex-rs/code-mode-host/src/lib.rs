@@ -78,7 +78,14 @@ where
     let causal_capability = codex_code_mode_protocol::host::Capability::new(
         codex_code_mode_protocol::host::CAUSAL_INPUTS_CAPABILITY,
     )?;
-    let peer = Arc::new(HostPeer::new(outgoing_tx, capabilities.contains(&causal_capability)));
+    let join_capability = codex_code_mode_protocol::host::Capability::new(
+        codex_code_mode_protocol::host::NESTED_PARENT_JOIN_CAPABILITY,
+    )?;
+    let peer = Arc::new(HostPeer::new(
+        outgoing_tx,
+        capabilities.contains(&causal_capability),
+        capabilities.contains(&join_capability),
+    ));
     let state = Arc::new(HostState {
         catalogs: Mutex::new(HashMap::new()),
         sessions: Mutex::new(HashMap::new()),
@@ -246,6 +253,9 @@ where
     )?;
     let supported_capabilities = CapabilitySet::try_new([
         catalog_capability, state_capability, receipt_capability, causal_capability,
+        codex_code_mode_protocol::host::Capability::new(
+            codex_code_mode_protocol::host::NESTED_PARENT_JOIN_CAPABILITY,
+        )?,
         codex_code_mode_protocol::host::Capability::new(HostRequest::INTERRUPT_CAUSE_CAPABILITY)?,
         codex_code_mode_protocol::host::Capability::new(
             codex_code_mode_protocol::host::TIMEOUT_PAUSE_CAPABILITY,

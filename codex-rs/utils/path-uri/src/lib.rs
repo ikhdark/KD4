@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
 use serde::Serializer;
+use std::borrow::Cow;
 use std::fmt;
 use std::io;
 use std::path::Path;
@@ -38,7 +39,8 @@ const WINDOWS_BAD_PATH_URI_PREFIX: &str = "file:///%00/bad/path/windows/";
 /// [`Self::parent`], and [`Self::join`] operate on URI path segments without
 /// interpreting them using the operating system running Codex. Fallback URIs
 /// created by [`Self::from_abs_path`] are opaque except for validated ordinary
-/// Windows UNC paths, whose hierarchy stops at the share root.
+/// Windows UNC paths (whose hierarchy stops at the share root) and normalized
+/// UTF-8 POSIX paths whose first component could be mistaken for a drive.
 ///
 /// `file:` paths retain their URI spelling so they can be parsed independently
 /// of the current host. A local POSIX `file:` URI can also retain
@@ -93,11 +95,17 @@ impl PathUri {
             Some(std::path::Component::Prefix(prefix))
                 if matches!(prefix.kind(), std::path::Prefix::UNC(host, _) | std::path::Prefix::VerbatimUNC(host, _)
                     if host.to_str().is_some_and(|host| host.eq_ignore_ascii_case("localhost"))));
+        let posix_drive_like = PathConvention::native() == PathConvention::Posix
+            && path.as_path().components().nth(1).is_some_and(|component| {
+                is_posix_drive_like(component.as_os_str().as_encoded_bytes())
+            });
         if !namespace
             && !localhost_unc
+            && !posix_drive_like
+            && !path.as_path().as_os_str().as_encoded_bytes().contains(&0)
             && let Ok(url) = Url::from_file_path(path.as_path())
             && let Ok(uri) = Self::try_from(url)
-            && uri.infer_path_convention() == Some(PathConvention::native())
+            && uri.ordinary_path_convention() == PathConvention::native()
         {
             return uri;
         }
@@ -133,63 +141,35 @@ impl PathUri {
     }
 
     fn from_opaque_path_bytes(path_bytes: &[u8]) -> Self {
-        let encoded_path = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(path_bytes);
-        let Ok(uri) = Self::parse(&format!("{BAD_PATH_URI_PREFIX}{encoded_path}")) else {
-            unreachable!("URL-safe base64 always produces a valid fallback path URI");
-        };
-        uri
+        Self::encode_opaque_path(BAD_PATH_URI_PREFIX, path_bytes)
     }
 
     fn from_windows_opaque_path_bytes(path_bytes: &[u8]) -> Self {
-        if !path_bytes.starts_with(&[b'/', 0]) {
-            return Self::from_opaque_path_bytes(path_bytes);
-        }
-        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(path_bytes);
-        let Ok(uri) = Self::parse(&format!("{WINDOWS_BAD_PATH_URI_PREFIX}{encoded}")) else {
-            unreachable!("URL-safe base64 produces a valid Windows fallback URI");
+        let prefix = if path_bytes.starts_with(&[b'/', 0]) {
+            WINDOWS_BAD_PATH_URI_PREFIX
+        } else {
+            BAD_PATH_URI_PREFIX
         };
-        uri
+        Self::encode_opaque_path(prefix, path_bytes)
     }
 
-    // Only ordinary UNC grammar has hierarchy. Device/verbatim namespaces and
-    // malformed payloads remain opaque; no native text is reconstructed lossily.
-    fn opaque_unc_components(&self) -> Option<Vec<Vec<u16>>> {
-        if !self.as_str().starts_with(BAD_PATH_URI_PREFIX) {
-            return None;
-        }
-        if self.infer_path_convention()? != PathConvention::Windows {
-            return None;
-        }
-        let bytes = self.opaque_fallback_bytes()?;
-        let wide = windows_path_units(&bytes)?;
-        if wide.len() < 5 || !wide[..2].iter().all(|c| is_windows_separator_unit(*c)) {
-            return None;
-        }
-        let mut split = wide[2..].split(|c| is_windows_separator_unit(*c));
-        let host = split.next().filter(|part| !part.is_empty())?;
-        let share = split.next().filter(|part| !part.is_empty())?;
-        let parts = std::iter::once(host)
-            .chain(std::iter::once(share))
-            .chain(split.filter(|part| !part.is_empty()))
-            .map(<[u16]>::to_vec)
-            .collect::<Vec<_>>();
-        if parts.len() < 2
-            || parts.iter().any(|part| part == &[46] || part == &[46, 46])
-            || parts[0] == [63]
-            || parts[0] == [46]
-        {
-            return None;
-        }
-        Some(parts)
+    fn encode_opaque_path(prefix: &str, path_bytes: &[u8]) -> Self {
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(path_bytes);
+        let Ok(url) = Url::parse(&format!("{prefix}{encoded}")) else {
+            unreachable!("URL-safe base64 produces a valid fallback URI");
+        };
+        // The internal producer supplies an absolute path, so the encoded
+        // segment is nonempty and needs no round-trip validation.
+        Self(url)
     }
 
-    fn from_unc_components(parts: &[Vec<u16>]) -> Self {
+    fn from_unc_components<'a>(parts: impl IntoIterator<Item = &'a [u16]>) -> Self {
         let mut wide = vec![92, 92];
-        for (index, part) in parts.iter().enumerate() {
+        for (index, part) in parts.into_iter().enumerate() {
             if index != 0 {
                 wide.push(92);
             }
-            wide.extend(part);
+            wide.extend_from_slice(part);
         }
         // An opaque child can have an ordinary, representable parent. Reuse
         // native producer eligibility instead of forging an opaque spelling.
@@ -237,8 +217,26 @@ impl PathUri {
         self.0.path()
     }
 
-    fn opaque_fallback_bytes(&self) -> Option<Vec<u8>> {
-        decode_bad_path_uri(&self.0)
+    fn decode_opaque_path(&self) -> Option<OpaquePath> {
+        let bytes = decode_bad_path_uri(&self.0)?;
+        if !self.as_str().starts_with(WINDOWS_BAD_PATH_URI_PREFIX) && bytes.starts_with(b"/") {
+            return Some(OpaquePath::Posix(bytes));
+        }
+        Some(windows_path_units(&bytes).map_or(OpaquePath::Unknown, OpaquePath::Windows))
+    }
+
+    fn preserve_posix_join(self, pipe_drive: bool) -> Self {
+        if !pipe_drive && self.ordinary_path_convention() == PathConvention::Posix {
+            return self;
+        }
+
+        let mut native = urlencoding::decode_binary(self.encoded_path().as_bytes()).into_owned();
+        if pipe_drive {
+            // The URL setter normalizes a leading `C|` to `C:`. Restore the
+            // native spelling before storing it as an opaque POSIX path.
+            native[2] = b'|';
+        }
+        Self::from_opaque_path_bytes(&native)
     }
 
     /// Infers the native path convention represented by this URI.
@@ -258,25 +256,21 @@ impl PathUri {
     /// TODO(anp): Once `PathUri` carries an environment identifier, prefer the
     /// environment's declared convention over this spelling-based heuristic.
     pub fn infer_path_convention(&self) -> Option<PathConvention> {
-        if let Some(path_bytes) = self.opaque_fallback_bytes() {
-            if self.as_str().starts_with(WINDOWS_BAD_PATH_URI_PREFIX) {
-                return windows_path_units(&path_bytes).map(|_| PathConvention::Windows);
-            }
-            return infer_opaque_path_convention(&path_bytes);
+        match self.decode_opaque_path() {
+            Some(path) => path.convention(),
+            None => Some(self.ordinary_path_convention()),
         }
-        if self.0.host_str().is_some() {
-            return Some(PathConvention::Windows);
-        }
+    }
 
-        let has_windows_drive = self
-            .0
-            .path_segments()
-            .and_then(|mut segments| segments.find(|segment| !segment.is_empty()))
-            .is_some_and(is_windows_drive_uri_segment);
-        if has_windows_drive {
-            Some(PathConvention::Windows)
+    fn ordinary_path_convention(&self) -> PathConvention {
+        if self.0.host_str().is_some()
+            || self.0.path_segments()
+                .and_then(|mut segments| segments.find(|segment| !segment.is_empty()))
+                .is_some_and(is_windows_drive_uri_segment)
+        {
+            PathConvention::Windows
         } else {
-            Some(PathConvention::Posix)
+            PathConvention::Posix
         }
     }
 
@@ -287,27 +281,22 @@ impl PathUri {
     /// or the URI cannot be represented using that convention, the canonical
     /// URI string is returned instead.
     pub fn inferred_native_path_string(&self) -> String {
-        self.infer_path_convention()
-            .and_then(|convention| LegacyAppPathString::from_path_uri(self, convention).ok())
-            .map(LegacyAppPathString::into_string)
-            .unwrap_or_else(|| self.to_string())
+        api_path_string::render_inferred_path(self).unwrap_or_else(|| self.to_string())
     }
 
     /// Returns the decoded final URI path segment, or `None` for the URI root
-    /// or an opaque fallback without validated ordinary UNC hierarchy.
+    /// or an opaque fallback without validated native hierarchy.
     ///
     /// If the segment contains non-UTF-8 encoded bytes, its percent-encoded
     /// spelling is returned instead.
     pub fn basename(&self) -> Option<String> {
-        if let Some(parts) = self.opaque_unc_components() {
-            return if parts.len() > 2 {
-                String::from_utf16(parts.last()?).ok()
-            } else {
-                None
-            };
-        }
-        if decode_bad_path_uri(&self.0).is_some() {
-            return None;
+        if let Some(path) = self.decode_opaque_path() {
+            if let Some(path) = path.posix_drive_path() {
+                return path.rsplit_once('/').map(|(_, name)| name.to_owned());
+            }
+            let mut parts = path.unc_components()?;
+            parts.clone().nth(2)?;
+            return String::from_utf16(parts.next_back()?).ok();
         }
 
         self.0
@@ -324,20 +313,20 @@ impl PathUri {
     /// Returns the lexical parent without crossing the inferred native path root.
     ///
     /// POSIX `/`, Windows drive roots, Windows UNC share roots, and opaque fallback
-    /// URIs without validated ordinary UNC hierarchy have no parent.
+    /// URIs without validated native hierarchy have no parent.
     pub fn parent(&self) -> Option<Self> {
-        if let Some(mut parts) = self.opaque_unc_components() {
-            if parts.len() <= 2 {
-                return None;
+        if let Some(path) = self.decode_opaque_path() {
+            if let Some(path) = path.posix_drive_path() {
+                let (parent, _) = path.rsplit_once('/')?;
+                return parse_posix_path(if parent.is_empty() { "/" } else { parent });
             }
-            parts.pop();
-            return Some(Self::from_unc_components(&parts));
-        }
-        if decode_bad_path_uri(&self.0).is_some() {
-            return None;
+            let mut parts = path.unc_components()?;
+            parts.clone().nth(2)?;
+            parts.next_back();
+            return Some(Self::from_unc_components(parts));
         }
 
-        let convention = self.infer_path_convention()?;
+        let convention = self.ordinary_path_convention();
         // In URI form, both a Windows drive root (`file:///C:`) and a UNC share root
         // (`file://server/share`) retain one non-empty path segment. Keep that segment as the
         // anchor so parent traversal cannot produce a URI that is not an absolute Windows path.
@@ -369,38 +358,74 @@ impl PathUri {
     /// separators fail closed because native path conversion may interpret them
     /// as segment boundaries. Opaque fallback URIs created by
     /// [`Self::from_abs_path`] only contain themselves, except for validated
-    /// ordinary UNC hierarchy, which compares exact native components.
+    /// native hierarchy. UNC share and path components compare exactly; mixed
+    /// ordinary/opaque UNC comparisons use the URI's canonical authority.
     pub fn starts_with(&self, base: &Self) -> bool {
-        if self == base {
+        if self == base && self.as_str().starts_with(BAD_PATH_URI_PREFIX) {
+            // Validated fallback URIs retain exact identity even without a
+            // native interpretation. A payload need not be decoded for this.
             return true;
         }
-        if let (Some(parts), Some(base_parts)) =
-            (self.opaque_unc_components(), base.opaque_unc_components())
-        {
-            return parts.starts_with(&base_parts);
+        let path = self.decode_opaque_path();
+        let base_path = base.decode_opaque_path();
+        match (path.as_ref(), base_path.as_ref()) {
+            (Some(path), Some(base_path)) => {
+                if let (Some(path), Some(base)) =
+                    (path.posix_drive_components(), base_path.posix_drive_components())
+                {
+                    return components_start_with(path.map(Some), base.map(Some), |part, prefix| {
+                        part == prefix
+                    });
+                }
+                let (Some(path), Some(base)) = (path.unc_components(), base_path.unc_components())
+                else {
+                    return false;
+                };
+                components_start_with(path.map(Some), base.map(Some), |part, prefix| part == prefix)
+            }
+            (Some(path), None) => {
+                if let Some(path) = path.posix_drive_components() {
+                    return base.ordinary_path_convention() == PathConvention::Posix
+                        && components_start_with(
+                            path.map(Some),
+                            containment_path_segments(&base.0, PathConvention::Posix),
+                            |part, prefix| part.as_bytes() == prefix.as_ref(),
+                        );
+                }
+                let (Some(mut path), Some((base_host, base))) =
+                    (path.unc_components(), ordinary_unc_components(&base.0))
+                else {
+                    return false;
+                };
+                path.next().is_some_and(|host| unc_authority_eq(host, base_host))
+                    && components_start_with(path.map(Some), base, utf16_component_eq)
+            }
+            (None, Some(base_path)) => {
+                if let Some(base) = base_path.posix_drive_components() {
+                    return self.ordinary_path_convention() == PathConvention::Posix
+                        && components_start_with(
+                            containment_path_segments(&self.0, PathConvention::Posix),
+                            base.map(Some),
+                            |part, prefix| part.as_ref() == prefix.as_bytes(),
+                        );
+                }
+                let (Some((host, path)), Some(mut base)) =
+                    (ordinary_unc_components(&self.0), base_path.unc_components())
+                else {
+                    return false;
+                };
+                base.next().is_some_and(|base_host| unc_authority_eq(base_host, host))
+                    && components_start_with(path, base.map(Some), |part, prefix| {
+                        utf16_component_eq(prefix, part)
+                    })
+            }
+            (None, None) => self.0.host_str() == base.0.host_str()
+                && components_start_with(
+                    containment_path_segments(&self.0, self.ordinary_path_convention()),
+                    containment_path_segments(&base.0, base.ordinary_path_convention()),
+                    |part, prefix| part == prefix,
+                ),
         }
-        if decode_bad_path_uri(&self.0).is_some() || decode_bad_path_uri(&base.0).is_some() {
-            return false;
-        }
-        if self.0.host_str() != base.0.host_str() {
-            return false;
-        }
-
-        let Some(path_segments) = containment_path_segments(
-            &self.0,
-            self.infer_path_convention()
-                .unwrap_or(PathConvention::Posix),
-        ) else {
-            return false;
-        };
-        let Some(base_segments) = containment_path_segments(
-            &base.0,
-            base.infer_path_convention()
-                .unwrap_or(PathConvention::Posix),
-        ) else {
-            return false;
-        };
-        path_segments.starts_with(&base_segments)
     }
 
     /// Lexically resolves native absolute or relative path text against this URI.
@@ -416,7 +441,7 @@ impl PathUri {
     /// containing a null character are rejected because they cannot be safely
     /// converted to native paths.
     /// Opaque fallback URIs reject relative joins unless they encode validated
-    /// ordinary UNC hierarchy. Absolute paths can replace an inferred base.
+    /// native hierarchy. Absolute paths can replace an inferred base.
     pub fn join(&self, path: &str) -> Result<Self, PathUriParseError> {
         if path.contains('\0') {
             return Err(PathUriParseError::InvalidFileUriPath {
@@ -426,11 +451,13 @@ impl PathUri {
         if path.is_empty() {
             return Ok(self.clone());
         }
-        let convention =
-            self.infer_path_convention()
-                .ok_or_else(|| PathUriParseError::InvalidFileUriPath {
-                    path: self.to_string(),
-                })?;
+        let opaque = self.decode_opaque_path();
+        let convention = match &opaque {
+            Some(path) => path.convention().ok_or_else(|| PathUriParseError::InvalidFileUriPath {
+                path: self.to_string(),
+            })?,
+            None => self.ordinary_path_convention(),
+        };
         // An absolute native path is already fully resolved, so replace the base URI's main path
         // instead of appending it.
         if let Some(absolute) = Self::from_absolute_native_path(path, convention) {
@@ -469,7 +496,23 @@ impl PathUri {
                 path: path.to_string(),
             });
         }
-        if let Some(mut parts) = self.opaque_unc_components() {
+        if let Some(opaque) = opaque {
+            if let Some(parts) = opaque.posix_drive_components() {
+                return path_uri_from_segments(
+                    PathConvention::Posix,
+                    /*host*/ None,
+                    parts.chain(path.split('/').filter(|part| !part.is_empty())),
+                )
+                .ok_or_else(|| PathUriParseError::InvalidFileUriPath {
+                    path: self.to_string(),
+                });
+            }
+            let Some(parts) = opaque.unc_components() else {
+                return Err(PathUriParseError::InvalidFileUriPath {
+                    path: self.to_string(),
+                });
+            };
+            let mut parts = parts.map(Cow::Borrowed).collect::<Vec<_>>();
             if path.starts_with(is_windows_separator_char) {
                 parts.truncate(2);
             }
@@ -481,35 +524,34 @@ impl PathUri {
                             parts.pop();
                         }
                     }
-                    part => parts.push(part.encode_utf16().collect()),
+                    part => parts.push(Cow::Owned(part.encode_utf16().collect())),
                 }
             }
-            return Ok(Self::from_unc_components(&parts));
-        }
-        if decode_bad_path_uri(&self.0).is_some() {
-            return Err(PathUriParseError::InvalidFileUriPath {
-                path: self.to_string(),
-            });
+            return Ok(Self::from_unc_components(parts.iter().map(Cow::as_ref)));
         }
 
         let mut url = self.0.clone();
-        // Empty URI segments are separators, not native path components.
-        let normalized = format!(
-            "/{}",
-            url.path()
-                .split('/')
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join("/")
-        );
-        url.set_path(&normalized);
+        // Canonical component sequences need no rebuild. The segment mutator
+        // removes a single trailing slash below; only repeated separators
+        // require us to rewrite the existing encoded path.
+        if self.encoded_path().contains("//") {
+            let mut normalized = String::with_capacity(self.encoded_path().len());
+            for part in self.encoded_path().split('/').filter(|part| !part.is_empty()) {
+                normalized.push('/');
+                normalized.push_str(part);
+            }
+            url.set_path(&normalized);
+        }
         let anchor_depth = usize::from(convention == PathConvention::Windows);
         let mut depth = url
             .path_segments()
-            .map(|segments| segments.filter(|segment| !segment.is_empty()).count())
-            .unwrap_or_default();
+            .into_iter()
+            .flatten()
+            .filter(|segment| !segment.is_empty())
+            .count();
         let windows_root_relative = convention == PathConvention::Windows
-            && matches!(path_bytes, [b'\\' | b'/', rest @ ..] if !matches!(rest, [b'\\' | b'/', ..]));
+            && matches!(path_bytes, [b'\\' | b'/', ..]);
+        let mut pipe_drive = false;
         {
             let Ok(mut segments) = url.path_segments_mut() else {
                 unreachable!("validated file URLs support hierarchical path segments");
@@ -521,27 +563,35 @@ impl PathUri {
                     depth -= 1;
                 }
             }
-            let path = match convention {
-                PathConvention::Posix => path.to_string(),
-                PathConvention::Windows => path.replace('\\', "/"),
-            };
-            for component in path.split('/') {
+            for component in convention.path_segments(path) {
                 match component {
                     "" | "." => {}
                     ".." => {
                         if depth > anchor_depth {
                             segments.pop();
                             depth -= 1;
+                            if depth == 0 {
+                                pipe_drive = false;
+                            }
                         }
                     }
                     component => {
+                        if depth == 0 && convention == PathConvention::Posix {
+                            pipe_drive = is_posix_drive_like(component.as_bytes())
+                                && component.ends_with('|');
+                        }
                         segments.push(component);
                         depth += 1;
                     }
                 }
             }
         }
-        Self::try_from(url)
+        let uri = Self::try_from(url)?;
+        Ok(if convention == PathConvention::Posix {
+            uri.preserve_posix_join(pipe_drive)
+        } else {
+            uri
+        })
     }
 
     /// Converts this file URI to a path using the current host's path rules.
@@ -551,7 +601,12 @@ impl PathUri {
     /// URIs created by [`Self::from_abs_path`]. Foreign conventions are rejected rather than being
     /// projected onto a syntactically valid but unrelated host path.
     pub fn to_abs_path(&self) -> io::Result<AbsolutePathBuf> {
-        if self.infer_path_convention() != Some(PathConvention::native()) {
+        let opaque = self.decode_opaque_path();
+        let convention = match &opaque {
+            Some(path) => path.convention(),
+            None => Some(self.ordinary_path_convention()),
+        };
+        if convention != Some(PathConvention::native()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 PathUriParseError::InvalidFileUriPath {
@@ -559,27 +614,24 @@ impl PathUri {
                 },
             ));
         }
-        if let Some(path_bytes) = decode_bad_path_uri(&self.0) {
+        if let Some(opaque) = opaque {
             #[cfg(unix)]
-            let decoded_path = {
-                use std::os::unix::ffi::OsStringExt;
-                Some(PathBuf::from(std::ffi::OsString::from_vec(path_bytes)))
+            let decoded_path = match opaque {
+                OpaquePath::Posix(bytes) => {
+                    use std::os::unix::ffi::OsStringExt;
+                    PathBuf::from(std::ffi::OsString::from_vec(bytes))
+                }
+                _ => unreachable!("host convention was checked"),
             };
             #[cfg(windows)]
-            let decoded_path = {
-                use std::os::windows::ffi::OsStringExt;
-                path_bytes.len().is_multiple_of(2).then(|| {
-                    let path_wide = path_bytes
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
-                        .collect::<Vec<_>>();
-                    std::path::PathBuf::from(std::ffi::OsString::from_wide(&path_wide))
-                })
+            let decoded_path = match opaque {
+                OpaquePath::Windows(wide) => {
+                    use std::os::windows::ffi::OsStringExt;
+                    PathBuf::from(std::ffi::OsString::from_wide(&wide))
+                }
+                _ => unreachable!("host convention was checked"),
             };
-            if let Some(decoded_path) = decoded_path
-                && let Ok(path) = AbsolutePathBuf::from_absolute_path_checked(&decoded_path)
+            if let Ok(path) = AbsolutePathBuf::from_absolute_path_checked(&decoded_path)
                 && (Self::from_abs_path(&path).eq(self)
                     // Legacy safe extended aliases were emitted opaquely. Accept
                     // only the checked, safely simplified namespace form.
@@ -768,27 +820,132 @@ fn is_windows_drive_uri_segment(segment: &str) -> bool {
 fn containment_path_segments(
     url: &Url,
     convention: PathConvention,
-) -> Option<Vec<std::borrow::Cow<'_, [u8]>>> {
-    url.path_segments()?
+) -> impl Iterator<Item = Option<Cow<'_, [u8]>>> {
+    url.path_segments()
+        .into_iter()
+        .flatten()
         .filter(|segment| !segment.is_empty())
-        .map(|segment| {
-            let decoded = urlencoding::decode_binary(segment.as_bytes());
-            if decoded.iter().any(|byte| {
-                *byte == b'/' || (convention == PathConvention::Windows && *byte == b'\\')
-            }) {
-                None
-            } else {
-                Some(decoded)
-            }
-        })
-        .collect()
+        .map(move |segment| containment_segment(segment, convention))
 }
 
-fn infer_opaque_path_convention(path_bytes: &[u8]) -> Option<PathConvention> {
-    if path_bytes.starts_with(b"/") {
-        return Some(PathConvention::Posix);
+fn containment_segment(segment: &str, convention: PathConvention) -> Option<Cow<'_, [u8]>> {
+    let decoded = urlencoding::decode_binary(segment.as_bytes());
+    (!decoded
+        .iter()
+        .any(|byte| *byte == b'/' || (convention == PathConvention::Windows && *byte == b'\\')))
+    .then_some(decoded)
+}
+
+fn components_start_with<P, B>(
+    mut path: impl Iterator<Item = Option<P>>,
+    base: impl Iterator<Item = Option<B>>,
+    mut same: impl FnMut(P, B) -> bool,
+) -> bool {
+    for prefix in base {
+        let (Some(part), Some(prefix)) = (path.next().flatten(), prefix) else {
+            return false;
+        };
+        if !same(part, prefix) {
+            return false;
+        }
     }
-    windows_path_units(path_bytes).map(|_| PathConvention::Windows)
+    // A matching prefix is not sufficient: a separator hidden in any
+    // remaining URI component must still reject containment.
+    path.all(|part| part.is_some())
+}
+
+fn ordinary_unc_components(
+    url: &Url,
+) -> Option<(&str, impl Iterator<Item = Option<Cow<'_, str>>>)> {
+    let host = url.host_str()?;
+    let mut segments = url.path_segments()?;
+    let share = segments.next().filter(|part| !part.is_empty())?;
+    let components = std::iter::once(share)
+        .chain(segments.filter(|part| !part.is_empty()))
+        .map(|part| match containment_segment(part, PathConvention::Windows)? {
+            Cow::Borrowed(bytes) => std::str::from_utf8(bytes).ok().map(Cow::Borrowed),
+            Cow::Owned(bytes) => String::from_utf8(bytes).ok().map(Cow::Owned),
+        });
+    Some((host, components))
+}
+
+fn unc_authority_eq(wide: &[u16], authority: &str) -> bool {
+    if wide.iter().copied().eq(authority.encode_utf16()) {
+        return true;
+    }
+    // Use the same canonical authority as the ordinary URI producer, without
+    // changing the exact spelling used for opaque-to-opaque comparisons.
+    String::from_utf16(wide)
+        .ok()
+        .and_then(|host| url::Host::parse(&host).ok())
+        .is_some_and(|host| match host {
+            url::Host::Domain(host) => host == authority,
+            host => host.to_string() == authority,
+        })
+}
+
+fn utf16_component_eq(wide: &[u16], utf8: Cow<'_, str>) -> bool {
+    wide.iter().copied().eq(utf8.encode_utf16())
+}
+
+enum OpaquePath {
+    Posix(Vec<u8>),
+    Windows(Vec<u16>),
+    Unknown,
+}
+
+impl OpaquePath {
+    fn convention(&self) -> Option<PathConvention> {
+        match self {
+            Self::Posix(_) => Some(PathConvention::Posix),
+            Self::Windows(_) => Some(PathConvention::Windows),
+            Self::Unknown => None,
+        }
+    }
+
+    // Only the checked UTF-8 representation used to disambiguate a first
+    // drive-like component has POSIX hierarchy. Other POSIX fallbacks retain
+    // opaque identity without interpreting invalid or exceptional path bytes.
+    fn posix_drive_path(&self) -> Option<&str> {
+        let Self::Posix(bytes) = self else {
+            return None;
+        };
+        let path = std::str::from_utf8(bytes).ok()?;
+        let mut parts = path.strip_prefix('/')?.split('/');
+        let first = parts.next()?;
+        if !is_posix_drive_like(first.as_bytes())
+            || parts.any(|part| part.is_empty() || matches!(part, "." | "..") || part.contains('\0'))
+        {
+            return None;
+        }
+        Some(path)
+    }
+
+    fn posix_drive_components(&self) -> Option<std::str::Split<'_, char>> {
+        Some(self.posix_drive_path()?.strip_prefix('/')?.split('/'))
+    }
+
+    // Only ordinary, normalized UNC grammar has hierarchy. Namespace paths
+    // and malformed payloads remain opaque, with no lossy text conversion.
+    fn unc_components(&self) -> Option<impl DoubleEndedIterator<Item = &[u16]> + Clone> {
+        let Self::Windows(wide) = self else {
+            return None;
+        };
+        let [first, second, tail @ ..] = wide.as_slice() else {
+            return None;
+        };
+        if !is_windows_separator_unit(*first) || !is_windows_separator_unit(*second) {
+            return None;
+        }
+        let split = tail.split(|c| is_windows_separator_unit(*c));
+        let mut prefix = split.clone();
+        let host = prefix.next().filter(|part| !part.is_empty())?;
+        prefix.next().filter(|part| !part.is_empty())?;
+        if host == [63] || split.clone().any(|part| part == [46] || part == [46, 46]) {
+            return None;
+        }
+        Some(split.filter(|part| !part.is_empty()))
+    }
 }
 
 fn is_windows_separator_unit(unit: u16) -> bool {
@@ -816,14 +973,16 @@ fn windows_path_units(bytes: &[u8]) -> Option<Vec<u16>> {
     (drive || unc).then_some(wide)
 }
 
+fn is_posix_drive_like(bytes: &[u8]) -> bool {
+    matches!(bytes, [drive, b':' | b'|'] if drive.is_ascii_alphabetic())
+}
+
 fn parse_posix_path(path: &str) -> Option<PathUri> {
-    let path = path.strip_prefix('/')?;
+    let tail = path.strip_prefix('/')?;
     if path.contains('\0') {
-        return Some(PathUri::from_opaque_path_bytes(
-            format!("/{path}").as_bytes(),
-        ));
+        return Some(PathUri::from_opaque_path_bytes(path.as_bytes()));
     }
-    path_uri_from_segments(PathConvention::Posix, /*host*/ None, path.split('/'))
+    path_uri_from_segments(PathConvention::Posix, /*host*/ None, tail.split('/'))
 }
 
 fn parse_windows_path(path: &str) -> Option<PathUri> {

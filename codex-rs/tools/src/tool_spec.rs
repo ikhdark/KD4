@@ -89,42 +89,87 @@ impl ToolSpec {
         name: &ToolName,
         input_schema: Option<&Value>,
     ) -> Option<Value> {
-        if !self.callable_tool_names().contains(name) {
+        if let Self::Namespace(namespace) = self {
+            if name.namespace.as_deref() != Some(namespace.name.as_str()) {
+                return None;
+            }
+            let mut matches = namespace.tools.iter().filter_map(|member| {
+                let crate::ResponsesApiNamespaceTool::Function(tool) = member;
+                (tool.name == name.name).then_some((member, tool))
+            });
+            let (member, tool) = matches.next()?;
+            let mut first = Self::serialized_contract(member);
+            Self::add_output_schema(&mut first, tool);
+            let first = Self::normalize_effective_callable(first, input_schema);
+            // If an unmerged namespace declares the same name twice, the
+            // previous contract retained both and applied the override only to
+            // the first. Do not serialize children with any other name.
+            let children = std::iter::once(first)
+                .chain(matches.map(|(member, tool)| {
+                    let mut child = Self::serialized_contract(member);
+                    Self::add_output_schema(&mut child, tool);
+                    crate::json_schema::canonical_json(child)
+                }))
+                .collect();
+            let mut contract = serde_json::json!({
+                "description": namespace.description,
+                "name": namespace.name,
+                "tools": null,
+                "type": "namespace",
+            });
+            contract["tools"] = Value::Array(children);
+            return Some(contract);
+        }
+
+        if name.namespace.is_some() || name.name != self.name() {
             return None;
         }
-        let mut contract = self.callable_contract();
-        let callable = if matches!(self, Self::Namespace(_)) {
-            let children = contract.get_mut("tools")?.as_array_mut()?;
-            children.retain(|child| {
-                child.get("name").and_then(Value::as_str) == Some(name.name.as_str())
-            });
-            children.first_mut()?
-        } else {
-            &mut contract
-        };
-        if let Some(fields) = callable.as_object_mut() {
-            fields.remove("defer_loading");
-            if let Some(parameters) = fields.get_mut("parameters") {
-                let schema = input_schema.cloned().unwrap_or_else(|| std::mem::take(parameters));
-                *parameters = crate::json_schema::canonical_schema(schema);
-            }
+        let mut value = Self::serialized_contract(self);
+        if let Self::Function(tool) = self {
+            Self::add_output_schema(&mut value, tool);
         }
-        Some(crate::json_schema::canonical_json(contract))
+        Some(Self::normalize_effective_callable(value, input_schema))
     }
 
-    /// Complete callable contract, distinct from the Responses wire schema.
-    pub fn callable_contract(&self) -> Value {
+    fn normalize_effective_callable(mut value: Value, input_schema: Option<&Value>) -> Value {
+        let Value::Object(fields) = &mut value else {
+            return crate::json_schema::canonical_json(value);
+        };
+        fields.remove("defer_loading");
+        for (key, field) in fields.iter_mut() {
+            match key.as_str() {
+                "parameters" => {
+                    let schema = input_schema.cloned().unwrap_or_else(|| std::mem::take(field));
+                    *field = crate::json_schema::canonical_schema(schema);
+                }
+                // ToolOutputSchema::to_value already returns a canonical schema.
+                "output_schema" => {}
+                _ => field.sort_all_objects(),
+            }
+        }
+        fields.sort_keys();
+        value
+    }
+
+    fn serialized_contract(tool: &impl Serialize) -> Value {
         #[expect(
             clippy::expect_used,
             reason = "ToolSpec and its schema serializers contain only JSON values and string-keyed maps"
         )]
-        let mut value = serde_json::to_value(self).expect("tool specs serialize");
+        serde_json::to_value(tool).expect("tool specs serialize")
+    }
+
+    fn add_output_schema(value: &mut Value, tool: &ResponsesApiTool) {
+        if let Some(output) = &tool.output_schema {
+            value["output_schema"] = output.to_value();
+        }
+    }
+
+    /// Complete callable contract, distinct from the Responses wire schema.
+    pub fn callable_contract(&self) -> Value {
+        let mut value = Self::serialized_contract(self);
         match self {
-            Self::Function(tool) => {
-                if let Some(output) = &tool.output_schema {
-                    value["output_schema"] = output.to_value();
-                }
-            }
+            Self::Function(tool) => Self::add_output_schema(&mut value, tool),
             Self::Namespace(namespace) => {
                 #[expect(
                     clippy::expect_used,
@@ -133,9 +178,7 @@ impl ToolSpec {
                 let children = value["tools"].as_array_mut().expect("namespace tools");
                 for (child, tool) in children.iter_mut().zip(&namespace.tools) {
                     let crate::ResponsesApiNamespaceTool::Function(tool) = tool;
-                    if let Some(output) = &tool.output_schema {
-                        child["output_schema"] = output.to_value();
-                    }
+                    Self::add_output_schema(child, tool);
                 }
             }
             _ => {}

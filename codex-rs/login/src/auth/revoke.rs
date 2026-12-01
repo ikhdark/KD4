@@ -16,6 +16,7 @@ use super::manager::REVOKE_TOKEN_URL_OVERRIDE_ENV_VAR;
 use super::manager::oauth_client_id;
 use super::storage::AuthDotJson;
 use super::util::try_parse_error_message;
+use crate::default_client::AuthRequestDeadline;
 use crate::default_client::create_default_auth_client;
 use crate::outbound_proxy::AuthRouteConfig;
 use crate::token_data::TokenData;
@@ -54,6 +55,7 @@ pub(super) async fn revoke_auth_tokens(
         return Ok(());
     };
 
+    let deadline = AuthRequestDeadline::new(REVOKE_HTTP_TIMEOUT);
     let context = auth_dot_json.and_then(|auth| auth.oauth_context.as_ref());
     let endpoint = match context {
         Some(context) => context.endpoint("/oauth/revoke")?,
@@ -67,16 +69,10 @@ pub(super) async fn revoke_auth_tokens(
         ),
         RevokeTokenKind::Access => None,
     };
-    let client = create_default_auth_client(&endpoint, auth_route_config).await?;
-    revoke_oauth_token(
-        &client,
-        endpoint.as_str(),
-        token,
-        kind,
-        REVOKE_HTTP_TIMEOUT,
-        client_id,
-    )
-    .await
+    let client = deadline
+        .run(create_default_auth_client(&endpoint, auth_route_config))
+        .await??;
+    revoke_oauth_token(&client, &endpoint, token, kind, &deadline, client_id).await
 }
 
 fn revocable_token(auth_dot_json: &AuthDotJson) -> Option<(&str, RevokeTokenKind)> {
@@ -113,7 +109,7 @@ async fn revoke_oauth_token(
     endpoint: &str,
     token: &str,
     kind: RevokeTokenKind,
-    timeout: Duration,
+    deadline: &AuthRequestDeadline,
     client_id: Option<String>,
 ) -> Result<(), std::io::Error> {
     let request = RevokeTokenRequest {
@@ -122,13 +118,14 @@ async fn revoke_oauth_token(
         client_id,
     };
 
-    let response = client
+    let request = client
         .post(endpoint)
         .header("Content-Type", "application/json")
-        .timeout(timeout)
         .json(&request)
-        .send()
-        .await
+        .timeout(deadline.remaining()?);
+    let response = deadline
+        .run(request.send())
+        .await?
         .map_err(std::io::Error::other)?;
 
     let status = response.status();
@@ -136,7 +133,12 @@ async fn revoke_oauth_token(
         return Ok(());
     }
 
-    let body = response.text().await.unwrap_or_default();
+    let body = deadline
+        .run(response.text())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
     let message = try_parse_error_message(&body);
     Err(std::io::Error::other(format!(
         "failed to revoke {}: {}: {}",

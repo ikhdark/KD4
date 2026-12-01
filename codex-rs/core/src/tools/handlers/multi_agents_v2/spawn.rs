@@ -462,9 +462,9 @@ async fn handle_spawn_agent(
             ))
         })?;
 
-    // Typed spawns reserve execution, registry identity, and V2 residency before any
-    // durable assignment preparation. The token holds only logical RAII
-    // reservations; all synchronization guards used to create it have already been released.
+    // Reject known execution saturation, then reserve registry identity and V2
+    // residency before durable assignment preparation. Acquire the execution
+    // permit only when the prepared runtime is about to receive initial input.
     let typed_role_metric = agent_role_metric_label(typed_role);
     turn.session_telemetry.counter(
         "codex.multi_agent.typed_spawn_lifecycle",
@@ -928,6 +928,7 @@ async fn handle_spawn_agent(
     );
     let task_name = String::from(new_agent_path);
     let assignment_id = typed_task.0.assignment_id.to_string();
+    let attempt_id = typed_task.1.attempt_id.to_string();
     let integration_plan = typed_task.0.integration_plan;
     effective_capabilities["task_contract"] = serde_json::json!({
         "mode": if typed_task.0.admission_origin == AssignmentAdmissionOrigin::Typed { "structured" } else { "legacy_message" },
@@ -944,6 +945,7 @@ async fn handle_spawn_agent(
             effective_capabilities,
             task_name,
             assignment_id,
+            attempt_id,
             integration_plan,
             overlap_warnings,
             coverage_id,
@@ -954,6 +956,7 @@ async fn handle_spawn_agent(
             task_name,
             nickname,
             assignment_id,
+            attempt_id,
             integration_plan,
             overlap_warnings,
             coverage_id,
@@ -1211,25 +1214,25 @@ impl SpawnAgentArgs {
             }
             return Err(pre_effect_refusal(
                 "spawn_agent_fork_turns",
-                "fork_turns=\"all\" is disabled. Use `none` or an integer from 1 through 5.",
+                "fork_turns=\"all\" is disabled. Use \"none\" or one of the strings \"1\" through \"5\".",
             ));
         }
 
         let last_n_turns = fork_turns.parse::<usize>().map_err(|_| {
             pre_effect_refusal(
                 "spawn_agent_fork_turns",
-                "fork_turns must be `none` or an integer from 1 through 5",
+                "fork_turns must be \"none\" or one of the strings \"1\" through \"5\"",
             )
         })?;
         if last_n_turns == 0 {
             return Err(pre_effect_refusal(
                 "spawn_agent_fork_turns",
-                "fork_turns must be `none` or an integer from 1 through 5",
+                "fork_turns must be \"none\" or one of the strings \"1\" through \"5\"",
             ));
         }
         if last_n_turns > 5 {
             return Err(pre_effect_refusal("spawn_agent_fork_turns", format!(
-                "requested {last_n_turns} fork turns exceeds configured limit 5; use `none` or an integer from 1 through 5"
+                "requested {last_n_turns} fork turns exceeds configured limit 5; use \"none\" or one of the strings \"1\" through \"5\""
             )));
         }
 
@@ -1713,6 +1716,7 @@ pub(crate) enum SpawnAgentResult {
         task_name: String,
         nickname: Option<String>,
         assignment_id: String,
+        attempt_id: String,
         integration_plan: IntegrationPlan,
         overlap_warnings: Vec<codex_agent_task_store::TaskOverlapWarning>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1722,6 +1726,7 @@ pub(crate) enum SpawnAgentResult {
         effective_capabilities: JsonValue,
         task_name: String,
         assignment_id: String,
+        attempt_id: String,
         integration_plan: IntegrationPlan,
         overlap_warnings: Vec<codex_agent_task_store::TaskOverlapWarning>,
         #[serde(skip_serializing_if = "Option::is_none")]

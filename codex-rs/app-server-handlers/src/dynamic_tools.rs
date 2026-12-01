@@ -5,17 +5,15 @@ use codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem as CoreDynam
 use codex_protocol::dynamic_tools::DynamicToolResponse as CoreDynamicToolResponse;
 use codex_protocol::protocol::Op;
 use std::sync::Arc;
-use tokio::sync::oneshot;
 use tracing::error;
 
-use crate::image_url::image_url_error;
-use crate::outgoing_message::ClientRequestResult;
+use crate::outgoing_message::PendingClientRequest;
 use crate::server_request_error::is_turn_transition_server_request_error;
 
 pub(crate) async fn on_call_response(
     turn_id: String,
     call_id: String,
-    receiver: oneshot::Receiver<ClientRequestResult>,
+    receiver: PendingClientRequest,
     conversation: Arc<CodexThread>,
 ) {
     let response = receiver.await;
@@ -66,36 +64,7 @@ fn into_core_response(response: DynamicToolCallResponse) -> CoreDynamicToolRespo
 
 fn decode_response(value: serde_json::Value) -> DynamicToolCallResponse {
     match serde_json::from_value::<DynamicToolCallResponse>(value) {
-        Ok(mut response) => {
-            let mut omitted = 0;
-            let mut reason = "unsupported image representation";
-            response.content_items.retain(|item| {
-                let error = match item {
-                    DynamicToolCallOutputContentItem::InputImage { image_url } => {
-                        image_url_error(image_url)
-                    }
-                    _ => None,
-                };
-                if let Some(error) = error {
-                    reason = error;
-                }
-                let invalid = error.is_some();
-                omitted += usize::from(invalid);
-                !invalid
-            });
-            if omitted == 0 {
-                return response;
-            }
-            let message = format!(
-                "Partial dynamic tool output: omitted {omitted} unsupported image item(s). {reason}. The success flag describes the client's reported execution outcome; output delivery is incomplete."
-            );
-            response
-                .content_items
-                .push(DynamicToolCallOutputContentItem::InputText {
-                    text: message,
-                });
-            response
-        }
+        Ok(response) => response,
         Err(err) => {
             error!("failed to deserialize DynamicToolCallResponse: {err}");
             // serde errors can embed arbitrary payload values. Expose location and

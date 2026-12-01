@@ -1,4 +1,5 @@
 use codex_file_system::ExecutorFileSystem;
+use codex_file_system::RegularFileRead;
 use codex_utils_path_uri::PathUri;
 use std::io;
 use std::path::Path;
@@ -64,8 +65,14 @@ async fn resolve_plugin_namespace_for_root_uri(
         let Ok(candidate) = plugin_root.join(relative_path) else {
             return Ok(None);
         };
-        match fs.get_metadata(&candidate, sandbox).await {
-            Ok(metadata) if metadata.is_file => {}
+        let contents = match fs.read_regular_file(&candidate, sandbox).await {
+            Ok(RegularFileRead::Selected(contents)) => {
+                contents.map_err(|source| PluginManifestReadError {
+                    operation: "read",
+                    path: candidate,
+                    source,
+                })?
+            }
             Err(source) if report_metadata_errors && source.kind() != io::ErrorKind::NotFound => {
                 return Err(PluginManifestReadError {
                     operation: "get metadata for",
@@ -73,16 +80,8 @@ async fn resolve_plugin_namespace_for_root_uri(
                     source,
                 });
             }
-            Ok(_) | Err(_) => continue,
-        }
-        let contents = fs
-            .read_file(&candidate, sandbox)
-            .await
-            .map_err(|source| PluginManifestReadError {
-                operation: "read",
-                path: candidate,
-                source,
-            })?;
+            Ok(RegularFileRead::NotRegular) | Err(_) => continue,
+        };
         // Validate UTF-8 separately so malformed data is not mistaken for a read error.
         let Ok(contents) = std::str::from_utf8(&contents) else {
             return Ok(None);

@@ -5,6 +5,8 @@ use codex_core_plugins::PluginInstallRequest;
 use codex_core_plugins::marketplace::find_marketplace_manifest_path;
 use codex_core_plugins::marketplace_add::{MarketplaceAddRequest, add_marketplace_with_expected_name};
 use codex_config::ConfigLayerStackOrdering;
+use std::collections::HashSet;
+use std::path::PathBuf;
 
 fn configured_plugin_keys(config: &codex_core::config::Config) -> std::collections::HashSet<String> {
     let mut keys = std::collections::HashSet::new();
@@ -33,7 +35,11 @@ impl ExternalAgentConfigRequestProcessor {
         Ok(())
     }
 
-    pub(super) async fn import_plugin_item(&self, item: ExternalAgentConfigMigrationItem) -> ExternalAgentConfigImportTypeResult {
+    pub(super) async fn import_plugin_item(
+        &self,
+        item: ExternalAgentConfigMigrationItem,
+        selected: &mut HashSet<(Option<PathBuf>, String, String)>,
+    ) -> ExternalAgentConfigImportTypeResult {
         let mut result = ExternalAgentConfigImportTypeResult { item_type: item.item_type, successes: Vec::new(), failures: Vec::new() };
         let Some(details) = item.details.as_ref() else {
             result.failures.push(failure(&item, "plugin_import", "plugins migration item is missing details".to_string(), None));
@@ -42,8 +48,20 @@ impl ExternalAgentConfigRequestProcessor {
         let mut sources = None;
         let mut invalid_source_message: Option<String> = None;
         let cwd = item.cwd.clone().filter(|cwd| !cwd.as_os_str().is_empty());
-        let mut selected = std::collections::HashSet::new();
         for group in &details.plugins {
+            // The same name in a different config scope or marketplace can
+            // resolve to a different source or have different policy.
+            let mut pending_group = PluginsMigration {
+                marketplace_name: group.marketplace_name.clone(),
+                plugin_names: Vec::new(),
+            };
+            pending_group.plugin_names.extend(group.plugin_names.iter().filter(|name| {
+                selected.insert((cwd.clone(), group.marketplace_name.clone(), (*name).clone()))
+            }).cloned());
+            if pending_group.plugin_names.is_empty() {
+                continue;
+            }
+            let group = &pending_group;
             if self.shutdown.is_cancelled() {
                 group_failure(&mut result, &item, group, "plugin import cancelled".to_string());
                 continue;
@@ -53,15 +71,12 @@ impl ExternalAgentConfigRequestProcessor {
                 Err(err) => { group_failure(&mut result, &item, group, format!("failed to load config: {err}")); continue; },
             };
             let configured = configured_plugin_keys(&config);
-            let remaining = group.plugin_names.iter().filter(|name| {
-                let id = format!("{name}@{}", group.marketplace_name);
-                !configured.contains(&id) && !selected.contains(&id)
-            }).cloned().collect::<Vec<_>>();
-            if remaining.is_empty() {
+            pending_group.plugin_names.retain(|name| {
+                !configured.contains(&format!("{name}@{}", pending_group.marketplace_name))
+            });
+            if pending_group.plugin_names.is_empty() {
                 continue;
             }
-            let mut pending_group = group.clone();
-            pending_group.plugin_names = remaining;
             let group = &pending_group;
             if let Some(message) = &invalid_source_message {
                 group_failure(&mut result, &item, group, message.clone());
@@ -96,7 +111,9 @@ impl ExternalAgentConfigRequestProcessor {
                 Ok(added) => added,
                 Err(err) => { group_failure(&mut result, &item, group, err.to_string()); continue; },
             };
-            self.config_manager.invalidate_load_cache();
+            // Marketplace registration writes config.toml independently of
+            // each plugin install. Publish it even if later steps fail.
+            self.config_processor.handle_config_mutation();
             let root = added.installed_root;
             let manifest = match tokio::task::spawn_blocking(move || find_marketplace_manifest_path(root.as_path())).await {
                 Ok(Some(manifest)) => manifest,
@@ -109,15 +126,17 @@ impl ExternalAgentConfigRequestProcessor {
             let configured = configured_plugin_keys(&config);
             for name in &group.plugin_names {
                 let id = format!("{name}@{}", group.marketplace_name);
-                if !selected.insert(id.clone()) { continue; }
                 if configured.contains(&id) { continue; }
                 if self.shutdown.is_cancelled() { result.failures.push(failure(&item, "plugin_import", "plugin import cancelled".to_string(), Some(id))); continue; }
                 match self.thread_manager.plugins_manager().install_plugin(&config.config_layer_stack, PluginInstallRequest {
                     plugin_name: name.clone(), marketplace_path: manifest.clone(),
                 }).await {
-                    Ok(_) => result.successes.push(ExternalAgentConfigImportItemTypeSuccess {
-                        item_type: item.item_type, cwd: item.cwd.clone(), source: Some(id.clone()), target: Some(id),
-                    }),
+                    Ok(_) => {
+                        self.config_processor.handle_config_mutation();
+                        result.successes.push(ExternalAgentConfigImportItemTypeSuccess {
+                            item_type: item.item_type, cwd: item.cwd.clone(), source: Some(id.clone()), target: Some(id),
+                        });
+                    },
                     Err(err) => {
                         let mut failure = failure(&item, "plugin_import", err.to_string(), Some(id));
                         if matches!(&err, codex_core_plugins::PluginInstallError::Marketplace(
@@ -127,7 +146,6 @@ impl ExternalAgentConfigRequestProcessor {
                     },
                 }
             }
-            self.config_processor.handle_config_mutation();
         }
         result
     }

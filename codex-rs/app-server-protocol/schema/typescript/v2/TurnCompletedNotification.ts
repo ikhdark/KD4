@@ -5,4 +5,8 @@ import type { SurfacedToolResult } from "./SurfacedToolResult";
 import type { Turn } from "./Turn";
 import type { TurnTiming } from "./TurnTiming";
 
-export type TurnCompletedNotification = { threadId: string, turn: Turn, timing?: TurnTiming, surfacedResult?: SurfacedToolResult, };
+export type TurnCompletedNotification = { threadId: string,
+/**
+ * A terminal snapshot, never a turn with status `inProgress`.
+ */
+turn: Turn, timing?: TurnTiming, surfacedResult?: SurfacedToolResult, };

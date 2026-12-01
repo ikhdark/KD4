@@ -20,6 +20,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc as std_mpsc;
 use std::thread;
 use std::time::Duration;
+use std::time::Instant;
 
 use codex_code_mode_protocol::CodeModeToolKind;
 use codex_code_mode_protocol::EnabledToolMetadata;
@@ -97,6 +98,11 @@ pub(crate) enum RuntimeEvent {
         id: Option<String>,
         call_id: String,
         text: String,
+    },
+    NestedParentJoined {
+        runtime_tool_call_id: String,
+        suspended_at: Instant,
+        resumed_at: Instant,
     },
     Result {
         stored_value_writes: HashMap<String, StoredValue>,
@@ -1188,8 +1194,20 @@ fn run_runtime(
     }
 
     let mut pending_promise = pending_promise;
-    while let Ok(command) = command_rx.recv() {
+    loop {
         v8::scope!(let scope, scope);
+        let root = pending_promise
+            .as_ref()
+            .map(|promise| v8::Local::new(scope, promise));
+        let suspended_at = root
+            .as_ref()
+            .is_some_and(|promise| promise.state() == v8::PromiseState::Pending)
+            .then(Instant::now);
+        let Ok(command) = command_rx.recv() else {
+            break;
+        };
+        let wait = suspended_at.map(|suspended_at| (suspended_at, Instant::now()));
+        let mut received_tool_response = None;
         match command {
             RuntimeCommand::Terminate => break,
             RuntimeCommand::ToolResponse { id, result } => {
@@ -1202,7 +1220,9 @@ fn run_runtime(
                     capture_scope_send_error(scope, &event_tx, Some(error_text));
                     return;
                 }
+                received_tool_response = Some(id);
             }
+            // ToolError can also carry a synthetic wrapper timeout or cancellation.
             RuntimeCommand::ToolError { id, error_text } => {
                 tracing::info!(event.name = "codex.code_mode_nested_tool.runtime_receive",
                     runtime_tool_call_id = %id, transport_outcome = "failed",
@@ -1267,6 +1287,20 @@ fn run_runtime(
         }
 
         scope.perform_microtask_checkpoint();
+        // Attribute the wake only if this command took the actual module
+        // promise out of Pending, even if notifications still need draining.
+        if let (Some(runtime_tool_call_id), Some((suspended_at, resumed_at)), Some(root)) =
+            (received_tool_response, wait, root)
+            && !module_loader::exit_requested(scope)
+            && !scope.is_execution_terminating()
+            && root.state() != v8::PromiseState::Pending
+        {
+            let _ = event_tx.send(RuntimeEvent::NestedParentJoined {
+                runtime_tool_call_id,
+                suspended_at,
+                resumed_at,
+            });
+        }
         match module_loader::completion_state(scope, pending_promise.as_ref()) {
             CompletionState::Completed {
                 stored_value_writes,

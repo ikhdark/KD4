@@ -5,7 +5,8 @@ use super::ReadToolOutputError;
 use super::ToolOutputSelector;
 use super::ToolOutputSelectorResult;
 use super::capture;
-use super::load_tool_output_snapshot;
+use super::SnapshotReadLimit;
+use super::load_tool_output_snapshot_with_limit;
 use base64::Engine as _;
 use serde::Deserialize;
 use serde::Serialize;
@@ -15,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 pub const DEFAULT_COMPARISON_BYTES: usize = 64 * 1024;
 pub const MAX_COMPARISON_BYTES: usize = 1024 * 1024;
 const MAX_DIFFERENCE_RANGES: usize = 32;
+const CANCELLED_COMPARISON: &str = "artifact comparison cancelled; no verdict delivered";
 
 #[derive(Serialize)]
 pub(crate) struct ComparisonSource {
@@ -74,8 +76,12 @@ async fn load_input(
     thread: &str,
     artifact_id: &str,
     max_bytes: usize,
+    cancellation: &CancellationToken,
 ) -> Result<Input, ReadToolOutputError> {
-    if let Some(value) = capture::read_command_log(
+    if cancellation.is_cancelled() {
+        return Err(ReadToolOutputError::Io(CANCELLED_COMPARISON.into()));
+    }
+    let raw = capture::read_command_log_cancellable(
         home,
         thread,
         artifact_id,
@@ -84,9 +90,12 @@ async fn load_input(
             end: max_bytes as u64,
         }],
         max_bytes,
-    )
-    .await?
-    {
+        Some(cancellation),
+    ).await;
+    if cancellation.is_cancelled() {
+        return Err(ReadToolOutputError::Io(CANCELLED_COMPARISON.into()));
+    }
+    if let Some(value) = raw? {
         let output: RawCommandComparisonInput = serde_json::from_value(value).map_err(|error| {
             ReadToolOutputError::Io(format!("invalid command comparison input: {error}"))
         })?;
@@ -134,7 +143,14 @@ async fn load_input(
             prefix,
         });
     }
-    let snapshot = load_tool_output_snapshot(home, thread, artifact_id).await?;
+    let snapshot = load_tool_output_snapshot_with_limit(
+        home, thread, artifact_id, Some(SnapshotReadLimit {
+            max_bytes: usize::MAX,
+            cancellation: cancellation.clone(),
+            cancelled_message: CANCELLED_COMPARISON,
+            oversized_message: "comparison source exceeds addressable memory",
+        }),
+    ).await?;
     let metadata = &snapshot.metadata;
     // Never compare a missing span or treat it as a deletion. Only the exact
     // contiguous canonical prefix before the first gap is comparable here.
@@ -175,15 +191,15 @@ pub async fn compare_artifacts(
     cancellation: &CancellationToken,
 ) -> Result<ArtifactComparison, ReadToolOutputError> {
     let cancelled =
-        || ReadToolOutputError::Io("artifact comparison cancelled; no verdict delivered".into());
+        || ReadToolOutputError::Io(CANCELLED_COMPARISON.into());
     if cancellation.is_cancelled() {
         return Err(cancelled());
     }
-    let left = load_input(home, thread, left_id, max_bytes).await?;
+    let left = load_input(home, thread, left_id, max_bytes, cancellation).await?;
     if cancellation.is_cancelled() {
         return Err(cancelled());
     }
-    let right = load_input(home, thread, right_id, max_bytes).await?;
+    let right = load_input(home, thread, right_id, max_bytes, cancellation).await?;
     let compared = left.prefix.len().min(right.prefix.len());
     let mut different = 0;
     let mut ranges: Vec<DifferenceRange> = Vec::new();

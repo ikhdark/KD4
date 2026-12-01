@@ -12,6 +12,7 @@ use codex_app_server_protocol_types::FsCreateDirectoryResponse;
 use codex_app_server_protocol_types::FsGetMetadataParams;
 use codex_app_server_protocol_types::FsGetMetadataResponse;
 use codex_app_server_protocol_types::FsReadDirectoryEntry;
+use codex_app_server_protocol_types::FsReadDirectoryPageInfo;
 use codex_app_server_protocol_types::FsReadDirectoryParams;
 use codex_app_server_protocol_types::FsReadDirectoryResponse;
 use codex_app_server_protocol_types::FsReadFileParams;
@@ -32,17 +33,12 @@ use codex_exec_server::CreateDirectoryOptions;
 use codex_exec_server::EnvironmentManager;
 use codex_exec_server::ExecutorFileSystem;
 use codex_exec_server::RemoveOptions;
+use codex_file_system::DEFAULT_READ_DIRECTORY_PAGE_LIMIT;
+use codex_file_system::ReadDirectoryPageOptions;
 use codex_utils_path_uri::PathUri;
 use std::io;
 use std::sync::Arc;
 
-// Base64 expands responses by roughly one third, so keep the raw file cap low
-// enough to bound both the read buffer and the encoded JSON-RPC response while
-// still accommodating ordinary source and document reads.
-const MAX_READ_FILE_BYTES: usize = 10 * 1024 * 1024;
-const MAX_WRITE_FILE_BYTES: usize = 10 * 1024 * 1024;
-const MAX_WRITE_FILE_BASE64_BYTES: usize = MAX_WRITE_FILE_BYTES.div_ceil(3) * 4;
-const MAX_READ_DIRECTORY_ENTRIES: usize = 10_000;
 const MAX_READ_DIRECTORY_NAME_BYTES: usize = 10 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -79,21 +75,38 @@ impl FsRequestProcessor {
         diagnostic_operation: Option<&str>,
     ) -> Result<FsReadFileResponse, JSONRPCErrorError> {
         let mut observation = fs_observation(diagnostic_operation, "fs/readFile");
+        let max_bytes = params.max_bytes.unwrap_or(FsReadFileParams::MAX_BYTES);
+        if max_bytes > FsReadFileParams::MAX_BYTES {
+            finish_fs_observation(&mut observation, "invalid_size_limit", || {
+                serde_json::json!({"max_bytes":FsReadFileParams::MAX_BYTES})
+            });
+            return Err(invalid_request(format!(
+                "fs/readFile maxBytes exceeds maximum of {} bytes",
+                FsReadFileParams::MAX_BYTES
+            )));
+        }
         let path = PathUri::from_abs_path(&params.path);
         let bytes = self
             .file_system()
             .inspect_err(|_| finish_fs_observation(&mut observation, "filesystem_unavailable", || serde_json::Value::Null))?
-            .read_file_bounded(&path, MAX_READ_FILE_BYTES, /*sandbox*/ None)
+            .read_file_bounded(&path, max_bytes, /*sandbox*/ None)
             .await
             .inspect_err(|error| observe_fs_error(&mut observation, error))
             .map_err(map_fs_error)?
             .ok_or_else(|| {
                 finish_fs_observation(&mut observation, "size_limit_or_changed_during_read", || {
-                    serde_json::json!({"max_bytes":MAX_READ_FILE_BYTES})
+                    serde_json::json!({"max_bytes":max_bytes})
                 });
-                invalid_request(format!(
-                    "fs/readFile file exceeds maximum size of {MAX_READ_FILE_BYTES} bytes or changed while reading"
-                ))
+                let mut error = invalid_request(format!(
+                    "fs/readFile file exceeds maximum size of {max_bytes} bytes or changed while reading"
+                ));
+                if params.max_bytes.is_some() {
+                    error.data = Some(serde_json::json!({
+                        "reason": "fileReadLimitOrRevisionChanged",
+                        "maxBytes": max_bytes,
+                    }));
+                }
+                error
             })?;
         finish_fs_observation(&mut observation, "read", || serde_json::json!({"bytes":bytes.len()}));
         Ok(FsReadFileResponse {
@@ -143,7 +156,7 @@ impl FsRequestProcessor {
         &self,
         params: FsWriteFileParams,
     ) -> Result<FsWriteFileResponse, JSONRPCErrorError> {
-        if params.data_base64.len() > MAX_WRITE_FILE_BASE64_BYTES {
+        if params.data_base64.len() > FsWriteFileParams::MAX_BASE64_BYTES {
             return Err(write_file_size_error());
         }
         let bytes = STANDARD.decode(params.data_base64).map_err(|err| {
@@ -151,7 +164,7 @@ impl FsRequestProcessor {
                 "fs/writeFile requires valid base64 dataBase64: {err}"
             ))
         })?;
-        if bytes.len() > MAX_WRITE_FILE_BYTES {
+        if bytes.len() > FsWriteFileParams::MAX_DECODED_BYTES {
             return Err(write_file_size_error());
         }
         let path = PathUri::from_abs_path(&params.path);
@@ -225,21 +238,54 @@ impl FsRequestProcessor {
             );
         }
         let path = PathUri::from_abs_path(&params.path);
-        let batch = self
-            .file_system()
-            .inspect_err(|_| finish_fs_observation(&mut observation, "filesystem_unavailable", || serde_json::Value::Null))?
-            .read_directory_bounded(&path, MAX_READ_DIRECTORY_ENTRIES + 1, /*sandbox*/ None)
+        let file_system = self.file_system().inspect_err(|_| {
+            finish_fs_observation(&mut observation, "filesystem_unavailable", || {
+                serde_json::Value::Null
+            });
+        })?;
+        if let Some(pagination) = params.pagination {
+            let page = file_system
+                .read_directory_page(
+                    &path,
+                    ReadDirectoryPageOptions {
+                        limit: pagination.limit.unwrap_or(DEFAULT_READ_DIRECTORY_PAGE_LIMIT),
+                        cursor: pagination.cursor,
+                    },
+                    /*sandbox*/ None,
+                )
+                .await
+                .inspect_err(|error| observe_fs_error(&mut observation, error))
+                .map_err(map_fs_error)?;
+            finish_fs_observation(&mut observation, "directory_page_read", || {
+                serde_json::json!({
+                    "entry_count": page.entries.len(),
+                    "has_more": page.next_cursor.is_some()
+                })
+            });
+            return Ok(FsReadDirectoryResponse {
+                entries: page.entries.into_iter().map(app_directory_entry).collect(),
+                pagination: Some(FsReadDirectoryPageInfo {
+                    next_cursor: page.next_cursor,
+                }),
+            });
+        }
+
+        let max_entries = FsReadDirectoryResponse::MAX_ENTRIES;
+        let batch = file_system
+            .read_directory_bounded(&path, max_entries + 1, /*sandbox*/ None)
             .await
             .inspect_err(|error| observe_fs_error(&mut observation, error))
             .map_err(map_fs_error)?;
         let entries = batch.entries;
-        if batch.limit_reached || entries.len() > MAX_READ_DIRECTORY_ENTRIES
+        if batch.limit_reached || entries.len() > max_entries
             || entries.iter().try_fold(0usize, |bytes, entry| bytes.checked_add(entry.file_name.len()))
                 .is_none_or(|bytes| bytes > MAX_READ_DIRECTORY_NAME_BYTES)
         {
             finish_fs_observation(&mut observation, "response_budget_exceeded", || serde_json::json!({
                 "entry_count":entries.len(), "entry_limit_reached":batch.limit_reached}));
-            return Err(invalid_request("fs/readDirectory exceeds the directory response budget"));
+            return Err(invalid_request(
+                "fs/readDirectory exceeds the directory response budget; set pagination to read a page",
+            ));
         }
         finish_fs_observation(&mut observation, "directory_read", || {
             let git_entry = entries.iter().find(|entry| entry.file_name == ".git");
@@ -249,14 +295,8 @@ impl FsRequestProcessor {
                 "git_entry_is_file":git_entry.map(|entry| entry.is_file)})
         });
         Ok(FsReadDirectoryResponse {
-            entries: entries
-                .into_iter()
-                .map(|entry| FsReadDirectoryEntry {
-                    file_name: entry.file_name,
-                    is_directory: entry.is_directory,
-                    is_file: entry.is_file,
-                })
-                .collect(),
+            entries: entries.into_iter().map(app_directory_entry).collect(),
+            pagination: None,
         })
     }
 
@@ -424,9 +464,18 @@ fn with_metadata_error_data(
     error
 }
 
+fn app_directory_entry(entry: codex_file_system::ReadDirectoryEntry) -> FsReadDirectoryEntry {
+    FsReadDirectoryEntry {
+        file_name: entry.file_name,
+        is_directory: entry.is_directory,
+        is_file: entry.is_file,
+    }
+}
+
 fn write_file_size_error() -> JSONRPCErrorError {
     invalid_request(format!(
-        "fs/writeFile data exceeds maximum size of {MAX_WRITE_FILE_BYTES} bytes"
+        "fs/writeFile data exceeds maximum size of {} bytes",
+        FsWriteFileParams::MAX_DECODED_BYTES
     ))
 }
 

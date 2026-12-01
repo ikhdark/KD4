@@ -101,7 +101,7 @@
           "type": "object"
         },
         "grantRoot": {
-          "description": "When set, the agent is asking the user to allow writes under this root for the remainder of the session (unclear if this is honored today).",
+          "description": "Legacy hint retained for compatibility. Approving a patch does not grant directory-wide write access under this root.",
           "type": [
             "string",
             "null"
@@ -358,10 +358,11 @@
           ]
         },
         "availableDecisions": {
-          "description": "Ordered list of decisions the client may present for this prompt.",
+          "description": "Ordered list of decisions the client may present for this prompt. If supplied, it must contain at least one decision. Omission or null retains legacy defaults; an empty list must never imply approval.",
           "items": {
             "$ref": "#/definitions/CommandExecutionApprovalDecision"
           },
+          "minItems": 1,
           "type": [
             "array",
             "null"
@@ -615,7 +616,7 @@
     "FileChangeRequestApprovalParams": {
       "properties": {
         "grantRoot": {
-          "description": "[UNSTABLE] When set, the agent is asking the user to allow writes under this root for the remainder of the session (unclear if this is honored today).",
+          "description": "Legacy root hint. Current patch approvals do not grant directory-wide writes; `acceptForSession` applies only to the approved files.",
           "type": [
             "string",
             "null"
@@ -670,16 +671,10 @@
           ]
         },
         "description": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "title": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "type": {
           "$ref": "#/definitions/McpElicitationBooleanType"
@@ -735,10 +730,7 @@
           ]
         },
         "description": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "enum": {
           "items": {
@@ -756,10 +748,7 @@
           ]
         },
         "title": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "type": {
           "$ref": "#/definitions/McpElicitationStringType"
@@ -791,28 +780,16 @@
           ]
         },
         "description": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "maximum": {
-          "type": [
-            "number",
-            "null"
-          ]
+          "type": "number"
         },
         "minimum": {
-          "type": [
-            "number",
-            "null"
-          ]
+          "type": "number"
         },
         "title": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "type": {
           "$ref": "#/definitions/McpElicitationNumberType"
@@ -857,10 +834,10 @@
       "description": "Typed form schema for MCP `elicitation/create` requests.\n\nThis matches the `requestedSchema` shape from the MCP 2025-11-25 `ElicitRequestFormParams` schema.",
       "properties": {
         "$schema": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
         },
         "properties": {
           "additionalProperties": {
@@ -872,10 +849,11 @@
           "items": {
             "type": "string"
           },
-          "type": [
-            "array",
-            "null"
-          ]
+          "type": "array",
+          "uniqueItems": true
+        },
+        "title": {
+          "type": "string"
         },
         "type": {
           "$ref": "#/definitions/McpElicitationObjectType"
@@ -916,42 +894,23 @@
           ]
         },
         "description": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "format": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/McpElicitationStringFormat"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "$ref": "#/definitions/McpElicitationStringFormat"
         },
         "maxLength": {
           "format": "uint32",
           "minimum": 0.0,
-          "type": [
-            "integer",
-            "null"
-          ]
+          "type": "integer"
         },
         "minLength": {
           "format": "uint32",
           "minimum": 0.0,
-          "type": [
-            "integer",
-            "null"
-          ]
+          "type": "integer"
         },
         "title": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "type": {
           "$ref": "#/definitions/McpElicitationStringType"
@@ -977,6 +936,7 @@
               "items": {
                 "$ref": "#/definitions/McpElicitationConstOption"
               },
+              "minItems": 1,
               "type": "array"
             }
           },
@@ -993,6 +953,7 @@
               "items": {
                 "$ref": "#/definitions/McpElicitationConstOption"
               },
+              "minItems": 1,
               "type": "array"
             }
           },
@@ -1017,10 +978,7 @@
           ]
         },
         "description": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "items": {
           "$ref": "#/definitions/McpElicitationTitledEnumItems"
@@ -1028,24 +986,15 @@
         "maxItems": {
           "format": "uint64",
           "minimum": 0.0,
-          "type": [
-            "integer",
-            "null"
-          ]
+          "type": "integer"
         },
         "minItems": {
           "format": "uint64",
           "minimum": 0.0,
-          "type": [
-            "integer",
-            "null"
-          ]
+          "type": "integer"
         },
         "title": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "type": {
           "$ref": "#/definitions/McpElicitationArrayType"
@@ -1067,22 +1016,17 @@
           ]
         },
         "description": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "oneOf": {
           "items": {
             "$ref": "#/definitions/McpElicitationConstOption"
           },
+          "minItems": 1,
           "type": "array"
         },
         "title": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "type": {
           "$ref": "#/definitions/McpElicitationStringType"
@@ -1126,10 +1070,7 @@
           ]
         },
         "description": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "items": {
           "$ref": "#/definitions/McpElicitationUntitledEnumItems"
@@ -1137,24 +1078,15 @@
         "maxItems": {
           "format": "uint64",
           "minimum": 0.0,
-          "type": [
-            "integer",
-            "null"
-          ]
+          "type": "integer"
         },
         "minItems": {
           "format": "uint64",
           "minimum": 0.0,
-          "type": [
-            "integer",
-            "null"
-          ]
+          "type": "integer"
         },
         "title": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "type": {
           "$ref": "#/definitions/McpElicitationArrayType"
@@ -1176,10 +1108,7 @@
           ]
         },
         "description": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "enum": {
           "items": {
@@ -1188,10 +1117,7 @@
           "type": "array"
         },
         "title": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "type": {
           "$ref": "#/definitions/McpElicitationStringType"
@@ -1598,6 +1524,7 @@
           "type": "string"
         },
         "questions": {
+          "description": "Question IDs must be unique within this request: each ID has one entry in the response's `answers` map.",
           "items": {
             "$ref": "#/definitions/ToolRequestUserInputQuestion"
           },

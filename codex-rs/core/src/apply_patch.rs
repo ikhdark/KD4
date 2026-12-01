@@ -7,7 +7,7 @@ use codex_apply_patch::ApplyPatchAction;
 use codex_apply_patch::ApplyPatchFileChange;
 use codex_protocol::protocol::FileChange;
 use codex_protocol::protocol::FileSystemSandboxPolicy;
-use codex_utils_path_uri::PathUri;
+use codex_utils_path_uri::LegacyAppPathString;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -94,6 +94,7 @@ pub(crate) fn convert_apply_patch_to_protocol(
                         .context_radius(1)
                         .to_string(),
                     move_path: None,
+                    move_path_uri: None,
                 },
                 None => FileChange::Add {
                     content: content.clone(),
@@ -106,10 +107,24 @@ pub(crate) fn convert_apply_patch_to_protocol(
                 unified_diff,
                 move_path,
                 new_content: _new_content,
-            } => FileChange::Update {
-                unified_diff: unified_diff.clone(),
-                move_path: move_path.as_ref().map(PathUri::to_path_buf),
-            },
+            } => {
+                let display_path = move_path.as_ref().map(|path| path.to_path_buf());
+                let move_path_uri = move_path
+                    .as_ref()
+                    .zip(display_path.as_deref())
+                    .filter(|(uri, display)| {
+                        LegacyAppPathString::from_path(display)
+                            .to_inferred_path_uri()
+                            .as_ref()
+                            != Some(*uri)
+                    })
+                    .map(|(uri, _)| uri.clone());
+                FileChange::Update {
+                    unified_diff: unified_diff.clone(),
+                    move_path: display_path,
+                    move_path_uri,
+                }
+            }
         };
         // TODO(anp): Carry PathUri through patch protocol events once app-server and rollout
         // compatibility no longer require path-flavored strings.

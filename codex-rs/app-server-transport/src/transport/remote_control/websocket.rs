@@ -1,6 +1,13 @@
 use super::CurrentRemoteControlEnrollment;
+use super::client_tracker::ClientStreamKey;
+use super::client_tracker::IngressEffect;
+use super::client_tracker::IngressTrackerEvent;
+use super::client_tracker::OpeningReservations;
+use super::client_tracker::PendingClientOpen;
+use super::client_tracker::Stopped;
 use super::REMOTE_CONTROL_INSTALLATION_ID_HEADER;
 use super::RemoteControlEnrollmentSelection;
+use super::RemoteControlLifecycle;
 use super::RemoteControlPairingPersistenceKey;
 use super::RemoteControlPolicyDecision;
 use super::desired_state::RemoteControlDesiredState;
@@ -18,6 +25,7 @@ use super::remote_control_status_with_connection_status;
 use super::same_remote_control_enrollment;
 use super::segment::ClientSegmentObservation;
 use super::segment::ClientSegmentReassembler;
+use super::segment::CompletedClientSegment;
 use super::segment::EncodedServerPayload;
 use super::segment::REMOTE_CONTROL_SEGMENT_MAX_BYTES;
 use super::segment::encode_server_payloads_for_transport;
@@ -30,8 +38,10 @@ use crate::transport::remote_control::client_tracker::ClientTracker;
 use crate::transport::remote_control::client_tracker::REMOTE_CONTROL_IDLE_SWEEP_INTERVAL;
 use crate::transport::remote_control::enroll::RemoteControlEnrollment;
 use crate::transport::remote_control::enroll::format_headers;
+use crate::transport::remote_control::enroll::is_missing_remote_app_server;
 use crate::transport::remote_control::enroll::load_persisted_remote_control_enrollment;
 use crate::transport::remote_control::enroll::preview_remote_control_response_body;
+use crate::transport::remote_control::enroll::response_reports_missing_remote_app_server;
 use crate::transport::remote_control::enroll::update_persisted_remote_control_enrollment;
 use crate::transport::remote_control::server_api::enroll_remote_control_server_with_client;
 use crate::transport::remote_control::server_api::refresh_remote_control_server_with_client;
@@ -53,6 +63,7 @@ use futures::StreamExt;
 use futures::stream::SplitSink;
 use futures::stream::SplitStream;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::io;
@@ -78,9 +89,9 @@ const REMOTE_CONTROL_WEBSOCKET_PING_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(10);
 const REMOTE_CONTROL_WEBSOCKET_PONG_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(60);
-/// Completed reassemblies larger than this are parsed by one owned blocking
-/// worker so the reader keeps servicing Pong/Ping/Close and shutdown meanwhile.
-const REASSEMBLED_DECODE_OFFLOAD_BYTES: usize = 64 * 1024;
+/// Large direct envelopes and reassemblies share one transport-owned decoder.
+const INBOUND_DECODE_OFFLOAD_BYTES: usize = 64 * 1024;
+const INBOUND_DECODE_QUIESCE_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 const REMOTE_CONTROL_ACCOUNT_ID_RETRY_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(1);
 const REMOTE_CONTROL_RECONNECT_BACKOFF_CAP: std::time::Duration =
@@ -91,7 +102,6 @@ const REMOTE_CONTROL_CONNECTION_SHUTDOWN_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(5);
 const REMOTE_CONTROL_REPLAY_BATCH_MESSAGES: usize = 64;
 const REMOTE_CONTROL_REPLAY_BATCH_TARGET_BYTES: usize = 64 * 1024;
-const REMOTE_APP_SERVER_NOT_FOUND_DETAIL: &str = "Remote app server not found";
 
 
 struct BufferedServerEnvelope {
@@ -223,30 +233,119 @@ struct ScheduledServerFrame {
     buffered_at: std::time::Instant,
     completion: Option<WriteCompletion>,
     delivery_failure: Option<CancellationToken>,
-    _replay_credit: Arc<super::ReplayCredit>,
+    replay_credit: Arc<super::ReplayCredit>,
+    segment_id: Option<usize>,
     observation: Option<super::protocol::DeliveryObservation>,
 }
 
-// Custody survives a socket worker's cancellation. At most one envelope is
-// removed from the channel before it reaches replay, including its encoder.
+// Logical and encoded output custody survives a socket worker's cancellation.
+// Existing per-lane count and byte credits bound even a fully staged input queue.
 struct ServerEventReceiver {
     receiver: mpsc::Receiver<super::QueuedServerEnvelope>,
     status: mpsc::Receiver<super::QueuedServerEnvelope>,
-    queued: Option<super::QueuedServerEnvelope>,
-    encoding: Option<PendingServerEncoding>,
+    queued: VecDeque<super::QueuedServerEnvelope>,
+    encoding: [Option<PendingServerEncoding>; 2],
+    active_clients: watch::Receiver<bool>,
+    capacity_recovery_requested: bool,
 }
+
+const QUICK_ENCODING: usize = 0;
+const BULK_ENCODING: usize = 1;
+// Bound each encoder-to-replay channel to one frame. Dropping its receiver
+// at transport retirement also wakes any blocked blocking producer.
+const ENCODED_FRAME_CHANNEL_CAPACITY: usize = 1;
+
+type EncodedServerFrame = (EncodedServerPayload, usize);
 
 impl ServerEventReceiver {
     fn try_recv(&mut self) -> Result<super::QueuedServerEnvelope, mpsc::error::TryRecvError> {
         self.status.try_recv().or_else(|_| self.receiver.try_recv())
     }
 
-    async fn recv(&mut self) -> Option<super::QueuedServerEnvelope> {
+    fn can_recover_capacity(&self) -> bool {
+        self.capacity_recovery_requested
+            && !*self.active_clients.borrow()
+            && self.receiver.is_empty()
+            && self.status.is_empty()
+            && self.queued.is_empty()
+            && self.encoding.iter().all(Option::is_none)
+    }
+
+    async fn wait_for_work(&mut self) -> io::Result<()> {
+        let [quick, bulk] = &mut self.encoding;
+        let quick_pending = quick.is_some();
+        let bulk_pending = bulk.is_some();
         tokio::select! {
             biased;
-            status = self.status.recv(), if !self.status.is_closed() || !self.status.is_empty() => status,
-            event = self.receiver.recv() => event,
+            () = PendingServerEncoding::receive(quick), if quick_pending => {}
+            () = PendingServerEncoding::receive(bulk), if bulk_pending => {}
+            changed = self.active_clients.changed(), if self.capacity_recovery_requested => {
+                changed.map_err(|_| io::Error::new(ErrorKind::UnexpectedEof, "active remote clients channel closed"))?;
+            }
+            status = self.status.recv(), if !self.status.is_closed() || !self.status.is_empty() => {
+                if let Some(status) = status { self.queued.push_back(status); }
+            }
+            event = self.receiver.recv(), if !self.receiver.is_closed() || !self.receiver.is_empty() => {
+                if let Some(event) = event { self.queued.push_back(event); }
+            }
+            else => return Err(io::Error::new(ErrorKind::UnexpectedEof, "server event channel closed")),
         }
+        Ok(())
+    }
+
+    fn start_encoding(
+        &mut self,
+        state: &WebsocketState,
+        lane: usize,
+        socket_generation: Option<uuid::Uuid>,
+    ) -> bool {
+        if self.encoding[lane].is_some() {
+            return false;
+        }
+        let reserved = self.encoding.iter().flatten()
+            .filter(|encoding| !state.next_seq_id_by_stream.contains_key(&encoding.key))
+            .count();
+        let at_capacity = state.next_seq_id_by_stream.len() >= MAX_TRANSPORT_STREAM_IDENTITIES;
+        let temporarily_full = !at_capacity
+            && state.next_seq_id_by_stream.len() + reserved >= MAX_TRANSPORT_STREAM_IDENTITIES;
+        let mut seen = HashSet::new();
+        let index = self.queued.iter().position(|queued| {
+            let key = (&queued.client_id, &queued.stream_id);
+            if !seen.insert(key) || self.encoding.iter().flatten()
+                .any(|encoding| (&encoding.key.0, &encoding.key.1) == key)
+            {
+                return false;
+            }
+            let small = queued.prepared.as_ref().map_or(0, |prepared| prepared.len)
+                .saturating_add(super::segment::server_routing_bytes(key.0, key.1))
+                <= REMOTE_CONTROL_SEGMENT_MAX_BYTES;
+            // Borrow the current key without cloning it for every deferred item.
+            small == (lane == QUICK_ENCODING) && (!temporarily_full
+                || state.next_seq_id_by_stream.keys()
+                    .any(|(client, stream)| (client, stream) == key))
+        });
+        let Some(queued) = index.and_then(|index| self.queued.remove(index)) else {
+            return false;
+        };
+        if queued.delivery_failure.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            return true;
+        }
+        let key = (queued.client_id.clone(), queued.stream_id.clone());
+        if at_capacity && !state.next_seq_id_by_stream.contains_key(&key) {
+            // Legacy unknown Pongs are best effort, and a new tracked stream
+            // can be rejected without retiring unrelated clients or replay.
+            if let Some(failure) = queued.delivery_failure {
+                warn!("remote control stream identity capacity reached; retiring only the new stream");
+                self.capacity_recovery_requested = true;
+                failure.cancel();
+            }
+            return true;
+        }
+        let seq_id = *state.next_seq_id_by_stream.get(&key).unwrap_or(&1);
+        self.encoding[lane] = Some(PendingServerEncoding::start(
+            queued, key, seq_id, state.encoding_admission[lane].clone(), socket_generation,
+        ));
+        true
     }
 }
 
@@ -255,16 +354,176 @@ struct PendingServerEncoding {
     encoding_attempt_id: Option<uuid::Uuid>,
     key: (ClientId, StreamId),
     seq_id: u64,
+    sequence_published: bool,
     completion: Option<oneshot::Sender<std::time::Instant>>,
     delivery_failure: Option<CancellationToken>,
-    task: AbortOnDropHandle<io::Result<Vec<EncodedServerPayload>>>,
-    encoded: Option<io::Result<Vec<EncodedServerPayload>>>,
+    _task: AbortOnDropHandle<()>,
+    frames: mpsc::Receiver<io::Result<EncodedServerFrame>>,
+    ready: Option<io::Result<EncodedServerFrame>>,
     replay_credit: Arc<super::ReplayCredit>,
 }
 
-// Sequence tombstones protect reconnect replay until the transport generation
-// retires. Bound their lifetime by rotating the generation, never by forgetting
-// an individual sequence while queued/replayed output can still name it.
+impl PendingServerEncoding {
+    fn start(
+        queued: super::QueuedServerEnvelope,
+        key: (ClientId, StreamId),
+        seq_id: u64,
+        encoding_admission: Arc<Semaphore>,
+        socket_generation: Option<uuid::Uuid>,
+    ) -> Self {
+        let envelope = ServerEnvelope {
+            event: queued.event, client_id: queued.client_id, stream_id: queued.stream_id, seq_id,
+        };
+        let observation = super::protocol::DeliveryObservation::new(
+            &envelope.client_id, &envelope.stream_id, seq_id, None,
+        ).map(|observation| observation.with_message_id(queued.message_observation_id));
+        let encoding_attempt_id = observation.as_ref().map(|_| uuid::Uuid::now_v7());
+        if let Some(observation) = &observation {
+            let mut facts = match &envelope.event {
+                super::protocol::ServerEvent::ServerMessage { message } => super::protocol::response_observation(message),
+                super::protocol::ServerEvent::Pong { .. } => serde_json::json!({"message_kind":"transport_control","message_category":"pong"}),
+                _ => serde_json::json!({"message_kind":"transport_control"}),
+            };
+            facts["message_observation_id"] = serde_json::json!(queued.message_observation_id);
+            facts["encoding_attempt_id"] = serde_json::json!(encoding_attempt_id);
+            facts["socket_generation"] = serde_json::json!(socket_generation);
+            observation.record("mobile_transport_encoding", facts);
+        }
+        let (sender, frames) = mpsc::channel(ENCODED_FRAME_CHANNEL_CAPACITY);
+        let prepared = queued.prepared;
+        let task = AbortOnDropHandle::new(tokio::spawn(async move {
+            let Ok(permit) = encoding_admission.acquire_owned().await else { return };
+            let _ = tokio::task::spawn_blocking(move || {
+                let started_at = observation.as_ref().map(|_| std::time::Instant::now());
+                let mut final_frame = None;
+                let result = encode_server_payloads_for_transport(envelope, prepared, |frame, frame_count| {
+                    if is_final_encoded_frame(&frame, frame_count) {
+                        final_frame = Some((frame, frame_count));
+                        Ok(())
+                    } else {
+                        sender.blocking_send(Ok((frame, frame_count))).map_err(|_|
+                            io::Error::new(ErrorKind::BrokenPipe, "remote-control encoder output closed"))
+                    }
+                });
+                let returned_at = started_at.map(|_| std::time::Instant::now());
+                drop(permit);
+                if let (Some(observation), Some(started_at), Some(returned_at)) = (observation, started_at, returned_at) {
+                    observation.record("mobile_transport_encode_started", serde_json::json!({
+                        "encoding_attempt_id": encoding_attempt_id,
+                        "socket_generation": socket_generation,
+                        "encode_started_ns": journal_ns(started_at),
+                    }));
+                    observation.record("mobile_transport_encode_returned", serde_json::json!({
+                        "encoding_attempt_id": encoding_attempt_id,
+                        "socket_generation": socket_generation,
+                        "encode_returned_ns": journal_ns(returned_at),
+                        "outcome": if result.is_ok() { "ok" } else { "encode_error" },
+                    }));
+                }
+                let terminal = result.and_then(|()| final_frame.ok_or_else(Self::closed_error));
+                let _ = sender.blocking_send(terminal);
+            }).await;
+        }));
+        Self {
+            message_observation_id: queued.message_observation_id,
+            encoding_attempt_id,
+            key,
+            seq_id,
+            sequence_published: false,
+            completion: queued.write_complete_tx,
+            delivery_failure: queued.delivery_failure,
+            _task: task,
+            frames,
+            ready: None,
+            replay_credit: queued.replay_credit,
+        }
+    }
+
+    fn closed_error() -> io::Error {
+        io::Error::new(ErrorKind::BrokenPipe, "remote-control encoder stopped before the final frame")
+    }
+
+    async fn receive(encoding: &mut Option<Self>) {
+        if let Some(encoding) = encoding {
+            if encoding.ready.is_none() {
+                let delivery_failure = &encoding.delivery_failure;
+                let cancelled = async {
+                    if let Some(token) = delivery_failure {
+                        token.cancelled().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    () = cancelled => {}
+                    frame = encoding.frames.recv() => {
+                        // Preserve a ready item in shared custody before taking
+                        // the replay lock or yielding to another worker.
+                        encoding.ready = Some(frame.unwrap_or_else(|| Err(Self::closed_error())));
+                    }
+                }
+            }
+        }
+    }
+
+    fn try_receive(&mut self) -> bool {
+        if self.delivery_failure.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            return true;
+        }
+        if self.ready.is_none() {
+            self.ready = match self.frames.try_recv() {
+                Ok(frame) => Some(frame),
+                Err(mpsc::error::TryRecvError::Empty) => None,
+                Err(mpsc::error::TryRecvError::Disconnected) => Some(Err(Self::closed_error())),
+            };
+        }
+        self.ready.is_some()
+    }
+
+    // Returns whether the encoder has completed or this virtual stream retired.
+    fn publish(&mut self, state: &mut WebsocketState, pending: &mut ServerWriterQueue) -> bool {
+        if self.delivery_failure.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            return true;
+        }
+        let Some(encoded) = self.ready.take() else { return false };
+        let (frame, frame_count) = match encoded {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                warn!(client_id = %self.key.0.0, stream_id = %self.key.1.0, %error,
+                    "retiring remote client after outbound encoding failure");
+                if let Some(failure) = &self.delivery_failure { failure.cancel(); }
+                return true;
+            }
+        };
+        let final_frame = is_final_encoded_frame(&frame, frame_count);
+        let completion = if final_frame {
+            self.completion.take().map(|sender|
+                Arc::new(RemoteWriteCompletion::new(sender, self.delivery_failure.clone())))
+        } else { None };
+        if !self.sequence_published {
+            state.next_seq_id_by_stream.insert(self.key.clone(), self.seq_id.saturating_add(1));
+            self.sequence_published = true;
+        }
+        let buffered = BufferedServerEnvelope::from_payload(frame, completion, self.delivery_failure.clone(),
+            Arc::clone(&self.replay_credit), self.message_observation_id);
+        if let Some(observation) = &buffered.observation {
+            observation.record("mobile_transport_buffered", serde_json::json!({
+                "frame_count": frame_count, "encoding_attempt_id": self.encoding_attempt_id,
+            }));
+        }
+        pending.push(&buffered);
+        state.outbound_buffer.insert_encoded(buffered);
+        final_frame
+    }
+}
+
+fn is_final_encoded_frame(frame: &EncodedServerPayload, frame_count: usize) -> bool {
+    frame.segment_id.is_none_or(|segment_id| segment_id + 1 == frame_count)
+}
+
+// Sequence tombstones protect reconnect and explicit same-ID reinitialization.
+// Bound their memory without evicting them or disrupting already-known streams.
 const MAX_TRANSPORT_STREAM_IDENTITIES: usize = 4096;
 
 #[derive(Default)]
@@ -285,7 +544,8 @@ impl ServerWriterQueue {
             buffered_at: frame.buffered_at,
             completion: frame.completion.clone(),
             delivery_failure: frame.delivery_failure.clone(),
-            _replay_credit: Arc::clone(&frame.replay_credit),
+            replay_credit: Arc::clone(&frame.replay_credit),
+            segment_id: frame.segment_id,
             observation: frame.observation.clone(),
         });
     }
@@ -299,142 +559,7 @@ impl ServerWriterQueue {
         frame
     }
 
-    async fn enqueue(
-        &mut self,
-        state: &Mutex<WebsocketState>,
-        receiver: &mut ServerEventReceiver,
-        ping_interval: &mut tokio::time::Interval,
-        websocket_writer: &mut (impl futures::Sink<tungstenite::Message, Error = tungstenite::Error> + Unpin),
-        shutdown: &CancellationToken,
-        socket_generation: Option<uuid::Uuid>,
-    ) -> io::Result<Option<((ClientId, StreamId), u64)>> {
-        if receiver.encoding.is_none() {
-            // Leave the original in shared custody across this await as well.
-            let state = state.lock().await;
-            let Some(queued) = receiver.queued.as_ref() else { return Ok(None) };
-            if queued.delivery_failure.as_ref().is_some_and(CancellationToken::is_cancelled) {
-                receiver.queued = None;
-                return Ok(None);
-            }
-            let key = (queued.client_id.clone(), queued.stream_id.clone());
-            if state.next_seq_id_by_stream.len() >= MAX_TRANSPORT_STREAM_IDENTITIES
-                && !state.next_seq_id_by_stream.contains_key(&key)
-            {
-                return Err(io::Error::new(ErrorKind::WouldBlock, "remote control stream identity capacity reached; retiring transport generation"));
-            }
-            let seq_id = *state.next_seq_id_by_stream.get(&key).unwrap_or(&1);
-            let encoding_admission = state.encoding_admission.clone();
-            let Some(queued) = receiver.queued.take() else { return Ok(None) };
-            let envelope = ServerEnvelope {
-                event: queued.event, client_id: queued.client_id, stream_id: queued.stream_id, seq_id,
-            };
-            let observation = super::protocol::DeliveryObservation::new(
-                &envelope.client_id, &envelope.stream_id, seq_id, None,
-            ).map(|observation| observation.with_message_id(queued.message_observation_id));
-            let encoding_attempt_id = observation.as_ref().map(|_| uuid::Uuid::now_v7());
-            if let Some(observation) = &observation {
-                let mut facts = match &envelope.event {
-                    super::protocol::ServerEvent::ServerMessage { message } => super::protocol::response_observation(message),
-                    super::protocol::ServerEvent::Pong { .. } => serde_json::json!({"message_kind":"transport_control","message_category":"pong"}),
-                    _ => serde_json::json!({"message_kind":"transport_control"}),
-                };
-                facts["message_observation_id"] = serde_json::json!(queued.message_observation_id);
-                facts["encoding_attempt_id"] = serde_json::json!(encoding_attempt_id);
-                facts["socket_generation"] = serde_json::json!(socket_generation);
-                observation.record("mobile_transport_encoding", facts);
-            }
-            receiver.encoding = Some(PendingServerEncoding {
-                message_observation_id: queued.message_observation_id,
-                encoding_attempt_id,
-                key, seq_id, completion: queued.write_complete_tx,
-                delivery_failure: queued.delivery_failure,
-                encoded: None,
-                replay_credit: queued.replay_credit,
-                task: AbortOnDropHandle::new(tokio::spawn(async move {
-                    let permit = encoding_admission.acquire_owned().await.map_err(io::Error::other)?;
-                    tokio::task::spawn_blocking(move || {
-                        if let Some(observation) = observation {
-                            // Measure the encoder itself, before journal I/O and independent of
-                            // when (or whether) the socket writer polls this result.
-                            let started_at = std::time::Instant::now();
-                            let result = encode_server_payloads_for_transport(envelope);
-                            let returned_at = std::time::Instant::now();
-                            drop(permit);
-                            observation.record("mobile_transport_encode_started", serde_json::json!({
-                                "encoding_attempt_id": encoding_attempt_id,
-                                "socket_generation": socket_generation,
-                                "encode_started_ns": journal_ns(started_at),
-                            }));
-                            observation.record("mobile_transport_encode_returned", serde_json::json!({
-                                "encoding_attempt_id": encoding_attempt_id,
-                                "socket_generation": socket_generation,
-                                "encode_returned_ns": journal_ns(returned_at),
-                                "outcome": if result.is_ok() { "ok" } else { "encode_error" },
-                            }));
-                            result
-                        } else {
-                            let _permit = permit;
-                            encode_server_payloads_for_transport(envelope)
-                        }
-                    }).await.map_err(io::Error::other)?
-                })),
-            });
-        }
-        let Some(encoding) = receiver.encoding.as_mut() else { return Ok(None) };
-        let can_flush = !self.is_empty();
-        while encoding.encoded.is_none() {
-            tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => return Ok(None),
-                _ = ping_interval.tick() => {
-                    writer_operation(shutdown, websocket_writer.send(tungstenite::Message::Ping(Vec::new().into()))).await?;
-                }
-                result = &mut encoding.task => {
-                    // Retain even a completed result before the replay lock await.
-                    encoding.encoded = Some(result.map_err(io::Error::other).and_then(|result| result));
-                }
-                // A later, unrelated encode must not hold already-buffered
-                // frames. This same encoder stays in shared custody.
-                () = std::future::ready(()), if can_flush => return Ok(None),
-            }
-        }
-        let mut state = state.lock().await;
-        let Some(mut encoding) = receiver.encoding.take() else { return Ok(None) };
-        let Some(encoded) = encoding.encoded.take() else { return Ok(None) };
-        let key = encoding.key;
-        let seq_id = encoding.seq_id;
-        let encoded = match encoded {
-            Ok(encoded) => encoded,
-            Err(error) => {
-                warn!(client_id = %key.0.0, stream_id = %key.1.0, %error,
-                    "retiring remote client after outbound encoding failure");
-                if let Some(failure) = encoding.delivery_failure { failure.cancel(); }
-                return Ok(None);
-            }
-        };
-        if encoding.delivery_failure.as_ref().is_some_and(CancellationToken::is_cancelled) {
-            return Ok(None);
-        }
-        let count = encoded.len();
-        for (index, encoded) in encoded.into_iter().enumerate() {
-            let completion = if index + 1 == count {
-                encoding.completion.take().map(|sender| {
-                    Arc::new(RemoteWriteCompletion::new(sender, encoding.delivery_failure.clone()))
-                })
-            } else { None };
-            let buffered = BufferedServerEnvelope::from_payload(encoded, completion, encoding.delivery_failure.clone(),
-                Arc::clone(&encoding.replay_credit), encoding.message_observation_id);
-            if let Some(observation) = &buffered.observation {
-                observation.record("mobile_transport_buffered", serde_json::json!({
-                    "frame_count": count, "encoding_attempt_id": encoding.encoding_attempt_id,
-                }));
-            }
-            self.push(&buffered);
-            state.outbound_buffer.insert_encoded(buffered);
-        }
-        state.next_seq_id_by_stream.insert(key.clone(), seq_id.saturating_add(1));
-        Ok(Some((key, seq_id)))
-    }
+
 }
 
 // A blocked individual sink operation cannot be interleaved safely. Retire the
@@ -620,6 +745,12 @@ impl BoundedOutboundBuffer {
         if removed != 0 { self.used_tx.send_modify(|used| *used -= removed); }
     }
 
+    fn has_tracked_output(&self) -> bool {
+        self.buffer_by_stream.values().flatten().any(|frame| {
+            frame.delivery_failure.as_ref().is_some_and(|token| !token.is_cancelled())
+        })
+    }
+
     fn insert_encoded(&mut self, server_envelope: BufferedServerEnvelope) {
         self.buffer_by_stream
             .entry((
@@ -645,10 +776,13 @@ impl BoundedOutboundBuffer {
             return false;
         };
         let acked_cursor = (acked_seq_id, acked_segment_id.unwrap_or(usize::MAX));
-        // The single writer inserts sequence IDs and their segments in order.
+        // The single writer stages and attempts frames in each stream in order.
+        // A cumulative ACK cannot consume a staged frame that the local
+        // writer has not attempted yet (including across physical reconnects).
         let mut removed = 0;
         while buffer.front().is_some_and(|envelope| {
             (envelope.seq_id, envelope.segment_id.unwrap_or_default()) <= acked_cursor
+                && envelope.replay_credit.feed_attempted(envelope.segment_id)
         }) {
             if let Some(envelope) = buffer.pop_front() {
                 if let Some(completion) = &envelope.completion {
@@ -696,6 +830,7 @@ impl From<&ClientEnvelope> for ClientDeliveryMetadata {
 
 type ClientIngressWork = (
     ClientEnvelope,
+    Option<Arc<str>>,
     oneshot::Sender<Result<bool, super::client_tracker::Stopped>>,
     oneshot::Receiver<()>,
 );
@@ -725,7 +860,57 @@ impl PendingClientDelivery {
     }
 }
 
-#[expect(clippy::await_holding_invalid_type, reason = "one ordered ingress owner serializes client lifecycle")]
+type IngressKey = (ClientId, Option<StreamId>);
+type IngressReceipts = (
+    oneshot::Sender<Result<bool, Stopped>>,
+    oneshot::Receiver<()>,
+);
+
+fn ingress_keys_conflict(left: &IngressKey, right: &IngressKey) -> bool {
+    left.0 == right.0 && (left.1.is_none() || right.1.is_none() || left.1 == right.1)
+}
+
+fn ingress_generation_boundary(event: &ClientEvent) -> bool {
+    matches!(event, ClientEvent::ClientClosed) || ingress_is_initialize(event)
+}
+
+fn ingress_is_initialize(event: &ClientEvent) -> bool {
+    matches!(event, ClientEvent::ClientMessage {
+            message: codex_app_server_protocol_types::JSONRPCMessage::Request(request),
+        } if request.method == "initialize")
+}
+
+type IngressCommit = futures::future::BoxFuture<'static, (IngressKey, bool)>;
+type IngressOpen = futures::future::BoxFuture<'static, (
+    IngressKey, Box<PendingClientOpen>, IngressReceipts, Result<(), Stopped>,
+)>;
+
+fn complete_ingress(
+    tracker: &ClientTracker,
+    key: IngressKey,
+    receipts: IngressReceipts,
+    uncommitted: &mut HashMap<IngressKey, usize>,
+    commits: &futures::stream::FuturesUnordered<IngressCommit>,
+) {
+    let (complete, committed) = receipts;
+    let _ = complete.send(Ok(tracker.contains_client_stream(&key.0, key.1.as_ref())));
+    *uncommitted.entry(key.clone()).or_default() += 1;
+    commits.push(Box::pin(async move { (key, committed.await.is_ok()) }));
+}
+
+async fn retire_ingress_stream(
+    tracker: &mut ClientTracker,
+    state: &Mutex<WebsocketState>,
+    key: &ClientStreamKey,
+    reason: &'static str,
+) {
+    let mut state = state.lock().await;
+    state.client_segment_reassembler.invalidate_stream(&key.0, &key.1);
+    state.invalidate_client_message_stream(&key.0, &key.1);
+    tracker.close_client(key, reason);
+}
+
+#[expect(clippy::await_holding_invalid_type, reason = "one ingress owner serializes client lifecycle; transport waits are polled independently")]
 async fn run_client_ingress(
     tracker: Arc<Mutex<ClientTracker>>,
     state: Arc<Mutex<WebsocketState>>,
@@ -735,69 +920,141 @@ async fn run_client_ingress(
     let mut tracker = tracker.lock().await;
     let mut idle_sweep = tokio::time::interval(REMOTE_CONTROL_IDLE_SWEEP_INTERVAL);
     idle_sweep.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut queued = VecDeque::<(IngressKey, ClientIngressWork)>::new();
+    let mut waiting_to_open = Vec::<(IngressKey, Box<PendingClientOpen>, IngressReceipts)>::new();
+    let mut opening = std::collections::HashSet::<IngressKey>::new();
+    let mut closing = HashMap::<ClientStreamKey, (IngressKey, IngressReceipts)>::new();
+    let mut retiring = Vec::<ClientStreamKey>::new();
+    let mut opens = futures::stream::FuturesUnordered::<IngressOpen>::new();
+    let mut commits = futures::stream::FuturesUnordered::<IngressCommit>::new();
+    let mut uncommitted = HashMap::<IngressKey, usize>::new();
+    let mut reservations = OpeningReservations::default();
     loop {
-        let work = tokio::select! {
-            _ = shutdown.cancelled() => return,
-            key = tracker.bookkeep_join_set() => {
-                if let Some((client, stream)) = key {
-                    {
-                        let mut state = state.lock().await;
-                        state.client_segment_reassembler.invalidate_stream(&client, &stream);
-                        state.invalidate_client_message_stream(&client, &stream);
-                    }
-                    if tracker.close_client(&(client.clone(), stream.clone()), "outbound_stopped").await.is_err() { return; }
-                }
+        if shutdown.is_cancelled() {
+            return;
+        }
+        while let Some(index) = retiring.iter().position(|(client, stream)| {
+            let key = (client.clone(), Some(stream.clone()));
+            !uncommitted.keys().any(|other| ingress_keys_conflict(&key, other))
+        }) {
+            let key = retiring.swap_remove(index);
+            retire_ingress_stream(&mut tracker, &state, &key, "outbound_stopped").await;
+        }
+        let mut index = 0;
+        while index < waiting_to_open.len() {
+            let key = &waiting_to_open[index].1.key;
+            if tracker.cleanup_pending(&key.0, Some(&key.1)) {
+                index += 1;
                 continue;
+            }
+            let (key, open, receipts) = waiting_to_open.swap_remove(index);
+            opens.push(Box::pin(async move {
+                let result = open.send_open().await;
+                (key, open, receipts, result)
+            }));
+        }
+        // Hold wire order only where work aliases the same logical stream.
+        // Ordinary forwards use the transport's nonwaiting admission; a
+        // blocked lifecycle send or cursor commit must not sit in their way.
+        if let Some(index) = queued.iter().enumerate().position(|(index, (key, (envelope, _, _, _)))| {
+            !opening.iter().any(|other| ingress_keys_conflict(key, other))
+                && !tracker.cleanup_pending(&key.0, key.1.as_ref())
+                && !retiring.iter().any(|(client, stream)| {
+                    &key.0 == client && key.1.as_ref().is_none_or(|current| current == stream)
+                })
+                && (!ingress_is_initialize(&envelope.event) || tracker.can_start_initialize())
+                && (!ingress_generation_boundary(&envelope.event)
+                    || !uncommitted.keys().any(|other| ingress_keys_conflict(key, other)))
+                && !queued.iter().take(index).any(|(other, _)| ingress_keys_conflict(key, other))
+        })
+            && let Some((key, (envelope, initialize_cursor, completed, committed))) = queued.remove(index)
+        {
+            if matches!(&envelope.event, ClientEvent::ClientClosed)
+                && key.1.is_none()
+                && let Some(stream) = tracker.legacy_stream_id(&key.0)
+            {
+                // The owner resolves the streamless close before removing its
+                // route; later explicit traffic observes the close barrier.
+                let mut state = state.lock().await;
+                state.client_segment_reassembler.invalidate_stream(&key.0, stream);
+                state.invalidate_client_message_stream(&key.0, stream);
+            }
+            let receipts = (completed, committed);
+            match tracker.handle_message(envelope, initialize_cursor, &reservations).await {
+                Ok(IngressEffect::Ready) =>
+                    complete_ingress(&tracker, key, receipts, &mut uncommitted, &commits),
+                Ok(IngressEffect::Closing(stream)) => { closing.insert(stream, (key, receipts)); }
+                Ok(IngressEffect::Opening(open)) => {
+                    reservations.streams += open.reservations.streams;
+                    reservations.identities += open.reservations.identities;
+                    reservations.bytes += open.reservations.bytes;
+                    opening.insert(key.clone());
+                    waiting_to_open.push((key, open, receipts));
+                }
+                Err(error) => {
+                    let _ = receipts.0.send(Err(error));
+                    return;
+                }
+            }
+            continue;
+        }
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            next = ingress.recv() => {
+                let Some((envelope, initialize_cursor, completed, committed)) = next else { return };
+                let key = (envelope.client_id.clone(), envelope.stream_id.clone());
+                queued.push_back((key, (envelope, initialize_cursor, completed, committed)));
+            }
+            result = tracker.bookkeep_ingress() => match result {
+                Ok(IngressTrackerEvent::Closed(stream)) => {
+                    if let Some((key, receipts)) = closing.remove(&stream) {
+                        complete_ingress(&tracker, key, receipts, &mut uncommitted, &commits);
+                    }
+                }
+                Ok(IngressTrackerEvent::WriterStopped(stream)) => retiring.push(stream),
+                Err(Stopped) => return,
+            },
+            Some((key, open, receipts, result)) = opens.next() => {
+                opening.remove(&key);
+                reservations.streams -= open.reservations.streams;
+                reservations.identities -= open.reservations.identities;
+                reservations.bytes -= open.reservations.bytes;
+                let result = match result {
+                    Ok(()) => tracker.finish_open(*open).await,
+                    Err(error) => Err(error),
+                };
+                match result {
+                    Ok(()) => complete_ingress(&tracker, key, receipts, &mut uncommitted, &commits),
+                    Err(error) => {
+                        let _ = receipts.0.send(Err(error));
+                        return;
+                    }
+                }
+            }
+            Some((key, committed)) = commits.next() => {
+                if !committed { return; }
+                if let Some(count) = uncommitted.get_mut(&key) {
+                    *count -= 1;
+                    if *count == 0 { uncommitted.remove(&key); }
+                }
             }
             _ = idle_sweep.tick() => {
-                // The reader must never wait for the tracker lock to release
-                // ACK capacity while application forwarding is backpressured.
-                let keys = {
-                    let mut state = state.lock().await;
-                    // Linearize ACK publication and the expiry decision. An ACK
-                    // accepted before this cutoff must participate in liveness.
-                    let activity = std::mem::take(&mut state.last_ack_activity_by_stream);
-                    for (key, activity_at) in activity {
-                        tracker.record_ack_activity(&key, activity_at);
-                    }
-                    let keys = tracker.expired_client_keys();
-                    for (client, stream) in &keys {
-                        state.client_segment_reassembler.invalidate_stream(client, stream);
-                        state.invalidate_client_message_stream(client, stream);
-                    }
-                    keys
-                };
-                for key in keys {
-                    if tracker.close_client(&key, "idle_expired").await.is_err() { return; }
+                // Linearize ACK publication and expiry without asking the
+                // reader to wait for backpressured stream lifecycle work.
+                let mut state = state.lock().await;
+                for (key, activity_at) in std::mem::take(&mut state.last_ack_activity_by_stream) {
+                    tracker.record_ack_activity(&key, activity_at);
                 }
-                continue;
+                for (client, stream) in tracker.expired_client_keys() {
+                    let key = (client.clone(), Some(stream.clone()));
+                    if uncommitted.keys().any(|other| ingress_keys_conflict(&key, other)) {
+                        continue;
+                    }
+                    state.client_segment_reassembler.invalidate_stream(&client, &stream);
+                    state.invalidate_client_message_stream(&client, &stream);
+                    tracker.close_client(&(client, stream), "idle_expired");
+                }
             }
-            work = ingress.recv() => {
-                let Some(work) = work else { return };
-                work
-            }
-        };
-        let (envelope, completion, committed) = work;
-        let key = (envelope.client_id.clone(), envelope.stream_id.clone());
-        if matches!(&envelope.event, ClientEvent::ClientClosed)
-            && key.1.is_none()
-            && let Some(stream) = tracker.legacy_stream_id(&key.0)
-        {
-            // Only the ordered tracker can resolve a streamless legacy close.
-            // Its assigned ID may have ACK activity from outbound frames.
-            let mut state = state.lock().await;
-            state.client_segment_reassembler.invalidate_stream(&key.0, stream);
-            state.invalidate_client_message_stream(&key.0, stream);
-        }
-        let result = tracker.handle_message(envelope).await
-            .map(|()| tracker.contains_client_stream(&key.0, key.1.as_ref()));
-        let failed = result.is_err();
-        let _ = completion.send(result);
-        if failed { return; }
-        tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => return,
-            result = committed => if result.is_err() { return; },
         }
     }
 }
@@ -808,7 +1065,8 @@ struct WebsocketState {
     next_seq_id_by_stream: HashMap<(ClientId, StreamId), u64>,
     last_ack_activity_by_stream: HashMap<(ClientId, StreamId), tokio::time::Instant>,
     client_segment_reassembler: ClientSegmentReassembler,
-    encoding_admission: Arc<Semaphore>,
+    inbound_decode: Arc<Mutex<Option<InboundDecodeJob>>>,
+    encoding_admission: [Arc<Semaphore>; 2],
 }
 
 impl WebsocketState {
@@ -823,10 +1081,7 @@ impl WebsocketState {
                 client_id = client_envelope.client_id.0.as_str(),
                 "dropping oversized segmented remote-control client envelope"
             );
-            if let Some(stream_id) = client_envelope.stream_id.as_ref() {
-                self.client_segment_reassembler
-                    .invalidate_stream(&client_envelope.client_id, stream_id);
-            }
+            // Keep previously accepted prefixes and completed replay custody.
             return ClientSegmentObservation::Dropped;
         }
 
@@ -1113,6 +1368,7 @@ impl RemoteControlWebsocket {
             &shutdown_token,
         );
         let (outbound_buffer, used_rx) = BoundedOutboundBuffer::new();
+        let active_clients = client_tracker.active_clients();
         let auth_recovery = auth_manager.unauthorized_recovery();
         let auth_change_rx = auth_manager.auth_change_receiver();
 
@@ -1139,10 +1395,16 @@ impl RemoteControlWebsocket {
                 next_seq_id_by_stream: HashMap::new(),
                 last_ack_activity_by_stream: HashMap::new(),
                 client_segment_reassembler: ClientSegmentReassembler::default(),
-                encoding_admission: Arc::new(Semaphore::new(1)),
+                inbound_decode: Arc::default(),
+                encoding_admission: std::array::from_fn(|_| Arc::new(Semaphore::new(1))),
             })),
             server_event_rx: Arc::new(Mutex::new(ServerEventReceiver {
-                receiver: server_event_rx, status: server_status_rx, queued: None, encoding: None,
+                receiver: server_event_rx,
+                status: server_status_rx,
+                queued: VecDeque::new(),
+                encoding: [None, None],
+                active_clients,
+                capacity_recovery_requested: false,
             })),
             used_rx,
             desired_state_tx,
@@ -1188,19 +1450,8 @@ impl RemoteControlWebsocket {
         };
         self.pairing_persistence_key
             .send_replace(app_server_client_name.clone());
-        if matches!(
-            *self.desired_state_rx.borrow(),
-            RemoteControlDesiredState::Unknown
-        ) && !self
-            .resolve_unknown_desired_state(app_server_client_name.as_deref())
-            .await
-        {
-            self.client_tracker.lock().await.shutdown().await;
-            return;
-        }
-
         loop {
-            if !self.wait_until_enabled().await {
+            if !self.wait_for_startup_or_enablement().await {
                 info!(
                     remote_control_url = %self.remote_control_url,
                     installation_id = %self.installation_id,
@@ -1210,6 +1461,18 @@ impl RemoteControlWebsocket {
                     "app-server remote control websocket loop exiting while waiting for enablement"
                 );
                 break;
+            }
+
+            let lifecycle = self.current_enrollment.lifecycle();
+            let desired_state = *self.desired_state_rx.borrow();
+            if desired_state == RemoteControlDesiredState::Unknown {
+                if !self.resolve_unknown_desired_state(app_server_client_name.as_deref()).await {
+                    break;
+                }
+                continue;
+            }
+            if !desired_state.is_enabled() {
+                continue;
             }
 
             let status = self.status_publisher.status();
@@ -1238,7 +1501,7 @@ impl RemoteControlWebsocket {
             };
 
             let connection_end_reason = self
-                .run_connection(websocket_connection, shutdown_token, socket_generation)
+                .run_connection(websocket_connection, shutdown_token, socket_generation, lifecycle)
                 .await;
             let status = self.status_publisher.status();
             info!(
@@ -1448,13 +1711,15 @@ impl RemoteControlWebsocket {
         }
     }
 
-    async fn wait_until_enabled(&mut self) -> bool {
+    async fn wait_for_startup_or_enablement(&mut self) -> bool {
         if !self.desired_state_rx.borrow().is_enabled() {
             self.retire_transport().await;
         }
         tokio::select! {
             _ = self.shutdown_token.cancelled() => false,
-            desired_state = self.desired_state_rx.wait_for(|state| state.is_enabled()) => desired_state.is_ok(),
+            desired_state = self.desired_state_rx.wait_for(|state| {
+                *state == RemoteControlDesiredState::Unknown || state.is_enabled()
+            }) => desired_state.is_ok(),
         }
     }
 
@@ -1672,7 +1937,12 @@ impl RemoteControlWebsocket {
         websocket_connection: WebSocketConnection,
         shutdown_token: CancellationToken,
         socket_generation: Option<uuid::Uuid>,
+        lifecycle: Arc<RemoteControlLifecycle>,
     ) -> ConnectionEndReason {
+        if lifecycle.is_retired() {
+            self.retire_transport().await;
+            return ConnectionEndReason::Disabled;
+        }
         let connected_at = tokio::time::Instant::now();
         let (websocket_writer, websocket_reader) = websocket_connection.split();
         let mut join_set = tokio::task::JoinSet::new();
@@ -1703,8 +1973,19 @@ impl RemoteControlWebsocket {
         let auth_changed = async {
             loop {
                 // Check before waiting too: an auth change may have arrived during the handshake.
-                let auth = load_remote_control_auth(&self.auth_manager).await;
-                if auth.as_ref().ok().map(|auth| &auth.account_id) != account_id.as_ref() {
+                let observed_account = match load_remote_control_auth(&self.auth_manager).await {
+                    Ok(auth) => Some(auth.account_id),
+                    Err(_) => {
+                        // Request credentials can be momentarily unusable during a
+                        // same-account rotation. An established socket only needs the
+                        // authoritative identity, not another usable token snapshot.
+                        self.auth_manager.policy_auth_snapshot().ok()
+                            .and_then(|(_, auth)| auth)
+                            .filter(|auth| auth.uses_codex_backend())
+                            .and_then(|auth| auth.get_account_id())
+                    }
+                };
+                if observed_account != account_id {
                     return;
                 }
                 if self.auth_change_rx.changed().await.is_err() {
@@ -1715,6 +1996,7 @@ impl RemoteControlWebsocket {
         let connection_end_reason = tokio::select! {
             _ = auth_changed => ConnectionEndReason::AuthChanged,
             _ = shutdown_token.cancelled() => ConnectionEndReason::Shutdown,
+            _ = lifecycle.retirement_wake.cancelled() => ConnectionEndReason::Disabled,
             changed = desired_state_rx.wait_for(|state| !state.is_enabled()) => {
                 if changed.is_ok() {
                     self.status_publisher
@@ -1747,7 +2029,9 @@ impl RemoteControlWebsocket {
         if matches!(
             connection_end_reason,
             ConnectionEndReason::AuthChanged | ConnectionEndReason::Disabled
-        ) || self.state.lock().await.next_seq_id_by_stream.len() >= MAX_TRANSPORT_STREAM_IDENTITIES {
+        ) || (matches!(connection_end_reason, ConnectionEndReason::ConnectionWorkerStopped)
+            && self.capacity_recovery_ready().await)
+        {
             self.retire_transport().await;
         }
         if connected_at.elapsed() >= REMOTE_CONTROL_WEBSOCKET_PONG_TIMEOUT {
@@ -1756,13 +2040,26 @@ impl RemoteControlWebsocket {
         connection_end_reason
     }
 
+    async fn capacity_recovery_ready(&self) -> bool {
+        // Recheck after both connection workers have stopped. A racing
+        // initialize keeps its clients, replay and cursor on ordinary reconnect.
+        let queued = self.server_event_rx.lock().await;
+        if !queued.can_recover_capacity() || self.client_tracker.lock().await.has_active_clients() {
+            return false;
+        }
+        // Best-effort Unknown Pongs must not hold an otherwise idle generation
+        // full forever. Never drop accepted output of a live tracked stream.
+        !self.state.lock().await.outbound_buffer.has_tracked_output()
+    }
+
     async fn retire_transport(&mut self) {
         // Workers have stopped. Cancel virtual clients before draining their queued output.
         self.client_tracker.lock().await.retire_clients();
         {
             let mut queued = self.server_event_rx.lock().await;
-            queued.queued = None;
-            queued.encoding = None;
+            queued.queued.clear();
+            queued.encoding = [None, None];
+            queued.capacity_recovery_requested = false;
             while queued.try_recv().is_ok() {}
         }
         let mut state = self.state.lock().await;
@@ -1860,34 +2157,45 @@ impl RemoteControlWebsocket {
             tokio::time::interval_at(tokio::time::Instant::now() + ping_interval, ping_interval);
         ping_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut server_event_rx = server_event_rx.lock().await;
-        // One additional logical envelope may compete with a saturated replay
-        // backlog. Its existing per-envelope frame/byte bounds still apply;
-        // another cannot enter until this envelope is ACKed or capacity returns.
         loop {
-            // Drain only already-ready work. Never wait to fill a batch, and never
-            // admit more original envelopes after the replay capacity is consumed.
+            state.lock().await.outbound_buffer.reap_retired();
+            let mut bulk_advanced = false;
+            // Existing replay credits bound staged and active work. Never wait
+            // to fill a send batch, and stage a bulk frame at most once before
+            // yielding to the sink so chunk production can overlap writes.
             for _ in 0..REMOTE_CONTROL_REPLAY_BATCH_MESSAGES {
-                state.lock().await.outbound_buffer.reap_retired();
-                // Finish the retained encoder before dequeuing newer logical
-                // output. It can be pending across multiple flush batches.
-                if server_event_rx.queued.is_none() && server_event_rx.encoding.is_none() {
-                    match server_event_rx.try_recv() {
-                        Ok(envelope) => server_event_rx.queued = Some(envelope),
-                        Err(mpsc::error::TryRecvError::Empty) => break,
-                        Err(mpsc::error::TryRecvError::Disconnected) if pending.is_empty() => {
-                            return Err(io::Error::new(ErrorKind::UnexpectedEof, "server event channel closed"));
+                let mut progressed = false;
+                if let Ok(envelope) = server_event_rx.try_recv() {
+                    server_event_rx.queued.push_back(envelope);
+                    progressed = true;
+                }
+                let quick_ready = server_event_rx.encoding[QUICK_ENCODING].as_mut()
+                    .is_some_and(PendingServerEncoding::try_receive);
+                let bulk_ready = !bulk_advanced
+                    && server_event_rx.encoding[BULK_ENCODING].as_mut()
+                        .is_some_and(PendingServerEncoding::try_receive);
+                if quick_ready || bulk_ready || !server_event_rx.queued.is_empty() {
+                    let mut state = state.lock().await;
+                    for (lane, ready) in [(QUICK_ENCODING, quick_ready), (BULK_ENCODING, bulk_ready)] {
+                        if ready {
+                            let finished = server_event_rx.encoding[lane].as_mut()
+                                .is_some_and(|encoding| encoding.publish(&mut state, &mut pending));
+                            if finished { server_event_rx.encoding[lane] = None; }
+                            bulk_advanced |= lane == BULK_ENCODING;
+                            progressed = true;
                         }
-                        Err(mpsc::error::TryRecvError::Disconnected) => break,
+                        progressed |= server_event_rx.start_encoding(&state, lane, socket_generation);
                     }
                 }
-                pending.enqueue(&state, &mut server_event_rx, &mut ping_interval, &mut websocket_writer, &shutdown_token, socket_generation).await?;
-                if shutdown_token.is_cancelled() { return Ok(()); }
-                if server_event_rx.encoding.is_some() {
-                    break;
-                }
+                if !progressed || shutdown_token.is_cancelled() { break; }
             }
 
-            state.lock().await.outbound_buffer.reap_retired();
+            if pending.is_empty()
+                && server_event_rx.can_recover_capacity()
+                && !state.lock().await.outbound_buffer.has_tracked_output()
+            {
+                return Err(io::Error::new(ErrorKind::WouldBlock, "recovering idle remote-control stream identity capacity"));
+            }
             tokio::select! {
                 biased;
                 _ = shutdown_token.cancelled() => return Ok(()),
@@ -1900,10 +2208,8 @@ impl RemoteControlWebsocket {
                     changed.map_err(|_| io::Error::new(ErrorKind::UnexpectedEof, "outbound buffer usage channel closed"))?;
                     continue;
                 }
-                envelope = server_event_rx.recv() => {
-                    let envelope = envelope.ok_or_else(|| io::Error::new(ErrorKind::UnexpectedEof, "server event channel closed"))?;
-                    server_event_rx.queued = Some(envelope);
-                    pending.enqueue(&state, &mut server_event_rx, &mut ping_interval, &mut websocket_writer, &shutdown_token, socket_generation).await?;
+                result = server_event_rx.wait_for_work() => {
+                    result?;
                     continue;
                 }
             }
@@ -1933,6 +2239,7 @@ impl RemoteControlWebsocket {
                     if let Some(completion) = &frame.completion {
                         completion.mark_feed_attempted();
                     }
+                    frame.replay_credit.mark_feed_attempted(frame.segment_id);
                     websocket_writer
                         .feed(tungstenite::Message::Text(frame.payload))
                         .await
@@ -1998,6 +2305,7 @@ impl RemoteControlWebsocket {
         shutdown_token: CancellationToken,
         socket_generation: Option<uuid::Uuid>,
     ) {
+        let decode_owner = Arc::clone(&state.lock().await.inbound_decode);
         let result = Self::run_websocket_reader_inner(
             client_tracker,
             state,
@@ -2007,6 +2315,13 @@ impl RemoteControlWebsocket {
             socket_generation,
         )
         .await;
+        // Quiesce a naturally finishing parse within the shutdown grace.
+        // A stalled blocking worker stays transport-owned across reconnect.
+        let _ = tokio::time::timeout(INBOUND_DECODE_QUIESCE_GRACE, async {
+            if let Some(job) = decode_owner.lock().await.as_mut() {
+                job.quiesce().await;
+            }
+        }).await;
         if let Err(err) = result {
             observe_socket(socket_generation, "mobile_socket_reader_failed",
                 serde_json::json!({"io_error_kind":format!("{:?}", err.kind()),
@@ -2029,9 +2344,9 @@ impl RemoteControlWebsocket {
         let mut ingress_worker = AbortOnDropHandle::new(tokio::spawn(run_client_ingress(
             client_tracker, state.clone(), ingress_rx, shutdown_token.clone(),
         )));
-        // At most one ordinary frame read while a decode was pending. It is
-        // consumed before the socket and never admitted ahead of that decode.
-        let mut parked_frame = None;
+        let decode_owner = Arc::clone(&state.lock().await.inbound_decode);
+        let mut decode: Option<InboundDecode> = None;
+        let mut lookahead = InboundLookahead::default();
         let mut pending = VecDeque::<PendingClientDelivery>::new();
         // Completed chunk operations awaiting admission are not yet committed
         // dedupe/cursor state, but a retransmission must not initialize twice.
@@ -2045,11 +2360,13 @@ impl RemoteControlWebsocket {
         let pong_deadline = tokio::time::sleep(pong_timeout);
         tokio::pin!(pong_deadline);
         loop {
+            let decode_pending = decode.is_some();
             #[expect(
                 clippy::expect_used,
-                reason = "The frontier branch is enabled only while pending is nonempty, and only its handler pops it"
+                reason = "The select guards protect their respective branch inputs"
             )]
-            let incoming_message = tokio::select! {
+            let incoming = tokio::select! {
+                biased;
                 _ = shutdown_token.cancelled() => return Ok(()),
                 _ = &mut ingress_worker => {
                     if shutdown_token.is_cancelled() { return Ok(()); }
@@ -2057,7 +2374,13 @@ impl RemoteControlWebsocket {
                 }
                 _ = &mut pong_deadline => return Err(io::Error::new(ErrorKind::TimedOut, "remote control websocket pong timeout")),
                 _ = assembly_sweep.tick() => {
-                    state.lock().await.client_segment_reassembler.expire_assemblies();
+                    let mut state = state.lock().await;
+                    if state.client_segment_reassembler.has_expired_assembly() {
+                        state.client_segment_reassembler.restart_incomplete();
+                        observe_socket(socket_generation, "mobile_segment_restart_required",
+                            serde_json::json!({"reason":"expiredSegmentPrefix"}));
+                        return Err(io::Error::new(ErrorKind::ConnectionAborted, "remote control segment assembly expired; resubscribing"));
+                    }
                     continue;
                 }
                 result = async { (&mut pending.front_mut().expect("nonempty frontier").completion).await }, if !pending.is_empty() => {
@@ -2084,164 +2407,247 @@ impl RemoteControlWebsocket {
                     AckObservation::record_all(observations);
                     continue;
                 }
-                incoming_message = async {
-                    match parked_frame.take() {
-                        Some(frame) => Some(frame),
-                        None => websocket_reader.next().await,
-                    }
-                } => {
-                    match incoming_message {
-                        Some(incoming_message) => incoming_message,
-                        None => return Err(io::Error::new(ErrorKind::UnexpectedEof, "websocket stream ended")),
-                    }
+                completed = async { (&mut decode.as_mut().expect("decode in flight").result).await }, if decode_pending => {
+                    decode = None;
+                    InboundFrame::Envelope(completed?)
                 }
-            };
-            let received = socket_generation.map(|generation|
-                (generation, codex_protocol::timing::process_monotonic_ns()));
-            let (client_envelope, wire_size_bytes) = match incoming_message {
-                Ok(tungstenite::Message::Text(text)) => {
-                    let wire_size_bytes = text.len();
-                    match serde_json::from_str::<ClientEnvelope>(&text) {
-                        Ok(client_envelope) => (client_envelope, wire_size_bytes),
-                        Err(err) => {
-                            warn!("failed to deserialize remote-control client event: {err}");
-                            continue;
+                incoming = async {
+                    if !decode_pending && let Some(frame) = lookahead.pop() {
+                        return InboundPoll::Queued(frame);
+                    }
+                    InboundPoll::Socket(websocket_reader.next().await)
+                } => {
+                    match incoming {
+                        InboundPoll::Queued(frame) => frame,
+                        InboundPoll::Socket(frame) => {
+                            let frame = frame
+                                .ok_or_else(|| io::Error::new(ErrorKind::UnexpectedEof, "websocket stream ended"))?
+                                .map_err(websocket_read_error)?;
+                            let received = socket_generation.map(|generation|
+                                (generation, codex_protocol::timing::process_monotonic_ns()));
+                            let pending_decode_attempt = decode.as_ref().and_then(|job| job.attempt_id.get().copied());
+                            match frame {
+                                    tungstenite::Message::Text(text) => {
+                                        if text.len() > super::segment::REMOTE_CONTROL_REASSEMBLED_MAX_BYTES {
+                                            return Err(io::Error::new(ErrorKind::InvalidData, "remote control text message exceeds ingress size limit"));
+                                        }
+                                        InboundFrame::Text(text, received)
+                                    }
+                                    tungstenite::Message::Pong(_) => {
+                                        pong_deadline.as_mut().reset(tokio::time::Instant::now() + pong_timeout);
+                                        observe_pending_decode_control(socket_generation, pending_decode_attempt, "pong");
+                                        continue;
+                                    }
+                                    tungstenite::Message::Ping(_) => {
+                                        observe_pending_decode_control(socket_generation, pending_decode_attempt, "ping");
+                                        continue;
+                                    }
+                                    tungstenite::Message::Frame(_) => continue,
+                                    tungstenite::Message::Binary(_) => {
+                                        warn!("dropping unsupported binary remote-control websocket message");
+                                        continue;
+                                    }
+                                    tungstenite::Message::Close(frame) => {
+                                        observe_socket(socket_generation, "mobile_socket_peer_close",
+                                            serde_json::json!({
+                                                "close_code":frame.map(|frame| u16::from(frame.code)),
+                                                "received_ns": received.map(|(_, ns)| ns),
+                                                "pending_decode_attempt": pending_decode_attempt,
+                                            }));
+                                        return Err(io::Error::new(ErrorKind::ConnectionAborted, "websocket disconnected"));
+                                    }
+                            }
                         }
                     }
                 }
-                Ok(tungstenite::Message::Pong(_)) => {
-                    pong_deadline
-                        .as_mut()
-                        .reset(tokio::time::Instant::now() + pong_timeout);
+            };
+            let InboundEnvelope { envelope, bytes: wire_size_bytes, received, chunk_key, completed } = match incoming {
+                InboundFrame::AckCursor(cursor) => {
+                    let mut state = state.lock().await;
+                    record_ack_cursor(&mut state, &mut pending, cursor);
                     continue;
                 }
-                Ok(tungstenite::Message::Ping(_)) | Ok(tungstenite::Message::Frame(_)) => continue,
-                Ok(tungstenite::Message::Binary(_)) => {
-                    warn!("dropping unsupported binary remote-control websocket message");
-                    continue;
-                }
-                Ok(tungstenite::Message::Close(frame)) => {
-                    observe_socket(socket_generation, "mobile_socket_peer_close",
-                        serde_json::json!({"close_code":frame.map(|frame| u16::from(frame.code))}));
-                    return Err(io::Error::new(
-                        ErrorKind::ConnectionAborted,
-                        "websocket disconnected",
-                    ));
-                }
-                Err(err) => {
-                    let kind = match &err {
-                        tungstenite::Error::Io(error) => error.kind(),
-                        tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed => ErrorKind::ConnectionAborted,
-                        _ => ErrorKind::InvalidData,
+                InboundFrame::Text(text, received) if decode_pending => {
+                    let bytes = text.len();
+                    let frame = if bytes <= INBOUND_DECODE_OFFLOAD_BYTES {
+                        let parsed = serde_json::from_str::<ClientEnvelope>(&text);
+                        if let Ok(envelope) = &parsed {
+                            let delivery = ClientDeliveryMetadata::from(envelope);
+                            if let Some((client_id, stream_id, seq_id, segment_id)) = delivery.ack {
+                                // ACK replay credit is independent of delivery order, but
+                                // its cursor stays in the ordered reader stream.
+                                let mut observations = Vec::new();
+                                state.lock().await.record_ack(&client_id, &stream_id, seq_id, segment_id, received, &mut observations);
+                                AckObservation::record_all(observations);
+                                if let Some(cursor) = delivery.cursor {
+                                    lookahead.push_ack_cursor(cursor)?;
+                                }
+                                continue;
+                            }
+                        }
+                        InboundFrame::Envelope(InboundEnvelope { envelope: parsed, bytes, received, chunk_key: None, completed: None })
+                    } else {
+                        InboundFrame::Text(text, received)
                     };
-                    return Err(io::Error::new(kind, err));
+                    lookahead.push(frame, bytes)?;
+                    continue;
                 }
+                InboundFrame::Text(text, received) if text.len() > INBOUND_DECODE_OFFLOAD_BYTES => {
+                    decode = Some(InboundDecode::start(
+                        Arc::clone(&decode_owner), InboundDecodeInput::Direct(text),
+                        received, socket_generation,
+                    ));
+                    continue;
+                }
+                InboundFrame::Text(text, received) => InboundEnvelope {
+                    envelope: serde_json::from_str(&text),
+                    bytes: text.len(),
+                    received,
+                    chunk_key: None,
+                    completed: None,
+                },
+                InboundFrame::Envelope(envelope) => envelope,
             };
-
-
-            let bytes = match &client_envelope.event {
-                ClientEvent::ClientMessageChunk { message_size_bytes, .. } => *message_size_bytes,
-                _ => wire_size_bytes,
-            };
-            let client_message_key = WebsocketState::client_message_key(&client_envelope);
-            if client_message_key.as_ref().is_some_and(|key| in_flight_chunks.contains_key(key)) {
-                continue;
-            }
-            if matches!(&client_envelope.event, ClientEvent::ClientClosed)
-                && let Some(stream_id) = client_envelope.stream_id.as_ref()
-            {
-                // This boundary is in wire order, not admission-completion order:
-                // later chunks can already be assembling while close delivery waits.
-                // A legacy close cannot name any of these explicit stream prefixes.
-                let client_id = &client_envelope.client_id;
-                let mut state = state.lock().await;
-                state.client_segment_reassembler.invalidate_stream(client_id, stream_id);
-                state.invalidate_client_message_stream(client_id, stream_id);
-                in_flight_chunks.retain(|((client, stream), _), _| {
-                    client != client_id || stream.as_ref() != Some(stream_id)
-                });
-            }
-            let observation = state.lock().await.observe_client_message(client_envelope, wire_size_bytes);
-            let client_envelope = match observation {
-                ClientSegmentObservation::Forward(envelope) => *envelope,
-                ClientSegmentObservation::Reassembled(envelope, raw) => {
-                    // Reassembly custody stays shared across sockets; parse without
-                    // holding the state mutex needed by outbound ACK/admission.
-                    // A large body is parsed on an owned blocking worker, but the
-                    // reader still awaits it here: admission order is unchanged.
-                    let decoded = if raw.len() > REASSEMBLED_DECODE_OFFLOAD_BYTES {
-                        match decode_reassembled_off_reader(
-                            raw,
-                            envelope.seq_id,
-                            received.map(|(_, ns)| ns),
-                            &mut websocket_reader,
-                            &mut parked_frame,
-                            &mut pong_deadline,
-                            pong_timeout,
-                            &shutdown_token,
-                            socket_generation,
-                        )
-                        .await?
-                        {
-                            Some(decoded) => decoded,
-                            None => return Ok(()),
+            let client_envelope = match envelope {
+                Ok(envelope) => envelope,
+                Err(error) => {
+                    if let Some(((client, Some(stream)), seq_id)) = chunk_key {
+                        state.lock().await.client_segment_reassembler.commit_completed(&client, &stream, seq_id);
+                        warn!(%error, "dropping invalid reassembled remote-control message");
+                        if completed.is_some_and(|completed| completed.replaces_incomplete) {
+                            state.lock().await.client_segment_reassembler.restart_incomplete();
+                            return Err(io::Error::new(ErrorKind::ConnectionAborted, "remote control replacement was not a valid initialize; resubscribing"));
                         }
                     } else {
-                        serde_json::from_slice(&raw)
-                    };
-                    let message = match decoded {
-                        Ok(message) => message,
-                        Err(error) => {
-                            warn!(%error, "dropping invalid reassembled remote-control message");
-                            if let Some(stream_id) = envelope.stream_id.as_ref()
-                                && let Some(seq_id) = envelope.seq_id
-                            {
-                                state.lock().await.client_segment_reassembler.commit_completed(&envelope.client_id, stream_id, seq_id);
-                            }
-                            continue;
-                        }
-                    };
-                    ClientEnvelope { event: ClientEvent::ClientMessage { message }, ..*envelope }
-                }
-                ClientSegmentObservation::RestartRequired(envelope) => {
-                    // No complete JSON-RPC ID is available. Expose the typed
-                    // recovery boundary without sending an invented wire reply
-                    // or committing the incomplete message's cursor.
-                    observe_socket(socket_generation, "mobile_segment_restart_required",
-                        serde_json::json!({"reason":"missingSegmentPrefix", "seq_id":envelope.seq_id}));
+                        warn!(%error, "failed to deserialize remote-control client event");
+                    }
                     continue;
                 }
-                ClientSegmentObservation::Pending | ClientSegmentObservation::Dropped => continue,
             };
-            if matches!(&client_envelope.event, ClientEvent::ClientMessage {
-                message: codex_app_server_protocol_types::JSONRPCMessage::Request(request)
-            } if request.method == "initialize")
-                && let Some(stream_id) = client_envelope.stream_id.as_ref()
-            {
-                // The receive-order generation boundary retires old prefixes,
-                // but not completed operations still awaiting cursor commitment.
-                state.lock().await.client_segment_reassembler.invalidate_incomplete_stream(&client_envelope.client_id, stream_id);
+            let (client_envelope, bytes, client_message_key, completed) = if chunk_key.is_some() {
+                (client_envelope, wire_size_bytes, chunk_key, completed)
+            } else {
+                let bytes = match &client_envelope.event {
+                    ClientEvent::ClientMessageChunk { message_size_bytes, .. } => *message_size_bytes,
+                    _ => wire_size_bytes,
+                };
+                let client_message_key = WebsocketState::client_message_key(&client_envelope);
+                if client_message_key.as_ref().is_some_and(|key| in_flight_chunks.contains_key(key)) {
+                    continue;
+                }
+                if matches!(&client_envelope.event, ClientEvent::ClientClosed)
+                    && let Some(stream_id) = client_envelope.stream_id.as_ref()
+                {
+                    // Apply explicit closes in wire order, before a new prefix
+                    // can assemble while app-server close delivery waits.
+                    let client_id = &client_envelope.client_id;
+                    let mut state = state.lock().await;
+                    state.client_segment_reassembler.invalidate_stream(client_id, stream_id);
+                    state.invalidate_client_message_stream(client_id, stream_id);
+                    in_flight_chunks.retain(|((client, stream), _), _| {
+                        client != client_id || stream.as_ref() != Some(stream_id)
+                    });
+                }
+                let observation = state.lock().await.observe_client_message(client_envelope, wire_size_bytes);
+                let mut completion = None;
+                let envelope = match observation {
+                    ClientSegmentObservation::Forward(envelope) => *envelope,
+                    ClientSegmentObservation::Reassembled(envelope, completed) if completed.raw.len() > INBOUND_DECODE_OFFLOAD_BYTES => {
+                        decode = Some(InboundDecode::start(
+                            Arc::clone(&decode_owner),
+                            InboundDecodeInput::Reassembled { envelope, completed, chunk_key: client_message_key },
+                            received, socket_generation,
+                        ));
+                        continue;
+                    }
+                    ClientSegmentObservation::Reassembled(envelope, completed) => {
+                        let message = match serde_json::from_slice(&completed.raw) {
+                            Ok(message) => message,
+                            Err(error) => {
+                                warn!(%error, "dropping invalid reassembled remote-control message");
+                                if let Some(stream_id) = envelope.stream_id.as_ref()
+                                    && let Some(seq_id) = envelope.seq_id
+                                {
+                                    state.lock().await.client_segment_reassembler.commit_completed(&envelope.client_id, stream_id, seq_id);
+                                }
+                                if completed.replaces_incomplete {
+                                    state.lock().await.client_segment_reassembler.restart_incomplete();
+                                    return Err(io::Error::new(ErrorKind::ConnectionAborted, "remote control replacement was not a valid initialize; resubscribing"));
+                                }
+                                continue;
+                            }
+                        };
+                        completion = Some(completed);
+                        ClientEnvelope { event: ClientEvent::ClientMessage { message }, ..*envelope }
+                    }
+                    ClientSegmentObservation::RestartRequired(envelope) => {
+                        state.lock().await.client_segment_reassembler.restart_incomplete();
+                        observe_socket(socket_generation, "mobile_segment_restart_required",
+                            serde_json::json!({"reason":"segmentPrefixUnavailable", "seq_id":envelope.seq_id}));
+                        return Err(io::Error::new(ErrorKind::ConnectionAborted, "remote control segment prefix unavailable; resubscribing"));
+                    }
+                    ClientSegmentObservation::Pending | ClientSegmentObservation::Dropped => continue,
+                };
+                (envelope, bytes, client_message_key, completion)
+            };
+            let initialize = ingress_is_initialize(&client_envelope.event);
+            let initialize_cursor = if initialize {
+                match completed.as_ref() {
+                    Some(completed) => completed.initialize_cursor.clone(),
+                    None => client_envelope.cursor.as_deref().map(Arc::from),
+                }
+            } else {
+                None
+            };
+            if !initialize && completed.as_ref().is_some_and(|completed| completed.replaces_incomplete) {
+                let mut state = state.lock().await;
+                if let Some(((client, Some(stream)), seq_id)) = client_message_key.as_ref() {
+                    state.client_segment_reassembler.commit_completed(client, stream, *seq_id);
+                }
+                state.client_segment_reassembler.restart_incomplete();
+                return Err(io::Error::new(ErrorKind::ConnectionAborted, "remote control segmented RPC overtook an incomplete stream message; resubscribing"));
             }
             let mut delivery = ClientDeliveryMetadata::from(&client_envelope);
-            if let Some((client_id, stream_id, seq_id, segment_id)) = delivery.ack.take() {
-                let mut observations = Vec::new();
+            {
                 let mut state = state.lock().await;
-                state.record_ack(&client_id, &stream_id, seq_id, segment_id, received, &mut observations);
-                // Coalesce the cursor into the preceding frontier operation.
-                // ACK bookkeeping never consumes ordinary forwarding admission.
-                if let Some(previous) = pending.back_mut() {
-                    if delivery.cursor.is_some() { previous.delivery.cursor = delivery.cursor; }
-                } else {
-                    state.record_client_message_delivery(delivery, None, &mut observations);
+                if !initialize
+                    && matches!(&client_envelope.event, ClientEvent::ClientMessage { .. })
+                    && state.client_segment_reassembler.stream_has_incomplete(
+                        &client_envelope.client_id, client_envelope.stream_id.as_ref())
+                {
+                    // Do not let a larger same-stream sequence reach tracker
+                    // dedupe first and suppress the older operation on replay.
+                    state.client_segment_reassembler.restart_incomplete();
+                    observe_socket(socket_generation, "mobile_segment_restart_required",
+                        serde_json::json!({"reason":"sameStreamMessageBeforeSegmentSuffix", "seq_id":client_envelope.seq_id}));
+                    return Err(io::Error::new(ErrorKind::ConnectionAborted, "remote control RPC overtook incomplete stream message; resubscribing"));
                 }
-                drop(state);
-                AckObservation::record_all(observations);
-                continue;
+                if initialize && let Some(stream_id) = client_envelope.stream_id.as_ref()
+                {
+                    // Retire old prefixes, but not completed operations still
+                    // awaiting cursor commitment.
+                    state.client_segment_reassembler.invalidate_incomplete_stream(&client_envelope.client_id, stream_id);
+                }
+                if let Some((client_id, stream_id, seq_id, segment_id)) = delivery.ack.take() {
+                    let mut observations = Vec::new();
+                    state.record_ack(&client_id, &stream_id, seq_id, segment_id, received, &mut observations);
+                    if let Some(cursor) = delivery.cursor {
+                        record_ack_cursor(&mut state, &mut pending, cursor);
+                    }
+                    drop(state);
+                    AckObservation::record_all(observations);
+                    continue;
+                }
+                if state.client_segment_reassembler.has_incomplete() {
+                    // A later envelope on any stream cannot move the global
+                    // cursor beyond a prefix that may need to be replayed.
+                    delivery.cursor = None;
+                }
             }
             // Bound both queued operations and their declared/reassembled byte cost.
             // Overflow is explicit failure; no unadmitted message commits its cursor.
             let control = bytes <= 64 * 1024 && matches!(&client_envelope.event,
-                ClientEvent::ClientMessage { message } if crate::transport::ingress_message_is_control(message));
+                ClientEvent::ClientMessage { message } if crate::transport::ingress_message_is_control(message, None));
             let exhausted = if control {
                 control_count >= crate::transport::CONTROL_INGRESS_RESERVE
                     || bytes > (crate::transport::CONTROL_INGRESS_RESERVE * 64 * 1024).saturating_sub(control_bytes)
@@ -2249,13 +2655,12 @@ impl RemoteControlWebsocket {
                 pending.len() - control_count >= super::CHANNEL_CAPACITY
                     || bytes > super::segment::REMOTE_CONTROL_REASSEMBLED_MAX_BYTES.saturating_sub(pending_bytes - control_bytes)
             };
-            if exhausted
-            {
+            if exhausted {
                 return Err(io::Error::new(ErrorKind::WouldBlock, "remote control ingress forwarding queue exhausted"));
             }
             let (completion_tx, completion) = oneshot::channel();
             let (committed, commit_rx) = oneshot::channel();
-            ingress_tx.try_send((client_envelope, completion_tx, commit_rx))
+            ingress_tx.try_send((client_envelope, initialize_cursor, completion_tx, commit_rx))
                 .map_err(|_| io::Error::new(ErrorKind::WouldBlock, "remote control ingress forwarding unavailable"))?;
             pending_bytes += bytes;
             if control {
@@ -2272,85 +2677,227 @@ impl RemoteControlWebsocket {
     }
 }
 
-/// Parse a completed reassembly on an owned blocking worker while the reader
-/// keeps servicing Pong, Ping, Close, read errors and shutdown.
-///
-/// Ordering and admission are unchanged: the caller awaits this result before
-/// anything else is admitted, one ordinary successor frame at most is parked
-/// (and handed back through `parked_frame`) so TCP is never read further ahead,
-/// and a Close, error, Pong timeout or shutdown aborts and joins the worker so
-/// no decode outlives the reader. Returns `Ok(None)` on shutdown.
-#[allow(clippy::too_many_arguments)]
-async fn decode_reassembled_off_reader(
-    raw: Arc<Vec<u8>>,
-    inbound_seq_id: Option<u64>,
-    final_fragment_ns: Option<u128>,
-    websocket_reader: &mut SplitStream<WebSocketConnection>,
-    parked_frame: &mut Option<Result<tungstenite::Message, tungstenite::Error>>,
-    pong_deadline: &mut std::pin::Pin<&mut tokio::time::Sleep>,
-    pong_timeout: std::time::Duration,
-    shutdown_token: &CancellationToken,
-    socket_generation: Option<uuid::Uuid>,
-) -> io::Result<Option<serde_json::Result<codex_app_server_protocol_types::JSONRPCMessage>>> {
-    let decode_attempt = uuid::Uuid::now_v7();
-    let bytes = raw.len();
-    let mut job = AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
-        let started_ns = codex_protocol::timing::process_monotonic_ns();
-        let decoded = serde_json::from_slice::<codex_app_server_protocol_types::JSONRPCMessage>(&raw);
-        observe_socket(socket_generation, "mobile_reassembled_decode_finished", serde_json::json!({
-            "decode_attempt": decode_attempt, "inbound_seq_id": inbound_seq_id, "bytes": bytes,
-            "final_fragment_ns": final_fragment_ns, "started_ns": started_ns,
-            "finished_ns": codex_protocol::timing::process_monotonic_ns(), "decoded": decoded.is_ok(),
-        }));
-        decoded
-    }));
-    macro_rules! abandon {
-        ($result:expr) => {{
-            job.abort();
-            let _ = (&mut job).await;
-            return $result;
-        }};
-    }
-    loop {
-        tokio::select! {
-            _ = shutdown_token.cancelled() => abandon!(Ok(None)),
-            _ = &mut *pong_deadline => abandon!(Err(io::Error::new(
-                ErrorKind::TimedOut, "remote control websocket pong timeout"))),
-            frame = websocket_reader.next(), if parked_frame.is_none() => {
-                let polled_ns = codex_protocol::timing::process_monotonic_ns();
-                match frame {
-                    Some(Ok(tungstenite::Message::Pong(_))) => {
-                        pong_deadline.as_mut().reset(tokio::time::Instant::now() + pong_timeout);
-                        observe_socket(socket_generation, "mobile_reassembled_decode_control", serde_json::json!({
-                            "frame": "pong", "received_ns": polled_ns, "pending_decode_attempt": decode_attempt,
-                        }));
-                    }
-                    Some(Ok(tungstenite::Message::Ping(_))) => {
-                        observe_socket(socket_generation, "mobile_reassembled_decode_control", serde_json::json!({
-                            "frame": "ping", "received_ns": polled_ns, "pending_decode_attempt": decode_attempt,
-                        }));
-                    }
-                    Some(Ok(tungstenite::Message::Close(frame))) => {
-                        observe_socket(socket_generation, "mobile_socket_peer_close", serde_json::json!({
-                            "close_code": frame.map(|frame| u16::from(frame.code)),
-                            "received_ns": polled_ns, "pending_decode_attempt": decode_attempt,
-                        }));
-                        abandon!(Err(io::Error::new(ErrorKind::ConnectionAborted, "websocket disconnected")));
-                    }
-                    Some(Err(error)) => {
-                        let kind = match &error {
-                            tungstenite::Error::Io(error) => error.kind(),
-                            tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed => ErrorKind::ConnectionAborted,
-                            _ => ErrorKind::InvalidData,
-                        };
-                        abandon!(Err(io::Error::new(kind, error)));
-                    }
-                    None => abandon!(Err(io::Error::new(ErrorKind::UnexpectedEof, "websocket stream ended"))),
-                    Some(frame @ Ok(_)) => *parked_frame = Some(frame),
-                }
-            }
-            result = &mut job => return result.map(Some).map_err(io::Error::other),
+type InboundChunkKey = ((ClientId, Option<StreamId>), u64);
+type InboundReceipt = Option<(uuid::Uuid, u128)>;
+
+struct InboundEnvelope {
+    envelope: serde_json::Result<ClientEnvelope>,
+    bytes: usize,
+    received: InboundReceipt,
+    chunk_key: Option<InboundChunkKey>,
+    completed: Option<CompletedClientSegment>,
+}
+
+enum InboundFrame {
+    Text(tungstenite::Utf8Bytes, InboundReceipt),
+    Envelope(InboundEnvelope),
+    AckCursor(String),
+}
+
+enum InboundPoll {
+    Queued(InboundFrame),
+    Socket(Option<Result<tungstenite::Message, tungstenite::Error>>),
+}
+
+#[derive(Default)]
+struct InboundLookahead {
+    frames: VecDeque<(InboundFrame, usize)>,
+    bytes: usize,
+}
+
+impl InboundLookahead {
+    fn push(&mut self, frame: InboundFrame, bytes: usize) -> io::Result<()> {
+        if self.frames.len() >= crate::transport::INGRESS_CAPACITY
+            || bytes > super::segment::REMOTE_CONTROL_REASSEMBLED_MAX_BYTES.saturating_sub(self.bytes)
+        {
+            // Keep servicing control traffic up to the bounded read-ahead
+            // frontier. If data exceeds it, reconnect before its cursor.
+            return Err(io::Error::new(ErrorKind::WouldBlock, "remote control decode lookahead exhausted"));
         }
+        self.frames.push_back((frame, bytes));
+        self.bytes += bytes;
+        Ok(())
+    }
+
+    fn push_ack_cursor(&mut self, cursor: String) -> io::Result<()> {
+        if matches!(self.frames.back(), Some((InboundFrame::AckCursor(_), _)))
+            && let Some((_, bytes)) = self.frames.pop_back()
+        {
+            self.bytes -= bytes;
+        }
+        let bytes = cursor.len();
+        self.push(InboundFrame::AckCursor(cursor), bytes)
+    }
+
+    fn pop(&mut self) -> Option<InboundFrame> {
+        let (frame, bytes) = self.frames.pop_front()?;
+        self.bytes -= bytes;
+        Some(frame)
+    }
+}
+
+fn record_ack_cursor(
+    state: &mut WebsocketState,
+    pending: &mut VecDeque<PendingClientDelivery>,
+    cursor: String,
+) {
+    if state.client_segment_reassembler.has_incomplete() {
+        return;
+    }
+    if let Some(previous) = pending.back_mut() {
+        previous.delivery.cursor = Some(cursor);
+    } else {
+        state.subscribe_cursor = Some(cursor);
+    }
+}
+
+fn websocket_read_error(error: tungstenite::Error) -> io::Error {
+    let kind = match &error {
+        tungstenite::Error::Io(error) => error.kind(),
+        tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed => ErrorKind::ConnectionAborted,
+        _ => ErrorKind::InvalidData,
+    };
+    io::Error::new(kind, error)
+}
+
+fn observe_pending_decode_control(
+    socket_generation: Option<uuid::Uuid>,
+    decode_attempt: Option<uuid::Uuid>,
+    frame: &'static str,
+) {
+    if let Some(decode_attempt) = decode_attempt {
+        observe_socket(socket_generation, "mobile_reassembled_decode_control", serde_json::json!({
+            "frame": frame, "received_ns": codex_protocol::timing::process_monotonic_ns(),
+            "pending_decode_attempt": decode_attempt,
+        }));
+    }
+}
+
+enum InboundDecodeInput {
+    Direct(tungstenite::Utf8Bytes),
+    Reassembled {
+        envelope: Box<ClientEnvelope>,
+        completed: CompletedClientSegment,
+        chunk_key: Option<InboundChunkKey>,
+    },
+}
+
+#[derive(Clone)]
+enum InboundDecodePayload {
+    Direct(tungstenite::Utf8Bytes),
+    Reassembled(Arc<Vec<u8>>),
+}
+
+impl InboundDecodePayload {
+    fn matches(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Direct(left), Self::Direct(right)) => left == right,
+            (Self::Reassembled(left), Self::Reassembled(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Direct(text) => text.len(),
+            Self::Reassembled(raw) => raw.len(),
+        }
+    }
+}
+
+enum InboundDecodedPayload {
+    Direct(serde_json::Result<ClientEnvelope>),
+    Reassembled(serde_json::Result<codex_app_server_protocol_types::JSONRPCMessage>),
+}
+
+struct InboundDecodeJob {
+    payload: InboundDecodePayload,
+    attempt_id: uuid::Uuid,
+    result: tokio::task::JoinHandle<InboundDecodedPayload>,
+    finished: Option<Result<InboundDecodedPayload, tokio::task::JoinError>>,
+}
+
+impl InboundDecodeJob {
+    async fn quiesce(&mut self) {
+        if self.finished.is_none() {
+            self.finished = Some((&mut self.result).await);
+        }
+    }
+}
+
+struct InboundDecode {
+    attempt_id: Arc<std::sync::OnceLock<uuid::Uuid>>,
+    result: futures::future::BoxFuture<'static, io::Result<InboundEnvelope>>,
+}
+
+impl InboundDecode {
+    fn start(
+        owner: Arc<Mutex<Option<InboundDecodeJob>>>,
+        input: InboundDecodeInput,
+        received: InboundReceipt,
+        socket_generation: Option<uuid::Uuid>,
+    ) -> Self {
+        let attempt_id = Arc::new(std::sync::OnceLock::new());
+        let observed_attempt_id = Arc::clone(&attempt_id);
+        let result = Box::pin(async move {
+            let (payload, reassembled) = match input {
+                InboundDecodeInput::Direct(text) => (InboundDecodePayload::Direct(text), None),
+                InboundDecodeInput::Reassembled { envelope, completed, chunk_key } =>
+                    (InboundDecodePayload::Reassembled(Arc::clone(&completed.raw)), Some((envelope, chunk_key, completed))),
+            };
+            let bytes = payload.len();
+            let seq_id = reassembled.as_ref().and_then(|(envelope, _, _)| envelope.seq_id);
+            let mut owned_job = owner.lock().await;
+            if let Some(job) = owned_job.as_mut()
+                && !job.payload.matches(&payload)
+            {
+                // A dropped connection cancels only its wait. Never submit a
+                // second blocking parse while the transport still owns one.
+                job.quiesce().await;
+                *owned_job = None;
+            }
+            let job = owned_job.get_or_insert_with(|| {
+                let decode_attempt = uuid::Uuid::now_v7();
+                let worker_payload = payload.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    let started_ns = codex_protocol::timing::process_monotonic_ns();
+                    let (decoded, event, success) = match worker_payload {
+                        InboundDecodePayload::Direct(text) => {
+                            let result = serde_json::from_str(&text);
+                            let success = result.is_ok();
+                            (InboundDecodedPayload::Direct(result), "mobile_direct_decode_finished", success)
+                        }
+                        InboundDecodePayload::Reassembled(raw) => {
+                            let result = serde_json::from_slice(&raw);
+                            let success = result.is_ok();
+                            (InboundDecodedPayload::Reassembled(result), "mobile_reassembled_decode_finished", success)
+                        }
+                    };
+                    observe_socket(socket_generation, event, serde_json::json!({
+                        "decode_attempt": decode_attempt, "inbound_seq_id": seq_id, "bytes": bytes,
+                        "final_fragment_ns": received.map(|(_, ns)| ns), "started_ns": started_ns,
+                        "finished_ns": codex_protocol::timing::process_monotonic_ns(), "decoded": success,
+                    }));
+                    decoded
+                });
+                InboundDecodeJob { payload, attempt_id: decode_attempt, result, finished: None }
+            });
+            let _ = observed_attempt_id.set(job.attempt_id);
+            job.quiesce().await;
+            let decoded = job.finished.take().ok_or_else(|| io::Error::other("missing remote control decode result"))?;
+            *owned_job = None;
+            let (envelope, chunk_key, completed) = match (decoded.map_err(io::Error::other)?, reassembled) {
+                (InboundDecodedPayload::Direct(envelope), None) => (envelope, None, None),
+                (InboundDecodedPayload::Reassembled(decoded), Some((envelope, chunk_key, completed))) => (
+                    decoded.map(|message| ClientEnvelope { event: ClientEvent::ClientMessage { message }, ..*envelope }),
+                    chunk_key,
+                    Some(completed),
+                ),
+                _ => return Err(io::Error::other("remote control decode result did not match its input")),
+            };
+            Ok(InboundEnvelope { envelope, bytes, received, chunk_key, completed })
+        });
+        Self { attempt_id, result }
     }
 }
 
@@ -2565,7 +3112,7 @@ pub(super) async fn connect_remote_control_websocket(
                 }),
             );
             if let tungstenite::Error::Http(response) = &err {
-                current_enrollment.record_retry_after(response.status(), response.headers());
+                let _ = current_enrollment.record_retry_after(response.status(), response.headers());
             }
             match &err {
                 tungstenite::Error::Http(response)
@@ -2774,7 +3321,7 @@ async fn prepare_remote_control_enrollment(
         .await
         {
             Ok(()) => {}
-            Err(err) if err.kind() == ErrorKind::NotFound => {
+            Err(err) if is_missing_remote_app_server(&err) => {
                 info!(
                     "remote control server refresh returned HTTP 404; replacing stale enrollment: websocket_url={}, account_id={}, server_id={}, environment_id={}",
                     remote_control_target.websocket_url, auth.account_id, server_id, environment_id
@@ -2812,6 +3359,15 @@ async fn prepare_remote_control_enrollment(
         }
     }
 
+    let prepared = enrollment.as_ref().ok_or_else(|| {
+        io::Error::other("missing remote control enrollment after credential preparation")
+    })?;
+    if prepared.should_refresh_server_token() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "remote control server credential expired during preparation",
+        ));
+    }
     Ok(auth)
 }
 
@@ -2863,13 +3419,10 @@ async fn resolve_desired_state_after_account_change(
 fn websocket_response_reports_missing_remote_app_server(
     response: &tungstenite::http::Response<Option<Vec<u8>>>,
 ) -> bool {
-    response.status().as_u16() == 404
-        && response.body().as_deref().is_some_and(|body| {
-            serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|body| {
-                body.get("detail").and_then(serde_json::Value::as_str)
-                    == Some(REMOTE_APP_SERVER_NOT_FOUND_DETAIL)
-            })
-        })
+    response
+        .body()
+        .as_deref()
+        .is_some_and(|body| response_reports_missing_remote_app_server(response.status(), body))
 }
 
 async fn replace_remote_control_enrollment_if_matches(
@@ -2990,7 +3543,8 @@ async fn enroll_and_persist_remote_control_server(
         RemoteControlDesiredState::Enabled {
             persistence_preference,
         } => persistence_preference,
-        RemoteControlDesiredState::Unknown | RemoteControlDesiredState::Disabled => {
+        RemoteControlDesiredState::Unknown | RemoteControlDesiredState::Disabled
+        | RemoteControlDesiredState::DeferredStartup(_) => {
             return Err(io::Error::new(
                 ErrorKind::Interrupted,
                 "remote control disabled during enrollment",

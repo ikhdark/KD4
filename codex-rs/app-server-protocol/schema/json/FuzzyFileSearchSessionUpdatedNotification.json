@@ -50,6 +50,7 @@
       "type": "object"
     }
   },
+  "description": "Best-effort progress for the current query. Counts can change without a new progress notification if the files and completeness have not changed. Use `fuzzyFileSearch/sessionCompleted` for termination and final results.",
   "properties": {
     "files": {
       "items": {
@@ -59,6 +60,13 @@
     },
     "query": {
       "type": "string"
+    },
+    "queryId": {
+      "description": "Echoes the queryId of the originating update, when supplied.",
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "scannedFileCount": {
       "default": 0,

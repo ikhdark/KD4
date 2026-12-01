@@ -91,6 +91,28 @@ pub fn capped_backoff(base: Duration, retry_number: u64, maximum: Duration) -> D
     bounded.mul_f64(jitter).min(maximum)
 }
 
+/// Treat a provider deadline as an uncapped floor on local retry pacing.
+/// Only the added dispersion is optional when there is no room for it.
+pub fn paced_retry_deadline(
+    now: Instant,
+    local_delay: Duration,
+    provider_floor: Option<Instant>,
+    wait_limit: Option<Instant>,
+) -> Instant {
+    let local_deadline = now + local_delay;
+    let Some(server_floor) = provider_floor.filter(|floor| *floor > local_deadline) else {
+        return local_deadline;
+    };
+    let spread = local_delay
+        .mul_f64(0.1)
+        .clamp(Duration::from_millis(10), Duration::from_secs(3));
+    let jitter = spread.mul_f64(rand::rng().random_range(0.0..1.0));
+    server_floor
+        .checked_add(jitter)
+        .filter(|deadline| wait_limit.is_none_or(|limit| *deadline < limit))
+        .unwrap_or(server_floor)
+}
+
 fn exponential_backoff(base: Duration, retry_number: u64) -> Duration {
     if base.is_zero() {
         return Duration::ZERO;
@@ -111,9 +133,10 @@ fn exponential_backoff(base: Duration, retry_number: u64) -> Duration {
 /// The operation receives a zero-based attempt index. If all allowed attempts
 /// fail, the final underlying error is returned unchanged.
 /// Use only for operations whose replay is safe. Otherwise use
-/// [`run_with_retry_non_idempotent`]. Backoff grows exponentially up to
-/// 30 seconds per retry; callers that need an elapsed-time budget must apply
-/// an outer deadline.
+/// [`run_with_retry_non_idempotent`]. Local backoff grows exponentially up to
+/// 30 seconds per retry. Server advice is an uncapped minimum with bounded
+/// extra jitter when it dominates. Callers that need an elapsed-time budget
+/// must apply an outer deadline.
 pub async fn run_with_retry<T, F, Fut>(
     policy: RetryPolicy,
     make_req: impl FnMut() -> Request,
@@ -150,9 +173,14 @@ where
                     .should_retry(&err, attempt, policy.max_retries) =>
             {
                 let retry_number = attempt + 1;
-                let deadline = err.retry_after().map(|advice| advice.deadline()).unwrap_or_else(|| {
-                    Instant::now() + capped_backoff(policy.base_delay, retry_number, MAX_RETRY_DELAY)
-                });
+                let now = Instant::now();
+                let local_delay = capped_backoff(policy.base_delay, retry_number, MAX_RETRY_DELAY);
+                let deadline = paced_retry_deadline(
+                    now,
+                    local_delay,
+                    err.retry_after().map(|advice| advice.deadline()),
+                    None,
+                );
                 observe_retry_wait(telemetry, attempt, &err, deadline).await;
                 attempt = retry_number;
             }

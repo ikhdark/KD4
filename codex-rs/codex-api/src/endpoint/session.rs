@@ -1,16 +1,15 @@
 use crate::auth::SharedAuthProvider;
 use crate::error::ApiError;
 use crate::provider::Provider;
+use crate::telemetry::TimedStreamResponse;
 use crate::telemetry::run_with_request_telemetry;
 use crate::telemetry::run_with_request_telemetry_non_idempotent;
 use codex_client::EncodedJsonBody;
 use codex_client::HttpTransport;
 use codex_client::Request;
 use codex_client::RequestBody;
-use codex_client::RequestCompression;
 use codex_client::RequestTelemetry;
 use codex_client::Response;
-use codex_client::StreamResponse;
 use codex_client::TransportError;
 use http::HeaderMap;
 use http::Method;
@@ -18,19 +17,30 @@ use serde_json::Value;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use tokio::time::Instant;
 use tracing::instrument;
 
-async fn prepare_request(request: Request) -> Result<Request, TransportError> {
-    if request.compression == RequestCompression::None {
-        return request.into_prepared().map_err(TransportError::Build);
+pub(super) fn search_deadline_before_dispatch() -> ApiError {
+    ApiError::ProviderFailure {
+        code: Some("search_deadline_exceeded".into()),
+        message: "Search deadline expired before a request was dispatched.".into(),
     }
+}
 
-    tokio::task::spawn_blocking(move || request.into_prepared())
-        .await
-        .map_err(|error| {
-            TransportError::Build(format!("request preparation task failed: {error}"))
-        })?
-        .map_err(TransportError::Build)
+fn unknown_dispatch_outcome(error: TransportError, bounded_search: bool) -> ApiError {
+    let message = if bounded_search {
+        format!("Search may have been dispatched; its outcome is unknown ({error}). Automatic replay was stopped.")
+    } else {
+        format!("Request outcome is unknown after dispatch ({error}); automatic replay was stopped.")
+    };
+    ApiError::ProviderFailure {
+        code: Some("dispatch_outcome_unknown".into()),
+        message,
+    }
+}
+
+async fn prepare_request(request: Request) -> Result<Request, TransportError> {
+    request.into_prepared_async().await.map_err(TransportError::Build)
 }
 
 /// Opt-in, one-shot KDR observation at the real pre-dispatch auth boundary.
@@ -115,7 +125,7 @@ impl<T: HttpTransport> EndpointSession<T> {
         req
     }
 
-    pub(crate) async fn execute(
+    pub(crate) async fn execute_non_idempotent(
         &self,
         method: Method,
         path: &str,
@@ -123,12 +133,13 @@ impl<T: HttpTransport> EndpointSession<T> {
         body: Option<EncodedJsonBody>,
         max_response_bytes: usize,
     ) -> Result<Response, ApiError> {
-        self.execute_body_with(
+        self.execute_non_idempotent_with_deadline(
             method,
             path,
             extra_headers,
-            body.map(RequestBody::EncodedJson),
-            |req| req.max_response_bytes = Some(max_response_bytes),
+            body,
+            max_response_bytes,
+            None,
         )
         .await
     }
@@ -139,42 +150,86 @@ impl<T: HttpTransport> EndpointSession<T> {
         skip_all,
         fields(http.method = %method, api.path = path)
     )]
-    pub(crate) async fn execute_non_idempotent(
+    pub(crate) async fn execute_non_idempotent_with_deadline(
         &self,
         method: Method,
         path: &str,
         extra_headers: HeaderMap,
         body: Option<EncodedJsonBody>,
         max_response_bytes: usize,
+        deadline: Option<Instant>,
     ) -> Result<Response, ApiError> {
-        let body = body.map(RequestBody::EncodedJson);
-        let mut request = self.make_request(&method, path, &extra_headers, body);
-        request.max_response_bytes = Some(max_response_bytes);
-        let request = prepare_request(request).await?;
-        let make_request = || request.clone();
+        let may_have_dispatched = Arc::new(AtomicBool::new(false));
+        let execute = async {
+            let body = body.map(RequestBody::EncodedJson);
+            let mut request = self.make_request(&method, path, &extra_headers, body);
+            request.max_response_bytes = Some(max_response_bytes);
+            let request = prepare_request(request).await?;
+            let make_request = || request.clone();
 
-        let response = run_with_request_telemetry_non_idempotent(
-            self.provider.retry.to_policy(),
-            self.request_telemetry.clone(),
-            make_request,
-            |req, _attempt| {
-                let auth = self.auth.clone();
-                let transport = &self.transport;
-                async move {
-                    let req = auth.apply_auth(req).await.map_err(TransportError::from)?;
-                    codex_client::with_dispatch_guard(auth.dispatch_guard(), transport.execute(req))
-                        .await
-                }
-            },
-        )
-        .await;
+            run_with_request_telemetry_non_idempotent(
+                self.provider.retry.to_policy(),
+                self.request_telemetry.clone(),
+                make_request,
+                |req, _attempt| {
+                    let auth = self.auth.clone();
+                    let transport = &self.transport;
+                    let may_have_dispatched = Arc::clone(&may_have_dispatched);
+                    async move {
+                        // timeout_at polls its inner future first. Do not start a
+                        // fresh attempt if the backoff exhausted the budget.
+                        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                            return Err(TransportError::Timeout);
+                        }
+                        let req = auth.apply_auth(req).await.map_err(TransportError::from)?;
+                        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                            return Err(TransportError::Timeout);
+                        }
+                        let result = codex_client::with_dispatch_guard(auth.dispatch_guard(), async {
+                            if deadline.is_some() {
+                                transport
+                                    .execute_with_dispatch_observation(req, Arc::clone(&may_have_dispatched))
+                                    .await
+                            } else {
+                                transport.execute(req).await
+                            }
+                        })
+                        .await;
+                        if deadline.is_some() && !result.as_ref().is_err_and(|error| {
+                            matches!(error, TransportError::Timeout | TransportError::Network(_))
+                                || matches!(error, TransportError::Connection(error) if !error.initial_request_not_sent())
+                        }) {
+                            // An explicit response or a proven pre-dispatch failure
+                            // cannot make a subsequent retry wait ambiguous.
+                            may_have_dispatched.store(false, Ordering::Relaxed);
+                        }
+                        result
+                    }
+                },
+            )
+            .await
+        };
+
+        let response = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, execute)
+                .await
+                .unwrap_or(Err(TransportError::Timeout)),
+            None => execute.await,
+        };
 
         match response {
+            Err(TransportError::Timeout)
+                if deadline.is_some() && !may_have_dispatched.load(Ordering::Relaxed) =>
+            {
+                Err(search_deadline_before_dispatch())
+            }
             Err(error @ (TransportError::Timeout | TransportError::Network(_))) => {
-                Err(ApiError::ProviderFailure {
-                    code: Some("dispatch_outcome_unknown".into()),
-                    message: format!("Request outcome is unknown after dispatch ({error}); automatic replay was stopped."),
-                })
+                Err(unknown_dispatch_outcome(error, deadline.is_some()))
+            }
+            Err(error @ TransportError::Connection(_))
+                if deadline.is_some() && may_have_dispatched.load(Ordering::Relaxed) =>
+            {
+                Err(unknown_dispatch_outcome(error, true))
             }
             result => Ok(result?),
         }
@@ -255,7 +310,7 @@ impl<T: HttpTransport> EndpointSession<T> {
         extra_headers: HeaderMap,
         body: Option<EncodedJsonBody>,
         configure: C,
-    ) -> Result<StreamResponse, ApiError>
+    ) -> Result<TimedStreamResponse, ApiError>
     where
         C: Fn(&mut Request),
     {
@@ -301,6 +356,10 @@ impl<T: HttpTransport> EndpointSession<T> {
                     .unwrap_or_else(|_| {
                         header_deadline_elapsed.store(true, Ordering::Relaxed);
                         Err(TransportError::Timeout)
+                    })
+                    .map(|response| TimedStreamResponse {
+                        response,
+                        timing: codex_http_client::TransportTimingHandoff::capture(),
                     })
                 }
             },

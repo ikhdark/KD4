@@ -28,6 +28,7 @@ use crate::auth::ResolvedProviderAuth;
 use crate::auth::auth_manager_for_provider;
 use crate::auth::resolve_provider_auth;
 use crate::auth::resolve_provider_auth_for_scope;
+use crate::auth::resolve_unscoped_provider_auth;
 use crate::models_endpoint::OpenAiModelsEndpoint;
 
 /// Optional provider-backed features that Codex may expose at runtime.
@@ -276,6 +277,9 @@ pub(crate) fn request_api_provider(
     auth_mode: Option<AuthMode>,
 ) -> codex_protocol::error::Result<Provider> {
     let mut provider = info.to_api_provider(auth_mode)?;
+    if !info.is_openai() {
+        return Ok(provider);
+    }
     let Some(version) = provider
         .headers
         .get("version")
@@ -499,17 +503,10 @@ impl ConfiguredModelProvider {
         }
     }
 
-    async fn unscoped_auth(&self) -> codex_protocol::error::Result<(Option<CodexAuth>, SharedAuthProvider)> {
-        let epoch = self.auth_manager.as_ref()
-            .map(|manager| manager.policy_auth_snapshot().map(|(epoch, _)| epoch))
-            .transpose()?;
-        let auth = self.auth().await;
-        let resolved = match (&self.auth_manager, epoch) {
-            (Some(manager), Some(epoch)) if provider_uses_first_party_auth_path(&self.info) =>
-                crate::auth::resolve_provider_auth_for_account(manager, auth.as_ref(), &self.info, epoch)?,
-            _ => resolve_provider_auth(auth.as_ref(), &self.info)?,
-        };
-        Ok((auth, resolved))
+    async fn unscoped_auth(
+        &self,
+    ) -> codex_protocol::error::Result<(Option<CodexAuth>, SharedAuthProvider)> {
+        resolve_unscoped_provider_auth(&self.info, self.auth_manager.as_ref()).await
     }
 }
 
@@ -545,7 +542,7 @@ impl ModelProvider for ConfiguredModelProvider {
         // External auth resolves its source on every request, so an empty cache
         // does not mean the request will go out unauthenticated.
         provider_uses_first_party_auth_path(&self.info)
-            && self.auth_manager.as_ref().is_some_and(|auth_manager| {
+            && self.auth_manager.as_ref().is_none_or(|auth_manager| {
                 !auth_manager.has_external_auth() && auth_manager.auth_cached().is_none()
             })
     }
@@ -586,8 +583,11 @@ impl ModelProvider for ConfiguredModelProvider {
         codex_protocol::error::Result<Option<(Provider, SharedAuthProvider)>>,
     > {
         Box::pin(async move {
+            if !self.info.is_openai() || self.auth_manager.is_none() {
+                return Ok(None);
+            }
             let (auth, resolved_auth) = self.unscoped_auth().await?;
-            if !self.info.is_openai() || !auth.as_ref().is_some_and(CodexAuth::uses_codex_backend) {
+            if !auth.as_ref().is_some_and(CodexAuth::uses_codex_backend) {
                 return Ok(None);
             }
             Ok(Some((
@@ -603,6 +603,28 @@ impl ModelProvider for ConfiguredModelProvider {
     ) -> ModelProviderFuture<'_, codex_protocol::error::Result<ResolvedModelProviderClientSetup>>
     {
         Box::pin(async move {
+            if provider_uses_first_party_auth_path(&self.info) && self.auth_manager.is_none() {
+                return Err(CodexErr::UnsupportedOperation(
+                    "this model provider requires Codex credentials but has no authentication manager"
+                        .into(),
+                ));
+            }
+            // A configured source can be temporarily unavailable while its
+            // identity remains anchored. Resolve and fence it before the
+            // generic optional-auth path can treat it as absence.
+            if self.info.has_command_auth()
+                || (!provider_uses_first_party_auth_path(&self.info)
+                    && self.auth_manager.as_ref().is_some_and(|manager| manager.has_external_auth()))
+            {
+                let (auth, resolved_auth) = self.unscoped_auth().await?;
+                let api_provider =
+                    request_api_provider(&self.info, auth.as_ref().map(CodexAuth::auth_mode))?;
+                return Ok(ResolvedModelProviderClientSetup {
+                    auth,
+                    api_provider,
+                    resolved_auth: ResolvedProviderAuth::new(resolved_auth),
+                });
+            }
             let initial = self
                 .auth_manager
                 .as_ref()
@@ -709,10 +731,15 @@ impl ModelProvider for ConfiguredModelProvider {
                     | codex_model_provider_info::ProviderKind::LmStudio
             )
         {
+            // Do not attach unrelated Codex login credentials to local discovery.
+            let auth_manager = (self.info.has_command_auth() || self.info.requires_openai_auth)
+                .then(|| self.auth_manager.clone())
+                .flatten();
             return Arc::new(crate::local_models::manager(
                 model_provider_id,
                 self.info.clone(),
                 codex_home,
+                auth_manager,
             ));
         }
         match config_model_catalog {

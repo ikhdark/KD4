@@ -117,8 +117,8 @@ pub enum LastLevelCachePreference {
         cache_bytes: u64,
     },
     /// Nothing changed: a single or uniform last-level cache, an existing
-    /// affinity or CPU Set restriction, an unsupported topology, or a
-    /// non-Windows platform.
+    /// affinity or CPU Set restriction, an unavailable cache domain, an
+    /// unsupported topology, or a non-Windows platform.
     NotApplicable,
 }
 
@@ -131,7 +131,9 @@ pub enum LastLevelCachePreference {
 /// Only the process-default CPU Sets change. They are not inherited, so child
 /// processes (commands, builds, tools) keep the whole machine. An explicit
 /// process affinity mask or existing CPU Set assignment is left untouched, as
-/// is every system whose last-level caches are uniform. Other platforms are
+/// is every system whose last-level caches are uniform. If any processor in
+/// the chosen cache domain is unavailable, leave scheduling to Windows rather
+/// than restricting the process to the remaining subset. Other platforms are
 /// unchanged.
 pub fn prefer_largest_last_level_cache() -> std::io::Result<LastLevelCachePreference> {
     #[cfg(windows)]
@@ -193,7 +195,10 @@ mod windows_cache_preference {
         if unsafe { GetProcessAffinityMask(process, &mut process_mask, &mut system_mask) } == 0 {
             return Err(std::io::Error::last_os_error());
         }
-        if process_mask != system_mask || chosen.mask & system_mask == system_mask {
+        if process_mask != system_mask
+            || chosen.mask == system_mask
+            || chosen.mask & system_mask != chosen.mask
+        {
             return Ok(LastLevelCachePreference::NotApplicable);
         }
         let mut existing = 0u32;
@@ -210,10 +215,9 @@ mod windows_cache_preference {
             return Ok(LastLevelCachePreference::NotApplicable);
         }
 
-        let ids = cpu_set_ids_for(process, chosen)?;
-        if ids.is_empty() {
+        let Some(ids) = complete_cpu_set_ids_for(process, chosen)? else {
             return Ok(LastLevelCachePreference::NotApplicable);
-        }
+        };
         let count = u32::try_from(ids.len()).map_err(std::io::Error::other)?;
         // SAFETY: `ids` holds `count` CPU Set IDs and outlives the call.
         if unsafe { SetProcessDefaultCpuSets(process, ids.as_ptr(), count) } == 0 {
@@ -286,7 +290,10 @@ mod windows_cache_preference {
         Ok(caches)
     }
 
-    fn cpu_set_ids_for(process: HANDLE, cache: &LastLevelCache) -> std::io::Result<Vec<u32>> {
+    fn complete_cpu_set_ids_for(
+        process: HANDLE,
+        cache: &LastLevelCache,
+    ) -> std::io::Result<Option<Vec<u32>>> {
         let mut length = 0u32;
         // SAFETY: A null buffer only reports the required length.
         unsafe {
@@ -299,6 +306,7 @@ mod windows_cache_preference {
         })?;
         let base = buffer.as_ptr().cast::<u8>();
         let mut ids = Vec::new();
+        let mut eligible_mask = 0usize;
         let mut offset = 0usize;
         while offset + std::mem::size_of::<SYSTEM_CPU_SET_INFORMATION>() <= bytes {
             // SAFETY: The record starts inside the returned buffer.
@@ -322,12 +330,18 @@ mod windows_cache_preference {
                     && !reserved_elsewhere
                     && flags & CPU_SET_REAL_TIME == 0
                 {
+                    let bit = 1usize << index;
+                    if eligible_mask & bit != 0 {
+                        return Ok(None);
+                    }
+                    eligible_mask |= bit;
                     ids.push(set.Id);
                 }
             }
             offset += record.Size as usize;
         }
-        Ok(ids)
+        // A count alone cannot establish that every processor is represented.
+        Ok((!ids.is_empty() && eligible_mask == cache.mask).then_some(ids))
     }
 
     /// Calls `query` with an 8-byte aligned buffer of at least `length` bytes.

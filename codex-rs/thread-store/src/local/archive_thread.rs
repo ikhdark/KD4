@@ -1,9 +1,7 @@
 use chrono::Utc;
-use codex_rollout::find_thread_path_by_id_str;
 
 use super::LocalThreadStore;
 use super::helpers::matching_rollout_file_name;
-use super::helpers::rollout_lookup_error;
 use super::helpers::scoped_rollout_path_async;
 use crate::ArchiveThreadParams;
 use crate::ThreadStoreError;
@@ -57,26 +55,71 @@ async fn archive_thread_owned(
             ),
         });
     }
-    let rollout_path = find_thread_path_by_id_str(
-        store.config.codex_home.as_path(),
-        &thread_id.to_string(),
-        state_db_ctx.as_deref(),
-    )
-    .await
-    .map_err(|err| rollout_lookup_error(thread_id, /*archived*/ false, err))?
-    .ok_or(ThreadStoreError::ThreadNotFound { thread_id })?;
-
-    let canonical_rollout_path = scoped_rollout_path_async(
-        store.config.codex_home.join(codex_rollout::SESSIONS_SUBDIR),
-        rollout_path.clone(),
-        "sessions",
-    )
-    .await?;
+    let sessions_root = store.config.codex_home.join(codex_rollout::SESSIONS_SUBDIR);
+    // Only an active copy can be archived; as in the mover, prefer plain
+    // when both physical representations belong to this logical rollout.
+    let rollout_path = copies
+        .into_iter()
+        .filter(|path| path.starts_with(&sessions_root))
+        .min_by_key(|path| path.extension().is_some_and(|extension| extension == "zst"))
+        .ok_or(ThreadStoreError::ThreadNotFound { thread_id })?;
+    let canonical_rollout_path =
+        scoped_rollout_path_async(sessions_root.clone(), rollout_path.clone(), "sessions")
+            .await?;
     matching_rollout_file_name(
         canonical_rollout_path.as_path(),
         thread_id,
         rollout_path.as_path(),
     )?;
+    // An index hit cannot select the move source. Compare it to the enrolled
+    // file first; only a genuinely different path needs validation or repair.
+    if let Some(ctx) = state_db_ctx.as_deref() {
+        let indexed = codex_rollout::state_integration::find_rollout_path_by_id(
+            Some(ctx),
+            thread_id,
+            Some(false),
+            "archive_thread",
+        )
+        .await;
+        let canonical_plain = codex_rollout::plain_rollout_path(&canonical_rollout_path);
+        let indexed_matches = indexed.as_deref().is_some_and(|indexed| {
+            let indexed_plain = codex_rollout::plain_rollout_path(indexed);
+            indexed_plain == canonical_plain
+                || indexed_plain == codex_rollout::plain_rollout_path(&rollout_path)
+        });
+        if !indexed_matches {
+            let indexed_physical = match indexed {
+                Some(indexed) => codex_rollout::existing_rollout_path(&indexed).await,
+                None => None,
+            };
+            if let Some(indexed) = indexed_physical
+                && codex_rollout::verified_rollout_thread_id(&indexed)
+                    .await
+                    .is_ok_and(|id| id == thread_id)
+            {
+                // Preserve the scope refusal for a verified out-of-root index
+                // path, and allow another spelling of the same canonical file.
+                let canonical_indexed =
+                    scoped_rollout_path_async(sessions_root, indexed, "sessions").await?;
+                if codex_rollout::plain_rollout_path(&canonical_indexed) != canonical_plain {
+                    return Err(ThreadStoreError::Conflict {
+                        message: format!(
+                            "thread {thread_id} has multiple canonical rollouts; archive left every copy unchanged"
+                        ),
+                    });
+                }
+            } else {
+                // Keep the old filesystem fallback's repair, including rebuilding missing rows.
+                codex_rollout::state_integration::read_repair_rollout_path(
+                    Some(ctx),
+                    Some(thread_id),
+                    Some(false),
+                    rollout_path.as_path(),
+                )
+                .await;
+            }
+        }
+    }
 
     let archive_folder = store
         .config

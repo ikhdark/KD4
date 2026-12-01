@@ -13,7 +13,8 @@ use crate::render::available_skills_fragment;
 
 pub(crate) const SKILLS_WORLD_STATE_ID: &str = "skills";
 pub(crate) const SKILLS_DISCOVERY_WORLD_STATE_ID: &str = "skills_discovery";
-const INCOMPLETE_EXECUTOR_SKILLS_BODY: &str = "\n## Skills discovery update\nSelected-environment skill discovery is incomplete. Earlier accepted catalog entries are historical, not confirmed current; this observation does not establish that skills are absent. Any entries listed below are only the known partial catalog. Discover SKILL.md files under the selected capability roots with that environment's filesystem tools and read_file with environment_id if needed.\n";
+pub(crate) const SKILLS_PARTIAL_WORLD_STATE_ID: &str = "skills_partial";
+const INCOMPLETE_EXECUTOR_SKILLS_BODY: &str = "\n## Skills discovery update\nSelected-environment skill discovery is incomplete. Earlier accepted catalog entries are historical, not confirmed current; this observation does not establish that skills are absent. Any separately listed partial entries are not a complete inventory. Discover SKILL.md files under the selected capability roots with that environment's filesystem tools and read_file with environment_id if needed.\n";
 const NO_EXECUTOR_SKILLS_BODY: &str =
     "\n## Skills update\nNo selected-environment skills are currently available.\n";
 const HIDDEN_EXECUTOR_SKILLS_BODY: &str = "\n## Skills update\nSelected-environment skills are not listed automatically. Explicit skill mentions can still be resolved when available.\n";
@@ -23,9 +24,9 @@ pub(crate) fn executor_skills_world_state_sections(
     catalog: &SkillCatalog,
     include_instructions: bool,
 ) -> Vec<WorldStateSectionContribution> {
-    // Discovery/read/metadata warnings cannot prove absence. Retain the accepted catalog,
-    // but separately tell the model it is not a confirmed current inventory.
-    let incomplete = include_instructions && !catalog.warnings.is_empty();
+    // The last accepted inventory remains historical when discovery could not
+    // establish a replacement. Advisory warnings do not invalidate it.
+    let incomplete = include_instructions && !catalog.is_complete();
     let mut sections = vec![if incomplete {
         WorldStateSectionContribution::unavailable(SKILLS_WORLD_STATE_ID)
     } else {
@@ -38,57 +39,88 @@ pub(crate) fn executor_skills_world_state_sections(
     } else {
         "hidden"
     };
-    let short_body = if incomplete {
+    let status_body = if incomplete {
         INCOMPLETE_EXECUTOR_SKILLS_BODY
     } else if include_instructions {
-        "\n## Skills discovery update\nSelected-environment skill discovery completed. The earlier incomplete-discovery notice no longer applies; use the current skills listing.\n"
+        "\n## Skills discovery update\nSelected-environment skill discovery completed. The earlier incomplete-discovery notice and partial listing no longer apply; use the current skills listing.\n"
     } else {
-        "\n## Skills discovery update\nThe earlier discovery notice no longer applies. Selected-environment skills are not listed automatically; this does not disable them.\n"
+        "\n## Skills discovery update\nThe earlier discovery notice and partial listing no longer apply. Selected-environment skills are not listed automatically; this does not disable them.\n"
     };
-    let mut body = short_body.to_string();
-    if incomplete && let Some(fragment) = available_skills_fragment(catalog) {
-        body.push_str(fragment.body().as_ref());
-    }
-    let snapshot = json!({"status": status, "body": body});
-    let current_snapshot = snapshot.clone();
-    let retained_body = body.clone();
-    let mut discovery = WorldStateSectionContribution::new(
+    let status_fragment = move || RenderedWorldStateFragment::new(
+        "developer",
+        ("<environment_skills_discovery>", "</environment_skills_discovery>"),
+        status_body,
+    );
+    let discovery = WorldStateSectionContribution::new(
         SKILLS_DISCOVERY_WORLD_STATE_ID,
-        snapshot,
+        json!({"status": status, "body": status_body}),
         move |previous| {
-            if matches!(&previous, PreviousWorldStateSection::Known(previous) if *previous == &current_snapshot)
-                || (!incomplete
-                    && match &previous {
-                        PreviousWorldStateSection::Absent => true,
-                        PreviousWorldStateSection::Known(previous) =>
-                            previous.get("status").and_then(serde_json::Value::as_str) != Some("incomplete"),
-                        PreviousWorldStateSection::Unknown => false,
-                    })
-            {
-                return None;
+            let prior = match previous {
+                PreviousWorldStateSection::Known(value) => value.get("status").and_then(serde_json::Value::as_str),
+                PreviousWorldStateSection::Absent if !incomplete => return None,
+                _ => return Some(status_fragment()),
+            };
+            (prior != Some(status) && (incomplete || prior == Some("incomplete")))
+                .then(status_fragment)
+        },
+    ).with_budget_fallback(json!({"status": status, "body": status_body}), status_fragment());
+    sections.push(if incomplete {
+        discovery.with_retained_fragment_matcher(move |role, text| {
+            role == "developer" && text.contains(status_body)
+        })
+    } else {
+        discovery
+    });
+    sections.push(partial_skills_section(catalog, incomplete));
+    sections
+}
+
+fn partial_skills_section(catalog: &SkillCatalog, incomplete: bool) -> WorldStateSectionContribution {
+    const MARKERS: (&str, &str) = ("<environment_skills_partial>", "</environment_skills_partial>");
+    const PARTIAL_HEADER: &str =
+        "\nKnown partial selected-environment skill catalog. This is not a complete inventory.\n";
+    const DEFERRED_BODY: &str = "\nThis earlier partial skill listing is no longer current. Its replacement did not fit; discover skill files under the selected capability roots.\n";
+    let body = incomplete.then(|| available_skills_fragment(catalog)).flatten()
+        .map(|fragment| format!("{PARTIAL_HEADER}{}", fragment.body()));
+    let retained = body.clone();
+    let cleared_body = if incomplete {
+        "\nNo partial skill entries were established for this observation. The earlier partial list is historical.\n"
+    } else {
+        "\nThe earlier partial skill list is no longer current; use the current skills discovery status.\n"
+    };
+    let mut section = WorldStateSectionContribution::new(
+        SKILLS_PARTIAL_WORLD_STATE_ID,
+        json!({"body": body}),
+        move |previous| {
+            match previous {
+                PreviousWorldStateSection::Known(previous)
+                    if previous.get("body").and_then(serde_json::Value::as_str) == body.as_deref()
+                        && previous.get("deferred").and_then(serde_json::Value::as_bool) != Some(true) =>
+                    return None,
+                PreviousWorldStateSection::Absent if body.is_none() => return None,
+                _ => {}
             }
             Some(RenderedWorldStateFragment::new(
-                "developer",
-                ("<environment_skills_discovery>", "</environment_skills_discovery>"),
-                body.clone(),
+                "developer", MARKERS, body.as_deref().unwrap_or(cleared_body),
             ))
         },
-    )
-    .with_budget_fallback(
-        json!({"status": status, "body": short_body}),
-        RenderedWorldStateFragment::new(
-            "developer",
-            ("<environment_skills_discovery>", "</environment_skills_discovery>"),
-            short_body,
-        ),
     );
-    if incomplete {
-        discovery = discovery.with_retained_fragment_matcher(move |role, text| {
-            role == "developer" && (text.contains(&retained_body) || text.contains(short_body))
-        });
+    if let Some(retained) = retained {
+        section = section
+            .with_retained_fragment_matcher(move |role, text| {
+                role == "developer" && (text.contains(&retained) || text.contains(DEFERRED_BODY))
+            })
+            .with_budget_fallback(
+                json!({"deferred": true}),
+                RenderedWorldStateFragment::new("developer", MARKERS, DEFERRED_BODY),
+            );
+    } else {
+        section = section.with_budget_fallback(
+            json!({"body": null}),
+            RenderedWorldStateFragment::new("developer", MARKERS, cleared_body),
+        );
     }
-    sections.push(discovery);
-    sections
+    section
 }
 
 pub(crate) fn executor_skills_world_state_section(

@@ -112,6 +112,8 @@ impl ParsedEnvironmentSkill {
 pub struct EnvironmentSkillLoadOutcome {
     pub skills: Vec<EnvironmentSkillMetadata>,
     pub warnings: Vec<String>,
+    /// The observed root could not establish its complete skill inventory or names.
+    pub discovery_incomplete: bool,
 }
 
 /// Discovers skills without converting environment-owned paths to host paths.
@@ -144,6 +146,7 @@ pub async fn load_environment_skills_from_root(
     )
     .await;
     tracing::Span::current().record("skill_count", discovery.skills.len());
+    outcome.discovery_incomplete = !discovery.warnings.is_empty();
     outcome.warnings.extend(discovery.warnings);
     if discovery.skills.is_empty() {
         return outcome;
@@ -179,6 +182,7 @@ pub async fn load_environment_skills_from_root(
         .collect::<Vec<_>>();
     let ((namespace_resolver, warnings), skill_results) =
         tokio::join!(namespace_resolver, skill_results);
+    outcome.discovery_incomplete |= !warnings.is_empty();
     outcome.warnings.extend(warnings);
 
     for (path, result) in skill_results {
@@ -204,9 +208,12 @@ pub async fn load_environment_skills_from_root(
                 outcome.skills.push(skill);
             }
             Ok(_) => {}
-            Err(message) => outcome.warnings.push(format!(
-                "Failed to load environment skill at {path}: {message}"
-            )),
+            Err(message) => {
+                outcome.discovery_incomplete = true;
+                outcome.warnings.push(format!(
+                    "Failed to load environment skill at {path}: {message}"
+                ));
+            }
         }
     }
     outcome.skills.sort_by(|left, right| {

@@ -46,10 +46,35 @@ pub struct UnixListener {
 
 impl UnixListener {
     /// Binds a new listener at `socket_path`.
+    ///
+    /// Use a private pathname, serialized against other writers during bind.
+    /// After success the caller is responsible for pathname cleanup.
     pub async fn bind(socket_path: impl AsRef<Path>) -> IoResult<Self> {
-        platform::bind_listener(socket_path.as_ref())
+        platform::bind_listener(socket_path.as_ref(), (), false)
             .await
-            .map(|inner| Self { inner })
+            .map(|(inner, _)| Self { inner })
+    }
+
+    /// Binds a named listener and returns the pinned file for pathname cleanup.
+    ///
+    /// The caller must hold admission against competing writers in the socket
+    /// directory. The blocking bind worker retains `admission_guard` until it
+    /// finishes initialization or rolls back an abandoned bind, so cancellation
+    /// cannot release admission while the worker is still claiming the path.
+    pub async fn bind_with_socket_file(
+        socket_path: impl AsRef<Path>,
+        admission_guard: impl Send + 'static,
+    ) -> IoResult<(Self, SocketFile)> {
+        let path = socket_path.as_ref();
+        if path.as_os_str().is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "a named socket path is required",
+            ));
+        }
+        let (inner, endpoint) = platform::bind_listener(path, admission_guard, true).await?;
+        let endpoint = endpoint.ok_or_else(|| std::io::Error::other("socket file was not pinned"))?;
+        Ok((Self { inner }, endpoint))
     }
 
     /// Accepts the next incoming stream.
@@ -106,8 +131,10 @@ mod platform {
     use std::os::windows::io::AsRawSocket;
     use std::os::windows::io::AsSocket;
     use std::os::windows::io::BorrowedSocket;
+    use std::os::windows::io::FromRawSocket;
     use std::path::Path;
     use std::pin::Pin;
+    use std::sync::OnceLock;
     use std::task::Context;
     use std::task::Poll;
     use std::task::ready;
@@ -119,6 +146,7 @@ mod platform {
     use tokio::task;
     use tokio_util::compat::Compat;
     use tokio_util::compat::FuturesAsyncReadCompatExt;
+    use windows_sys::Win32::Networking::WinSock;
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_TAG_INFO;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
@@ -135,11 +163,95 @@ mod platform {
 
     pub(super) struct Listener(Async<WindowsUnixListener>);
 
-    pub(super) async fn bind_listener(socket_path: &Path) -> IoResult<Listener> {
+    pub(super) async fn bind_listener(
+        socket_path: &Path,
+        admission_guard: impl Send + 'static,
+        require_socket_file: bool,
+    ) -> IoResult<(Listener, Option<super::SocketFile>)> {
         let socket_path = socket_path.to_path_buf();
-        let listener =
-            spawn_blocking_io(move || uds_windows::UnixListener::bind(socket_path)).await?;
-        Async::new(WindowsUnixListener::from(listener)).map(Listener)
+        let (pending, _admission_guard) = spawn_blocking_io(move || {
+            // Keep admission through rollback, including when the job's result
+            // is dropped instead of delivered. Tuple fields drop in order.
+            Ok((
+                PendingListener::bind(&socket_path, require_socket_file)?,
+                admission_guard,
+            ))
+        })
+        .await?;
+        Ok(pending.into_parts())
+    }
+
+    struct PendingListener {
+        // On abandonment close the listener before removing its rendezvous file.
+        listener: Async<WindowsUnixListener>,
+        endpoint: BindRollback,
+    }
+
+    impl PendingListener {
+        fn bind(socket_path: &Path, require_socket_file: bool) -> IoResult<Self> {
+            let (address, len) = socket_address(socket_path)?;
+            let socket = new_socket()?;
+            // SAFETY: new_socket returned a fresh socket and transfers its ownership here.
+            let listener = unsafe { uds_windows::UnixListener::from_raw_socket(socket as _) };
+            // SAFETY: listener owns the socket and address is initialized for len bytes.
+            let result = unsafe {
+                WinSock::bind(
+                    listener.as_raw_socket() as _,
+                    std::ptr::from_ref(&address).cast(),
+                    len,
+                )
+            };
+            if result == WinSock::SOCKET_ERROR {
+                return Err(winsock_error());
+            }
+
+            // Arm rollback before listen or async registration can fail. The
+            // startup admission owner excludes other binders until we pin the
+            // newly created generation. Never resolve the pathname for deletion.
+            let endpoint = if socket_path.as_os_str().is_empty() {
+                None
+            } else {
+                match super::SocketFile::open(socket_path) {
+                    Ok(endpoint) => Some(endpoint),
+                    // Preserve plain bind in directories that allow creating a
+                    // socket but not opening it with DELETE access.
+                    Err(error)
+                        if !require_socket_file && error.kind() == io::ErrorKind::PermissionDenied =>
+                    {
+                        None
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            let endpoint = BindRollback(endpoint);
+            // SAFETY: listener still owns the bound socket. Preserve uds_windows' backlog.
+            if unsafe { WinSock::listen(listener.as_raw_socket() as _, 128) } == WinSock::SOCKET_ERROR {
+                let error = winsock_error();
+                drop(listener);
+                return Err(error);
+            }
+            let listener = Async::new(WindowsUnixListener::from(listener))?;
+            Ok(Self { listener, endpoint })
+        }
+
+        fn into_parts(self) -> (Listener, Option<super::SocketFile>) {
+            let Self {
+                listener,
+                mut endpoint,
+            } = self;
+            // Successful bind transfers pathname cleanup to the caller.
+            (Listener(listener), endpoint.0.take())
+        }
+    }
+
+    struct BindRollback(Option<super::SocketFile>);
+
+    impl Drop for BindRollback {
+        fn drop(&mut self) {
+            if let Some(file) = self.0.take() {
+                let _ = file.remove();
+            }
+        }
     }
 
     impl Listener {
@@ -152,12 +264,106 @@ mod platform {
     }
 
     pub(super) async fn connect_stream(socket_path: &Path) -> IoResult<Stream> {
-        let socket_path = socket_path.to_path_buf();
-        let stream =
-            spawn_blocking_io(move || uds_windows::UnixStream::connect(socket_path)).await?;
-        Async::new(WindowsUnixStream::from(stream))
-            .map(FuturesAsyncReadCompatExt::compat)
-            .map(Stream)
+        let (address, len) = socket_address(socket_path)?;
+        let socket = new_socket()?;
+        // SAFETY: new_socket returned a fresh socket and transfers its ownership here.
+        let stream = unsafe { uds_windows::UnixStream::from_raw_socket(socket as _) };
+        stream.set_nonblocking(true)?;
+        // SAFETY: stream owns the socket and address is initialized for len bytes.
+        let result = unsafe {
+            WinSock::connect(
+                stream.as_raw_socket() as _,
+                std::ptr::from_ref(&address).cast(),
+                len,
+            )
+        };
+        let pending = result == WinSock::SOCKET_ERROR;
+        if pending {
+            let error = winsock_error();
+            if error.raw_os_error() != Some(WinSock::WSAEWOULDBLOCK) {
+                return Err(error);
+            }
+        }
+
+        // Start the connection before registering interest, as async-io does
+        // for TCP. The registered socket is owned by this future until success.
+        let stream = Async::new_nonblocking(WindowsUnixStream::from(stream))?;
+        if pending {
+            // Winsock signals both successful and failed connections.
+            stream.writable().await?;
+            if let Some(error) = stream.get_ref().take_error()? {
+                return Err(error);
+            }
+        }
+        Ok(Stream(stream.compat()))
+    }
+
+    fn socket_address(path: &Path) -> IoResult<(WinSock::SOCKADDR_UN, i32)> {
+        // Match uds_windows: Winsock AF_UNIX paths are NUL-terminated UTF-8,
+        // with the special zero-length path passed as an unnamed address.
+        let mut address = WinSock::SOCKADDR_UN {
+            sun_family: WinSock::AF_UNIX,
+            sun_path: [0; 108],
+        };
+        let bytes = path
+            .to_str()
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "path contains invalid characters")
+            })?
+            .as_bytes();
+        if bytes.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "paths may not contain interior null bytes",
+            ));
+        }
+        if bytes.len() >= address.sun_path.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path must be shorter than SUN_LEN",
+            ));
+        }
+        for (dst, byte) in address.sun_path.iter_mut().zip(bytes) {
+            *dst = *byte as i8;
+        }
+        let len = std::mem::offset_of!(WinSock::SOCKADDR_UN, sun_path)
+            + bytes.len()
+            + usize::from(!bytes.is_empty());
+        Ok((address, len as i32))
+    }
+
+    fn new_socket() -> IoResult<WinSock::SOCKET> {
+        // Keep a process-lifetime Winsock reference, as uds_windows does.
+        static STARTUP: OnceLock<i32> = OnceLock::new();
+        let result = *STARTUP.get_or_init(|| {
+            let mut data = std::mem::MaybeUninit::<WinSock::WSADATA>::uninit();
+            // SAFETY: WSAStartup writes to the supplied WSADATA storage.
+            unsafe { WinSock::WSAStartup(0x0202, data.as_mut_ptr()) }
+        });
+        if result != 0 {
+            return Err(io::Error::from_raw_os_error(result));
+        }
+        // SAFETY: Winsock is initialized. A null protocol pointer selects the default.
+        let socket = unsafe {
+            WinSock::WSASocketW(
+                i32::from(WinSock::AF_UNIX),
+                WinSock::SOCK_STREAM,
+                0,
+                std::ptr::null(),
+                0,
+                WinSock::WSA_FLAG_OVERLAPPED | WinSock::WSA_FLAG_NO_HANDLE_INHERIT,
+            )
+        };
+        if socket == WinSock::INVALID_SOCKET {
+            Err(winsock_error())
+        } else {
+            Ok(socket)
+        }
+    }
+
+    fn winsock_error() -> io::Error {
+        // SAFETY: WSAGetLastError reads the error of the calling thread.
+        io::Error::from_raw_os_error(unsafe { WinSock::WSAGetLastError() })
     }
 
     pub(super) async fn is_stale_socket_path(socket_path: &Path) -> IoResult<bool> {

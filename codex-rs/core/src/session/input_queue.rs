@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use tokio::sync::Mutex;
+use tokio::sync::Semaphore;
 use tokio::sync::watch;
 
 use super::input_receipts::UserInputIdentity;
@@ -140,6 +141,11 @@ pub(crate) struct InputQueue {
     agent_activity_tx: watch::Sender<InputQueueActivity>,
     startup_recovery_items: Mutex<TurnInputQueue>,
     mailbox: Mutex<MailboxState>,
+    // Bound receiver-owned writes before they can wait on the mailbox owner.
+    // Staging has its own ceiling: a full live queue can still recognize a
+    // retry or accept an in-place replacement, without unbounded waiters.
+    mailbox_staging_items: Arc<Semaphore>,
+    mailbox_staging_bytes: Arc<Semaphore>,
     max_pending_mailbox_communications: usize,
     max_seen_mailbox_communication_ids: usize,
     max_pending_turn_input_items: usize,
@@ -169,6 +175,9 @@ struct MailboxState {
     // owns both retry deduplication and outstanding delivery, without dual hashes.
     seen_communication_ids: HashMap<codex_protocol::ResponseItemId, bool>,
     seen_communication_id_order: VecDeque<codex_protocol::ResponseItemId>,
+    // Exact consumed identities, reconstructed from receiver-owned history
+    // on attach. Only IDs are retained; this does not hold queue capacity.
+    consumed_communication_ids: HashSet<codex_protocol::ResponseItemId>,
     // Retain revision watermarks after consumption, not just while mail is queued.
     progress_revisions: indexmap::IndexMap<(codex_protocol::AgentPath, codex_protocol::AgentPath, String, String), u64>,
     // Host validation scope bound to an identified follow-up at first mailbox
@@ -195,6 +204,8 @@ impl InputQueue {
             agent_activity_tx,
             startup_recovery_items: Mutex::new(TurnInputQueue::default()),
             mailbox: Mutex::new(MailboxState::default()),
+            mailbox_staging_items: Arc::new(Semaphore::new(MAX_PENDING_MAILBOX_COMMUNICATIONS)),
+            mailbox_staging_bytes: Arc::new(Semaphore::new(MAX_PENDING_TURN_INPUT_BYTES)),
             max_pending_mailbox_communications: MAX_PENDING_MAILBOX_COMMUNICATIONS,
             max_seen_mailbox_communication_ids: MAX_SEEN_MAILBOX_COMMUNICATION_IDS,
             max_pending_turn_input_items: MAX_PENDING_TURN_INPUT_ITEMS,
@@ -385,27 +396,9 @@ impl InputQueue {
 
     pub(super) async fn enqueue_mailbox_communication_with_origin(
         self: &Arc<Self>,
-        communication: InterAgentCommunication,
-        validation_origin: Option<(String, String)>,
-        task_message: Option<MailboxTaskMessage>,
-    ) -> Result<bool, codex_protocol::error::CodexErr> {
-        // Parked and live sends both retain admission custody if the observer
-        // leaves between durable publication and in-memory insertion.
-        let queue = Arc::clone(self);
-        tokio::spawn(async move {
-            queue
-                .admit_mailbox_communication(communication, validation_origin, task_message)
-                .await
-        })
-        .await
-        .map_err(io::Error::other)?
-    }
-
-    async fn admit_mailbox_communication(
-        &self,
         mut communication: InterAgentCommunication,
         validation_origin: Option<(String, String)>,
-        task_message: Option<MailboxTaskMessage>,
+        mut task_message: Option<MailboxTaskMessage>,
     ) -> Result<bool, codex_protocol::error::CodexErr> {
         if let Some(progress) = &communication.progress
             && (communication.trigger_turn || communication.id.is_none()
@@ -417,18 +410,75 @@ impl InputQueue {
                 "progress requires an identified, queue-only snapshot with nonempty task_id/attempt_id (at most 256 bytes) and an exact JavaScript integer revision".into(),
             ));
         }
-        let full_error = || codex_protocol::error::CodexErr::InvalidRequest(format!(
+        let staging_full = || codex_protocol::error::CodexErr::InvalidRequest(
+            "session mailbox admission backlog is full; retry after pending admissions finish".into(),
+        );
+        let item_permit = Arc::clone(&self.mailbox_staging_items)
+            .try_acquire_owned()
+            .map_err(|_| staging_full())?;
+        let bytes = serialized_size(&communication);
+        let staged_bytes = if bytes > self.max_pending_turn_input_bytes {
+            // Oversized mail can still acknowledge an already seen ID or a
+            // superseded progress revision. None of those paths reads the
+            // body or applies admission effects, so do not stage that body.
+            communication.content = String::new();
+            communication.encrypted_content = None;
+            communication.internal_chat_message_metadata_passthrough = None;
+            communication.other_recipients = Vec::new();
+            task_message = None;
+            serialized_size(&communication)
+        } else {
+            bytes
+        };
+        if staged_bytes > self.max_pending_turn_input_bytes {
+            return Err(self.mailbox_full_error());
+        }
+        let byte_permit = Arc::clone(&self.mailbox_staging_bytes)
+            .try_acquire_many_owned(u32::try_from(staged_bytes).map_err(|_| staging_full())?)
+            .map_err(|_| staging_full())?;
+        // Parked and live sends both retain admission custody if the observer
+        // leaves between durable publication and in-memory insertion.
+        let queue = Arc::clone(self);
+        tokio::spawn(async move {
+            let (_item_permit, _byte_permit) = (item_permit, byte_permit);
+            queue
+                .admit_mailbox_communication(communication, bytes, validation_origin, task_message)
+                .await
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    fn mailbox_full_error(&self) -> codex_protocol::error::CodexErr {
+        codex_protocol::error::CodexErr::InvalidRequest(format!(
             "session mailbox is full ({} messages or {} bytes); retry after messages are consumed",
             self.max_pending_mailbox_communications, self.max_pending_turn_input_bytes
-        ));
+        ))
+    }
+
+    async fn admit_mailbox_communication(
+        &self,
+        mut communication: InterAgentCommunication,
+        mut bytes: usize,
+        validation_origin: Option<(String, String)>,
+        task_message: Option<MailboxTaskMessage>,
+    ) -> Result<bool, codex_protocol::error::CodexErr> {
         let mut mailbox = self.mailbox.lock().await;
         if mailbox.storage.is_some() && communication.id.is_none() {
-            communication.id = Some(codex_protocol::ResponseItemId::new("mail"));
+            let id = codex_protocol::ResponseItemId::new("mail");
+            // Count the newly serialized optional field without serializing
+            // the unchanged payload again under the mailbox owner.
+            bytes = bytes.saturating_add(b",\"id\":".len() + serialized_size(&id));
+            communication.id = Some(id);
         }
         if communication
             .id
             .as_ref()
-            .is_some_and(|id| mailbox.seen_communication_ids.contains_key(id))
+            .is_some_and(|id| {
+                mailbox.seen_communication_ids.contains_key(id)
+                    || mailbox.consumed_communication_ids.contains(id)
+                    || mailbox.storage.as_ref().is_some_and(|storage| storage.reclamation_is_deferred(id))
+            })
         {
             if let Some(storage) = &mut mailbox.storage {
                 storage.confirm_current().await?;
@@ -447,7 +497,6 @@ impl InputQueue {
             }
             return Ok(false);
         }
-        let bytes = serialized_size(&communication);
         let progress_query = communication.progress.as_ref().map(|progress| ProgressQuery {
             author: &communication.author, recipient: &communication.recipient,
             task: &progress.task_id, attempt: &progress.attempt_id,
@@ -484,12 +533,12 @@ impl InputQueue {
         if (replace.is_none() && mailbox.pending_mails.len() >= self.max_pending_mailbox_communications)
             || mailbox.bytes.saturating_sub(removed_bytes).saturating_add(bytes) > self.max_pending_turn_input_bytes
         {
-            return Err(full_error());
+            return Err(self.mailbox_full_error());
         }
         let replaced_id = replace.and_then(|index| mailbox.pending_mails[index].0.id.clone());
         let mut parent_sync_error = None;
         if let Some(storage) = &mut mailbox.storage {
-            let mut next = storage.snapshot.clone();
+            let mut next = storage.snapshot_for_update();
             if let Some(id) = &replaced_id {
                 next.pending.retain(|mail| mail.id.as_ref() != Some(id));
                 next.superseded.push_back(id.clone());
@@ -582,7 +631,7 @@ impl InputQueue {
         let mut mailbox = self.mailbox.lock().await;
         let mut storage = MailboxStorage::load(home, id, owner, rollout, needs_materialization).await?;
         let same_generation = mailbox.storage.as_ref().is_some_and(|old| old.same_generation(&storage));
-        let recorded = storage.recorded_ids(rollout_path).await?;
+        let (recorded, consumed) = storage.recorded_ids(rollout_path).await?;
         let was_recorded = |mail: &InterAgentCommunication| {
             mail.id.as_ref().is_some_and(|id| recorded.contains(id))
         };
@@ -637,6 +686,7 @@ impl InputQueue {
                 mailbox.validation_origins.remove(id);
             }
         }
+        mailbox.consumed_communication_ids.extend(consumed);
         mailbox.storage = Some(storage);
         Ok(())
     }
@@ -669,18 +719,21 @@ impl InputQueue {
     pub(super) async fn acknowledge_mailbox_communication(&self, communication: &InterAgentCommunication) {
         let mut mailbox = self.mailbox.lock().await;
         if let Some(id) = &communication.id {
+            if communication.progress.is_none() {
+                mailbox.consumed_communication_ids.insert(id.clone());
+            }
             if let Some(storage) = &mut mailbox.storage {
-                let mut next = storage.snapshot.clone();
-                next.pending.retain(|mail| mail.id.as_ref() != Some(id));
-                if next.pending.len() != storage.snapshot.pending.len() {
+                storage.defer_reclamation(id);
+                if storage.has_reclamation_debt() {
+                    let next = storage.snapshot_for_update();
                     match storage.save(next).await {
                         Ok(MailboxSaveOutcome::Durable) => {}
                         Ok(MailboxSaveOutcome::InstalledWithoutParentSync(error)) => {
                             tracing::warn!(%error, "mailbox reclamation installed without confirmed parent sync");
                         }
                         Err(error) => {
-                            // The durable receiver item will reconcile this
-                            // envelope on restart; never append it again.
+                            // The receiver record is already durable. Retry
+                            // removal on a later save of this storage generation.
                             tracing::warn!(%error, "mailbox envelope reclamation deferred");
                         }
                     }
@@ -692,84 +745,94 @@ impl InputQueue {
         compact_seen_mailbox_ids(&mut mailbox, self.max_seen_mailbox_communication_ids);
     }
 
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "Read recovered input and mailbox input as one snapshot in recovery -> mailbox lock order"
-    )]
+    // Observe both queues atomically when the caller needs both. If a
+    // persistence operation owns the mailbox, wait without pinning recovery:
+    // steering and injection also need recovery and may hold the active turn.
+    async fn observe_recovery_and_mailbox<T>(
+        &self,
+        from_recovery: impl Fn(&TurnInputQueue) -> Option<T>,
+        from_both: impl FnOnce(&TurnInputQueue, &MailboxState) -> T,
+    ) -> T {
+        loop {
+            {
+                let recovered = self.startup_recovery_items.lock().await;
+                if let Some(observed) = from_recovery(&recovered) {
+                    return observed;
+                }
+                if let Ok(mailbox) = self.mailbox.try_lock() {
+                    return from_both(&recovered, &mailbox);
+                }
+            }
+            // Use our fair turn at the mailbox lock even if more writers are
+            // queued. Try recovery without waiting in reverse lock order.
+            let mailbox = self.mailbox.lock().await;
+            if let Ok(recovered) = self.startup_recovery_items.try_lock() {
+                return from_recovery(&recovered).unwrap_or_else(|| from_both(&recovered, &mailbox));
+            }
+        }
+    }
+
     pub(crate) async fn has_pending_mailbox_items(&self) -> bool {
-        let recovered = self.startup_recovery_items.lock().await;
-        recovered
-            .iter()
-            .any(|item| matches!(item, TurnInput::InterAgentCommunication(_)))
-            || !self.mailbox.lock().await.pending_mails.is_empty()
+        self.observe_recovery_and_mailbox(
+            |recovered| {
+                recovered
+                    .iter()
+                    .any(|item| matches!(item, TurnInput::InterAgentCommunication(_)))
+                    .then_some(true)
+            },
+            |_, mailbox| !mailbox.pending_mails.is_empty(),
+        )
+        .await
     }
 
     /// Authors of queued mail, recovered input first, without consuming it.
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "Read recovered input and mailbox input as one snapshot in recovery -> mailbox lock order"
-    )]
     pub(crate) async fn pending_mailbox_authors(&self) -> Vec<codex_protocol::AgentPath> {
-        let recovered = self.startup_recovery_items.lock().await;
-        let mut authors = recovered
-            .iter()
-            .filter_map(|item| match item {
-                TurnInput::InterAgentCommunication(mail) => Some(mail.author.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        authors.extend(
-            self.mailbox
-                .lock()
-                .await
-                .pending_mails
-                .iter()
-                .map(|(mail, _)| mail.author.clone()),
-        );
-        authors
+        self.observe_recovery_and_mailbox(
+            |_| None,
+            |recovered, mailbox| {
+                recovered
+                    .iter()
+                    .filter_map(|item| match item {
+                        TurnInput::InterAgentCommunication(mail) => Some(mail.author.clone()),
+                        _ => None,
+                    })
+                    .chain(mailbox.pending_mails.iter().map(|(mail, _)| mail.author.clone()))
+                    .collect()
+            },
+        )
+        .await
     }
 
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "Read recovered input and mailbox input as one snapshot in recovery -> mailbox lock order"
-    )]
     pub(crate) async fn has_trigger_turn_mailbox_items(&self) -> bool {
-        let recovered = self.startup_recovery_items.lock().await;
-        recovered.iter().any(
-            |item| matches!(item, TurnInput::InterAgentCommunication(mail) if mail.can_start_turn()),
-        ) || self
-            .mailbox
-            .lock()
-            .await
-            .pending_mails
-            .iter()
-            .any(|(mail, _)| mail.can_start_turn())
+        self.observe_recovery_and_mailbox(
+            |recovered| {
+                recovered
+                    .iter()
+                    .any(|item| matches!(item, TurnInput::InterAgentCommunication(mail) if mail.can_start_turn()))
+                    .then_some(true)
+            },
+            |_, mailbox| mailbox.pending_mails.iter().any(|(mail, _)| mail.can_start_turn()),
+        )
+        .await
     }
 
     /// Whether recovered input should start a new turn once the current turn releases its
     /// terminal fence. User input was already accepted as turn work, while mailbox input still
     /// honors its explicit `trigger_turn` policy.
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "Read recovered input and mailbox input as one snapshot in recovery -> mailbox lock order"
-    )]
     pub(crate) async fn has_pending_turn_start_work(&self) -> bool {
-        let recovered = self.startup_recovery_items.lock().await;
-        recovered.iter().any(|item| {
-            matches!(
-                item,
-                TurnInput::UserInput { content, .. } if !content.is_empty()
-            ) || matches!(
-                item,
-                TurnInput::InterAgentCommunication(mail) if mail.can_start_turn()
-            )
-        }) || self
-            .mailbox
-            .lock()
-            .await
-            .pending_mails
-            .iter()
-            .any(|(mail, _)| mail.can_start_turn())
+        self.observe_recovery_and_mailbox(
+            |recovered| {
+                recovered
+                    .iter()
+                    .any(|item| {
+                        matches!(item, TurnInput::UserInput { content, .. } if !content.is_empty())
+                            || matches!(item, TurnInput::InterAgentCommunication(mail) if mail.can_start_turn())
+                    })
+                    .then_some(true)
+            },
+            |_, mailbox| mailbox.pending_mails.iter().any(|(mail, _)| mail.can_start_turn()),
+        )
+        .await
     }
 
     /// Restores already-admitted input owned by a taskless startup placeholder
@@ -1040,18 +1103,26 @@ impl InputQueue {
         pending_work_start: bool,
         select_validation_origin: bool,
     ) -> Option<TransferredStartupInput> {
-        let active = active_turn.lock().await;
-        let turn = active.as_ref().filter(|turn| {
-            turn.task.is_none()
-                && turn.terminal.is_none()
-                && Arc::ptr_eq(&turn.turn_state, expected_turn_state)
-        })?;
-        let mut recovered = self.startup_recovery_items.lock().await;
-        let mut turn_state = turn.turn_state.lock().await;
-        let mut mailbox = if turn_state.accepts_mailbox_delivery_for_current_turn() {
-            Some(self.mailbox.lock().await)
-        } else {
-            None
+        let (_active, mut recovered, mut turn_state, mut mailbox) = loop {
+            {
+                let active = active_turn.lock().await;
+                active.as_ref().filter(|turn| {
+                    turn.task.is_none()
+                        && turn.terminal.is_none()
+                        && Arc::ptr_eq(&turn.turn_state, expected_turn_state)
+                })?;
+                let recovered = self.startup_recovery_items.lock().await;
+                let turn_state = expected_turn_state.lock().await;
+                if !turn_state.accepts_mailbox_delivery_for_current_turn() {
+                    break (active, recovered, turn_state, None);
+                }
+                if let Ok(mailbox) = self.mailbox.try_lock() {
+                    break (active, recovered, turn_state, Some(mailbox));
+                }
+            }
+            // Leave the reservation interruptible while a durable write owns
+            // the mailbox. Verify the exact reservation again before transfer.
+            drop(self.mailbox.lock().await);
         };
 
         // Keep accepted items in their owning queues until every lock is held.
@@ -1157,18 +1228,22 @@ impl InputQueue {
                 .map(turn_input_size_bytes)
                 .fold(0usize, usize::saturating_add),
         };
-        let mut recovered = self.startup_recovery_items.lock().await;
-        let mut turn = match state {
-            Some(state) => Some(state.lock().await),
-            None => None,
+        let (mut recovered, mut turn, mut mailbox) = loop {
+            {
+                let recovered = self.startup_recovery_items.lock().await;
+                let turn = match state {
+                    Some(state) => Some(state.lock().await),
+                    None => None,
+                };
+                if turn.as_ref().is_some_and(|turn| !turn.accepts_mailbox_delivery_for_current_turn()) {
+                    return Vec::new();
+                }
+                if let Ok(mailbox) = self.mailbox.try_lock() {
+                    break (recovered, turn, mailbox);
+                }
+            }
+            drop(self.mailbox.lock().await);
         };
-        if turn
-            .as_ref()
-            .is_some_and(|turn| !turn.accepts_mailbox_delivery_for_current_turn())
-        {
-            return Vec::new();
-        }
-        let mut mailbox = self.mailbox.lock().await;
         let take_owned_mail = |source: &mut TurnInputQueue, output: &mut TurnInputQueue| {
             let mut admitted_items = initial_input.len().saturating_add(output.items.len());
             let mut admitted_bytes = output.bytes;
@@ -1226,6 +1301,27 @@ impl InputQueue {
             turn.input_in_flight.extend(output.items.iter().cloned());
         }
         output.items
+    }
+
+    /// Apply the same per-batch bound when a public injection records
+    /// directly into idle history instead of entering the active queue.
+    pub(crate) fn check_response_item_batch(
+        &self,
+        items: &[ResponseItem],
+    ) -> Result<(), PendingInputAdmissionError> {
+        if items.len() > self.max_pending_turn_input_items
+            || items
+                .iter()
+                .map(serialized_size)
+                .fold(0usize, usize::saturating_add)
+                > self.max_pending_turn_input_bytes
+        {
+            return Err(PendingInputAdmissionError {
+                max_items: self.max_pending_turn_input_items,
+                max_bytes: self.max_pending_turn_input_bytes,
+            });
+        }
+        Ok(())
     }
 
     fn check_pending_turn_input_capacity(
@@ -1296,20 +1392,24 @@ impl InputQueue {
         // Acquire every required queue before removing accepted input. Cancellation while
         // waiting for any lock must leave all input available to the next consumer.
         // Match active-turn injection's active -> recovery -> turn-state lock order.
-        let mut recovered = self.startup_recovery_items.lock().await;
-        let mut turn_state = match state {
-            Some(state) => Some(state.lock().await),
-            None => None,
-        };
-        let accepts_mailbox_delivery = turn_state
-            .as_ref()
-            .is_none_or(|state| state.accepts_mailbox_delivery_for_current_turn());
-        let mut mailbox = if accepts_mailbox_delivery {
-            Some(self.mailbox.lock().await)
-        } else {
-            None
+        let (mut recovered, mut turn_state, mut mailbox) = loop {
+            {
+                let recovered = self.startup_recovery_items.lock().await;
+                let turn_state = match state {
+                    Some(state) => Some(state.lock().await),
+                    None => None,
+                };
+                if turn_state.as_ref().is_some_and(|state| !state.accepts_mailbox_delivery_for_current_turn()) {
+                    break (recovered, turn_state, None);
+                }
+                if let Ok(mailbox) = self.mailbox.try_lock() {
+                    break (recovered, turn_state, Some(mailbox));
+                }
+            }
+            drop(self.mailbox.lock().await);
         };
 
+        let accepts_mailbox_delivery = mailbox.is_some();
         let mut input = if mailbox.is_some() {
             std::mem::take(&mut *recovered)
         } else {

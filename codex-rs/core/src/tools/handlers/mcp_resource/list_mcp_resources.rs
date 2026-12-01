@@ -15,7 +15,6 @@ use super::ListResourcesArgs;
 use super::ListResourcesPayload;
 use super::canonical_all_list_resources;
 use super::canonical_single_list_resources;
-use super::ensure_cursor_has_server;
 use super::ensure_model_can_access_mcp_server;
 use super::execute_resource_call;
 use super::list_mcp_server_page;
@@ -97,13 +96,17 @@ impl ListMcpResourcesHandler {
             validate_optional_opaque_selector("stop_after_uri_prefix", stop_after_uri_prefix)?;
         let args: ListResourcesArgs = parse_args_with_default(selectors)?;
         let args = args.normalize()?;
-        ensure_cursor_has_server(args.server.as_deref(), args.cursor.as_deref())?;
         if stop_after_uri_prefix.is_some()
             && (args.server.is_none() || args.cursor.is_some() || kind == ResourceListKind::Templates)
         {
             return Err(super::settled_recovery_failure(FunctionCallError::RespondToModel(
                 "stop_after_uri_prefix requires a server and can only list concrete resources without a cursor"
                     .to_string(),
+            )));
+        }
+        if stop_after_uri_prefix.is_some() && args.page_only {
+            return Err(super::settled_recovery_failure(FunctionCallError::RespondToModel(
+                "stop_after_uri_prefix cannot be combined with page_only".to_string(),
             )));
         }
         if kind == ResourceListKind::Templates {
@@ -122,7 +125,11 @@ impl ListMcpResourcesHandler {
         let turn = std::sync::Arc::clone(&step_context.turn);
         let manager = step_context.mcp.manager();
 
-        let ListResourcesArgs { server, cursor } = args;
+        let ListResourcesArgs {
+            server,
+            cursor,
+            page_only,
+        } = args;
 
         let invocation = McpInvocation {
             server: server.clone().unwrap_or_else(|| "codex".to_string()),
@@ -142,6 +149,7 @@ impl ListMcpResourcesHandler {
                     ensure_model_can_access_mcp_server(turn.as_ref(), &server_name)?;
                     let result = list_mcp_server_page(
                         cursor.clone(),
+                        page_only,
                         || async {
                             let collection = if let Some(prefix) = stop_after_uri_prefix.as_deref() {
                                 manager

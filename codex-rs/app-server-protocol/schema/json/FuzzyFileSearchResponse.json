@@ -1,6 +1,17 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
+    "FuzzyFileSearchIncompletenessReason": {
+      "enum": [
+        "walkLimit",
+        "traversalError",
+        "ignoreFileError",
+        "unsupportedPath",
+        "cancelled",
+        "skippedEmptyQuery"
+      ],
+      "type": "string"
+    },
     "FuzzyFileSearchMatchType": {
       "enum": [
         "file",
@@ -56,6 +67,16 @@
         "$ref": "#/definitions/FuzzyFileSearchResult"
       },
       "type": "array"
+    },
+    "incompletenessReasons": {
+      "description": "Known reasons for an incomplete terminal result. If walkComplete is false and reasons are absent, the cause is unknown.",
+      "items": {
+        "$ref": "#/definitions/FuzzyFileSearchIncompletenessReason"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
     },
     "scannedFileCount": {
       "default": 0,

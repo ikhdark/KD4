@@ -8,8 +8,7 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
-// Bound memory used while checking existing rules before an append.
-const MAX_POLICY_FILE_BYTES: u64 = 64 * 1024 * 1024;
+use crate::parser::MAX_POLICY_FILE_BYTES;
 
 #[derive(Debug, Error)]
 pub enum AmendError {
@@ -87,7 +86,7 @@ fn append_rule_line(policy_path: &Path, rule: &str) -> Result<(), AmendError> {
     } else {
         dir
     };
-    match std::fs::create_dir(dir) {
+    match std::fs::create_dir_all(dir) {
         Ok(()) => {}
         Err(ref source) if source.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(source) => {

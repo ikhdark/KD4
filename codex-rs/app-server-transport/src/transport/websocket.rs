@@ -31,11 +31,13 @@ use futures::StreamExt;
 use owo_colors::OwoColorize;
 use owo_colors::Stream;
 use owo_colors::Style;
+use std::future::Future;
 use std::io::Result as IoResult;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::Duration;
 use tokio::time::timeout;
@@ -52,6 +54,8 @@ use tracing::warn;
 // Eight internal-channel bursts; saturation disconnects only the slow client.
 const WEBSOCKET_OUTBOUND_CHANNEL_CAPACITY: usize = 8 * CHANNEL_CAPACITY;
 const WEBSOCKET_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+// Bound each sink operation; idle sockets without writes are unaffected.
+const WEBSOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_WEBSOCKET_BATCH_MESSAGES: usize = 64;
 const WEBSOCKET_BATCH_TARGET_BYTES: usize = 64 * 1024;
 const _: () = assert!(WEBSOCKET_OUTBOUND_CHANNEL_CAPACITY > CHANNEL_CAPACITY);
@@ -267,19 +271,24 @@ pub(crate) async fn run_websocket_connection<M, SinkError, StreamError>(
         return;
     }
 
-    let (writer_control_tx, writer_control_rx) =
-        mpsc::channel::<WebSocketControl>(CHANNEL_CAPACITY);
+    // One ping signal is enough to flush tungstenite's pending automatic pong.
+    // A close reply is separate and never waits behind that signal.
+    let (ping_flush_tx, ping_flush_rx) = mpsc::channel(1);
+    let (close_tx, close_rx) = oneshot::channel();
     let mut outbound_task = AbortOnDropHandle::new(tokio::spawn(run_websocket_outbound_loop(
         websocket_writer,
         writer_rx,
-        writer_control_rx,
+        ping_flush_rx,
+        close_rx,
+        connection_id,
         disconnect_token.clone(),
     )));
     let mut inbound_task = AbortOnDropHandle::new(tokio::spawn(run_websocket_inbound_loop(
         websocket_reader,
         transport_event_tx.clone(),
         writer_tx_for_reader,
-        writer_control_tx,
+        ping_flush_tx,
+        close_tx,
         connection_id,
         disconnect_token.clone(),
     )));
@@ -378,15 +387,31 @@ impl AppServerWebSocketMessage for TungsteniteWebSocketMessage {
     }
 }
 
-enum WebSocketControl {
-    Flush,
-    FlushClose,
+async fn websocket_write_succeeded<E>(
+    write: impl Future<Output = Result<(), E>>,
+    connection_id: ConnectionId,
+    operation: &'static str,
+) -> bool {
+    match timeout(WEBSOCKET_WRITE_TIMEOUT, write).await {
+        Ok(result) => result.is_ok(),
+        Err(_) => {
+            // A partial or buffered write may already have reached the peer.
+            // Retire this writer without acknowledging or retrying the frame.
+            warn!(
+                ?connection_id,
+                operation, "websocket write deadline expired"
+            );
+            false
+        }
+    }
 }
 
 async fn run_websocket_outbound_loop<M, SinkError>(
     websocket_writer: impl futures::sink::Sink<M, Error = SinkError> + Send + 'static,
     mut writer_rx: mpsc::Receiver<QueuedOutgoingMessage>,
-    mut writer_control_rx: mpsc::Receiver<WebSocketControl>,
+    mut ping_flush_rx: mpsc::Receiver<()>,
+    mut close_rx: oneshot::Receiver<()>,
+    connection_id: ConnectionId,
     disconnect_token: CancellationToken,
 ) where
     M: AppServerWebSocketMessage + Send + 'static,
@@ -394,83 +419,96 @@ async fn run_websocket_outbound_loop<M, SinkError>(
 {
     tokio::pin!(websocket_writer);
     'writer: loop {
-        tokio::select! {
+        let queued_message = tokio::select! {
             biased;
-            _ = disconnect_token.cancelled() => {
+            _ = disconnect_token.cancelled() => break,
+            close = &mut close_rx => {
+                if close.is_ok() {
+                    let _ = timeout(WEBSOCKET_CLOSE_TIMEOUT, websocket_writer.flush()).await;
+                }
                 break;
             }
-            message = writer_control_rx.recv() => {
-                let Some(message) = message else {
+            ping = ping_flush_rx.recv() => {
+                if ping.is_none()
+                    || !websocket_write_succeeded(websocket_writer.flush(), connection_id, "pong flush").await
+                {
                     break;
-                };
-                match message {
-                    WebSocketControl::Flush => {
-                        if websocket_writer.flush().await.is_err() {
-                            break;
-                        }
-                    }
-                    WebSocketControl::FlushClose => {
-                        let _ = websocket_writer.flush().await;
-                        break;
-                    }
                 }
-            }
-            queued_message = writer_rx.recv() => {
-                let Some(mut queued_message) = queued_message else {
-                    break;
-                };
-                let mut batch_bytes = 0;
-                let mut write_complete_tx = None;
-                let mut delivery_credits = Vec::new();
-                for index in 0..MAX_WEBSOCKET_BATCH_MESSAGES {
-                    let flush_boundary = !queued_message.message.can_batch();
-                    let encoded = queued_message.encoded_json.take();
-                    let json = match encoded {
-                        Some(mut encoded) => {
-                            delivery_credits.extend(encoded.delivery_credit.take());
-                            if encoded.streamed_len.is_some() {
-                                serialize_outgoing_message(queued_message.message)
-                            } else {
-                                String::from_utf8(encoded.bytes).ok()
-                            }
-                        }
-                        None => serialize_outgoing_message(queued_message.message),
-                    };
-                    if let Some(json) = json {
-                        batch_bytes += json.len();
-                        if websocket_writer.feed(M::text(json)).await.is_err() {
-                            break 'writer;
-                        }
-                        write_complete_tx = queued_message.write_complete_tx;
-                    }
-                    if disconnect_token.is_cancelled() {
-                        break 'writer;
-                    }
-                    // Coalesce only already queued deltas, without a timer. Lifecycle,
-                    // readiness and error events flush before any later output.
-                    if flush_boundary
-                        || write_complete_tx.is_some()
-                        || batch_bytes >= WEBSOCKET_BATCH_TARGET_BYTES
-                        || index + 1 == MAX_WEBSOCKET_BATCH_MESSAGES
-                        || !writer_control_rx.is_empty()
-                    {
-                        break;
-                    }
-                    match writer_rx.try_recv() {
-                        Ok(next) => queued_message = next,
-                        Err(_) => break,
-                    }
-                }
-                if batch_bytes == 0 {
+                if disconnect_token.is_cancelled() || !close_rx.is_empty() {
                     continue;
                 }
-                if websocket_writer.flush().await.is_err() {
-                    break;
-                }
-                if let Some(write_complete_tx) = write_complete_tx {
-                    let _ = write_complete_tx.send(std::time::Instant::now());
+                // Give ready application output a turn before another ping.
+                // This is a fixed burst bound, not probabilistic select fairness.
+                match writer_rx.try_recv() {
+                    Ok(queued_message) => Some(queued_message),
+                    Err(mpsc::error::TryRecvError::Empty) => continue,
+                    Err(mpsc::error::TryRecvError::Disconnected) => break,
                 }
             }
+            queued_message = writer_rx.recv() => queued_message,
+        };
+        let Some(mut queued_message) = queued_message else {
+            break;
+        };
+        let mut batch_bytes = 0;
+        let mut write_complete_tx = None;
+        let mut delivery_credits = Vec::new();
+        for index in 0..MAX_WEBSOCKET_BATCH_MESSAGES {
+            let flush_boundary = !queued_message.message.can_batch();
+            let encoded = queued_message.encoded_json.take();
+            let json = match encoded {
+                Some(mut encoded) => {
+                    delivery_credits.extend(encoded.delivery_credit.take());
+                    if encoded.streamed_len.is_some() {
+                        serialize_outgoing_message(queued_message.message)
+                    } else {
+                        String::from_utf8(encoded.bytes).ok()
+                    }
+                }
+                None => serialize_outgoing_message(queued_message.message),
+            };
+            if let Some(json) = json {
+                batch_bytes += json.len();
+                if !websocket_write_succeeded(
+                    websocket_writer.feed(M::text(json)),
+                    connection_id,
+                    "application feed",
+                )
+                .await
+                {
+                    break 'writer;
+                }
+                write_complete_tx = queued_message.write_complete_tx;
+            }
+            if disconnect_token.is_cancelled() {
+                break 'writer;
+            }
+            // Coalesce only already queued deltas, without a timer. Lifecycle,
+            // readiness and error events flush before any later output.
+            if flush_boundary
+                || write_complete_tx.is_some()
+                || batch_bytes >= WEBSOCKET_BATCH_TARGET_BYTES
+                || index + 1 == MAX_WEBSOCKET_BATCH_MESSAGES
+                || !ping_flush_rx.is_empty()
+                || !close_rx.is_empty()
+            {
+                break;
+            }
+            match writer_rx.try_recv() {
+                Ok(next) => queued_message = next,
+                Err(_) => break,
+            }
+        }
+        if batch_bytes == 0 {
+            continue;
+        }
+        if !websocket_write_succeeded(websocket_writer.flush(), connection_id, "application flush")
+            .await
+        {
+            break;
+        }
+        if let Some(write_complete_tx) = write_complete_tx {
+            let _ = write_complete_tx.send(std::time::Instant::now());
         }
     }
 }
@@ -479,7 +517,8 @@ async fn run_websocket_inbound_loop<M, StreamError>(
     websocket_reader: impl futures::stream::Stream<Item = Result<M, StreamError>> + Send + 'static,
     transport_event_tx: ControlReserveSender<TransportEvent>,
     writer_tx_for_reader: mpsc::Sender<QueuedOutgoingMessage>,
-    writer_control_tx: mpsc::Sender<WebSocketControl>,
+    ping_flush_tx: mpsc::Sender<()>,
+    close_tx: oneshot::Sender<()>,
     connection_id: ConnectionId,
     disconnect_token: CancellationToken,
 ) -> bool
@@ -510,24 +549,14 @@ where
                         Some(IncomingWebSocketMessage::Text(_)) => {}
                         Some(IncomingWebSocketMessage::Ping) => {
                             // Both transports queue an automatic pong while reading.
-                            match writer_control_tx.try_send(WebSocketControl::Flush) {
-                                Ok(()) => {}
-                                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
-                                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                                    // A queued flush already drains the automatic pong.
-                                    // Coalesce redundant requests while the writer is busy.
-                                }
+                            match ping_flush_tx.try_send(()) {
+                                Ok(()) | Err(mpsc::error::TrySendError::Full(())) => {}
+                                Err(mpsc::error::TrySendError::Closed(())) => break,
                             }
                         }
                         Some(IncomingWebSocketMessage::Pong) => {}
                         Some(IncomingWebSocketMessage::Close) => {
-                            // Close intent is not another coalescible ping flush.
-                            // The supervisor's grace deadline bounds this wait too.
-                            return tokio::select! {
-                                biased;
-                                _ = disconnect_token.cancelled() => false,
-                                result = timeout(WEBSOCKET_CLOSE_TIMEOUT, writer_control_tx.send(WebSocketControl::FlushClose)) => matches!(result, Ok(Ok(()))),
-                            };
+                            return !disconnect_token.is_cancelled() && close_tx.send(()).is_ok();
                         }
                         Some(IncomingWebSocketMessage::Binary) => {
                             warn!("dropping unsupported binary websocket message");

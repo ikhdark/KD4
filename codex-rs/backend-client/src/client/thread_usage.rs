@@ -28,10 +28,10 @@ pub struct ThreadUsageBreakdownGroup {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct ThreadUsage {
     pub thread_id: String,
-    pub estimated_usage_credits_micros: i64,
+    pub estimated_usage_credits_micros: Option<i64>,
     pub estimated_usage_usd_micros: Option<i64>,
-    #[serde(default)]
-    pub groups: Vec<ThreadUsageBreakdownGroup>,
+    /// `None` means the breakdown is unavailable; an empty list was explicitly returned.
+    pub groups: Option<Vec<ThreadUsageBreakdownGroup>>,
 }
 
 #[derive(Serialize)]
@@ -41,16 +41,7 @@ struct ThreadUsageQueryRequest<'a> {
 
 #[derive(Deserialize)]
 struct ThreadUsageQueryResponse {
-    threads: Vec<ThreadUsageEstimate>,
-}
-
-// Preserve unavailable rows until all returned IDs have been validated.
-#[derive(Deserialize)]
-struct ThreadUsageEstimate {
-    thread_id: String,
-    estimated_usage_credits_micros: Option<i64>,
-    estimated_usage_usd_micros: Option<i64>,
-    groups: Option<Vec<ThreadUsageBreakdownGroup>>,
+    threads: Vec<ThreadUsage>,
 }
 
 impl Client {
@@ -65,7 +56,7 @@ impl Client {
             })
     }
 
-    /// Reads at most 100 distinct threads; omitted results are unavailable, not zero.
+    /// Reads at most 100 distinct threads; omitted results or fields are unavailable, not zero.
     pub async fn get_threads_usage(
         &self,
         thread_ids: &[&str],
@@ -100,18 +91,7 @@ impl Client {
                 "thread usage returned unexpected threads"
             )));
         }
-        Ok(response
-            .threads
-            .into_iter()
-            .filter_map(|row| {
-                Some(ThreadUsage {
-                    thread_id: row.thread_id,
-                    estimated_usage_credits_micros: row.estimated_usage_credits_micros?,
-                    estimated_usage_usd_micros: row.estimated_usage_usd_micros,
-                    groups: row.groups.unwrap_or_default(),
-                })
-            })
-            .collect())
+        Ok(response.threads)
     }
 
     fn thread_usage_url(&self) -> String {

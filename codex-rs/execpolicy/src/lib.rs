@@ -17,6 +17,7 @@ pub use error::TextPosition;
 pub use error::TextRange;
 pub use execpolicycheck::ExecPolicyCheckCommand;
 pub use parser::PolicyParser;
+pub use parser::read_policy_file;
 pub use policy::Evaluation;
 pub use policy::MatchOptions;
 pub use policy::Policy;

@@ -27,6 +27,7 @@ pub struct CollaborationModeMask {
         deserialize_with = "crate::protocol::serde_helpers::deserialize_double_option",
         serialize_with = "crate::protocol::serde_helpers::serialize_double_option"
     )]
+    #[schemars(with = "Option<ReasoningEffort>")]
     #[ts(rename = "reasoning_effort")]
     #[ts(optional = nullable)]
     pub reasoning_effort: Option<Option<ReasoningEffort>>,

@@ -35,6 +35,7 @@ const LOCAL_SECRETS_FILENAME: &str = "local.age";
 const CODEX_AUTH_SECRETS_FILENAME: &str = "codex_auth.age";
 const MCP_OAUTH_SECRETS_FILENAME: &str = "mcp_oauth.age";
 const SECRETS_LOCK_FILENAME: &str = ".lock";
+const SECRETS_KEY_INIT_LOCK_FILENAME: &str = ".key.lock";
 
 /// Selects the local encrypted file used by a `LocalSecretsBackend`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -91,14 +92,42 @@ impl LocalSecretsBackend {
         }
     }
 
-    /// Returns an error containing `io::ErrorKind::WouldBlock` if another writer
-    /// is updating any local namespace in this Codex home.
+    /// Returns an error containing `io::ErrorKind::WouldBlock` if the namespace
+    /// is busy, a legacy writer holds the home-wide lock, or the key is being
+    /// initialized.
     pub fn set(&self, scope: &SecretScope, name: &SecretName, value: &str) -> Result<()> {
         anyhow::ensure!(!value.is_empty(), "secret value must not be empty");
+        self.set_values(std::iter::once((scope.canonical_key(name), value)))
+    }
+
+    /// Applies a caller-supplied batch in one write transaction. All values
+    /// must be nonempty; the last value for a repeated key wins.
+    pub fn set_many(&self, updates: &[(&SecretScope, &SecretName, &str)]) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+
+        let mut values = BTreeMap::new();
+        for &(scope, name, value) in updates {
+            anyhow::ensure!(!value.is_empty(), "secret value must not be empty");
+            values.insert(scope.canonical_key(name), value);
+        }
+        self.set_values(values)
+    }
+
+    fn set_values<'a>(&self, values: impl IntoIterator<Item = (String, &'a str)>) -> Result<()> {
         let _lock = self.lock_secrets()?;
-        let canonical_key = scope.canonical_key(name);
         let (mut file, migration_required, loaded_passphrase) = self.load_file_with_state()?;
-        if !migration_required && file.secrets.get(&canonical_key).is_some_and(|old| old == value) {
+        let mut changed = false;
+        for (key, value) in values {
+            if file.secrets.get(&key).is_some_and(|old| old == value) {
+                continue;
+            }
+            file.secrets.insert(key, value.to_string());
+            changed = true;
+        }
+
+        if !migration_required && !changed {
             // Retain the second current-key lookup that saving performs. A
             // rotation/removal after decryption must not be hidden by a no-op.
             let current = self.load_or_create_passphrase()?;
@@ -108,7 +137,6 @@ impl LocalSecretsBackend {
                 return Ok(());
             }
         }
-        file.secrets.insert(canonical_key, value.to_string());
         self.save_file(&file)
     }
 
@@ -118,7 +146,21 @@ impl LocalSecretsBackend {
         Ok(file.secrets.get(&canonical_key).cloned())
     }
 
-    /// Uses the same nonblocking, home-wide write lock as [`Self::set`].
+    /// Returns a value for each requested key, in input order, from one
+    /// decrypted snapshot. A missing key is returned as `None`.
+    pub fn get_many(&self, keys: &[(&SecretScope, &SecretName)]) -> Result<Vec<Option<String>>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let file = self.load_file()?;
+        Ok(keys
+            .iter()
+            .map(|(scope, name)| file.secrets.get(&scope.canonical_key(name)).cloned())
+            .collect())
+    }
+
+    /// Uses the same nonblocking write locks as [`Self::set`].
     pub fn delete(&self, scope: &SecretScope, name: &SecretName) -> Result<bool> {
         let _lock = self.lock_secrets()?;
         let canonical_key = scope.canonical_key(name);
@@ -152,24 +194,20 @@ impl LocalSecretsBackend {
         self.codex_home.join("secrets")
     }
 
-    /// Serialize all namespace writers: their files share one keyring passphrase.
-    /// Never wait behind a writer blocked in the keyring or filesystem. Keep the
-    /// lock file after release so other processes always lock the same object.
-    fn lock_secrets(&self) -> Result<fs::File> {
+    /// Keep the old home-wide lock shared for compatibility with older writers
+    /// that acquire it exclusively. A separate exclusive lock serializes updates
+    /// to the same ciphertext without blocking writers in another namespace.
+    fn lock_secrets(&self) -> Result<(fs::File, fs::File)> {
         let dir = self.secrets_dir();
         fs::create_dir_all(&dir)
             .with_context(|| format!("failed to create secrets dir {}", dir.display()))?;
-        let lock = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join(SECRETS_LOCK_FILENAME))
-            .context("failed to open secrets write lock")?;
-        lock.try_lock()
+        let home_lock = open_lock_file(&dir.join(SECRETS_LOCK_FILENAME))?;
+        home_lock
+            .try_lock_shared()
             .map_err(std::io::Error::from)
             .context("secrets store is unavailable for writing")?;
-        Ok(lock)
+        let namespace_lock = try_lock_exclusive(&self.secrets_path().with_extension("lock"))?;
+        Ok((home_lock, namespace_lock))
     }
 
     fn secrets_path(&self) -> PathBuf {
@@ -198,7 +236,7 @@ impl LocalSecretsBackend {
             }
         };
         // Reads must never create a replacement key for existing ciphertext.
-        // Only a writer holding the home-wide lock may initialize the keyring.
+        // Only a writer holding the key initialization lock may initialize it.
         let passphrase = self
             .load_passphrase()?
             .context("secrets key is missing from keyring")?;
@@ -249,9 +287,14 @@ impl LocalSecretsBackend {
         match self.load_passphrase()? {
             Some(existing) => Ok(existing),
             None => {
-                // Generate a high-entropy key and persist it in the OS keyring.
-                // This keeps secrets out of plaintext config while remaining
-                // fully local/offline for the MVP.
+                // Serialize first-time initialization across namespaces, then
+                // check again while locked so another writer's key is never
+                // replaced by a new one.
+                let _lock =
+                    try_lock_exclusive(&self.secrets_dir().join(SECRETS_KEY_INIT_LOCK_FILENAME))?;
+                if let Some(existing) = self.load_passphrase()? {
+                    return Ok(existing);
+                }
                 let generated = generate_passphrase()?;
                 let account = compute_keyring_account(&self.codex_home);
                 self.keyring_store
@@ -280,6 +323,25 @@ impl SecretsBackend for LocalSecretsBackend {
     fn list(&self, scope_filter: Option<&SecretScope>) -> Result<Vec<SecretListEntry>> {
         LocalSecretsBackend::list(self, scope_filter)
     }
+}
+
+fn open_lock_file(path: &Path) -> Result<fs::File> {
+    // Keep lock files after release so other processes always lock the same object.
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .context("failed to open secrets write lock")
+}
+
+fn try_lock_exclusive(path: &Path) -> Result<fs::File> {
+    let lock = open_lock_file(path)?;
+    lock.try_lock()
+        .map_err(std::io::Error::from)
+        .context("secrets store is unavailable for writing")?;
+    Ok(lock)
 }
 
 fn write_file_atomically(path: &Path, contents: &[u8]) -> Result<()> {

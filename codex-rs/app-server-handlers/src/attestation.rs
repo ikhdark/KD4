@@ -140,18 +140,19 @@ async fn request_attestation_header_value_with_timeout(
     };
 
     match serde_json::from_value::<AttestationGenerateResponse>(result) {
-        Ok(response) => app_server_attestation_header_value(
-            AppServerAttestationStatus::Ok,
-            Some(&response.token),
-        ),
-        Err(err) => {
-            warn!("failed to deserialize attestation generation response: {err}");
-            app_server_attestation_header_value(
-                AppServerAttestationStatus::MalformedResponse,
-                /*token*/ None,
-            )
+        Ok(response) if !response.token.trim().is_empty() => {
+            return app_server_attestation_header_value(
+                AppServerAttestationStatus::Ok,
+                Some(&response.token),
+            );
         }
+        Ok(_) => warn!("attestation generation response contained a blank token"),
+        Err(err) => warn!("failed to deserialize attestation generation response: {err}"),
     }
+    app_server_attestation_header_value(
+        AppServerAttestationStatus::MalformedResponse,
+        /*token*/ None,
+    )
 }
 
 #[derive(Clone, Copy)]

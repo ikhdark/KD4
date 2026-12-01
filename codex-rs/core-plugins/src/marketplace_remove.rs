@@ -1,3 +1,4 @@
+use crate::installed_marketplaces::lock_marketplace_publication;
 use crate::installed_marketplaces::marketplace_install_root;
 use crate::installed_marketplaces::resolve_configured_marketplace_root;
 use crate::marketplace_upgrade::ConfigLayerReload;
@@ -56,7 +57,7 @@ fn remove_marketplace_sync(
     let marketplace_name = request.marketplace_name;
     validate_plugin_segment(&marketplace_name, "marketplace name")
         .map_err(MarketplaceRemoveError::InvalidRequest)?;
-    let _operation = crate::installed_marketplaces::try_lock_marketplace_operation(codex_home, &marketplace_name)
+    let operation = crate::installed_marketplaces::try_lock_marketplace_operation(codex_home, &marketplace_name)
         .map_err(|err| MarketplaceRemoveError::Internal(format!("marketplace operation is busy or unavailable: {err}")))?;
 
     let reload_layers = || reload_config().map_err(|err| MarketplaceRemoveError::Internal(
@@ -64,7 +65,12 @@ fn remove_marketplace_sync(
     ));
     ensure_no_other_layer_references(codex_home, &reload_layers()?, &marketplace_name)?;
 
-    let destination = marketplace_install_root(codex_home).join(&marketplace_name);
+    let install_root = marketplace_install_root(codex_home);
+    let destination = install_root.join(&marketplace_name);
+    // Declare the fence before the staged root so rollback runs while it is held.
+    let publication = lock_marketplace_publication(&install_root, &marketplace_name).map_err(|err| {
+        MarketplaceRemoveError::Internal(format!("failed to lock marketplace publication: {err}"))
+    })?;
     let staged_root = stage_marketplace_root(&destination)?;
     let removed_installed_root = staged_root.removed_root().cloned();
     ensure_no_other_layer_references(codex_home, &reload_layers()?, &marketplace_name)?;
@@ -98,7 +104,19 @@ fn remove_marketplace_sync(
         }
         return Err(err);
     }
-    staged_root.commit();
+    let retired_dir = staged_root.commit();
+    drop(publication);
+    drop(operation);
+    if let Some(retired_dir) = retired_dir {
+        // Logical removal is complete. Dispose of only the private retired
+        // directory, independently of the caller and later same-name operations.
+        drop(tokio::task::spawn_blocking(move || {
+            let path = retired_dir.path().to_path_buf();
+            if let Err(err) = retired_dir.close() {
+                tracing::warn!(path = %path.display(), error = %err, "failed to dispose of retired marketplace");
+            }
+        }));
+    }
 
     Ok(MarketplaceRemoveOutcome {
         marketplace_name,
@@ -150,8 +168,9 @@ impl StagedMarketplaceRoot {
         self.removed_root.as_ref()
     }
 
-    fn commit(mut self) {
+    fn commit(mut self) -> Option<tempfile::TempDir> {
         self.committed = true;
+        self.staging_dir.take()
     }
 }
 

@@ -7,6 +7,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::string::String;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -29,7 +31,8 @@ use sha2::Sha256;
 use tiny_http::Response;
 use tiny_http::Server;
 use tokio::sync::oneshot;
-use tokio::time::timeout;
+use tokio::time::Instant;
+use tokio::time::timeout_at;
 use url::Url;
 
 use crate::StoredOAuthTokens;
@@ -47,13 +50,105 @@ struct OAuthHttpContext {
     http_client: Arc<dyn HttpClient>,
 }
 
-struct CallbackServerGuard {
-    server: Arc<Server>,
+// Coordinate actual listener ownership across plugin, app-server and CLI
+// callers in this process. Kernel bind errors still handle external owners.
+type FixedPortGate = tokio::sync::Mutex<()>;
+type FixedPortLease = tokio::sync::OwnedMutexGuard<()>;
+
+static FIXED_PORT_GATES: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<u16, std::sync::Weak<FixedPortGate>>>,
+> = std::sync::LazyLock::new(std::sync::Mutex::default);
+
+async fn acquire_fixed_port(port: u16) -> FixedPortLease {
+    let gate = {
+        let mut gates = FIXED_PORT_GATES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gates.retain(|_, gate| gate.strong_count() > 0);
+        if let Some(gate) = gates.get(&port).and_then(std::sync::Weak::upgrade) {
+            gate
+        } else {
+            let gate = Arc::new(FixedPortGate::new(()));
+            gates.insert(port, Arc::downgrade(&gate));
+            gate
+        }
+    };
+    gate.lock_owned().await
 }
+
+fn bind_callback_server(
+    bind_addr: SocketAddr,
+    fixed_port_lease: Option<FixedPortLease>,
+    active: impl Fn() -> bool,
+) -> Result<CallbackServerGuard> {
+    const BIND_RETRY_DELAY: Duration = Duration::from_millis(10);
+    const BIND_RETRIES: u8 = 10;
+    for attempt in 0..=BIND_RETRIES {
+        anyhow::ensure!(
+            active(),
+            "OAuth login stopped before the callback listener was bound"
+        );
+        match Server::http(bind_addr) {
+            Ok(server) => {
+                return Ok(CallbackServerGuard(Arc::new(CallbackServer {
+                    server: Some(server),
+                    _fixed_port_lease: fixed_port_lease,
+                })));
+            }
+            // tiny_http wakes its accept thread in Drop but does not join it.
+            // A successor holding the process lease can briefly race socket close.
+            Err(error)
+                if fixed_port_lease.is_some()
+                    && attempt < BIND_RETRIES
+                    && error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::AddrInUse) =>
+            {
+                std::thread::sleep(BIND_RETRY_DELAY);
+            }
+            Err(error) => return Err(anyhow!(error)),
+        }
+    }
+    unreachable!("the last bind attempt cannot retry")
+}
+
+// The accept path and async flow share the same fixed-port and server owner.
+struct CallbackServer {
+    server: Option<Server>,
+    _fixed_port_lease: Option<FixedPortLease>,
+}
+
+impl CallbackServer {
+    fn inner(&self) -> &Server {
+        self.server.as_ref().expect("callback server is live")
+    }
+}
+
+impl Drop for CallbackServer {
+    fn drop(&mut self) {
+        let addr = self.inner().server_addr().to_ip();
+        drop(self.server.take());
+        // tiny_http connects to the bound address to wake its accept thread.
+        // Wildcard bind addresses are not valid connect targets on every OS.
+        if let Some(addr) = addr.filter(|addr| addr.ip().is_unspecified()) {
+            let host = if addr.is_ipv4() {
+                IpAddr::V4(Ipv4Addr::LOCALHOST)
+            } else {
+                IpAddr::V6(Ipv6Addr::LOCALHOST)
+            };
+            let _ = std::net::TcpStream::connect_timeout(
+                &SocketAddr::new(host, addr.port()),
+                Duration::from_millis(10),
+            );
+        }
+    }
+}
+
+struct CallbackServerGuard(Arc<CallbackServer>);
 
 impl Drop for CallbackServerGuard {
     fn drop(&mut self) {
-        self.server.unblock();
+        self.0.inner().unblock();
     }
 }
 
@@ -317,13 +412,22 @@ pub async fn perform_oauth_login_return_url_with_http_client(
 }
 
 fn spawn_callback_server(
-    server: Arc<Server>,
+    server: Arc<CallbackServer>,
     tx: oneshot::Sender<CallbackResult>,
     expected_callback_path: String,
     expected_csrf_state: String,
+    active: impl Fn() -> bool + Send + 'static,
 ) {
     tokio::task::spawn_blocking(move || {
-        while let Ok(request) = server.recv() {
+        let server = server.inner();
+        while active() {
+            let Ok(request) = server.recv() else {
+                break;
+            };
+            // An unblock sits behind any already queued requests.
+            if !active() {
+                break;
+            }
             let path = request.url().to_string();
             match parse_oauth_callback(&path, &expected_callback_path) {
                 CallbackOutcome::Success(callback) if callback.state == expected_csrf_state => {
@@ -471,51 +575,83 @@ struct OauthLoginFlow {
     expected_csrf_state: String,
     oauth_state: OAuthState,
     rx: oneshot::Receiver<CallbackResult>,
-    guard: CallbackServerGuard,
+    lifetime: LoginLifetime,
+    _guard: CallbackServerGuard,
     codex_home: PathBuf,
     server_name: String,
     server_url: String,
     store_mode: OAuthCredentialsStoreMode,
     keyring_backend_kind: AuthKeyringBackendKind,
     launch_browser: bool,
-    timeout: Duration,
 }
 
-fn resolve_callback_port(callback_port: Option<u16>) -> Result<Option<u16>> {
-    if let Some(config_port) = callback_port {
-        if config_port == 0 {
-            bail!(
-                "invalid MCP OAuth callback port `{config_port}`: port must be between 1 and 65535"
-            );
-        }
-        return Ok(Some(config_port));
+/// Gives blocking authority transactions a pre-admission cancellation check.
+struct LoginLifetime {
+    deadline: Instant,
+    active: Arc<AtomicBool>,
+}
+
+impl LoginLifetime {
+    fn new(timeout_secs: Option<i64>) -> Result<Self> {
+        const DEFAULT_OAUTH_TIMEOUT_SECS: i64 = 300;
+        let timeout_secs = timeout_secs.unwrap_or(DEFAULT_OAUTH_TIMEOUT_SECS).max(1);
+        let deadline = Instant::now()
+            .checked_add(Duration::from_secs(timeout_secs as u64))
+            .context("OAuth login timeout is too large")?;
+        Ok(Self {
+            deadline,
+            active: Arc::new(AtomicBool::new(true)),
+        })
     }
 
-    Ok(None)
+    fn active_check(&self) -> impl Fn() -> bool + Send + 'static {
+        let active = Arc::clone(&self.active);
+        let deadline = self.deadline;
+        move || active.load(Ordering::Acquire) && Instant::now() < deadline
+    }
+}
+
+impl Drop for LoginLifetime {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::Release);
+    }
+}
+
+fn resolve_callback_port(
+    callback_port: Option<u16>,
+    callback_url: Option<&Url>,
+) -> Result<Option<u16>> {
+    if callback_port == Some(0) {
+        bail!("invalid MCP OAuth callback port `0`: port must be between 1 and 65535");
+    }
+
+    // The built-in listener serves plain HTTP. HTTPS and non-loopback URLs
+    // represent forwarding arrangements with independent public/local ports.
+    let direct_port = callback_url
+        .filter(|url| {
+            url.scheme() == "http"
+                && match url.host() {
+                    Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                    Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                    Some(url::Host::Domain(host)) => host == "localhost",
+                    None => false,
+                }
+        })
+        .and_then(Url::port_or_known_default);
+    if direct_port == Some(0) {
+        bail!("invalid MCP OAuth loopback callback URL port `0`");
+    }
+    // An explicitly configured local port is an override: a forwarding
+    // process may also expose a distinct plain HTTP loopback port.
+    Ok(callback_port.or(direct_port))
 }
 
 fn local_redirect_uri(server: &Server) -> Result<String> {
-    match server.server_addr() {
-        tiny_http::ListenAddr::IP(std::net::SocketAddr::V4(addr)) => {
-            let ip = addr.ip();
-            let port = addr.port();
-            Ok(format!("http://{ip}:{port}/callback"))
-        }
-        tiny_http::ListenAddr::IP(std::net::SocketAddr::V6(addr)) => {
-            let ip = addr.ip();
-            let port = addr.port();
-            Ok(format!("http://[{ip}]:{port}/callback"))
-        }
-    }
-}
-
-fn resolve_redirect_uri(server: &Server, callback_url: Option<&str>) -> Result<String> {
-    let Some(callback_url) = callback_url else {
-        return local_redirect_uri(server);
-    };
-    Url::parse(callback_url)
-        .with_context(|| format!("invalid MCP OAuth callback URL `{callback_url}`"))?;
-    Ok(callback_url.to_string())
+    let addr = server
+        .server_addr()
+        .to_ip()
+        .context("MCP OAuth callback listener does not have an IP address")?;
+    Ok(format!("http://{addr}/callback"))
 }
 
 fn callback_id_from_server_url(server_url: &str) -> Result<String> {
@@ -549,9 +685,8 @@ fn callback_path_from_redirect_uri(redirect_uri: &str) -> Result<String> {
     Ok(parsed.path().to_string())
 }
 
-fn callback_bind_host(callback_url: Option<&str>) -> IpAddr {
-    let parsed = callback_url.and_then(|url| Url::parse(url).ok());
-    match parsed.as_ref().and_then(Url::host) {
+fn callback_bind_host(callback_url: Option<&Url>) -> IpAddr {
+    match callback_url.and_then(Url::host) {
         Some(url::Host::Ipv6(ip)) if ip.is_loopback() => IpAddr::V6(ip),
         Some(url::Host::Ipv6(_)) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
         Some(url::Host::Ipv4(ip)) if ip.is_loopback() => IpAddr::V4(ip),
@@ -577,81 +712,102 @@ impl OauthLoginFlow {
         callback_url: Option<&str>,
         timeout_secs: Option<i64>,
     ) -> Result<Self> {
-        const DEFAULT_OAUTH_TIMEOUT_SECS: i64 = 300;
-        let login_authority = crate::oauth::begin_oauth_login(codex_home, server_name, server_url).await?;
+        let lifetime = LoginLifetime::new(timeout_secs)?;
+        timeout_at(lifetime.deadline, async move {
+            let callback_url = callback_url
+                .map(|url| {
+                    Url::parse(url).with_context(|| format!("invalid MCP OAuth callback URL `{url}`"))
+                })
+                .transpose()?;
+            let bind_host = callback_bind_host(callback_url.as_ref());
+            let callback_port = resolve_callback_port(callback_port, callback_url.as_ref())?;
+            let fixed_port_lease = match callback_port {
+                Some(port) => Some(acquire_fixed_port(port).await),
+                None => None,
+            };
+            let login_authority = crate::oauth::begin_oauth_login(
+                codex_home,
+                server_name,
+                server_url,
+                lifetime.active_check(),
+            )
+            .await?;
 
-        let bind_host = callback_bind_host(callback_url);
-        let callback_port = resolve_callback_port(callback_port)?;
-        let bind_addr = SocketAddr::new(bind_host, callback_port.unwrap_or(0));
-        let server = Arc::new(
-            tokio::task::spawn_blocking(move || Server::http(bind_addr).map_err(|err| anyhow!(err)))
-                .await??,
-        );
-        let guard = CallbackServerGuard {
-            server: Arc::clone(&server),
-        };
+            let bind_addr = SocketAddr::new(bind_host, callback_port.unwrap_or(0));
+            let active = lifetime.active_check();
+            let guard = tokio::task::spawn_blocking(move || {
+                bind_callback_server(bind_addr, fixed_port_lease, active)
+            })
+            .await??;
+            let server = &guard.0;
 
-        let redirect_uri = resolve_redirect_uri(&server, callback_url)?;
-        let callback_id = callback_id_from_server_url(server_url)?;
-        let redirect_uri = append_callback_id_to_redirect_uri(&redirect_uri, &callback_id)?;
-        let callback_path = callback_path_from_redirect_uri(&redirect_uri)?;
+            let redirect_uri = match callback_url {
+                Some(url) => url.to_string(),
+                None => local_redirect_uri(server.inner())?,
+            };
+            let callback_id = callback_id_from_server_url(server_url)?;
+            let redirect_uri = append_callback_id_to_redirect_uri(&redirect_uri, &callback_id)?;
+            let callback_path = callback_path_from_redirect_uri(&redirect_uri)?;
 
-        let (tx, rx) = oneshot::channel();
+            let (tx, rx) = oneshot::channel();
 
-        let OAuthHttpContext {
-            http_headers,
-            env_http_headers,
-            http_client,
-        } = http_context;
-        let default_headers = build_default_headers(http_headers, env_http_headers)?;
-        let oauth_http_client = Arc::new(
-            OAuthHttpClientAdapter::new(http_client, server_url, default_headers)
-                .map_err(anyhow::Error::from_boxed)?,
-        );
+            let OAuthHttpContext {
+                http_headers,
+                env_http_headers,
+                http_client,
+            } = http_context;
+            let default_headers = build_default_headers(http_headers, env_http_headers)?;
+            let oauth_http_client = Arc::new(
+                OAuthHttpClientAdapter::new(http_client, server_url, default_headers)
+                    .map_err(anyhow::Error::from_boxed)?,
+            );
 
-        let scope_refs: Vec<&str> = scopes.iter().map(String::as_str).collect();
-        let oauth_state = start_authorization(
-            server_url,
-            oauth_http_client,
-            &scope_refs,
-            &redirect_uri,
-            oauth_client_id,
-        )
-        .await?;
-        let auth_url = append_query_param(
-            &oauth_state.get_authorization_url().await?,
-            "resource",
-            oauth_resource,
-        );
-        let expected_csrf_state = Url::parse(&auth_url)
-            .context("OAuth authorization URL was invalid")?
-            .query_pairs()
-            .find_map(|(key, value)| (key == "state").then(|| value.into_owned()))
-            .ok_or_else(|| anyhow!("OAuth authorization URL did not include CSRF state"))?;
-        spawn_callback_server(
-            Arc::clone(&server),
-            tx,
-            callback_path,
-            expected_csrf_state.clone(),
-        );
-        let timeout_secs = timeout_secs.unwrap_or(DEFAULT_OAUTH_TIMEOUT_SECS).max(1);
-        let timeout = Duration::from_secs(timeout_secs as u64);
+            let scope_refs: Vec<&str> = scopes.iter().map(String::as_str).collect();
+            let oauth_state = start_authorization(
+                server_url,
+                oauth_http_client,
+                &scope_refs,
+                &redirect_uri,
+                oauth_client_id,
+            )
+            .await?;
+            let auth_url = append_query_param(
+                &oauth_state.get_authorization_url().await?,
+                "resource",
+                oauth_resource,
+            );
+            let expected_csrf_state = Url::parse(&auth_url)
+                .context("OAuth authorization URL was invalid")?
+                .query_pairs()
+                .find_map(|(key, value)| (key == "state").then(|| value.into_owned()))
+                .ok_or_else(|| anyhow!("OAuth authorization URL did not include CSRF state"))?;
+            anyhow::ensure!((lifetime.active_check())(), "timed out preparing OAuth login");
+            spawn_callback_server(
+                Arc::clone(server),
+                tx,
+                callback_path,
+                expected_csrf_state.clone(),
+                lifetime.active_check(),
+            );
 
-        Ok(Self {
-            auth_url,
-            login_authority,
-            expected_csrf_state,
-            oauth_state,
-            rx,
-            guard,
-            codex_home: codex_home.to_path_buf(),
-            server_name: server_name.to_string(),
-            server_url: server_url.to_string(),
-            store_mode,
-            keyring_backend_kind,
-            launch_browser,
-            timeout,
+            Ok(Self {
+                auth_url,
+                login_authority,
+                expected_csrf_state,
+                oauth_state,
+                rx,
+                lifetime,
+                _guard: guard,
+                codex_home: codex_home.to_path_buf(),
+                server_name: server_name.to_string(),
+                server_url: server_url.to_string(),
+                store_mode,
+                keyring_backend_kind,
+                launch_browser,
+            })
         })
+        .await
+        .context("timed out preparing OAuth login")?
     }
 
     fn authorization_url(&self) -> String {
@@ -659,6 +815,7 @@ impl OauthLoginFlow {
     }
 
     async fn finish(mut self, emit_browser_url: bool) -> Result<()> {
+        let deadline = self.lifetime.deadline;
         if self.launch_browser {
             let server_name = &self.server_name;
             let auth_url = &self.auth_url;
@@ -668,7 +825,17 @@ impl OauthLoginFlow {
                 );
             }
 
-            if webbrowser::open(auth_url).is_err() {
+            let browser_url = auth_url.clone();
+            let active = self.lifetime.active_check();
+            let opened = timeout_at(
+                deadline,
+                tokio::task::spawn_blocking(move || {
+                    active() && webbrowser::open(&browser_url).is_ok()
+                }),
+            )
+            .await
+            .context("timed out opening the OAuth authorization URL")?;
+            if !matches!(opened, Ok(true)) {
                 if !emit_browser_url {
                     eprintln!(
                         "Authorize `{server_name}` by opening this URL in your browser:\n{auth_url}\n"
@@ -678,76 +845,82 @@ impl OauthLoginFlow {
             }
         }
 
-        let result = async {
-            let callback = timeout(self.timeout, &mut self.rx)
-                .await
-                .context("timed out waiting for OAuth callback")?
-                .context("OAuth callback was cancelled")?;
-            let OauthCallbackResult {
-                code,
-                state: csrf_state,
-                issuer,
-            } = match callback {
-                CallbackResult::Success(callback) => callback,
-                CallbackResult::Error(error) => return Err(anyhow!(error)),
-            };
+        let callback = timeout_at(deadline, &mut self.rx)
+            .await
+            .context("timed out waiting for OAuth callback")?
+            .context("OAuth callback was cancelled")?;
+        let OauthCallbackResult {
+            code,
+            state: csrf_state,
+            issuer,
+        } = match callback {
+            CallbackResult::Success(callback) => callback,
+            CallbackResult::Error(error) => return Err(anyhow!(error)),
+        };
 
-            if csrf_state != self.expected_csrf_state {
-                bail!("OAuth callback state did not match the authorization request");
-            }
+        if csrf_state != self.expected_csrf_state {
+            bail!("OAuth callback state did not match the authorization request");
+        }
 
+        let (client_id, credentials_opt) = timeout_at(deadline, async {
             self.oauth_state
                 .handle_callback_with_issuer(&code, &csrf_state, issuer.as_deref())
                 .await
                 .context("failed to handle OAuth callback")?;
-
-            let (client_id, credentials_opt) = self
-                .oauth_state
+            self.oauth_state
                 .get_credentials()
                 .await
-                .context("failed to retrieve OAuth credentials")?;
-            let credentials = credentials_opt
-                .ok_or_else(|| anyhow!("OAuth provider did not return credentials"))?;
+                .context("failed to retrieve OAuth credentials")
+        })
+        .await
+        .context("timed out exchanging the OAuth callback for credentials")??;
+        let credentials =
+            credentials_opt.ok_or_else(|| anyhow!("OAuth provider did not return credentials"))?;
 
-            let expires_at = compute_expires_at_millis(&credentials);
-            let stored = StoredOAuthTokens {
-                server_name: self.server_name.clone(),
-                url: self.server_url.clone(),
-                client_id,
-                token_response: WrappedOAuthTokenResponse(credentials),
-                expires_at,
-            };
-            let codex_home = self.codex_home.clone();
-            let server_name = self.server_name.clone();
-            let store_mode = self.store_mode;
-            let keyring_backend_kind = self.keyring_backend_kind;
-            let login_authority = self.login_authority.clone();
-            tokio::task::spawn_blocking(move || {
-                save_oauth_login_tokens(
-                    &codex_home,
-                    &server_name,
-                    &stored,
-                    store_mode,
-                    keyring_backend_kind,
-                    &login_authority,
-                )
-            })
-            .await??;
-
-            Ok(())
-        }
-        .await;
-
-        drop(self.guard);
-        result
+        let expires_at = compute_expires_at_millis(&credentials);
+        let stored = StoredOAuthTokens {
+            server_name: self.server_name.clone(),
+            url: self.server_url.clone(),
+            client_id,
+            token_response: WrappedOAuthTokenResponse(credentials),
+            expires_at,
+        };
+        let codex_home = self.codex_home.clone();
+        let server_name = self.server_name.clone();
+        let store_mode = self.store_mode;
+        let keyring_backend_kind = self.keyring_backend_kind;
+        let login_authority = self.login_authority.clone();
+        let active = self.lifetime.active_check();
+        // The transaction checks the deadline/cancellation at admission. Once
+        // admitted, the blocking owner finishes even if this wait is dropped.
+        let write = tokio::task::spawn_blocking(move || {
+            save_oauth_login_tokens(
+                &codex_home,
+                &server_name,
+                &stored,
+                store_mode,
+                keyring_backend_kind,
+                &login_authority,
+                active,
+            )
+        });
+        timeout_at(deadline, write)
+            .await
+            .context(
+                "timed out waiting for OAuth credential persistence; an admitted write may still complete",
+            )??
     }
 
     fn spawn(self) -> oneshot::Receiver<Result<()>> {
         let server_name_for_logging = self.server_name.clone();
-        let (tx, rx) = oneshot::channel();
+        let (mut tx, rx) = oneshot::channel();
 
         tokio::spawn(async move {
-            let result = self.finish(/*emit_browser_url*/ false).await;
+            let result = tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                result = self.finish(/*emit_browser_url*/ false) => result,
+            };
 
             if let Err(err) = &result {
                 eprintln!(

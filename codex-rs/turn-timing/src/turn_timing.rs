@@ -57,13 +57,14 @@ use sha2::Digest;
 use sha2::Sha256;
 
 use codex_api::ResponseEvent;
-use crate::raw_assistant_output_text_from_item;
+use crate::output_text::{assistant_output_text_digest, has_assistant_output_text};
 use crate::tool_dispatch_trace::ToolDispatchTimingSnapshot;
 
 mod app_server;
 mod blocking;
 mod dependency;
 mod detail_archive;
+use detail_archive::{ArchiveEvent, ArchiveProducer};
 mod measurements;
 pub use measurements::ModelRequestOwnerGuard;
 mod operations;
@@ -209,8 +210,72 @@ pub struct TurnTimingState {
     checkpointed_entries: StdMutex<CheckpointedEntries>,
     /// Essential per-physical-attempt receipts outlive optional detail eviction.
     /// The session accounting lock must be held when claiming a settlement.
-    model_usage_receipts: StdMutex<BTreeMap<(String, String), (TokenUsage, bool)>>,
+    model_usage_receipts: StdMutex<ModelUsageReceipts>,
+    projection_timing: StdMutex<ProjectionTiming>,
+    projection_source_reuse: AtomicU32,
+    projection_source_fallback: AtomicU32,
     canonical_input_section: StdMutex<Option<CanonicalInputSection>>,
+}
+
+/// Short, independent ingress for additive tool-output measurements.
+#[derive(Default)]
+struct ProjectionTiming {
+    tool_output_truncation_count: u32,
+    tool_output_projected_token_count: u64,
+    tool_output_canonical_byte_count: u64,
+    tool_output_canonical_token_count: u64,
+    tool_output_model_byte_count: u64,
+    tool_output_model_token_count: u64,
+    tool_output_artifact_creation_count: u32,
+    tool_output_artifact_reuse_count: u32,
+    tool_output_projection_truncation_count: u32,
+    tool_output_omitted_section_count: u64,
+    truncation_pending: bool,
+}
+
+impl ProjectionTiming {
+    fn merge_into(self, state: &mut TurnTimingStateInner) {
+        state.counters.tool_output_truncation_count = state.counters.tool_output_truncation_count.saturating_add(self.tool_output_truncation_count);
+        state.counters.tool_output_projected_token_count = state.counters.tool_output_projected_token_count.saturating_add(self.tool_output_projected_token_count);
+        state.counters.tool_output_canonical_byte_count = state.counters.tool_output_canonical_byte_count.saturating_add(self.tool_output_canonical_byte_count);
+        state.counters.tool_output_canonical_token_count = state.counters.tool_output_canonical_token_count.saturating_add(self.tool_output_canonical_token_count);
+        state.counters.tool_output_model_byte_count = state.counters.tool_output_model_byte_count.saturating_add(self.tool_output_model_byte_count);
+        state.counters.tool_output_model_token_count = state.counters.tool_output_model_token_count.saturating_add(self.tool_output_model_token_count);
+        state.counters.tool_output_artifact_creation_count = state.counters.tool_output_artifact_creation_count.saturating_add(self.tool_output_artifact_creation_count);
+        state.counters.tool_output_artifact_reuse_count = state.counters.tool_output_artifact_reuse_count.saturating_add(self.tool_output_artifact_reuse_count);
+        state.counters.tool_output_projection_truncation_count = state.counters.tool_output_projection_truncation_count.saturating_add(self.tool_output_projection_truncation_count);
+        state.counters.tool_output_omitted_section_count = state.counters.tool_output_omitted_section_count.saturating_add(self.tool_output_omitted_section_count);
+        state.tool_output_truncation_pending_continuation |= self.truncation_pending;
+    }
+}
+
+type ModelUsageIdentity = (String, String);
+
+#[derive(Default)]
+struct ModelUsageReceipts {
+    seen: BTreeSet<ModelUsageIdentity>,
+    pending: BTreeMap<ModelUsageIdentity, TokenUsage>,
+}
+
+impl ModelUsageReceipts {
+    fn record(&mut self, identity: ModelUsageIdentity, usage: &TokenUsage) -> bool {
+        if !self.seen.insert(identity.clone()) {
+            return false;
+        }
+        self.pending.insert(identity, usage.clone());
+        true
+    }
+
+    fn claim(&mut self, identity: ModelUsageIdentity, usage: &TokenUsage) -> bool {
+        if self.seen.insert(identity.clone()) {
+            return true;
+        }
+        if self.pending.get(&identity) != Some(usage) {
+            return false;
+        }
+        self.pending.remove(&identity);
+        true
+    }
 }
 
 /// One bounded optional diagnostic baseline, never an authority/cache receipt.
@@ -218,30 +283,39 @@ struct CanonicalInputSection {
     attempt_id: String,
     raw_items: Vec<String>,
     before_close: Sha256,
-    tool_outputs: Vec<serde_json::Value>,
+    retained_tool_output_count: usize,
     tool_output_count: usize,
 }
 
 impl CanonicalInputSection {
-    fn hash(cache: &mut Option<Self>, raw: &serde_json::value::RawValue, attempt_id: &str) -> Option<(String, serde_json::Value)> {
-        let items: Vec<&serde_json::value::RawValue> = serde_json::from_str(raw.get()).ok()?;
+    fn hash(
+        cache: &mut Option<Self>,
+        raw: &serde_json::value::RawValue,
+        items: &[&serde_json::value::RawValue],
+        attempt_id: &str,
+        cancelled: &impl Fn() -> bool,
+    ) -> Option<(String, serde_json::Value)> {
         let previous = cache.as_ref();
-        let shared = previous.map_or(0, |previous| previous.raw_items.iter().zip(&items)
-            .take_while(|(a, b)| a.as_str() == b.get()).count());
+        let shared = previous.map_or(0, |previous| previous.raw_items.iter().zip(items)
+            .take_while(|(a, b)| !cancelled() && a.as_str() == b.get()).count());
+        if cancelled() { return None; }
         let prior = previous.filter(|previous| shared == previous.raw_items.len());
         let start = prior.map_or(0, |previous| previous.raw_items.len());
-        let mut tool_outputs = prior.map_or_else(Vec::new, |previous| previous.tool_outputs.clone());
+        let mut tool_outputs = Vec::new();
+        let mut retained_tool_output_count = prior.map_or(0, |prior| prior.retained_tool_output_count);
         let mut tool_output_count = prior.map_or(0, |previous| previous.tool_output_count);
         let mut hasher = prior.map_or_else(|| {
             let mut hasher = Sha256::new(); hasher.update(b"["); hasher
         }, |previous| previous.before_close.clone());
         let mut prefix = hasher.clone();
         for (index, item) in items.iter().enumerate().skip(start) {
+            if cancelled() { return None; }
             if index != 0 { hasher.update(b","); }
             let value: serde_json::Value = serde_json::from_str(item.get()).ok()?;
             if matches!(value["type"].as_str(), Some("function_call_output" | "custom_tool_call_output")) {
                 tool_output_count = tool_output_count.saturating_add(1);
-                if tool_outputs.len() < 1024 {
+                if retained_tool_output_count < 1024 {
+                    retained_tool_output_count += 1;
                     let text = value["output"].as_str();
                     tool_outputs.push(serde_json::json!({
                         "item_index":index, "call_id":value["call_id"],
@@ -259,26 +333,29 @@ impl CanonicalInputSection {
         // Persist only new output identities on an append. The existing
         // predecessor/prefix receipt recovers unchanged identities without
         // copying an ever-growing inventory into every timing observation.
-        let new_tool_outputs = tool_outputs.iter().filter(|row|
-            row["item_index"].as_u64().is_some_and(|index| index >= start as u64)
-        ).collect::<Vec<_>>();
         let evidence = serde_json::json!({
             "attempt_id":attempt_id, "previous_attempt_id":previous.map(|previous| &previous.attempt_id),
             "input_items":items.len(), "previous_input_items":previous.map(|previous| previous.raw_items.len()),
             "shared_prefix_items":previous.map(|_| shared),
             "shared_prefix_sha256":previous.map(|_| hex::encode(prefix.finalize())),
             "input_sha256":hash, "basis":"canonical_json_transport_input_v1",
-            "tool_outputs":{"complete":tool_output_count == tool_outputs.len(),
-                "actual_count":tool_output_count, "rows":new_tool_outputs,
+            "tool_outputs":{"complete":tool_output_count == retained_tool_output_count,
+                "actual_count":tool_output_count, "rows":tool_outputs,
                 "inherited_from_attempt_id":prior.map(|previous| &previous.attempt_id),
                 "inherited_prefix_items":start,
                 "scope":"transport input only; absence does not prove absence from provider-held logical history"},
         });
+        if cancelled() { return None; }
         // Both retained payload and per-item overhead are bounded. A replacement,
         // unknown encoding, or oversized baseline takes the exact cold path.
         if raw.get().len() <= 8 * 1024 * 1024 && items.len() <= 16_384 {
-            *cache = Some(Self { attempt_id:attempt_id.to_owned(), raw_items: items.iter().map(|item| item.get().to_owned()).collect(), before_close: hasher,
-                tool_outputs, tool_output_count });
+            let mut raw_items = cache.take().map_or_else(Vec::new, |prior| prior.raw_items);
+            raw_items.truncate(shared);
+            raw_items.extend(items[shared..].iter().map(|item| item.get().to_owned()));
+            *cache = Some(Self {
+                attempt_id: attempt_id.to_owned(), raw_items, before_close: hasher,
+                retained_tool_output_count, tool_output_count,
+            });
         } else { *cache = None; }
         Some((hash, evidence))
     }
@@ -361,10 +438,12 @@ struct CheckpointedEntries {
     /// The previous checkpoint's complete lists, before filtering. `None`
     /// marks an entry that could not be serialized.
     model_requests: Vec<Option<TurnTimingModelRequest>>,
+    model_sources: Vec<ModelRequestTiming>,
     deterministic_continuation_receipts: Vec<Option<TurnTimingDeterministicContinuationReceipt>>,
     /// Interval count of the previous checkpoint's complete activity timeline.
     activity_intervals: usize,
     blocking_intervals: Vec<Option<codex_protocol::timing::TurnTimingBlockingInterval>>,
+    closed_interval_ids: HashSet<u64>,
     dependency_edges: usize,
 }
 
@@ -492,6 +571,13 @@ impl TurnTimingSnapshot {
     }
 
     pub fn protocol_timing(&self) -> TurnTiming {
+        self.protocol_timing_with_checkpoint(None)
+    }
+
+    fn protocol_timing_with_checkpoint(
+        &self,
+        prior_requests: Option<&HashSet<*const ModelRequestTimingFields>>,
+    ) -> TurnTiming {
         let profile = &self.profile;
         let mut saturation_count = profile.counters.saturation_count;
 
@@ -699,11 +785,23 @@ impl TurnTimingSnapshot {
         let model_requests: Vec<TurnTimingModelRequest> = profile
             .model_requests
             .iter()
+            .filter(|request| prior_requests.is_none_or(|prior|
+                !prior.contains(&Arc::as_ptr(&request.0))))
             .map(|request| {
                 let request_token_categories =
                     request.request_token_categories.as_ref().map(|categories| {
                         let mut categories = categories.clone();
-                        if let Some(usage) = request.token_usage.as_ref()
+                        let diagnostic_usage = request
+                            .diagnostics_owner_attempt_id
+                            .as_ref()
+                            .and_then(|id| request.token_usage_by_attempt.get(id).map(|usage| &usage.receipt))
+                            .or_else(|| {
+                                (request.token_usage_by_attempt.is_empty()
+                                    && request.physical_attempt_ids.len() <= 1)
+                                    .then_some(request.token_usage.as_ref())
+                                    .flatten()
+                            });
+                        if let Some(usage) = diagnostic_usage
                             && usage.coverage.as_ref().is_some_and(|coverage| {
                                 !coverage.saturated && coverage.input_tokens == coverage.receipts
                             })
@@ -742,7 +840,7 @@ impl TurnTimingSnapshot {
                     sampling_request_id: request.sampling_request_id.clone(),
                     physical_attempt_ids: request.physical_attempt_ids.clone(),
                     progress_kinds: request.progress_kinds.clone(),
-                    next_structured_action_changed: request.next_structured_action_changed,
+                    next_structured_action_changed: Some(request.next_structured_action_changed),
                     unchanged_relevant_state: request.unchanged_relevant_state,
                     attempt_kind: request.attempt_kind,
                     is_continuation: request.is_continuation,
@@ -763,6 +861,9 @@ impl TurnTimingSnapshot {
                     ),
                     output_tokens: request.output_tokens,
                     reasoning_output_tokens: request.reasoning_output_tokens,
+                    token_usage_by_attempt: request.token_usage_by_attempt.iter()
+                        .map(|(id, usage)| (id.clone(), usage.receipt.clone())).collect(),
+                    token_usage_physical_attempt_id: request.token_usage_physical_attempt_id.clone(),
                     token_usage: request.token_usage.clone(),
                     request_token_categories,
                     request_diagnostics_status: request.request_diagnostics_status,
@@ -788,20 +889,25 @@ impl TurnTimingSnapshot {
         let observational_nonprogress_tokens = diagnostic_token_aggregate(
             &profile.model_requests,
             |request| request.progress_kinds.is_empty() && request.unchanged_relevant_state,
+            profile.model_request_history_truncated,
         );
         let observational_nonprogress_latency = diagnostic_latency_aggregate(
             &profile.model_requests,
             |request| request.progress_kinds.is_empty() && request.unchanged_relevant_state,
             &mut saturation_count,
         );
-        let purpose_aggregates = purpose_aggregates(&profile.model_requests, &mut saturation_count);
+        let purpose_aggregates = purpose_aggregates(
+            &profile.model_requests,
+            &mut saturation_count,
+            profile.model_request_history_truncated,
+        );
         let wait_generations_with_same_revision_count =
             wait_generations_with_same_revision_count(&profile.model_requests);
-        let failure_diagnosis_count = primary_generation_count(
+        let failure_diagnosis_count = generation_owner_count(
             &profile.model_requests,
             TurnTimingGenerationPurpose::FailureDiagnosis,
         );
-        let failure_signature_count = unique_primary_failure_signature_count(
+        let failure_signature_count = unique_generation_failure_signature_count(
             &profile.model_requests,
             TurnTimingGenerationPurpose::FailureDiagnosis,
         );
@@ -913,6 +1019,24 @@ impl TurnTimingSnapshot {
         if let Some(evidence) = measurement_evidence.as_mut() {
             evidence["operations"] = profile.measurements.operations.snapshot(
                 &profile.tool_calls, &evidence["nestedDependencies"]);
+        }
+        if !self.activity_timeline.tail_unknown {
+            let evidence = measurement_evidence.get_or_insert_with(|| serde_json::json!({"schemaVersion": 1}));
+            evidence["modelExecutionBasis"] = serde_json::json!("physical_attempts_v1");
+            let rows = profile.model_requests.iter().filter_map(|request| {
+                let id = request.sampling_request_id.as_deref()?;
+                let (attempt, start, end) = request.ready_to_dispatch_span_ns.as_ref()?;
+                Some(serde_json::json!({
+                    "samplingRequestId": id, "physicalAttemptId": attempt,
+                    "readyAtNs": u64::try_from(*start).ok()?,
+                    "dispatchedAtNs": u64::try_from(*end).ok()?,
+                }))
+            }).collect::<Vec<_>>();
+            if !rows.is_empty() || profile.model_request_history_truncated {
+                evidence["samplingReadySpans"] = serde_json::json!({
+                    "rows": rows, "complete": !profile.model_request_history_truncated,
+                });
+            }
         }
         let mut timing = TurnTiming {
             stop_cause: None,
@@ -1077,7 +1201,25 @@ pub struct TurnTimingProfile {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ModelRequestTiming {
+pub struct ModelRequestTiming(Arc<ModelRequestTimingFields>);
+
+impl std::ops::Deref for ModelRequestTiming {
+    type Target = ModelRequestTimingFields;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ModelRequestTiming {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+/// Immutable request detail shared with checkpoints until a callback changes it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelRequestTimingFields {
     logical_context_sha256: Option<String>,
     stream_delivery_by_attempt: BTreeMap<String, String>,
     response_queue_timing_by_attempt:
@@ -1107,6 +1249,7 @@ pub struct ModelRequestTiming {
     final_answer_emitted: bool,
     unphased_message_emitted: bool,
     attempt_kind: TurnTimingAttemptKind,
+    generation_owner: bool,
     model_stream_wait_ns: u128,
     tool_active_union_ns: u128,
     tool_call_count: u32,
@@ -1117,36 +1260,48 @@ pub struct ModelRequestTiming {
     output_tokens: u64,
     reasoning_output_tokens: u64,
     token_usage: Option<TurnTimingProviderTokenUsage>,
+    token_usage_physical_attempt_id: Option<String>,
+    token_usage_by_attempt: BTreeMap<String, ModelAttemptUsage>,
     request_token_categories: Option<TurnTimingRequestTokenCategories>,
     request_diagnostics_status: TurnTimingRequestDiagnosticsStatus,
     fixed_prefix_reuse_eligible: Option<bool>,
     prompt_cache_key_fingerprint: Option<String>,
     dispatch_ns: Option<u128>,
+    ready_to_dispatch_span_ns: Option<(String, u128, u128)>,
     first_model_output_ns: Option<u128>,
     first_actionable_output_ns: Option<u128>,
     completed_ns: Option<u128>,
     is_continuation: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ModelAttemptUsage {
+    receipt: TurnTimingProviderTokenUsage,
+    output_tokens: u64,
+}
+
 impl ModelRequestTiming {
-    fn observe_token_usage(&mut self, usage: &TokenUsage) {
-        let output_tokens = u64::try_from(usage.output_tokens.max(0)).unwrap_or(u64::MAX);
-        let reasoning_tokens =
-            u64::try_from(usage.reasoning_output_tokens.max(0)).unwrap_or(u64::MAX);
-        self.output_tokens = output_tokens;
-        self.reasoning_output_tokens = reasoning_tokens;
-        self.token_usage = Some(TurnTimingProviderTokenUsage {
-            coverage: usage.coverage,
-            output_excluding_reported_reasoning_tokens: usage
-                .known_visible_output()
-                .and_then(|tokens| u64::try_from(tokens).ok()),
-            input_tokens: u64::try_from(usage.input_tokens.max(0)).unwrap_or(u64::MAX),
-            cached_input_tokens: u64::try_from(usage.cached_input_tokens.max(0))
-                .unwrap_or(u64::MAX),
-            visible_output_tokens: output_tokens.saturating_sub(reasoning_tokens),
-            reasoning_tokens,
-            total_tokens: u64::try_from(usage.total_tokens.max(0)).unwrap_or(u64::MAX),
-        });
+    fn aggregate_usage(&self) -> impl Iterator<Item = (&TurnTimingProviderTokenUsage, u64)> {
+        let legacy = self.token_usage.as_ref().filter(|_| self.token_usage_by_attempt.is_empty())
+            .map(|usage| (usage, self.output_tokens));
+        legacy.into_iter().chain(self.dispatched_attempt_ids.iter().filter_map(|id| {
+            self.token_usage_by_attempt.get(id).map(|usage| (&usage.receipt, usage.output_tokens))
+        }))
+    }
+
+    fn usage_for_dispatched_attempt(&self, id: &str) -> Option<&TurnTimingProviderTokenUsage> {
+        self.token_usage_by_attempt.get(id).map(|usage| &usage.receipt).or_else(|| {
+            (self.token_usage_by_attempt.is_empty() && self.physical_attempt_count() == 1
+                && self.token_usage_physical_attempt_id.as_deref().is_none_or(|owner| owner == id))
+                .then_some(self.token_usage.as_ref()).flatten()
+        })
+    }
+
+    fn set_compatibility_token_usage(&mut self, usage: &TokenUsage) {
+        self.output_tokens = u64::try_from(usage.output_tokens.max(0)).unwrap_or(u64::MAX);
+        let receipt = TurnTimingProviderTokenUsage::from(usage);
+        self.reasoning_output_tokens = receipt.reasoning_tokens;
+        self.token_usage = Some(receipt);
     }
 
     fn physical_attempt_count(&self) -> usize {
@@ -1383,6 +1538,7 @@ struct TurnTimingStateInner {
     measurements: measurements::Capture,
     retry_decisions: retries::RetryDecisionLedger,
     activity_timeline: codex_protocol::timing::TurnTimingTimeline,
+    checkpoint_activity_prefix: usize,
     final_content: FinalContentObservations,
     credit_balance: CreditBalanceWindow,
     started_sample: Option<ClockSample>,
@@ -1482,7 +1638,7 @@ struct FinalContentObservations {
 impl FinalContentObservations {
     fn observe(&mut self, event: &ResponseEvent, elapsed_ms: u64) {
         match event {
-            ResponseEvent::OutputItemAdded(ResponseItem::Message {
+            ResponseEvent::OutputItemAdded(item @ ResponseItem::Message {
                 id: Some(id), role, ..
             }) if role == "assistant" => {
                 self.active_item = Some(id.to_string());
@@ -1490,12 +1646,7 @@ impl FinalContentObservations {
                     if self.items.len() == 32 {
                         self.items.pop_front();
                     }
-                    let first = raw_assistant_output_text_from_item(match event {
-                        ResponseEvent::OutputItemAdded(item) => item,
-                        _ => unreachable!(),
-                    })
-                    .filter(|text| !text.is_empty())
-                    .map(|_| elapsed_ms);
+                    let first = has_assistant_output_text(item).then_some(elapsed_ms);
                     self.items.push_back((id.to_string(), first, None, None));
                 }
             }
@@ -1526,16 +1677,15 @@ impl FinalContentObservations {
                     .items
                     .iter_mut()
                     .find(|entry| entry.0 == id.to_string())
-                    && let Some(text) = raw_assistant_output_text_from_item(item)
+                    && let Some((nonempty, digest)) = assistant_output_text_digest(item)
                 {
-                    let digest = hex::encode(Sha256::digest(text.as_bytes()));
                     if entry.3.as_ref().is_some_and(|previous| *previous != digest) {
                         // Reused identity with different content is not an
                         // idempotent replay of the earlier full payload.
                         entry.1 = None;
                         entry.2 = Some(elapsed_ms);
                     }
-                    if !text.is_empty() {
+                    if nonempty {
                         entry.1.get_or_insert(elapsed_ms);
                     }
                     entry.2.get_or_insert(elapsed_ms);
@@ -1551,17 +1701,44 @@ impl FinalContentObservations {
 impl TurnTimingStateInner {
     /// Clone only the live observation inputs, not correctness history or tool
     /// detail that the checkpoint projection deliberately omits.
-    fn checkpoint_clone(&self) -> Self {
+    fn checkpoint_clone(&self, cursor: &CheckpointedEntries) -> Self {
         if self.completed_snapshot.is_some() {
-            return self.clone();
+            return Self { completed_snapshot: self.completed_snapshot.clone(), ..Self::default() };
         }
+        let timeline = &self.activity_timeline;
+        // Checkpoint advancement can extend the last live interval.
+        let prefix = cursor.activity_intervals.saturating_sub(1)
+            .min(timeline.intervals.len().saturating_sub(1));
+        let blocking = timeline.blocking.as_ref().map(|evidence|
+            codex_protocol::timing::TurnTimingBlockingEvidence {
+                version: evidence.version,
+                intervals: evidence.intervals.iter().filter(|interval|
+                    !cursor.closed_interval_ids.contains(&interval.id)).cloned().collect(),
+                dependencies: evidence.dependencies[cursor.dependency_edges.min(evidence.dependencies.len())..].to_vec(),
+                dropped_intervals: evidence.dropped_intervals,
+                dropped_dependencies: evidence.dropped_dependencies,
+            });
         Self {
             retry_decisions: self.retry_decisions.clone(),
             // Terminal capture owns this bounded inventory. Sampling checkpoints
             // retain existing request/usage facts, not repeated output inventories.
             measurements: measurements::Capture::default(),
             final_content: self.final_content.clone(),
-            activity_timeline: self.activity_timeline.clone(),
+            checkpoint_activity_prefix: prefix,
+            activity_timeline: codex_protocol::timing::TurnTimingTimeline {
+                version: timeline.version,
+                clock_domain_id: timeline.clock_domain_id.clone(),
+                started_at_ns: timeline.started_at_ns,
+                duration_ns: timeline.duration_ns,
+                intervals: timeline.intervals[prefix..].to_vec(),
+                blocking,
+                coarse_intervals: timeline.coarse_intervals.clone(),
+                dropped_intervals: timeline.dropped_intervals,
+                coverage_complete: timeline.coverage_complete,
+                coverage_including_coarse_complete: timeline.coverage_including_coarse_complete,
+                tail_unknown: timeline.tail_unknown,
+                open_process_count: timeline.open_process_count,
+            },
             credit_balance: self.credit_balance,
             started_sample: self.started_sample,
             last_monotonic_ns: self.last_monotonic_ns,
@@ -1679,6 +1856,8 @@ struct ToolClosureLedger {
     pending: ToolClosurePending,
     // Collision buckets reference the same immutable identity as entries.
     call_index: BTreeMap<u64, Vec<Arc<TurnTimingToolCallIdentity>>>,
+    unbound_nested: BTreeMap<String, BTreeSet<ToolExecutionId>>,
+    nested_by_projection: BTreeMap<ToolExecutionId, Vec<ToolExecutionId>>,
     call_key_hasher: std::collections::hash_map::RandomState,
     orphan_calls: BTreeMap<ToolExecutionId, ToolClosureEntry>,
     duplicate_call_id_count: u32,
@@ -1764,6 +1943,13 @@ impl ToolClosureLedger {
         self.call_index.entry(key).or_default().push(identity);
         // Promoted orphans contribute their existing flags with the accepted identity.
         self.pending.update(ToolClosurePending::default(), &entry);
+        if entry.identity.source == TurnTimingToolCallSource::CodeMode
+            && !entry.persisted
+            && entry.delivering_projection.is_none()
+        {
+            self.unbound_nested.entry(entry.identity.call_id.clone()).or_default()
+                .insert(execution_id.clone());
+        }
         self.entries.insert(execution_id, entry);
         true
     }
@@ -1805,6 +1991,16 @@ impl ToolClosureLedger {
             )
         };
         let previous = accepted.then(|| ToolClosurePending::for_entry(entry));
+        if accepted && entry.identity.source == TurnTimingToolCallSource::CodeMode
+            && entry.delivering_projection.is_none()
+            && let std::collections::btree_map::Entry::Occupied(mut ids) =
+                self.unbound_nested.entry(entry.identity.call_id.clone())
+        {
+            ids.get_mut().remove(&entry.identity.execution_id);
+            if ids.get().is_empty() {
+                ids.remove();
+            }
+        }
         if entry.persisted {
             self.duplicate_persistence_count = self.duplicate_persistence_count.saturating_add(1);
         } else {
@@ -1819,10 +2015,13 @@ impl ToolClosureLedger {
     }
 
     fn record_nested_projection_persisted(&mut self, projection: &TurnTimingToolCallIdentity) {
-        for entry in self.entries.values_mut().filter(|entry| {
-            entry.identity.source == TurnTimingToolCallSource::CodeMode
-                && entry.delivering_projection.as_ref() == Some(&projection.execution_id)
-        }) {
+        let Some(children) = self.nested_by_projection.remove(&projection.execution_id) else {
+            return;
+        };
+        for id in children {
+            let Some(entry) = self.entries.get_mut(&id) else {
+                continue;
+            };
             let previous = ToolClosurePending::for_entry(entry);
             if entry.persisted {
                 self.duplicate_persistence_count =
@@ -1849,19 +2048,20 @@ impl ToolClosureLedger {
         projection_execution_id: &ToolExecutionId,
         delivered_call_ids: &[String],
     ) {
-        let delivered_call_ids = delivered_call_ids
-            .iter()
-            .map(String::as_str)
-            .collect::<HashSet<_>>();
-        for entry in self.entries.values_mut().filter(|entry| {
-            entry.identity.source == TurnTimingToolCallSource::CodeMode
-                && delivered_call_ids.contains(entry.identity.call_id.as_str())
-                && !entry.persisted
-                && entry.delivering_projection.is_none()
-        }) {
-            let previous = ToolClosurePending::for_entry(entry);
-            entry.delivering_projection = Some(projection_execution_id.clone());
-            self.pending.update(previous, entry);
+        for call_id in delivered_call_ids {
+            let Some(ids) = self.unbound_nested.remove(call_id) else {
+                continue;
+            };
+            for id in ids {
+                let Some(entry) = self.entries.get_mut(&id) else {
+                    continue;
+                };
+                let previous = ToolClosurePending::for_entry(entry);
+                entry.delivering_projection = Some(projection_execution_id.clone());
+                self.pending.update(previous, entry);
+                self.nested_by_projection.entry(projection_execution_id.clone())
+                    .or_default().push(id);
+            }
         }
     }
 
@@ -1913,8 +2113,9 @@ impl ToolClosureLedger {
         // comparisons for this early return (unlike full lifecycle closure).
         let accepted = self.entries.len();
         let minimum = accepted.min(u32::MAX as usize);
-        self.orphan_calls.is_empty()
-            && accepted - self.pending.timing >= minimum
+        // Sealing prevents orphan promotion. Keep the gap in the receipt,
+        // but don't wait for a producer that cannot resolve it.
+        accepted - self.pending.timing >= minimum
             && accepted - self.pending.terminal >= minimum
             && self.pending.delivery == 0
     }
@@ -2283,6 +2484,9 @@ impl TurnTimingState {
             tool_closure_changed: Notify::new(),
             checkpointed_entries: Default::default(),
             model_usage_receipts: Default::default(),
+            projection_timing: Default::default(),
+            projection_source_reuse: AtomicU32::new(0),
+            projection_source_fallback: AtomicU32::new(0),
             canonical_input_section: Default::default(),
         }
     }
@@ -2440,7 +2644,18 @@ impl TurnTimingState {
         physical_attempt_id: &str,
         bytes: &[u8],
     ) {
-        let hash = hex::encode(Sha256::digest(bytes));
+        self.record_model_request_payload_digest(
+            sampling_request_id, physical_attempt_id, hex::encode(Sha256::digest(bytes)), bytes.len(),
+        );
+    }
+
+    pub fn record_model_request_payload_digest(
+        &self,
+        sampling_request_id: &str,
+        physical_attempt_id: &str,
+        hash: String,
+        byte_count: usize,
+    ) {
         if self.runtime_async_observations_enabled() {
             self.observe_runtime_queued(
                 "model_request_identity",
@@ -2449,7 +2664,7 @@ impl TurnTimingState {
                     "sampling_request_id": sampling_request_id,
                     "physical_attempt_id": physical_attempt_id,
                     "wire_sha256": hash,
-                    "bytes": bytes.len(),
+                    "bytes": byte_count,
                     "basis": "exact_dispatched_bytes",
                 }),
             );
@@ -2475,31 +2690,49 @@ impl TurnTimingState {
         &self,
         sampling_request_id: &str,
         physical_attempt_id: &str,
-        bytes: &[u8],
+        fields: &BTreeMap<&str, &serde_json::value::RawValue>,
+        input_items: Option<&[&serde_json::value::RawValue]>,
+        cancelled: &impl Fn() -> bool,
     ) {
+        let canonical = |value: &serde_json::value::RawValue| {
+            serde_json::from_str::<serde_json::Value>(value.get()).ok()
+                .map(|value| hex::encode(Sha256::digest(value.to_string().as_bytes())))
+        };
+        let mut sections = BTreeMap::new();
+        for (&key, &value) in fields {
+            if cancelled() { return; }
+            if key != "input" && let Some(digest) = canonical(value) {
+                sections.insert(key.to_owned(), digest);
+            }
+        }
+        if cancelled() { return; }
+        // Hash input last. Once a predecessor is installed, publish the
+        // corresponding receipt even if cancellation arrives during handoff.
         let mut prefix_evidence = None;
-        let sections = serde_json::from_slice::<BTreeMap<String, &serde_json::value::RawValue>>(bytes)
-            .ok()
-            .map(|fields| {
-                fields
-                    .into_iter()
-                    .filter_map(|(key, value)| {
-                        let digest = if key == "input" {
-                            CanonicalInputSection::hash(
-                                &mut self.canonical_input_section.lock().unwrap_or_else(std::sync::PoisonError::into_inner), value, physical_attempt_id,
-                            ).map(|(hash, evidence)| { prefix_evidence = Some(evidence); hash })
-                            .or_else(|| serde_json::from_str::<serde_json::Value>(value.get()).ok()
-                                .map(|value| hex::encode(Sha256::digest(value.to_string().as_bytes()))))
-                        } else {
-                            serde_json::from_str::<serde_json::Value>(value.get()).ok()
-                                .map(|value| hex::encode(Sha256::digest(value.to_string().as_bytes())))
-                        }?;
-                        Some((key, digest))
-                    })
-                    .collect()
-            });
+        if let Some(&value) = fields.get("input") {
+            if let Some((digest, receipt)) = input_items.and_then(|items| {
+                CanonicalInputSection::hash(
+                    &mut self.canonical_input_section.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+                    value,
+                    items,
+                    physical_attempt_id,
+                    cancelled,
+                )
+            }) {
+                prefix_evidence = Some(receipt);
+                sections.insert("input".to_owned(), digest);
+            } else if !cancelled() && let Some(digest) = canonical(value) {
+                sections.insert("input".to_owned(), digest);
+            }
+        }
+        if prefix_evidence.is_none() && cancelled() { return; }
+
+        if cancelled() { return; }
         let mut state = self.state();
         if let Some(evidence) = prefix_evidence {
+            if let Some(snapshot) = state.completed_snapshot.as_mut() {
+                snapshot.profile.measurements.input_prefix(physical_attempt_id, evidence.clone());
+            }
             state.measurements.input_prefix(physical_attempt_id, evidence);
         }
         if let Some(request) = state.model_requests.iter_mut().find(|request| {
@@ -2508,13 +2741,12 @@ impl TurnTimingState {
                     .physical_attempt_ids
                     .iter()
                     .any(|id| id == physical_attempt_id)
-        }) && let Some(sections) = sections
-        {
+        }) {
             request
                 .request_section_sha256_by_attempt
                 .insert(physical_attempt_id.to_owned(), sections);
         }
-        state.refresh_completed_request_diagnostics();
+        state.refresh_completed_request_diagnostics(sampling_request_id);
     }
 
     pub fn record_model_response_id(&self, attempt_id: &str, response_id: &str) {
@@ -2551,6 +2783,9 @@ impl TurnTimingState {
         let started = observe.then(process_monotonic_ns);
         self.missed_process_wait_attributions
             .fetch_or(PROCESS_WAIT_ATTRIBUTION_SEALED, Ordering::AcqRel);
+        if !cached {
+            self.drain_projection_timing(&mut state);
+        }
         let snapshot = state.complete(sample);
         if let Some(start_ns) = started {
             let end_ns = process_monotonic_ns();
@@ -2575,33 +2810,39 @@ impl TurnTimingState {
     /// intervals before the previous checkpoint's last interval and dependency
     /// edges already written.
     pub fn sampling_checkpoint(&self) -> codex_protocol::protocol::SamplingTimingCheckpoint {
-        let (mut observation, tool_closure, sample) = {
-            let state = self.state();
+        // Serialize checkpoint acquisition with advancement of the delta cursor.
+        let mut checkpointed = self.checkpointed_entries.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (mut observation, tool_closure, sample, cached) = {
+            let mut state = self.state();
+            self.drain_projection_timing(&mut state);
             let sample = self.clock.sample();
             (
-                state.checkpoint_clone(),
+                state.checkpoint_clone(&checkpointed),
                 state.tool_closure.snapshot_for_checkpoint(),
                 sample,
+                state.completed_snapshot.is_some(),
             )
         };
         let mut snapshot = observation.complete(sample);
         // No finish boundary exists yet. Skip terminal graph construction too,
         // rather than rebuilding the cumulative graph at every checkpoint.
         snapshot.activity_timeline.tail_unknown = true;
-        let mut timing = snapshot.protocol_timing();
+        let prior_requests = checkpointed.model_sources.iter()
+            .map(|request| Arc::as_ptr(&request.0)).collect::<HashSet<_>>();
+        let mut timing = snapshot.protocol_timing_with_checkpoint((!cached).then_some(&prior_requests));
+        checkpointed.model_sources.clone_from(&snapshot.profile.model_requests);
         timing.tool_calls.clear();
         timing.tool_closure = tool_closure;
         {
-            let mut checkpointed = self
-                .checkpointed_entries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let CheckpointedEntries {
                 digests,
                 model_requests,
+                model_sources: _,
                 deterministic_continuation_receipts,
                 activity_intervals,
                 blocking_intervals,
+                closed_interval_ids,
                 dependency_edges,
             } = &mut *checkpointed;
             retain_new_checkpoint_entries(&mut timing.model_requests, model_requests, digests);
@@ -2611,12 +2852,25 @@ impl TurnTimingState {
                 digests,
             );
             if let Some(timeline) = timing.activity_timeline.as_mut() {
-                retain_new_activity_intervals(&mut timeline.intervals, activity_intervals);
+                if cached {
+                    retain_new_activity_intervals(&mut timeline.intervals, activity_intervals);
+                } else {
+                    *activity_intervals = observation.checkpoint_activity_prefix + timeline.intervals.len();
+                }
                 if let Some(evidence) = timeline.blocking.as_mut() {
+                    if cached {
+                        evidence.intervals.retain(|interval| !closed_interval_ids.contains(&interval.id));
+                    }
                     retain_new_checkpoint_entries(&mut evidence.intervals, blocking_intervals, digests);
+                    closed_interval_ids.extend(evidence.intervals.iter()
+                        .filter(|interval| interval.end_ns.is_some()).map(|interval| interval.id));
                     let total = evidence.dependencies.len();
-                    evidence.dependencies.drain(..(*dependency_edges).min(total));
-                    *dependency_edges = total;
+                    if cached {
+                        evidence.dependencies.drain(..(*dependency_edges).min(total));
+                        *dependency_edges = total;
+                    } else {
+                        *dependency_edges += total;
+                    }
                 }
             }
         }
@@ -2675,6 +2929,7 @@ impl TurnTimingState {
             }
             None => released_cause,
         };
+        self.drain_projection_timing(&mut state);
         let truncated_tool_output = state.tool_output_truncation_pending_continuation;
         state.tool_output_truncation_pending_continuation = false;
         let recovery_read = state.tool_output_recovery_read_pending_continuation;
@@ -2816,6 +3071,15 @@ impl TurnTimingState {
                 request.response_id_by_attempt.remove(&evicted);
                 request.response_queue_timing_by_attempt.remove(&evicted);
                 request.stream_delivery_by_attempt.remove(&evicted);
+                request.token_usage_by_attempt.remove(&evicted);
+                if request.token_usage_physical_attempt_id.as_deref() == Some(evicted.as_str()) {
+                    // This was the newest retained receipt, so no other
+                    // retained attempt had usage to promote.
+                    request.token_usage_physical_attempt_id = None;
+                    request.token_usage = None;
+                    request.output_tokens = 0;
+                    request.reasoning_output_tokens = 0;
+                }
                 detail_evicted = true;
             }
             request
@@ -2902,7 +3166,7 @@ impl TurnTimingState {
             if let Some(generation_index) = state.current_generation_index
                 && let Some(request) = state.model_requests.iter_mut().find(|request| {
                     request.generation_index == generation_index
-                        && request.attempt_kind == TurnTimingAttemptKind::Primary
+                        && request.generation_owner
                 })
             {
                 request.tool_call_count = request.tool_call_count.saturating_add(1);
@@ -3015,7 +3279,7 @@ impl TurnTimingState {
         if let Some(generation_index) = state.current_generation_index
             && let Some(request) = state.model_requests.iter_mut().find(|request| {
                 request.generation_index == generation_index
-                    && request.attempt_kind == TurnTimingAttemptKind::Primary
+                    && request.generation_owner
             })
         {
             request.model_emitted_tool_call_count =
@@ -3032,7 +3296,7 @@ impl TurnTimingState {
         if let Some(generation_index) = state.current_generation_index
             && let Some(request) = state.model_requests.iter_mut().find(|request| {
                 request.generation_index == generation_index
-                    && request.attempt_kind == TurnTimingAttemptKind::Primary
+                    && request.generation_owner
             })
         {
             request.executor_admitted_tool_call_count =
@@ -3052,7 +3316,7 @@ impl TurnTimingState {
         if let Some(generation_index) = state.current_generation_index
             && let Some(request) = state.model_requests.iter_mut().find(|request| {
                 request.generation_index == generation_index
-                    && request.attempt_kind == TurnTimingAttemptKind::Primary
+                    && request.generation_owner
             })
         {
             request.executor_active_tool_call_count =
@@ -3124,6 +3388,7 @@ impl TurnTimingState {
             parent_cell_id,
             runtime_tool_call_id,
         } = lineage;
+        let mut archive = ArchiveProducer::default();
         let mut state = self.state();
         let sample = self.clock.sample();
         state.advance(sample.time.monotonic_ns);
@@ -3153,7 +3418,7 @@ impl TurnTimingState {
                 timing.sampling_generation_id.0.clone(), "emitted_by")
         } else { None };
         if let Some(edge) = dropped_dependency {
-            state.archive_record(serde_json::json!({"kind":"dependency", "edge":edge}), true);
+            state.archive_record(&mut archive, true, || ArchiveEvent::Dependency { edge });
         }
 
         let observed_at_ms = state
@@ -3183,10 +3448,14 @@ impl TurnTimingState {
             &timing.lifecycle_events,
             ToolLifecycleBoundary::HandlerStart,
         );
-        let handler_exit_at_ms = lifecycle_boundary_at(
-            &timing.lifecycle_events,
-            ToolLifecycleBoundary::HandlerReturn,
-        );
+        let handler_exit_at_ms = timing
+            .lifecycle_events
+            .iter()
+            .rev()
+            .find(|event| matches!(event.boundary,
+                ToolLifecycleBoundary::HandlerStart | ToolLifecycleBoundary::HandlerReturn))
+            .filter(|event| event.boundary == ToolLifecycleBoundary::HandlerReturn)
+            .map(|event| event.at_ms);
         let process_spawned_at_ms = lifecycle_boundary_at(
             &timing.lifecycle_events,
             ToolLifecycleBoundary::ProcessSpawn,
@@ -3277,6 +3546,8 @@ impl TurnTimingState {
             running_process_after_cleanup: timing.exec_running_process_after_cleanup,
             lifecycle_events: timing.lifecycle_events,
             timer_waits: timing.timer_waits,
+            timer_waits_omitted_count: timing.timer_waits_omitted_count,
+            duration_ns: timing.duration_ns,
             retry_count: timing.retry_count,
             reentry_count: timing.reentry_count,
             next_sample_block_reason: NextSampleBlockReason::ReadyToSample,
@@ -3293,7 +3564,7 @@ impl TurnTimingState {
             "execution_id":tool_call.execution_id}));
         if state.tool_calls.len() >= MAX_TOOL_CALL_TIMINGS {
             state.tool_call_timing_overflow = state.tool_call_timing_overflow.saturating_add(1);
-            state.archive_record(serde_json::json!({"kind":"tool_call", "call":tool_call}), true);
+            state.archive_record(&mut archive, true, || ArchiveEvent::ToolCall { call: tool_call });
         } else {
             state.tool_calls.push(tool_call);
         }
@@ -3309,28 +3580,72 @@ impl TurnTimingState {
         execution_id: &codex_protocol::protocol::ToolExecutionId,
         timing: ToolDispatchTimingSnapshot,
     ) -> bool {
+        if &timing.execution_id != execution_id {
+            return false;
+        }
+        let mut archive = ArchiveProducer::default();
         let mut state = self.state();
         let sample = self.clock.sample();
         state.advance(sample.time.monotonic_ns);
         let Some(tool_call) = state.tool_calls.iter_mut().rev().find(|tool_call| {
             tool_call.call_id == call_id && &tool_call.execution_id == execution_id
         }) else {
-            state.archive_record(serde_json::json!({
-                "kind":"lifecycle", "execution_id":execution_id, "call_id":call_id,
-                "lifecycle_events":timing.lifecycle_events, "timer_waits":timing.timer_waits,
-                "retry_count":timing.retry_count, "reentry_count":timing.reentry_count,
-                "first_poll_to_output_collected_ms":timing.first_poll_to_output_collected_ms,
-            }), false);
+            state.archive_record(&mut archive, false, || ArchiveEvent::Lifecycle {
+                execution_id: execution_id.clone(), call_id: call_id.to_owned(),
+                lifecycle_events: timing.lifecycle_events, timer_waits: timing.timer_waits,
+                retry_count: timing.retry_count, reentry_count: timing.reentry_count,
+                timer_waits_omitted_count: timing.timer_waits_omitted_count,
+                first_poll_to_output_collected_ms: timing.first_poll_to_output_collected_ms,
+                first_poll_to_output_collected_ns: timing.duration_ns.first_poll_to_output_collected,
+                process_alive_at_delivery: timing.exec_process_alive_at_delivery,
+                spawn_to_exit_ns: timing.duration_ns.exec_spawn_to_exit,
+                exit_to_delivery_ns: timing.duration_ns.exec_exit_to_delivery,
+                spawn_to_delivery_ns: timing.duration_ns.exec_spawn_to_delivery,
+            });
             return false;
         };
-        tool_call.lifecycle_events = timing.lifecycle_events;
+        if timing.exec_spawn_to_exit_ms.is_some()
+            || lifecycle_boundary_at(&timing.lifecycle_events, ToolLifecycleBoundary::ProcessExit)
+                .is_some()
+        {
+            record_tool_process_exit(tool_call, &timing);
+        }
+        let mut events = timing.lifecycle_events;
+        let old_len = events.len();
+        // The relay snapshot may predate a watcher or turn-owned boundary
+        // already recorded on this call. Do not replace those observations.
+        for boundary in [
+            ToolLifecycleBoundary::ProcessExit,
+            ToolLifecycleBoundary::NextModelSampleStart,
+        ] {
+            if !events.iter().any(|event| event.boundary == boundary)
+                && let Some(event) = tool_call
+                    .lifecycle_events
+                    .iter()
+                    .find(|event| event.boundary == boundary)
+            {
+                events.push(event.clone());
+            }
+        }
+        if events.len() != old_len {
+            events.sort_by_key(|event| event.at_ms);
+        }
+        tool_call.lifecycle_events = events;
         tool_call.timer_waits = timing.timer_waits;
+        tool_call.timer_waits_omitted_count = timing.timer_waits_omitted_count;
+        tool_call.duration_ns.first_poll_to_output_collected =
+            timing.duration_ns.first_poll_to_output_collected;
         tool_call.retry_count = timing.retry_count;
         tool_call.reentry_count = timing.reentry_count;
         tool_call.delivered_at_ms = lifecycle_boundary_at(
             &tool_call.lifecycle_events,
             ToolLifecycleBoundary::RelayDelivery,
         );
+        if tool_call.delivered_at_ms.is_some() {
+            tool_call.process_alive_at_delivery = timing.exec_process_alive_at_delivery;
+            tool_call.duration_ns.exec_exit_to_delivery = timing.duration_ns.exec_exit_to_delivery;
+            tool_call.duration_ns.exec_spawn_to_delivery = timing.duration_ns.exec_spawn_to_delivery;
+        }
         tool_call.output_collected_at_ms = tool_call
             .first_poll_at_ms
             .zip(timing.first_poll_to_output_collected_ms)
@@ -3354,7 +3669,8 @@ impl TurnTimingState {
 
     /// Per-tool observers may outlive model work and cannot author the turn's live phase.
     pub fn record_tool_sample_block_reason(&self, reason: NextSampleBlockReason) {
-        self.apply_tool_sample_block_reason(&mut self.state(), reason);
+        let mut archive = ArchiveProducer::default();
+        self.apply_tool_sample_block_reason(&mut self.state(), &mut archive, reason);
     }
 
     /// Preserve legacy attribution when the collector is available. An
@@ -3369,6 +3685,7 @@ impl TurnTimingState {
                 .and_then(|at| at.checked_sub(*start))
                 .map(u128_to_u64_ms)
         });
+        let mut archive = ArchiveProducer::default();
         let mut state = match self.state.try_lock() {
             Ok(state) => state,
             Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
@@ -3384,7 +3701,7 @@ impl TurnTimingState {
             }
         };
         if state.completed_snapshot.is_none() {
-            self.apply_tool_sample_block_reason(&mut state, reason);
+            self.apply_tool_sample_block_reason(&mut state, &mut archive, reason);
         }
         deadline_at_ms
     }
@@ -3392,9 +3709,10 @@ impl TurnTimingState {
     fn apply_tool_sample_block_reason(
         &self,
         state: &mut TurnTimingStateInner,
+        archive: &mut ArchiveProducer,
         reason: NextSampleBlockReason,
     ) {
-        state.archive_record(serde_json::json!({"kind":"sample_block_reason", "reason":reason}), false);
+        state.archive_record(archive, false, || ArchiveEvent::SampleBlockReason { reason });
         let sample = self.clock.sample();
         state.advance(sample.time.monotonic_ns);
         state.ready_to_sample_ns = if reason == NextSampleBlockReason::ReadyToSample {
@@ -3434,14 +3752,16 @@ impl TurnTimingState {
     }
 
     pub fn record_pending_tool_timer_wait(&self, wait: ToolLifecycleTimerWait) {
+        let mut archive = ArchiveProducer::default();
         let mut state = self.state();
-        state.archive_record(serde_json::json!({"kind":"timer_wait", "wait":wait}), false);
+        state.archive_record(&mut archive, false, || ArchiveEvent::TimerWait { wait: wait.clone() });
         for tool_call in state.tool_calls.iter_mut().rev() {
             if tool_call.model_resumed_at_ms.is_some() {
                 break;
             }
-            crate::tool_dispatch_trace::push_timer_wait(
+            crate::tool_dispatch_trace::push_bounded_timer_wait(
                 &mut tool_call.timer_waits,
+                &mut tool_call.timer_waits_omitted_count,
                 wait.clone(),
             );
             tool_call.reentry_count = tool_call.reentry_count.saturating_add(1);
@@ -3463,6 +3783,7 @@ impl TurnTimingState {
     }
 
     pub fn record_tool_output_model_visible(&self, call_id: &str) {
+        let mut archive = ArchiveProducer::default();
         let mut state = self.state();
         let sample = self.clock.sample();
         state.advance(sample.time.monotonic_ns);
@@ -3498,9 +3819,7 @@ impl TurnTimingState {
                     && entry.identity.source == TurnTimingToolCallSource::Direct
                     && entry.identity.sampling_generation_id.0 == generation
             }).map(|entry| entry.identity.execution_id.clone());
-            state.archive_record(serde_json::json!({
-                "kind":"model_visible", "execution_id":execution_id, "at_ms":model_visible_at_ms,
-            }), false);
+            state.archive_record(&mut archive, false, || ArchiveEvent::ModelVisible { execution_id, at_ms: model_visible_at_ms });
         }
     }
 
@@ -3558,12 +3877,7 @@ impl TurnTimingState {
         // An empty flush or another call's successful write cannot repair an
         // earlier failed append. Keep waiters released until every accepted
         // result has actually crossed the durability boundary.
-        if state
-            .tool_closure
-            .entries
-            .values()
-            .all(|entry| entry.persisted)
-        {
+        if state.tool_closure.pending.persistence == 0 {
             state.tool_result_persistence_barrier_failed = false;
         }
         drop(state);
@@ -3615,6 +3929,7 @@ impl TurnTimingState {
         {
             return;
         }
+        let mut archive = ArchiveProducer::default();
         let mut state = self.state();
         let sample = self.clock.sample();
         state.advance(sample.time.monotonic_ns);
@@ -3629,11 +3944,12 @@ impl TurnTimingState {
             return;
         }
         let force = state.background_tool_process_exits.len() >= MAX_TOOL_CALL_TIMINGS;
-        state.archive_record(serde_json::json!({
-            "kind":"process_exit", "execution_id":timing.execution_id,
-            "event":timing.lifecycle_events.iter().find(|event| event.boundary == ToolLifecycleBoundary::ProcessExit),
-            "spawn_to_exit_ms":timing.exec_spawn_to_exit_ms,
-        }), force);
+        state.archive_record(&mut archive, force, || ArchiveEvent::ProcessExit {
+            execution_id: timing.execution_id.clone(),
+            event: timing.lifecycle_events.iter().find(|event| event.boundary == ToolLifecycleBoundary::ProcessExit).cloned(),
+            spawn_to_exit_ms: timing.exec_spawn_to_exit_ms,
+            spawn_to_exit_ns: timing.duration_ns.exec_spawn_to_exit,
+        });
         if state.background_tool_process_exits.len() < MAX_TOOL_CALL_TIMINGS {
             state
                 .background_tool_process_exits
@@ -3747,13 +4063,13 @@ impl TurnTimingState {
         let mut terminal_interpretation = false;
         if let Some(index) = state.model_requests.iter().position(|request| {
             request.generation_index == generation_index
-                && request.attempt_kind == TurnTimingAttemptKind::Primary
+                && request.generation_owner
         }) {
             let (previous, current) = state.model_requests.split_at_mut(index);
             let request = &mut current[0];
             if request.is_continuation
                 && let Some(previous) = previous.iter_mut().rev().find(|previous| {
-                    previous.attempt_kind == TurnTimingAttemptKind::Primary
+                    previous.generation_owner
                         && previous.generation_index.checked_add(1) == Some(generation_index)
                 })
             {
@@ -3823,7 +4139,7 @@ impl TurnTimingState {
         };
         if let Some(request) = state.model_requests.iter_mut().find(|request| {
             request.generation_index == generation_index
-                && request.attempt_kind == TurnTimingAttemptKind::Primary
+                && request.generation_owner
         }) {
             request.final_answer_emitted = true;
             request.unchanged_relevant_state = false;
@@ -3843,8 +4159,11 @@ impl TurnTimingState {
             .iter_mut()
             .rev()
             .find(|request| request.generation_index == generation_index)
+            && request.token_usage_by_attempt.is_empty()
         {
-            request.observe_token_usage(usage);
+            // Compatibility for paths without a transport-owned receipt.
+            // A generation-relative callback cannot name a physical attempt.
+            request.set_compatibility_token_usage(usage);
         }
     }
 
@@ -3857,20 +4176,67 @@ impl TurnTimingState {
         usage: &TokenUsage,
     ) {
         let mut state = self.state();
-        if let Some(request) = state.model_requests.iter_mut().find(|request| {
+        let identity = (sampling_request_id.to_owned(), physical_attempt_id.to_owned());
+        let novel = self.model_usage_receipts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record(identity, usage);
+        let provider_usage = usage;
+        let usage = ModelAttemptUsage {
+            receipt: TurnTimingProviderTokenUsage::from(usage),
+            output_tokens: u64::try_from(usage.output_tokens.max(0)).unwrap_or(u64::MAX),
+        };
+        let update = |request: &mut ModelRequestTiming| {
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                request.token_usage_by_attempt.entry(physical_attempt_id.to_owned())
+            {
+                entry.insert(usage.clone());
+                let latest = request.physical_attempt_ids.iter().rev()
+                    .find(|id| request.token_usage_by_attempt.contains_key(*id));
+                if latest.is_some_and(|id| id == physical_attempt_id) {
+                    request.token_usage_physical_attempt_id = Some(physical_attempt_id.to_owned());
+                    request.reasoning_output_tokens = usage.receipt.reasoning_tokens;
+                    request.output_tokens = usage.output_tokens;
+                    request.token_usage = Some(usage.receipt.clone());
+                }
+                return true;
+            }
+            false
+        };
+        let matches = |request: &ModelRequestTiming| {
             request.sampling_request_id.as_deref() == Some(sampling_request_id)
-                && request
-                    .physical_attempt_ids
-                    .iter()
-                    .any(|id| id == physical_attempt_id)
-        }) {
-            request.observe_token_usage(usage);
+                && request.physical_attempt_ids.iter().any(|id| id == physical_attempt_id)
+        };
+        if let Some(request) = state.model_requests.iter_mut().find(|request| matches(request)) {
+            update(request);
         }
+        state.measurements.record_attempt_usage(sampling_request_id, physical_attempt_id, provider_usage);
+        let late = if let Some(snapshot) = state.completed_snapshot.as_mut() {
+            let updated = snapshot.profile.model_requests.iter_mut().find(|request| matches(request))
+                .is_some_and(update);
+            snapshot.profile.measurements.record_attempt_usage(
+                sampling_request_id, physical_attempt_id, provider_usage,
+            );
+            novel || updated
+        } else {
+            false
+        };
         drop(state);
-        // Essential receipts survive bounded diagnostic request/attempt eviction.
-        self.model_usage_receipts.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry((sampling_request_id.to_owned(), physical_attempt_id.to_owned()))
-            .or_insert_with(|| (usage.clone(), false));
+        if late {
+            if self.runtime_async_observations_enabled() {
+                self.observe_runtime_queued("late_model_usage_receipt", physical_attempt_id,
+                    serde_json::json!({
+                        "sampling_request_id": sampling_request_id,
+                        "physical_attempt_id": physical_attempt_id,
+                        "usage": usage.receipt,
+                        "output_tokens": usage.output_tokens,
+                    }));
+            }
+            tracing::info!(target: "codex_core::turn_timing",
+                { event.name = "codex.late_model_usage_receipt", sampling_request_id, physical_attempt_id,
+                  usage_json = %serde_json::to_string(&usage.receipt).unwrap_or_default() },
+                "late physical model usage receipt");
+        }
     }
 
     pub fn record_model_estimator_model(&self, sampling: &str, attempt: &str, model: &str) {
@@ -3895,11 +4261,8 @@ impl TurnTimingState {
             )))
         });
         let Some(identity) = identity else { return true; }; // legacy/manual accounting
-        let mut receipts = self.model_usage_receipts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let receipt = receipts.entry(identity).or_insert_with(|| (usage.clone(), false));
-        if receipt.1 || receipt.0 != *usage { return false; }
-        receipt.1 = true;
-        true
+        self.model_usage_receipts.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .claim(identity, usage)
     }
 
     /// Caller holds the session accounting lock through the synchronous commit.
@@ -3907,12 +4270,9 @@ impl TurnTimingState {
     pub fn claim_unsettled_model_usage(&self) -> Vec<(TokenUsage, bool)> {
         let state = self.state();
         let latest = state.latest_dispatched_usage_identity.as_ref();
-        self.model_usage_receipts.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter_mut().filter_map(|(identity, (usage, settled))| {
-                if *settled { return None; }
-                *settled = true;
-                Some((usage.clone(), latest == Some(identity)))
-            }).collect()
+        let pending = std::mem::take(&mut self.model_usage_receipts
+            .lock().unwrap_or_else(std::sync::PoisonError::into_inner).pending);
+        pending.into_iter().map(|(identity, usage)| (usage, latest == Some(&identity))).collect()
     }
 
     pub fn prompt_token_calibration_with_estimator(
@@ -3970,7 +4330,7 @@ impl TurnTimingState {
             request.request_diagnostics_status = TurnTimingRequestDiagnosticsStatus::Unavailable;
         }
         let late = state.completed_snapshot.is_some();
-        state.refresh_completed_request_diagnostics();
+        state.refresh_completed_request_diagnostics(sampling_request_id);
         drop(state);
         if late {
             tracing::info!(target: "codex_core::turn_timing",
@@ -4011,9 +4371,12 @@ impl TurnTimingState {
                     (u128::from(process_us) * 1_000).checked_sub(start.time.monotonic_ns)
             {
                 state.measurements.first_token(physical_attempt_id, elapsed_ns);
+                if let Some(snapshot) = state.completed_snapshot.as_mut() {
+                    snapshot.profile.measurements.first_token(physical_attempt_id, elapsed_ns);
+                }
             }
         }
-        state.refresh_completed_request_diagnostics();
+        state.refresh_completed_request_diagnostics(sampling_request_id);
     }
 
     pub fn record_response_queue_timing(
@@ -4041,7 +4404,7 @@ impl TurnTimingState {
                 .insert(stage.to_string(), observation.clone());
         }
         let late = state.completed_snapshot.is_some();
-        state.refresh_completed_request_diagnostics();
+        state.refresh_completed_request_diagnostics(sampling_request_id);
         drop(state);
         if late {
             tracing::info!(target: "codex_core::turn_timing", { event.name = "codex.response_queue_timing",
@@ -4070,7 +4433,7 @@ impl TurnTimingState {
                 request.request_diagnostics_status = TurnTimingRequestDiagnosticsStatus::Complete;
             }
         }
-        state.refresh_completed_request_diagnostics();
+        state.refresh_completed_request_diagnostics(sampling_request_id);
         drop(state);
         if let Some(categories) = late_categories {
             tracing::info!(target: "codex_core::turn_timing", sampling_request_id, physical_attempt_id,
@@ -4116,7 +4479,7 @@ impl TurnTimingState {
                     request.prompt_cache_key_fingerprint.clone(),
                 ))
         });
-        state.refresh_completed_request_diagnostics();
+        state.refresh_completed_request_diagnostics(sampling_request_id);
         drop(state);
         if let Some((status, cache_fingerprint)) = late_request {
             tracing::info!(target: "codex_core::turn_timing",
@@ -4209,57 +4572,40 @@ impl TurnTimingState {
             state.counters.tool_router_rebuild_count.saturating_add(1);
     }
 
+    fn projection_timing(&self) -> std::sync::MutexGuard<'_, ProjectionTiming> {
+        self.projection_timing.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn drain_projection_timing(&self, state: &mut TurnTimingStateInner) {
+        let pending = std::mem::take(&mut *self.projection_timing());
+        pending.merge_into(state);
+        let reuse = self.projection_source_reuse.swap(0, Ordering::Relaxed);
+        let fallback = self.projection_source_fallback.swap(0, Ordering::Relaxed);
+        let counters = &mut state.counters;
+        counters.projection_source_dependencies_reuse_count =
+            counters.projection_source_dependencies_reuse_count.saturating_add(reuse);
+        counters.projection_source_dependencies_fallback_count =
+            counters.projection_source_dependencies_fallback_count.saturating_add(fallback);
+    }
+
     pub fn record_projection_source_dependencies_reuse(&self) {
-        let mut state = self.state();
-        state.counters.projection_source_dependencies_reuse_count = state
-            .counters
-            .projection_source_dependencies_reuse_count
-            .saturating_add(1);
+        let _ = self.projection_source_reuse.fetch_update(
+            Ordering::Relaxed, Ordering::Relaxed, |count| count.checked_add(1),
+        );
     }
 
     pub fn record_projection_source_dependencies_fallback(&self) {
-        let mut state = self.state();
-        state.counters.projection_source_dependencies_fallback_count = state
-            .counters
-            .projection_source_dependencies_fallback_count
-            .saturating_add(1);
+        let _ = self.projection_source_fallback.fetch_update(
+            Ordering::Relaxed, Ordering::Relaxed, |count| count.checked_add(1),
+        );
     }
 
-    /// Keep contended source-dependency bookkeeping off the tool-dispatch worker.
     pub async fn record_projection_source_dependencies_reuse_async(self: &Arc<Self>) {
-        if let Ok(mut state) = self.state.try_lock() {
-            state.counters.projection_source_dependencies_reuse_count = state
-                .counters
-                .projection_source_dependencies_reuse_count
-                .saturating_add(1);
-            return;
-        }
-        let timing = Arc::clone(self);
-        if let Err(error) = tokio::task::spawn_blocking(move || {
-            timing.record_projection_source_dependencies_reuse();
-        })
-        .await
-        {
-            tracing::error!(target: "codex_core::turn_timing", %error, "failed to record projection source dependency reuse");
-        }
+        self.record_projection_source_dependencies_reuse();
     }
 
     pub async fn record_projection_source_dependencies_fallback_async(self: &Arc<Self>) {
-        if let Ok(mut state) = self.state.try_lock() {
-            state.counters.projection_source_dependencies_fallback_count = state
-                .counters
-                .projection_source_dependencies_fallback_count
-                .saturating_add(1);
-            return;
-        }
-        let timing = Arc::clone(self);
-        if let Err(error) = tokio::task::spawn_blocking(move || {
-            timing.record_projection_source_dependencies_fallback();
-        })
-        .await
-        {
-            tracing::error!(target: "codex_core::turn_timing", %error, "failed to record projection source dependency fallback");
-        }
+        self.record_projection_source_dependencies_fallback();
     }
 
     /// Count reduction at the native command -> JavaScript boundary separately
@@ -4286,75 +4632,29 @@ impl TurnTimingState {
         omitted_sections: u64,
         provider_visible: bool,
     ) {
-        Self::record_tool_output_projection_facts_locked(
-            &mut self.state(),
-            canonical_bytes,
-            canonical_tokens,
-            model_bytes,
-            model_tokens,
-            artifact_created,
-            artifact_reused,
-            projection_truncated,
-            omitted_sections,
-            provider_visible,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn record_tool_output_projection_facts_locked(
-        state: &mut TurnTimingStateInner,
-        canonical_bytes: u64,
-        canonical_tokens: u64,
-        model_bytes: u64,
-        model_tokens: u64,
-        artifact_created: bool,
-        artifact_reused: bool,
-        projection_truncated: bool,
-        omitted_sections: u64,
-        provider_visible: bool,
-    ) {
-        state.counters.tool_output_truncation_count = state
-            .counters
-            .tool_output_truncation_count
+        let mut pending = self.projection_timing();
+        pending.tool_output_truncation_count = pending.tool_output_truncation_count
             .saturating_add(u32::from(projection_truncated));
-        state.counters.tool_output_projected_token_count = state
-            .counters
-            .tool_output_projected_token_count
+        pending.tool_output_projected_token_count = pending.tool_output_projected_token_count
             .saturating_add(model_tokens);
-        state.counters.tool_output_canonical_byte_count = state
-            .counters
-            .tool_output_canonical_byte_count
+        pending.tool_output_canonical_byte_count = pending.tool_output_canonical_byte_count
             .saturating_add(canonical_bytes);
-        state.counters.tool_output_canonical_token_count = state
-            .counters
-            .tool_output_canonical_token_count
+        pending.tool_output_canonical_token_count = pending.tool_output_canonical_token_count
             .saturating_add(canonical_tokens);
-        state.counters.tool_output_model_byte_count = state
-            .counters
-            .tool_output_model_byte_count
+        pending.tool_output_model_byte_count = pending.tool_output_model_byte_count
             .saturating_add(model_bytes);
-        state.counters.tool_output_model_token_count = state
-            .counters
-            .tool_output_model_token_count
+        pending.tool_output_model_token_count = pending.tool_output_model_token_count
             .saturating_add(model_tokens);
-        state.counters.tool_output_artifact_creation_count = state
-            .counters
-            .tool_output_artifact_creation_count
+        pending.tool_output_artifact_creation_count = pending.tool_output_artifact_creation_count
             .saturating_add(u32::from(artifact_created));
-        state.counters.tool_output_artifact_reuse_count = state
-            .counters
-            .tool_output_artifact_reuse_count
+        pending.tool_output_artifact_reuse_count = pending.tool_output_artifact_reuse_count
             .saturating_add(u32::from(artifact_reused));
-        state.counters.tool_output_projection_truncation_count = state
-            .counters
-            .tool_output_projection_truncation_count
+        pending.tool_output_projection_truncation_count = pending.tool_output_projection_truncation_count
             .saturating_add(u32::from(projection_truncated));
-        state.counters.tool_output_omitted_section_count = state
-            .counters
-            .tool_output_omitted_section_count
+        pending.tool_output_omitted_section_count = pending.tool_output_omitted_section_count
             .saturating_add(omitted_sections);
         if provider_visible && (projection_truncated || omitted_sections > 0) {
-            state.tool_output_truncation_pending_continuation = true;
+            pending.truncation_pending = true;
         }
     }
 
@@ -4372,41 +4672,11 @@ impl TurnTimingState {
         omitted_sections: u64,
         provider_visible: bool,
     ) {
-        if let Ok(mut state) = self.state.try_lock() {
-            Self::record_tool_output_projection_facts_locked(
-                &mut state,
-                canonical_bytes,
-                canonical_tokens,
-                model_bytes,
-                model_tokens,
-                artifact_created,
-                artifact_reused,
-                projection_truncated,
-                omitted_sections,
-                provider_visible,
-            );
-            return;
-        }
-        let timing = Arc::clone(self);
-        if let Err(error) = tokio::task::spawn_blocking(move || {
-            timing.record_tool_output_projection_facts(
-                canonical_bytes,
-                canonical_tokens,
-                model_bytes,
-                model_tokens,
-                artifact_created,
-                artifact_reused,
-                projection_truncated,
-                omitted_sections,
-                provider_visible,
-            );
-        })
-        .await
-        {
-            // A bookkeeping failure must not skip the accepted tool's terminal
-            // projection and lifecycle publication.
-            tracing::error!(target: "codex_core::turn_timing", %error, "failed to record tool output projection timing");
-        }
+        self.record_tool_output_projection_facts(
+            canonical_bytes, canonical_tokens, model_bytes, model_tokens,
+            artifact_created, artifact_reused, projection_truncated, omitted_sections,
+            provider_visible,
+        );
     }
 
     pub fn record_tool_output_recovery(&self, in_cell: bool, retruncation_count: u32) {
@@ -4478,6 +4748,8 @@ impl TurnTimingState {
             let disposition = state.current_generation_disposition;
             let relevant_state_fingerprint = state.current_relevant_state_fingerprint.clone();
             let failure_fingerprint = state.current_failure_fingerprint.clone();
+            let generation_owner = state.model_requests.last()
+                .is_none_or(|request| request.generation_index != generation_index);
             let attempt_kind = std::mem::take(&mut state.next_attempt_kind);
             state.measurements.logical_request();
             if state.model_requests.len() >= MAX_MODEL_REQUEST_TIMINGS {
@@ -4488,7 +4760,7 @@ impl TurnTimingState {
                     .model_request_detail_eviction_count
                     .saturating_add(1);
             }
-            state.model_requests.push(ModelRequestTiming {
+            state.model_requests.push(ModelRequestTiming(Arc::new(ModelRequestTimingFields {
                 generation_index,
                 generation_reason,
                 generation_purpose,
@@ -4496,10 +4768,11 @@ impl TurnTimingState {
                 relevant_state_fingerprint,
                 failure_fingerprint,
                 attempt_kind,
+                generation_owner,
                 is_continuation,
                 next_structured_action_changed: true,
                 ..Default::default()
-            });
+            })));
         }
         self.begin_guard(GuardKind::ModelRequestWait)
     }
@@ -5105,7 +5378,7 @@ impl TurnTimingState {
         self.model_usage_receipts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(identity)
+            .seen.contains(identity)
     }
 
     /// Last physical entry reported by the transport dispatch owner, not stream creation.
@@ -5150,6 +5423,7 @@ impl TurnTimingState {
         route: retries::RetryRoute,
     ) {
         self.set_live_sampling_phase(None);
+        let mut archive = ArchiveProducer::default();
         let mut state = self.state();
         let Some(request) = state.model_requests.last_mut() else {
             state.invalid_transition();
@@ -5205,18 +5479,18 @@ impl TurnTimingState {
                 u128_to_u64_ms(elapsed_ns), attempt_kind != TurnTimingAttemptKind::Primary);
         }
         let lifecycle_context = self.lifecycle_context();
+        let ready = state.ready_to_sample_ns.take().zip(elapsed_ns);
+        let ready_to_dispatch_ns = ready.map(|(start, end)|
+            u64::try_from(end.saturating_sub(start)).unwrap_or(u64::MAX));
         let mut consumed_tools = Vec::new();
         if let Some(model_resumed_at_ms) = state
             .elapsed_since_start(sample.time.monotonic_ns)
             .map(u128_to_u64_ms)
         {
-            state.archive_record(serde_json::json!({
-                "kind":"model_resumed", "at_ms":model_resumed_at_ms,
-                "context":lifecycle_context, "generation_id":resumed_generation_id,
-            }), false);
+            state.archive_record(&mut archive, false, || ArchiveEvent::ModelResumed { at_ms: model_resumed_at_ms, context: lifecycle_context, generation_id: resumed_generation_id.clone(), dispatch_scoped: true });
             for tool_call in state.tool_calls.iter_mut().rev() {
                 if tool_call.model_resumed_at_ms.is_some() {
-                    break;
+                    continue;
                 }
                 if tool_call.output_model_visible_at_ms.is_some()
                     || tool_call.delivered_at_ms.is_some()
@@ -5227,6 +5501,7 @@ impl TurnTimingState {
                         consumed_tools.push(tool_call.execution_id.0.clone());
                     }
                     tool_call.model_resumed_at_ms = Some(model_resumed_at_ms);
+                    tool_call.ready_to_sample_to_dispatch_ns = ready_to_dispatch_ns;
                     if !tool_call
                         .lifecycle_events
                         .iter()
@@ -5260,7 +5535,7 @@ impl TurnTimingState {
                 evidence.dropped_dependencies.saturating_add(unrecorded_consumptions);
         }
         for edge in dropped_dependencies {
-            state.archive_record(serde_json::json!({"kind":"dependency", "edge":edge}), true);
+            state.archive_record(&mut archive, true, || ArchiveEvent::Dependency { edge });
         }
         if state.dispatch_ready_snapshot.is_none()
             && let Some(elapsed_ns) = elapsed_ns
@@ -5271,25 +5546,14 @@ impl TurnTimingState {
                 state.client_critical_phases.clone(),
             ));
         }
-        if let (Some(elapsed_ns), Some(ready_to_sample_ns)) =
-            (elapsed_ns, state.ready_to_sample_ns.take())
+        if let Some((ready_to_sample_ns, elapsed_ns)) = ready
+            && first_dispatch && let Some(request) = state.model_requests.last_mut()
         {
-            let ready_to_dispatch_ns =
-                u64::try_from(elapsed_ns.saturating_sub(ready_to_sample_ns)).unwrap_or(u64::MAX);
-            state.archive_record(serde_json::json!({
-                "kind":"ready_to_dispatch", "duration_ns":ready_to_dispatch_ns,
-            }), false);
-            for tool_call in state.tool_calls.iter_mut().rev() {
-                if tool_call.ready_to_sample_to_dispatch_ns.is_some() {
-                    break;
-                }
-                if tool_call.model_resumed_at_ms.is_some()
-                    && (tool_call.output_model_visible_at_ms.is_some()
-                        || tool_call.delivered_at_ms.is_some())
-                {
-                    tool_call.ready_to_sample_to_dispatch_ns = Some(ready_to_dispatch_ns);
-                }
-            }
+            request.ready_to_dispatch_span_ns =
+                Some((physical_attempt_id.to_owned(), ready_to_sample_ns, elapsed_ns));
+        }
+        if let Some(duration_ns) = ready_to_dispatch_ns {
+            state.archive_record(&mut archive, false, || ArchiveEvent::ReadyToDispatch { duration_ns });
         }
         let setup_phases = state.pending_request_setup.take();
         if let Some(elapsed_ns) = elapsed_ns
@@ -5444,7 +5708,11 @@ impl TurnTimingStateInner {
             TurnTimingGenerationReason::Subagent => {
                 &mut self.counters.generations_by_reason.subagent
             }
-            TurnTimingGenerationReason::Other => &mut self.counters.generations_by_reason.other,
+            TurnTimingGenerationReason::Other
+            | TurnTimingGenerationReason::CompletionReview
+            | TurnTimingGenerationReason::CompletionRepairRereview => {
+                &mut self.counters.generations_by_reason.other
+            }
         };
         *count = count.saturating_add(1);
         if let Some(purpose) = purpose {
@@ -5711,7 +5979,7 @@ impl TurnTimingStateInner {
                         let (_, elapsed_ns) = count.remove();
                         if let Some(request) = self.model_requests.iter_mut().find(|request| {
                             request.generation_index == origin
-                                && request.attempt_kind == TurnTimingAttemptKind::Primary
+                                && request.generation_owner
                         }) {
                             add_saturating(
                                 &mut request.tool_active_union_ns,
@@ -5812,7 +6080,7 @@ impl TurnTimingStateInner {
                 same
             });
             if !merged {
-                if intervals.len() < 8192 {
+                if self.checkpoint_activity_prefix + intervals.len() < 8192 {
                     intervals.push(interval);
                 } else {
                     self.activity_timeline.dropped_intervals =
@@ -6016,7 +6284,7 @@ impl TurnTimingStateInner {
         for (origin, (_, elapsed_ns)) in &self.active_tool_origins {
             if let Some(request) = model_requests.iter_mut().find(|request| {
                 request.generation_index == *origin
-                    && request.attempt_kind == TurnTimingAttemptKind::Primary
+                    && request.generation_owner
             }) {
                 add_saturating(
                     &mut request.tool_active_union_ns,
@@ -6089,27 +6357,26 @@ impl TurnTimingStateInner {
         snapshot
     }
 
-    fn refresh_completed_request_diagnostics(&mut self) {
-        if let Some(snapshot) = self.completed_snapshot.as_mut() {
-            snapshot.profile.measurements = self.measurements.clone();
-            for request in &mut snapshot.profile.model_requests {
-                if let Some(current) = self.model_requests.iter().find(|current| {
-                    current.sampling_request_id == request.sampling_request_id
-                        && current.physical_attempt_ids == request.physical_attempt_ids
-                }) {
-                    request.request_section_sha256_by_attempt =
-                        current.request_section_sha256_by_attempt.clone();
-                    request.request_token_categories = current.request_token_categories.clone();
-                    request.request_diagnostics_status = current.request_diagnostics_status;
-                    request.response_queue_timing_by_attempt =
-                        current.response_queue_timing_by_attempt.clone();
-                    request.stream_delivery_by_attempt =
-                        current.stream_delivery_by_attempt.clone();
-                    request.fixed_prefix_reuse_eligible = current.fixed_prefix_reuse_eligible;
-                    request.prompt_cache_key_fingerprint =
-                        current.prompt_cache_key_fingerprint.clone();
-                }
-            }
+    fn refresh_completed_request_diagnostics(&mut self, sampling_request_id: &str) {
+        let Some(snapshot) = self.completed_snapshot.as_mut() else {
+            return;
+        };
+        let Some(current) = self.model_requests.iter()
+            .find(|request| request.sampling_request_id.as_deref() == Some(sampling_request_id))
+        else {
+            return;
+        };
+        if let Some(request) = snapshot.profile.model_requests.iter_mut().find(|request| {
+            request.sampling_request_id == current.sampling_request_id
+                && request.physical_attempt_ids == current.physical_attempt_ids
+        }) {
+            request.request_section_sha256_by_attempt = current.request_section_sha256_by_attempt.clone();
+            request.request_token_categories = current.request_token_categories.clone();
+            request.request_diagnostics_status = current.request_diagnostics_status;
+            request.response_queue_timing_by_attempt = current.response_queue_timing_by_attempt.clone();
+            request.stream_delivery_by_attempt = current.stream_delivery_by_attempt.clone();
+            request.fixed_prefix_reuse_eligible = current.fixed_prefix_reuse_eligible;
+            request.prompt_cache_key_fingerprint = current.prompt_cache_key_fingerprint.clone();
         }
     }
 
@@ -6118,6 +6385,7 @@ impl TurnTimingStateInner {
         Some(
             self.last_monotonic_ns
                 .unwrap_or(observed_now_ns)
+                .max(observed_now_ns)
                 .saturating_sub(started_ns),
         )
     }
@@ -6475,7 +6743,7 @@ fn response_item_records_actionable_output(item: &ResponseItem) -> bool {
         // give the client neither an executable call nor answer text (see ToolRouter).
         ResponseItem::ToolSearchCall { execution, .. } => execution == "client",
         ResponseItem::Message { .. } => {
-            raw_assistant_output_text_from_item(item).is_some_and(|text| !text.is_empty())
+            has_assistant_output_text(item)
         }
         _ => false,
     }
@@ -6484,7 +6752,7 @@ fn response_item_records_actionable_output(item: &ResponseItem) -> bool {
 fn response_item_records_visible_output(item: &ResponseItem) -> bool {
     match item {
         ResponseItem::Message { .. } => {
-            raw_assistant_output_text_from_item(item).is_some_and(|text| !text.is_empty())
+            has_assistant_output_text(item)
         }
         ResponseItem::Reasoning {
             summary, content, ..
@@ -6548,6 +6816,8 @@ fn record_tool_process_exit(
     tool_call: &mut TurnTimingToolCall,
     timing: &ToolDispatchTimingSnapshot,
 ) {
+    tool_call.duration_ns.exec_spawn_to_exit = timing.duration_ns.exec_spawn_to_exit
+        .or(tool_call.duration_ns.exec_spawn_to_exit);
     let process_exit_event = timing
         .lifecycle_events
         .iter()
@@ -6593,14 +6863,14 @@ fn public_ns(nanos: u128, saturation_count: &mut u32) -> u64 {
     }
 }
 
-fn primary_generation_count(
+fn generation_owner_count(
     requests: &[ModelRequestTiming],
     purpose: TurnTimingGenerationPurpose,
 ) -> u32 {
     requests
         .iter()
         .filter(|request| {
-            request.attempt_kind == TurnTimingAttemptKind::Primary
+            request.generation_owner
                 && request.generation_purpose == Some(purpose)
         })
         .count()
@@ -6608,14 +6878,14 @@ fn primary_generation_count(
         .unwrap_or(u32::MAX)
 }
 
-fn unique_primary_failure_signature_count(
+fn unique_generation_failure_signature_count(
     requests: &[ModelRequestTiming],
     purpose: TurnTimingGenerationPurpose,
 ) -> u32 {
     requests
         .iter()
         .filter(|request| {
-            request.attempt_kind == TurnTimingAttemptKind::Primary
+            request.generation_owner
                 && request.generation_purpose == Some(purpose)
         })
         .filter_map(|request| request.failure_fingerprint.as_deref())
@@ -6630,7 +6900,7 @@ fn wait_generations_with_same_revision_count(requests: &[ModelRequestTiming]) ->
     requests
         .iter()
         .filter(|request| {
-            request.attempt_kind == TurnTimingAttemptKind::Primary
+            request.generation_owner
                 && request.generation_purpose == Some(TurnTimingGenerationPurpose::Wait)
         })
         .filter_map(|request| request.relevant_state_fingerprint.as_deref())
@@ -6640,59 +6910,59 @@ fn wait_generations_with_same_revision_count(requests: &[ModelRequestTiming]) ->
         .unwrap_or(u32::MAX)
 }
 
-fn usage_coverage<'a>(requests: impl Iterator<Item = &'a ModelRequestTiming>) -> (u64, u64) {
+/// Coverage is based on physical transport entries, not mere registrations.
+fn usage_coverage<'a>(
+    requests: impl Iterator<Item = &'a ModelRequestTiming>,
+) -> (u64, u64, Option<codex_protocol::protocol::TokenUsageCoverage>) {
     let mut expected = 0_u64;
     let mut observed = 0_u64;
-    let mut seen = std::collections::BTreeSet::new();
-    for request in requests {
-        expected = expected.saturating_add(request.physical_attempt_ids.len().max(1) as u64);
-        // A logical row with several attempts and one usage object cannot certify
-        // each physical attempt. Missing identities and duplicates stay unknown.
-        if request.physical_attempt_ids.len() == 1
-            && !request.physical_attempt_ids[0].is_empty()
-            && seen.insert(request.physical_attempt_ids[0].as_str())
-            && request.token_usage.is_some()
-        {
-            observed = observed.saturating_add(1);
-        }
-    }
-    (expected, observed)
-}
-
-fn receipt_component_coverage<'a>(
-    requests: impl Iterator<Item = &'a ModelRequestTiming>,
-) -> Option<codex_protocol::protocol::TokenUsageCoverage> {
-    let mut coverage = codex_protocol::protocol::TokenUsageCoverage {
+    let mut coverage = Some(codex_protocol::protocol::TokenUsageCoverage {
         reported_receipts: Some(0),
         ..Default::default()
-    };
-    let mut seen = std::collections::BTreeSet::new();
+    });
+    let mut seen = BTreeSet::new();
     for request in requests {
-        // A row's receipt cannot establish per-component coverage for several
-        // attempts, missing identities, or the same physical work twice.
-        if request.physical_attempt_ids.len() != 1
-            || request.physical_attempt_ids[0].is_empty()
-            || !seen.insert(request.physical_attempt_ids[0].as_str())
-        {
-            return None;
+        let count = request.physical_attempt_count();
+        expected = expected.saturating_add(count as u64);
+        if count == 0 && request.token_usage.is_some() {
+            // Retain legacy totals without certifying an unbound receipt.
+            expected = expected.saturating_add(1);
+            coverage = None;
         }
-        match request.token_usage.as_ref() {
-            Some(usage) => {
-                let receipt = usage.coverage.as_ref()?;
-                if receipt.receipts != 1 {
-                    return None;
-                }
-                coverage.add_assign(receipt);
+        if count != request.dispatched_attempt_ids.len() {
+            coverage = None;
+        }
+        for id in &request.dispatched_attempt_ids {
+            if id.is_empty() || !seen.insert(id.as_str()) {
+                coverage = None;
+                continue;
             }
-            None => coverage.receipts = coverage.receipts.saturating_add(1),
+            match request.usage_for_dispatched_attempt(id) {
+                Some(usage) => {
+                    observed = observed.saturating_add(1);
+                    if let Some(receipt) = usage.coverage.as_ref().filter(|row| row.receipts == 1) {
+                        if let Some(coverage) = coverage.as_mut() {
+                            coverage.add_assign(receipt);
+                        }
+                    } else {
+                        coverage = None;
+                    }
+                }
+                None => {
+                    if let Some(coverage) = coverage.as_mut() {
+                        coverage.receipts = coverage.receipts.saturating_add(1);
+                    }
+                }
+            }
         }
     }
-    Some(coverage)
+    (expected, observed, coverage)
 }
 
 fn purpose_aggregates(
     requests: &[ModelRequestTiming],
     saturation_count: &mut u32,
+    retained_only: bool,
 ) -> Vec<TurnTimingGenerationPurposeAggregate> {
     const PURPOSES: [TurnTimingGenerationPurpose; 10] = [
         TurnTimingGenerationPurpose::InitialReasoning,
@@ -6718,7 +6988,7 @@ fn purpose_aggregates(
             }
             let generations = matching
                 .iter()
-                .filter(|request| request.attempt_kind == TurnTimingAttemptKind::Primary)
+                .filter(|request| request.generation_owner)
                 .count()
                 .try_into()
                 .unwrap_or(u32::MAX);
@@ -6735,22 +7005,22 @@ fn purpose_aggregates(
             let tool_active_union_ns = matching.iter().fold(0_u128, |total, request| {
                 total.saturating_add(request.tool_active_union_ns)
             });
-            let (expected, observed) = usage_coverage(matching.iter().copied());
+            let (expected, observed, coverage) = usage_coverage(matching.iter().copied());
+            let sum_usage = |value: fn(&TurnTimingProviderTokenUsage, u64) -> u64| {
+                matching.iter().flat_map(|request| request.aggregate_usage())
+                    .fold(0_u64, |sum, (usage, output)| sum.saturating_add(value(usage, output)))
+            };
             Some(TurnTimingGenerationPurposeAggregate {
-                coverage: receipt_component_coverage(matching.iter().copied()),
-                output_excluding_reported_reasoning_tokens: if expected == observed {
-                    matching.iter().try_fold(0_u64, |total, request| {
-                        total.checked_add(
-                            request
-                                .token_usage
-                                .as_ref()?
-                                .output_excluding_reported_reasoning_tokens?,
-                        )
-                    })
+                coverage: if retained_only { None } else { coverage },
+                output_excluding_reported_reasoning_tokens: if !retained_only && expected == observed {
+                    matching.iter().flat_map(|request| request.aggregate_usage())
+                        .try_fold(0_u64, |total, (usage, _)| total.checked_add(
+                            usage.output_excluding_reported_reasoning_tokens?
+                        ))
                 } else {
                     None
                 },
-                expected_usage_count: Some(expected),
+                expected_usage_count: (!retained_only).then_some(expected),
                 observed_usage_count: Some(observed),
                 purpose,
                 generations,
@@ -6761,44 +7031,12 @@ fn purpose_aggregates(
                     total.saturating_add(request.tool_call_count)
                 }),
                 tool_active_union_ns: public_ns(tool_active_union_ns, saturation_count),
-                output_tokens: matching.iter().fold(0_u64, |total, request| {
-                    total.saturating_add(request.output_tokens)
-                }),
-                reasoning_output_tokens: matching.iter().fold(0_u64, |total, request| {
-                    total.saturating_add(request.reasoning_output_tokens)
-                }),
-                input_tokens: matching.iter().fold(0_u64, |total, request| {
-                    total.saturating_add(
-                        request
-                            .token_usage
-                            .as_ref()
-                            .map_or(0, |usage| usage.input_tokens),
-                    )
-                }),
-                cached_input_tokens: matching.iter().fold(0_u64, |total, request| {
-                    total.saturating_add(
-                        request
-                            .token_usage
-                            .as_ref()
-                            .map_or(0, |usage| usage.cached_input_tokens),
-                    )
-                }),
-                visible_output_tokens: matching.iter().fold(0_u64, |total, request| {
-                    total.saturating_add(
-                        request
-                            .token_usage
-                            .as_ref()
-                            .map_or(0, |usage| usage.visible_output_tokens),
-                    )
-                }),
-                total_tokens: matching.iter().fold(0_u64, |total, request| {
-                    total.saturating_add(
-                        request
-                            .token_usage
-                            .as_ref()
-                            .map_or(0, |usage| usage.total_tokens),
-                    )
-                }),
+                output_tokens: sum_usage(|_, output| output),
+                reasoning_output_tokens: sum_usage(|usage, _| usage.reasoning_tokens),
+                input_tokens: sum_usage(|usage, _| usage.input_tokens),
+                cached_input_tokens: sum_usage(|usage, _| usage.cached_input_tokens),
+                visible_output_tokens: sum_usage(|usage, _| usage.visible_output_tokens),
+                total_tokens: sum_usage(|usage, _| usage.total_tokens),
             })
         })
         .collect()
@@ -6807,36 +7045,33 @@ fn purpose_aggregates(
 fn diagnostic_token_aggregate(
     requests: &[ModelRequestTiming],
     includes: impl Fn(&ModelRequestTiming) -> bool,
+    retained_only: bool,
 ) -> TurnTimingDiagnosticTokenAggregate {
     let generation_ids = requests
         .iter()
         .filter(|request| {
-            request.attempt_kind == TurnTimingAttemptKind::Primary && includes(request)
+            request.generation_owner && includes(request)
         })
         .map(|request| request.generation_index)
         .collect::<std::collections::BTreeSet<_>>();
-    let (expected, observed) = usage_coverage(
+    let (expected, observed, coverage) = usage_coverage(
         requests
             .iter()
             .filter(|request| generation_ids.contains(&request.generation_index)),
     );
     let mut aggregate = TurnTimingDiagnosticTokenAggregate {
-        output_excluding_reported_reasoning_tokens: (expected == observed)
+        output_excluding_reported_reasoning_tokens: (!retained_only && expected == observed)
             .then_some(0),
-        coverage: receipt_component_coverage(
-            requests
-                .iter()
-                .filter(|request| generation_ids.contains(&request.generation_index)),
-        ),
-        expected_usage_count: Some(expected),
+        coverage: if retained_only { None } else { coverage },
+        expected_usage_count: (!retained_only).then_some(expected),
         observed_usage_count: Some(observed),
         logical_generations: u32::try_from(generation_ids.len()).unwrap_or(u32::MAX),
         ..Default::default()
     };
-    for usage in requests
+    for (usage, _) in requests
         .iter()
         .filter(|request| generation_ids.contains(&request.generation_index))
-        .filter_map(|request| request.token_usage.as_ref())
+        .flat_map(ModelRequestTiming::aggregate_usage)
     {
         aggregate.input_tokens = aggregate.input_tokens.saturating_add(usage.input_tokens);
         aggregate.cached_input_tokens = aggregate
@@ -6865,7 +7100,7 @@ fn diagnostic_latency_aggregate(
     let generation_ids = requests
         .iter()
         .filter(|request| {
-            request.attempt_kind == TurnTimingAttemptKind::Primary && includes(request)
+            request.generation_owner && includes(request)
         })
         .map(|request| request.generation_index)
         .collect::<BTreeSet<_>>();

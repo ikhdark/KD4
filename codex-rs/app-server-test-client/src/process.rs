@@ -66,9 +66,13 @@ fn build_direct_codex_command(codex_bin: &Path, config_overrides: &[String]) -> 
 fn build_windows_serve_preflight_command(
     codex_bin: &Path,
     config_overrides: &[String],
+    listen: &str,
 ) -> Result<Command> {
     let mut command = build_direct_codex_command(codex_bin, config_overrides)?;
+    // An attached value is parsed immediately by the selected executable,
+    // before Clap processes --help and exits without starting the server.
     command
+        .arg(format!("--listen={listen}"))
         .arg("--help")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -79,25 +83,25 @@ fn build_windows_serve_preflight_command(
 pub(super) fn preflight_serve_restart(
     codex_bin: &Path,
     config_overrides: &[String],
+    listen: &str,
     deadline: Instant,
 ) -> Result<()> {
-    {
-        let status = run_helper_until(&mut build_windows_serve_preflight_command(codex_bin, config_overrides)?, deadline, false)
-            .map(|output| output.status)
-            .with_context(|| {
-                format!(
-                    "failed to launch `{}` for app-server restart preflight; existing listeners were not changed",
-                    codex_bin.display()
-                )
-            })?;
-        if !status.success() {
-            bail!(
-                "`{} app-server --help` failed with {status}; existing listeners were not changed",
+    let mut command = build_windows_serve_preflight_command(codex_bin, config_overrides, listen)?;
+    let status = run_helper_until(&mut command, deadline, false)
+        .map(|output| output.status)
+        .with_context(|| {
+            format!(
+                "failed to launch `{}` for app-server restart preflight; existing listeners were not changed",
                 codex_bin.display()
-            );
-        }
-        Ok(())
+            )
+        })?;
+    if !status.success() {
+        bail!(
+            "`{} app-server --listen={listen} --help` failed with {status}; existing listeners were not changed",
+            codex_bin.display()
+        );
     }
+    Ok(())
 }
 
 pub(super) fn start_prepared_serve<T>(

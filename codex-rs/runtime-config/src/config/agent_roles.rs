@@ -4,8 +4,11 @@ use codex_config::ConfigLayerStackOrdering;
 use codex_config::config_toml::AgentRoleToml;
 use codex_config::config_toml::AgentsToml;
 use codex_config::config_toml::ConfigToml;
+use codex_config::config_toml::DEFAULT_AGENT_ROLE_DESCRIPTION;
+use codex_config::config_toml::DEFAULT_AGENT_ROLE_NAME;
 use codex_exec_server::ExecutorFileSystem;
 use codex_exec_server::WalkEntryKind;
+use codex_exec_server::WalkFilters;
 use codex_exec_server::WalkOptions;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_absolute_path::AbsolutePathBufGuard;
@@ -13,14 +16,19 @@ use codex_utils_path_uri::PathUri;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::future::Future;
+use std::future::poll_fn;
+use std::io;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
+use std::task::Poll;
 use toml::Value as TomlValue;
 
 const MAX_AGENT_ROLE_SCAN_DEPTH: usize = 6;
 const MAX_AGENT_ROLE_DIRECTORIES: usize = 2_000;
 const MAX_AGENT_ROLE_ENTRIES: usize = 20_000;
+const MAX_CONCURRENT_ROLE_FILE_IO: usize = 8;
 
 pub(crate) async fn load_agent_roles(
     fs: &dyn ExecutorFileSystem,
@@ -52,15 +60,14 @@ pub(crate) async fn load_agent_roles(
             }
         };
         if let Some(agents_toml) = agents_toml {
-            for (declared_role_name, role_toml) in &agents_toml.roles {
-                let (role_name, role) =
-                    match read_declared_role(fs, &mut files, declared_role_name, role_toml).await {
-                        Ok(role) => role,
-                        Err(err) => {
-                            push_agent_role_warning(startup_warnings, err);
-                            continue;
-                        }
-                    };
+            for result in read_declared_roles(fs, &mut files, &agents_toml.roles).await {
+                let (role_name, role) = match result {
+                    Ok(role) => role,
+                    Err(err) => {
+                        push_agent_role_warning(startup_warnings, err);
+                        continue;
+                    }
+                };
                 if let Some(config_file) = role.config_file.clone() {
                     declared_role_files.insert(config_file);
                 }
@@ -83,7 +90,14 @@ pub(crate) async fn load_agent_roles(
         if let Some(config_folder) = layer.config_folder() {
             let agents_dir = config_folder.join("agents");
             if !agent_role_files_by_dir.contains_key(&agents_dir) {
-                let agent_role_files = match collect_agent_role_files(fs, &agents_dir).await {
+                let agent_role_files = match collect_agent_role_files(
+                    fs,
+                    &mut files,
+                    &agents_dir,
+                    startup_warnings,
+                )
+                .await
+                {
                     Ok(files) => files,
                     Err(err) => {
                         let message = format!(
@@ -109,7 +123,7 @@ pub(crate) async fn load_agent_roles(
                 &declared_role_files,
                 startup_warnings,
             )
-            .await?
+            .await
             {
                 if layer_roles.contains_key(&role_name) {
                     push_agent_role_warning(
@@ -145,6 +159,10 @@ fn validate_final_roles(
     startup_warnings: &mut Vec<String>,
 ) {
     roles.retain(|name, role| {
+        if name == DEFAULT_AGENT_ROLE_NAME {
+            role.description
+                .get_or_insert_with(|| DEFAULT_AGENT_ROLE_DESCRIPTION.to_owned());
+        }
         match validate_required_agent_role_description(name, role.description.as_deref()) {
             Ok(()) => true,
             Err(err) => {
@@ -169,15 +187,14 @@ async fn load_agent_roles_without_layers(
     let mut files = RoleFileCache::default();
     let mut roles = BTreeMap::new();
     if let Some(agents_toml) = cfg.agents.as_ref() {
-        for (declared_role_name, role_toml) in &agents_toml.roles {
-            let (role_name, role) =
-                match read_declared_role(fs, &mut files, declared_role_name, role_toml).await {
-                    Ok(role) => role,
-                    Err(err) => {
-                        push_agent_role_warning(startup_warnings, err);
-                        continue;
-                    }
-                };
+        for result in read_declared_roles(fs, &mut files, &agents_toml.roles).await {
+            let (role_name, role) = match result {
+                Ok(role) => role,
+                Err(err) => {
+                    push_agent_role_warning(startup_warnings, err);
+                    continue;
+                }
+            };
             if roles.contains_key(&role_name) {
                 push_agent_role_warning(
                     startup_warnings,
@@ -196,32 +213,71 @@ async fn load_agent_roles_without_layers(
     Ok(roles)
 }
 
-async fn read_declared_role(
+async fn read_declared_roles(
     fs: &dyn ExecutorFileSystem,
     files: &mut RoleFileCache,
-    declared_role_name: &str,
-    role_toml: &AgentRoleToml,
-) -> std::io::Result<(String, AgentRoleConfig)> {
-    let declared_role_name = declared_role_name.trim();
-    if declared_role_name.is_empty() {
-        return Err(std::io::Error::new(
-            ErrorKind::InvalidInput,
-            "declared agent role name cannot be blank",
-        ));
+    roles: &BTreeMap<String, AgentRoleToml>,
+) -> Vec<io::Result<(String, AgentRoleConfig)>> {
+    let declarations = roles
+        .iter()
+        .map(|(name, role)| PreparedRoleDeclaration::new(name, role))
+        .collect::<Vec<_>>();
+    let mut requests = BTreeMap::new();
+    for declaration in declarations.iter().filter_map(|result| result.as_ref().ok()) {
+        if let Some(path) = &declaration.path {
+            // Still validate the path for a malformed inline definition so that
+            // its path error, if any, keeps precedence over its field error.
+            *requests.entry(path).or_insert(false) |= declaration.inline.is_ok();
+        }
     }
-    let mut role = agent_role_config_from_toml(fs, declared_role_name, role_toml).await?;
-    let mut role_name = declared_role_name.to_string();
-    if let Some(config_file) = role.config_file.as_deref() {
-        let config_file = AbsolutePathBuf::from_absolute_path(config_file)?;
-        let parsed_file = files
-            .read(fs, &config_file, Some(declared_role_name))
-            .await?;
-        role_name = parsed_file.role_name;
-        role.description = parsed_file.description.or(role.description);
-        role.nickname_candidates = parsed_file.nickname_candidates.or(role.nickname_candidates);
+    files.prefetch(fs, requests, /*validate*/ true).await;
+    declarations
+        .into_iter()
+        .map(|declaration| declaration?.resolve(files))
+        .collect()
+}
+
+struct PreparedRoleDeclaration<'a> {
+    name: &'a str,
+    path: Option<AbsolutePathBuf>,
+    inline: io::Result<AgentRoleConfig>,
+}
+
+impl<'a> PreparedRoleDeclaration<'a> {
+    fn new(name: &'a str, role: &AgentRoleToml) -> io::Result<Self> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "declared agent role name cannot be blank",
+            ));
+        }
+        let path = role
+            .config_file
+            .as_ref()
+            .map(AbsolutePathBuf::from_absolute_path)
+            .transpose()?;
+        Ok(Self {
+            name,
+            path,
+            inline: inline_agent_role_config(name, role),
+        })
     }
 
-    Ok((role_name, role))
+    fn resolve(self, files: &mut RoleFileCache) -> io::Result<(String, AgentRoleConfig)> {
+        if let Some(path) = &self.path {
+            files.validate_declared_path(self.name, path)?;
+        }
+        let mut role = self.inline?;
+        let Some(path) = self.path else {
+            return Ok((self.name.to_owned(), role));
+        };
+        let metadata = files.read_metadata(&path, Some(self.name))?;
+        role.description = metadata.description.or(role.description);
+        role.config_file = Some(path.into_path_buf());
+        role.nickname_candidates = metadata.nickname_candidates.or(role.nickname_candidates);
+        Ok((metadata.role_name, role))
+    }
 }
 
 fn merge_missing_role_fields(role: &mut AgentRoleConfig, fallback: &AgentRoleConfig) {
@@ -252,17 +308,7 @@ fn agents_toml_from_layer(
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
 }
 
-async fn agent_role_config_from_toml(
-    fs: &dyn ExecutorFileSystem,
-    role_name: &str,
-    role: &AgentRoleToml,
-) -> std::io::Result<AgentRoleConfig> {
-    let config_file = role
-        .config_file
-        .as_ref()
-        .map(AbsolutePathBuf::from_absolute_path)
-        .transpose()?;
-    validate_agent_role_config_file(fs, role_name, config_file.as_ref()).await?;
+fn inline_agent_role_config(role_name: &str, role: &AgentRoleToml) -> io::Result<AgentRoleConfig> {
     let description = normalize_agent_role_description(
         &format!("agents.{role_name}.description"),
         role.description.as_deref(),
@@ -274,7 +320,7 @@ async fn agent_role_config_from_toml(
 
     Ok(AgentRoleConfig {
         description,
-        config_file: config_file.map(AbsolutePathBuf::into_path_buf),
+        config_file: None,
         nickname_candidates,
     })
 }
@@ -289,33 +335,34 @@ struct RawAgentRoleFileToml {
     config: ConfigToml,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ResolvedAgentRoleFile {
-    pub(crate) role_name: String,
-    pub(crate) description: Option<String>,
-    pub(crate) nickname_candidates: Option<Vec<String>>,
-    pub(crate) config: TomlValue,
+#[derive(Clone)]
+struct AgentRoleFileMetadata {
+    role_name: String,
+    description: Option<String>,
+    nickname_candidates: Option<Vec<String>>,
 }
 
-pub(crate) fn parse_agent_role_file_contents(
+fn parse_agent_role_file_metadata(
     contents: &str,
     role_file_label: &Path,
     config_base_dir: &Path,
     role_name_hint: Option<&str>,
-) -> std::io::Result<ResolvedAgentRoleFile> {
+) -> io::Result<AgentRoleFileMetadata> {
     let role_file_toml: TomlValue = toml::from_str(contents).map_err(|err| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+        io::Error::new(
+            ErrorKind::InvalidData,
             format!(
                 "failed to parse agent role file at {}: {err}",
                 role_file_label.display()
             ),
         )
     })?;
+    // Consume the TOML value, while retaining full ConfigToml deserialization
+    // and its field validation under the same synchronous path-resolution guard.
     let _guard = AbsolutePathBufGuard::new(config_base_dir);
-    let parsed: RawAgentRoleFileToml = role_file_toml.clone().try_into().map_err(|err| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+    let parsed: RawAgentRoleFileToml = role_file_toml.try_into().map_err(|err| {
+        io::Error::new(
+            ErrorKind::InvalidData,
             format!(
                 "failed to deserialize agent role file at {}: {err}",
                 role_file_label.display()
@@ -362,74 +409,151 @@ pub(crate) fn parse_agent_role_file_contents(
         parsed.nickname_candidates.as_deref(),
     )?;
 
-    let mut config = role_file_toml;
-    let Some(config_table) = config.as_table_mut() else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "agent role file at {} must contain a TOML table",
-                role_file_label.display()
-            ),
-        ));
-    };
-    config_table.remove("name");
-    config_table.remove("description");
-    config_table.remove("nickname_candidates");
-
-    Ok(ResolvedAgentRoleFile {
+    Ok(AgentRoleFileMetadata {
         role_name,
         description,
         nickname_candidates,
-        config,
     })
 }
 
 type CachedRoleResult<T> = Result<T, (ErrorKind, String)>;
 
-/// A single configuration load observes each role file once; name hints remain
-/// part of parsing identity because declared and discovered roles differ.
+/// Observe file kinds and content once per path in a configuration load. Name
+/// hints remain part of parsing identity because declared and discovered roles differ.
 #[derive(Default)]
 struct RoleFileCache {
+    file_kinds: BTreeMap<AbsolutePathBuf, io::Result<bool>>,
     contents: BTreeMap<AbsolutePathBuf, CachedRoleResult<String>>,
-    parsed: BTreeMap<(AbsolutePathBuf, Option<String>), CachedRoleResult<ResolvedAgentRoleFile>>,
+    parsed: BTreeMap<(AbsolutePathBuf, Option<String>), CachedRoleResult<AgentRoleFileMetadata>>,
 }
 
 impl RoleFileCache {
-    async fn read(
+    async fn prefetch(
         &mut self,
         fs: &dyn ExecutorFileSystem,
+        requests: BTreeMap<&AbsolutePathBuf, bool>,
+        validate: bool,
+    ) {
+        let jobs = requests.into_iter().filter_map(|(path, read_contents)| {
+            let kind = self.file_kinds.get(path);
+            let probe_kind = validate && kind.is_none();
+            let read_contents = read_contents
+                && !self.contents.contains_key(path)
+                && (!validate || kind.is_none_or(|kind| matches!(kind, Ok(true))));
+            if !probe_kind && !read_contents {
+                return None;
+            }
+
+            Some(async move {
+                let uri = PathUri::from_abs_path(path);
+                let kind = if probe_kind {
+                    Some(
+                        fs.get_metadata(&uri, /*sandbox*/ None)
+                            .await
+                            .map(|metadata| metadata.is_file),
+                    )
+                } else {
+                    None
+                };
+                let contents = if read_contents
+                    && kind.as_ref().is_none_or(|kind| matches!(kind, Ok(true)))
+                {
+                    Some(
+                        fs.read_file_text(&uri, /*sandbox*/ None)
+                            .await
+                            .map_err(|error| (error.kind(), error.to_string())),
+                    )
+                } else {
+                    None
+                };
+                (path, kind, contents)
+            })
+        });
+
+        for (path, kind, contents) in collect_role_io(jobs).await {
+            if let Some(kind) = kind {
+                self.file_kinds.insert(path.clone(), kind);
+            }
+            if let Some(contents) = contents {
+                self.contents.insert(path.clone(), contents);
+            }
+        }
+    }
+
+    fn validate_declared_path(&self, role_name: &str, path: &AbsolutePathBuf) -> io::Result<()> {
+        match &self.file_kinds[path] {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "agents.{role_name}.config_file must point to a file: {}",
+                    path.as_path().display()
+                ),
+            )),
+            Err(error) => Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "agents.{role_name}.config_file must point to an existing file at {}: {error}",
+                    path.as_path().display()
+                ),
+            )),
+        }
+    }
+
+    fn read_metadata(
+        &mut self,
         path: &AbsolutePathBuf,
         role_name_hint: Option<&str>,
-    ) -> std::io::Result<ResolvedAgentRoleFile> {
+    ) -> io::Result<AgentRoleFileMetadata> {
         let key = (path.clone(), role_name_hint.map(str::to_string));
-        if let Some(result) = self.parsed.get(&key) {
-            return result
-                .clone()
-                .map_err(|(kind, message)| std::io::Error::new(kind, message));
-        }
-        if !self.contents.contains_key(path) {
-            let contents = fs
-                .read_file_text(&PathUri::from_abs_path(path), None)
-                .await
-                .map_err(|error| (error.kind(), error.to_string()));
-            self.contents.insert(path.clone(), contents);
-        }
-        let result = match &self.contents[path] {
-            Ok(contents) => {
-                let base = path.parent().unwrap_or_else(|| path.clone());
-                parse_agent_role_file_contents(
-                    contents,
-                    path.as_path(),
-                    base.as_path(),
-                    role_name_hint,
-                )
-                .map_err(|error| (error.kind(), error.to_string()))
-            }
-            Err(error) => Err(error.clone()),
-        };
-        self.parsed.insert(key, result.clone());
-        result.map_err(|(kind, message)| std::io::Error::new(kind, message))
+        self.parsed
+            .entry(key)
+            .or_insert_with(|| match &self.contents[path] {
+                Ok(contents) => {
+                    let base = path.parent().unwrap_or_else(|| path.clone());
+                    parse_agent_role_file_metadata(
+                        contents,
+                        path.as_path(),
+                        base.as_path(),
+                        role_name_hint,
+                    )
+                    .map_err(|error| (error.kind(), error.to_string()))
+                }
+                Err(error) => Err(error.clone()),
+            })
+            .clone()
+            .map_err(|(kind, message)| io::Error::new(kind, message))
     }
+}
+
+/// Poll borrowed jobs without spawning tasks. Refill freed slots immediately;
+/// the caller applies completions in declaration or discovery order.
+async fn collect_role_io<F: Future>(jobs: impl Iterator<Item = F>) -> Vec<F::Output> {
+    let mut jobs = jobs.fuse();
+    let mut in_flight = Vec::with_capacity(MAX_CONCURRENT_ROLE_FILE_IO);
+    let mut results = Vec::new();
+    poll_fn(|cx| {
+        let mut index = 0;
+        loop {
+            let slots = MAX_CONCURRENT_ROLE_FILE_IO - in_flight.len();
+            in_flight.extend(jobs.by_ref().take(slots).map(Box::pin));
+            let Some(job) = in_flight.get_mut(index) else {
+                return if in_flight.is_empty() {
+                    Poll::Ready(std::mem::take(&mut results))
+                } else {
+                    Poll::Pending
+                };
+            };
+            match job.as_mut().poll(cx) {
+                Poll::Ready(result) => {
+                    drop(in_flight.swap_remove(index));
+                    results.push(result);
+                }
+                Poll::Pending => index += 1,
+            }
+        }
+    })
+    .await
 }
 
 fn normalize_agent_role_description(
@@ -482,41 +606,6 @@ fn validate_agent_role_file_developer_instructions(
             ),
         )),
         None => Ok(()),
-    }
-}
-
-async fn validate_agent_role_config_file(
-    fs: &dyn ExecutorFileSystem,
-    role_name: &str,
-    config_file: Option<&AbsolutePathBuf>,
-) -> std::io::Result<()> {
-    let Some(config_file) = config_file else {
-        return Ok(());
-    };
-
-    let config_file_uri = PathUri::from_abs_path(config_file);
-    let metadata = fs
-        .get_metadata(&config_file_uri, /*sandbox*/ None)
-        .await
-        .map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "agents.{role_name}.config_file must point to an existing file at {}: {e}",
-                    config_file.as_path().display()
-                ),
-            )
-        })?;
-    if metadata.is_file {
-        Ok(())
-    } else {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "agents.{role_name}.config_file must point to a file: {}",
-                config_file.as_path().display()
-            ),
-        ))
     }
 }
 
@@ -579,14 +668,20 @@ async fn discover_agent_roles_in_dir(
     agent_role_files: &[AbsolutePathBuf],
     declared_role_files: &BTreeSet<PathBuf>,
     startup_warnings: &mut Vec<String>,
-) -> std::io::Result<BTreeMap<String, AgentRoleConfig>> {
+) -> BTreeMap<String, AgentRoleConfig> {
     let mut roles = BTreeMap::new();
-
-    for agent_file in agent_role_files {
-        if declared_role_files.contains(agent_file.as_path()) {
-            continue;
-        }
-        let parsed_file = match files.read(fs, agent_file, /*role_name_hint*/ None).await {
+    let candidates = agent_role_files
+        .iter()
+        .filter(|file| !declared_role_files.contains(file.as_path()));
+    files
+        .prefetch(
+            fs,
+            candidates.clone().map(|path| (path, true)).collect(),
+            /*validate*/ false,
+        )
+        .await;
+    for agent_file in candidates {
+        let parsed_file = match files.read_metadata(agent_file, /*role_name_hint*/ None) {
             Ok(parsed_file) => parsed_file,
             Err(err) => {
                 push_agent_role_warning(startup_warnings, err);
@@ -615,70 +710,109 @@ async fn discover_agent_roles_in_dir(
         roles.insert(role_name, role);
     }
 
-    Ok(roles)
+    roles
 }
 
 async fn collect_agent_role_files(
     fs: &dyn ExecutorFileSystem,
+    file_cache: &mut RoleFileCache,
     dir: &AbsolutePathBuf,
-) -> std::io::Result<Vec<AbsolutePathBuf>> {
+    startup_warnings: &mut Vec<String>,
+) -> io::Result<Vec<AbsolutePathBuf>> {
     let root = PathUri::from_abs_path(dir);
-    let walk = match fs
-        .walk(
-            &root,
-            WalkOptions {
-                max_depth: MAX_AGENT_ROLE_SCAN_DEPTH,
-                max_directories: MAX_AGENT_ROLE_DIRECTORIES,
-                max_entries: MAX_AGENT_ROLE_ENTRIES,
-                follow_directory_symlinks: true,
-                summary_only: false,
-                include_metadata: false,
-                prune_hidden_directories: false,
-                apply_gitignore: false,
-                filters: Default::default(),
-            },
-            /*sandbox*/ None,
-        )
-        .await
-    {
+    let mut options = WalkOptions {
+        max_depth: MAX_AGENT_ROLE_SCAN_DEPTH,
+        max_directories: MAX_AGENT_ROLE_DIRECTORIES,
+        max_entries: MAX_AGENT_ROLE_ENTRIES,
+        follow_directory_symlinks: true,
+        summary_only: false,
+        include_metadata: false,
+        prune_hidden_directories: false,
+        apply_gitignore: false,
+        filters: WalkFilters {
+            // Require a nonempty stem, so the basename ".toml" is not an extension.
+            include: vec!["?*.toml".to_owned()],
+            ..WalkFilters::default()
+        },
+    };
+    let mut walk = fs.walk(&root, options.clone(), /*sandbox*/ None).await;
+    if matches!(&walk, Err(error) if error.kind() == ErrorKind::Unsupported) {
+        // Older peers may support bounded walks but not server-side filters.
+        options.filters = WalkFilters::default();
+        walk = fs.walk(&root, options, /*sandbox*/ None).await;
+    }
+    let walk = match walk {
         Ok(walk) => walk,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(err),
     };
-    if walk.truncated {
-        return Err(std::io::Error::new(
-            ErrorKind::InvalidData,
-            format!(
-                "agent role discovery reached its traversal limit under {}",
-                dir.as_path().display()
-            ),
-        ));
-    }
-    if !walk.errors.is_empty() {
-        let details = walk
-            .errors
-            .iter()
-            .map(|error| format!("{}: {}", error.path, error.message))
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Err(std::io::Error::other(format!(
-            "agent role discovery was incomplete under {}: {details}",
-            dir.as_path().display()
-        )));
-    }
 
-    let mut files = walk
-        .entries
+    let mut problems = Vec::new();
+    if walk.truncated {
+        problems.push("reached its traversal limit".to_owned());
+    }
+    let mut files = Vec::new();
+    for entry in walk.entries {
+        if entry.kind != WalkEntryKind::File {
+            continue;
+        }
+        match entry.path.to_abs_path() {
+            Ok(path) if is_agent_role_path(&path) => files.push(path),
+            Ok(_) => {}
+            Err(error) => problems.push(format!("{}: {error}", entry.path)),
+        }
+    }
+    // Text filters cannot classify opaque native names, but a lossless
+    // path can still have a TOML extension. Recover exact files without
+    // rescanning the tree or repeating their validation in later declarations.
+    let walk_errors = walk
+        .errors
         .into_iter()
-        .filter(|entry| entry.kind == WalkEntryKind::File)
-        .map(|entry| entry.path.to_abs_path())
-        .collect::<std::io::Result<Vec<_>>>()?;
-    files.retain(|path| {
-        path.as_path()
-            .extension()
-            .is_some_and(|extension| extension == "toml")
-    });
+        .map(|error| {
+            let candidate = error.path.to_abs_path().ok().filter(|path| {
+                is_agent_role_path(path)
+                    && path
+                        .as_path()
+                        .file_name()
+                        .is_some_and(|name| name.to_str().is_none())
+            });
+            (error, candidate)
+        })
+        .collect::<Vec<_>>();
+    let requests = walk_errors
+        .iter()
+        .filter_map(|(_, path)| path.as_ref().map(|path| (path, false)))
+        .collect();
+    file_cache.prefetch(fs, requests, /*validate*/ true).await;
+    for (error, candidate) in walk_errors {
+        if let Some(path) = candidate
+            && matches!(file_cache.file_kinds.get(&path), Some(Ok(true)))
+        {
+            files.push(path);
+        } else {
+            problems.push(format!("{}: {}", error.path, error.message));
+        }
+    }
     files.sort();
+    files.dedup();
+    if files.len() > MAX_AGENT_ROLE_ENTRIES {
+        files.truncate(MAX_AGENT_ROLE_ENTRIES);
+        problems.push("reached its role file limit".to_owned());
+    }
+    if !problems.is_empty() {
+        let message = format!(
+            "Agent role discovery was incomplete under {}: {}",
+            dir.as_path().display(),
+            problems.join("; ")
+        );
+        tracing::warn!(target: "codex_core::config::agent_roles", "{message}");
+        startup_warnings.push(message);
+    }
     Ok(files)
 }
 
+fn is_agent_role_path(path: &AbsolutePathBuf) -> bool {
+    path.as_path()
+        .extension()
+        .is_some_and(|extension| extension == "toml")
+}

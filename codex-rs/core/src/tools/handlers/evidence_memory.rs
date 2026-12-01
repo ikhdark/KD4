@@ -14,9 +14,9 @@ use crate::tools::context::{ToolCallSource, ToolInvocation};
 use crate::tools::runtimes::apply_patch::ApplyPatchRequest;
 use crate::session::turn_context::TurnContext;
 
-// The complete schema-1 fix registry on active repositories exceeds 256 KiB.
-// Keep the larger allowance local to registry reads, not ledger views.
-const FIX_REGISTRY_BYTES: usize = 512 * 1024;
+// Keep this cumulative schema-1 registry limit in sync with KDR's
+// historical_reversal.INDEX_LIMIT. Ledger views and history are separate inputs.
+const FIX_REGISTRY_BYTES: usize = 1024 * 1024;
 const LEDGER_VIEW_BYTES: usize = 256 * 1024;
 const HISTORY_BYTES: usize = 512 * 1024;
 const ANCHOR_SCAN_LIMIT: usize = 8;

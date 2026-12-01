@@ -86,18 +86,26 @@ impl OAuthStoreLock {
         let started = Instant::now();
         let mut reported_contention = false;
 
+        let mut first_attempt = true;
         loop {
+            if !first_attempt && started.elapsed() >= acquire_timeout {
+                break;
+            }
             match file.try_lock() {
-                Ok(()) => return Ok(Self { _file: file }),
-                Err(std::fs::TryLockError::WouldBlock) if started.elapsed() >= acquire_timeout => {
-                    return Err(OAuthStoreLockFailure::Timeout {
-                        store,
-                        path,
-                        acquire_timeout,
+                Ok(()) => {
+                    // A zero timeout still permits one immediate, nonblocking attempt.
+                    if (first_attempt && acquire_timeout.is_zero())
+                        || started.elapsed() < acquire_timeout
+                    {
+                        return Ok(Self { _file: file });
                     }
-                    .into());
+                    // Dropping the file releases a lock acquired after the deadline.
+                    break;
                 }
                 Err(std::fs::TryLockError::WouldBlock) => {
+                    if started.elapsed() >= acquire_timeout {
+                        break;
+                    }
                     if !reported_contention {
                         tracing::debug!(
                             target: LOCK_CONTENTION_EVENT_TARGET,
@@ -107,7 +115,9 @@ impl OAuthStoreLock {
                         );
                         reported_contention = true;
                     }
-                    std::thread::sleep(STORE_LOCK_RETRY_SLEEP.min(acquire_timeout));
+                    let remaining = acquire_timeout.saturating_sub(started.elapsed());
+                    std::thread::sleep(STORE_LOCK_RETRY_SLEEP.min(remaining));
+                    first_attempt = false;
                 }
                 Err(error) => {
                     return Err(OAuthStoreLockFailure::Lock {
@@ -119,6 +129,12 @@ impl OAuthStoreLock {
                 }
             }
         }
+        Err(OAuthStoreLockFailure::Timeout {
+            store,
+            path,
+            acquire_timeout,
+        }
+        .into())
     }
 }
 

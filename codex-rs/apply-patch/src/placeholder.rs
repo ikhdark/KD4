@@ -84,10 +84,37 @@ pub(crate) fn advise(delta: &AppliedPatchDelta, out: &mut impl Write) {
         let Some(new) = stubs(&mut parser, after, rust) else {
             continue;
         };
-        for ((owner, marker), lines) in new {
+        let removed = unmatched_scope_counts(&old, &new);
+        let added = unmatched_scope_counts(&new, &old);
+        let mut removed_shapes = BTreeMap::<_, usize>::new();
+        let mut added_shapes = BTreeMap::<_, usize>::new();
+        for (&(marker, scope), &count) in &removed {
+            if let Some(shape) = scope.shape(before) {
+                *removed_shapes.entry((marker, shape)).or_default() += count;
+            }
+        }
+        for (&(marker, scope), &count) in &added {
+            if let Some(shape) = scope.shape(after) {
+                *added_shapes.entry((marker, shape)).or_default() += count;
+            }
+        }
+        let attribution: BTreeMap<_, _> = added
+            .keys()
+            .filter_map(|&(marker, scope)| {
+                let shape = (marker, scope.shape(after)?);
+                Some((
+                    (marker, scope),
+                    (
+                        removed_shapes.get(&shape).copied().unwrap_or_default(),
+                        added_shapes[&shape],
+                    ),
+                ))
+            })
+            .collect();
+        for ((owner, marker), stubs) in new {
             let previous = old.get(&(owner, marker)).map_or(0, Vec::len);
             if previous > 0 {
-                let added = lines.len().saturating_sub(previous);
+                let added = stubs.len().saturating_sub(previous);
                 if added > 0 {
                     // Identical markers in one scope may have moved. Report the
                     // increase without guessing which occurrence is new.
@@ -99,13 +126,36 @@ pub(crate) fn advise(delta: &AppliedPatchDelta, out: &mut impl Write) {
                     remaining_notices -= 1;
                 }
             } else {
-                for line in lines.into_iter().take(remaining_notices) {
-                    let _ = writeln!(
-                        out,
-                        "Patch advisory: introduced placeholder {marker} at {}:{line}; review if this change requires a complete implementation.",
-                        path.display()
-                    );
+                for stub in stubs {
+                    let line = stub.line;
+                    let counts = stub
+                        .scope
+                        .and_then(|scope| attribution.get(&(marker, scope)).copied());
+                    match counts {
+                        // Only the declaration name or enclosing scope names
+                        // changed; unchanged bodies can account for all markers.
+                        Some((removed, added)) if removed > 0 && removed >= added => continue,
+                        // The marker count increased, but identical renamed
+                        // declarations make the exact new location uncertain.
+                        Some((removed, _)) if removed > 0 => {
+                            let _ = writeln!(
+                                out,
+                                "Patch advisory: placeholder {marker} at {}:{line} may have moved or been introduced; review if this change requires a complete implementation.",
+                                path.display()
+                            );
+                        }
+                        _ => {
+                            let _ = writeln!(
+                                out,
+                                "Patch advisory: introduced placeholder {marker} at {}:{line}; review if this change requires a complete implementation.",
+                                path.display()
+                            );
+                        }
+                    }
                     remaining_notices -= 1;
+                    if remaining_notices == 0 {
+                        break;
+                    }
                 }
             }
             if remaining_notices == 0 {
@@ -115,11 +165,57 @@ pub(crate) fn advise(delta: &AppliedPatchDelta, out: &mut impl Write) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Scope {
+    kind: u16,
+    start: usize,
+    name_start: usize,
+    name_end: usize,
+    end: usize,
+}
+
+impl Scope {
+    /// Compare declaration text by unmatched scope and marker, not once per
+    /// repeated stub in its body. The declaration name itself is excluded.
+    fn shape(self, source: &str) -> Option<(u16, &str, &str)> {
+        Some((
+            self.kind,
+            source.get(self.start..self.name_start)?,
+            source.get(self.name_end..self.end)?,
+        ))
+    }
+}
+
+struct Stub {
+    line: usize,
+    scope: Option<Scope>,
+}
+
+type Stubs<'a> = BTreeMap<(Vec<&'a str>, &'static str), Vec<Stub>>;
+
+fn unmatched_scope_counts(
+    from: &Stubs<'_>,
+    to: &Stubs<'_>,
+) -> BTreeMap<(&'static str, Scope), usize> {
+    let mut counts = BTreeMap::new();
+    for (key, stubs) in from {
+        if to.contains_key(key) {
+            continue;
+        }
+        for stub in stubs {
+            if let Some(scope) = stub.scope {
+                *counts.entry((key.1, scope)).or_default() += 1;
+            }
+        }
+    }
+    counts
+}
+
 fn stubs<'a>(
     parser: &mut Parser,
     source: &'a str,
     rust: bool,
-) -> Option<BTreeMap<(Vec<&'a str>, &'static str), Vec<usize>>> {
+) -> Option<Stubs<'a>> {
     let tree = parser.parse(source, None)?;
     let root = tree.root_node();
     if root.has_error() {
@@ -152,6 +248,7 @@ fn stubs<'a>(
         };
         if let Some(marker) = marker {
             let mut owner = Vec::new();
+            let mut scope = None;
             let mut parent = node.parent();
             while let Some(item) = parent {
                 if matches!(
@@ -164,16 +261,28 @@ fn stubs<'a>(
                 ) && let Some(name) = item
                     .child_by_field_name("name")
                     .or_else(|| item.child_by_field_name("type"))
-                    .and_then(text)
+                    && let Some(name_text) = text(name)
                 {
-                    owner.push(name);
+                    if owner.is_empty() {
+                        scope = Some(Scope {
+                            kind: item.kind_id(),
+                            start: item.start_byte(),
+                            name_start: name.start_byte(),
+                            name_end: name.end_byte(),
+                            end: item.end_byte(),
+                        });
+                    }
+                    owner.push(name_text);
                 }
                 parent = item.parent();
             }
             result
                 .entry((owner, marker))
                 .or_default()
-                .push(node.start_position().row + 1);
+                .push(Stub {
+                    line: node.start_position().row + 1,
+                    scope,
+                });
         }
         if cursor.goto_first_child() {
             continue;

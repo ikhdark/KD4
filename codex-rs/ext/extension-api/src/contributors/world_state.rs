@@ -17,6 +17,8 @@ pub struct WorldStateContributionInput<'a> {
     /// Selected roots whose stable environments are ready in this sampling step.
     pub ready_selected_capability_roots: &'a [SelectedCapabilityRoot],
     pub bound_selected_capability_roots: &'a [codex_exec_server::ResolvedSelectedCapabilityRoot],
+    /// False when at least one selected root was not ready in this observation.
+    pub selected_capability_roots_complete: bool,
     /// Current filesystem permissions for each turn environment.
     pub file_system_sandboxes: &'a [crate::EnvironmentFileSystemSandbox],
     pub session_store: &'a ExtensionData,

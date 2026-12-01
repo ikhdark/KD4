@@ -4,11 +4,9 @@
 use crate::ConfigLayerEntry;
 use crate::ConfigLayerSource;
 use crate::ConfigLayerStack;
-use crate::ConfigLayerStackOrdering;
 use crate::format_config_layer_source;
 pub use codex_execpolicy::TextPosition;
 pub use codex_execpolicy::TextRange;
-use codex_utils_absolute_path::AbsolutePathBufGuard;
 use serde::de::DeserializeOwned;
 use serde_path_to_error::Path as SerdePath;
 use serde_path_to_error::Segment as SerdeSegment;
@@ -17,6 +15,7 @@ use std::fmt::Write;
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
+use toml::Value as TomlValue;
 use toml_edit::Document;
 use toml_edit::Item;
 use toml_edit::Table;
@@ -63,13 +62,13 @@ impl ConfigLoadError {
 
 impl fmt::Display for ConfigLoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (message, ellipsis, message_end) = bounded_error_message(&self.error.message);
         write!(
             f,
-            "{}:{}:{}: {}",
+            "{}:{}:{}: {message}{ellipsis}{message_end}",
             self.error.path.display(),
             self.error.range.start.line,
-            self.error.range.start.column,
-            self.error.message
+            self.error.range.start.column
         )
     }
 }
@@ -162,60 +161,269 @@ fn config_error_from_typed_toml_for_source<T: DeserializeOwned>(
     }
 }
 
+impl ConfigLayerStack {
+    /// Deserialize the merged view, attributing a failure only to a layer that
+    /// supplies the value at the failing Serde path.
+    pub fn deserialize_effective_config<T: DeserializeOwned>(&self) -> io::Result<T> {
+        deserialize_layered_config(
+            self.effective_config(),
+            || self.layers_high_to_low(),
+            None,
+            None,
+        )
+    }
+}
+
 pub async fn first_layer_config_error<T: DeserializeOwned>(
     layers: &ConfigLayerStack,
     config_toml_file: &str,
 ) -> Option<ConfigError> {
-    // When the merged config fails schema validation, we surface the first concrete
-    // per-file error to point users at a specific file and range rather than an
-    // opaque merged-layer failure.
-    first_layer_config_error_for_entries::<T, _>(
-        layers.get_layers(
-            ConfigLayerStackOrdering::LowestPrecedenceFirst,
-            /*include_disabled*/ false,
-        ),
+    let err = serde_path_to_error::deserialize::<_, T>(layers.effective_config()).err()?;
+    let path = config_error_path(err.path(), err.inner().message(), None)?;
+    config_error_for_layered_path(
+        layers.layers_high_to_low(),
+        None,
+        &path,
+        err.inner().message(),
         config_toml_file,
     )
-    .await
 }
 
 pub async fn first_layer_config_error_from_entries<T: DeserializeOwned>(
     layers: &[ConfigLayerEntry],
     config_toml_file: &str,
 ) -> Option<ConfigError> {
-    first_layer_config_error_for_entries::<T, _>(layers.iter(), config_toml_file).await
+    let enabled_layers = layers.iter().filter(|layer| !layer.is_disabled());
+    let mut merged = TomlValue::Table(toml::map::Map::new());
+    for layer in enabled_layers.clone() {
+        crate::merge_toml_values(&mut merged, &layer.config);
+    }
+    let err = serde_path_to_error::deserialize::<_, T>(merged).err()?;
+    let path = config_error_path(err.path(), err.inner().message(), None)?;
+    config_error_for_layered_path(
+        enabled_layers.rev(),
+        None,
+        &path,
+        err.inner().message(),
+        config_toml_file,
+    )
 }
 
-async fn first_layer_config_error_for_entries<'a, T: DeserializeOwned, I>(
-    layers: I,
-    config_toml_file: &str,
-) -> Option<ConfigError>
+/// `layers` must be in highest-precedence-first order. An additional synthetic
+/// override participating in `value` shadows these layers but has no source text.
+pub(crate) fn deserialize_layered_config<'a, T: DeserializeOwned, I>(
+    value: TomlValue,
+    layers: impl FnOnce() -> I,
+    path_prefix: Option<&str>,
+    synthetic_override: Option<&TomlValue>,
+) -> io::Result<T>
 where
     I: IntoIterator<Item = &'a ConfigLayerEntry>,
 {
+    serde_path_to_error::deserialize(value).map_err(|err| {
+        let message = err.inner().message();
+        let diagnostic = config_error_path(err.path(), message, path_prefix).and_then(|path| {
+            config_error_for_layered_path(
+                layers(),
+                synthetic_override,
+                &path,
+                message,
+                crate::CONFIG_TOML_FILE,
+            )
+        });
+        let source = err.into_inner();
+        match diagnostic {
+            Some(error) => {
+                io_error_from_config_error(io::ErrorKind::InvalidData, error, Some(source))
+            }
+            None => io::Error::new(io::ErrorKind::InvalidData, source),
+        }
+    })
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ConfigPathSegment<'a> {
+    Key(&'a str),
+    Index(usize),
+}
+
+fn config_error_path<'a>(
+    path: &'a SerdePath,
+    message: &'a str,
+    prefix: Option<&'a str>,
+) -> Option<Vec<ConfigPathSegment<'a>>> {
+    let mut segments = Vec::new();
+    segments.extend(prefix.map(ConfigPathSegment::Key));
+    for segment in path.iter() {
+        segments.push(match segment {
+            SerdeSegment::Map { key } | SerdeSegment::Enum { variant: key } => {
+                ConfigPathSegment::Key(key)
+            }
+            SerdeSegment::Seq { index } => ConfigPathSegment::Index(*index),
+            SerdeSegment::Unknown => return None,
+        });
+    }
+    // Custom errors from the flattened FeaturesToml entries are reported on
+    // the containing table. Only use the key named by the effective error:
+    // the first non-boolean value might be a valid structured feature.
+    if matches!(segments.last(), Some(ConfigPathSegment::Key("features"))) {
+        let feature = message
+            .strip_prefix("feature `")
+            .and_then(|rest| rest.strip_suffix("` must be a boolean"))
+            .or_else(|| {
+                (message == "network_proxy was removed; refusing to run without the requested network enforcement")
+                    .then_some("network_proxy")
+            });
+        if let Some(feature) = feature {
+            segments.push(ConfigPathSegment::Key(feature));
+        }
+    }
+    (!segments.is_empty()).then_some(segments)
+}
+
+enum LayerValueMatch {
+    // The target can still come from a lower table.
+    Absent,
+    // A replacement ancestor cut off lower layers.
+    Blocked,
+    Found {
+        raw_path_len: usize,
+        may_merge: bool,
+    },
+}
+
+fn layer_value_at_path(value: &TomlValue, path: &[ConfigPathSegment<'_>]) -> LayerValueMatch {
+    let mut value = value;
+    let mut inside_array = false;
+    for (index, segment) in path.iter().enumerate() {
+        value = match (segment, value) {
+            (ConfigPathSegment::Key(key), TomlValue::Table(table)) => match table.get(*key) {
+                Some(value) => value,
+                None if inside_array => return LayerValueMatch::Blocked,
+                None => return LayerValueMatch::Absent,
+            },
+            (ConfigPathSegment::Index(position), TomlValue::Array(array)) => {
+                inside_array = true;
+                match array.get(*position) {
+                    Some(value) => value,
+                    None => return LayerValueMatch::Blocked,
+                }
+            }
+            _ => return LayerValueMatch::Blocked,
+        };
+        // The merge can turn a boolean feature into a table's enabled
+        // field without replacing lower settings at other subkeys.
+        if index == 1
+            && let [
+                ConfigPathSegment::Key("features"),
+                ConfigPathSegment::Key("multi_agent_v2"),
+                ConfigPathSegment::Key(key),
+                ..,
+            ] = path
+            && value.is_bool()
+        {
+            return if *key == "enabled" {
+                if path.len() == 3 {
+                    LayerValueMatch::Found {
+                        raw_path_len: 2,
+                        may_merge: false,
+                    }
+                } else {
+                    LayerValueMatch::Blocked
+                }
+            } else {
+                LayerValueMatch::Absent
+            };
+        }
+    }
+    LayerValueMatch::Found {
+        raw_path_len: path.len(),
+        may_merge: !inside_array && value.is_table(),
+    }
+}
+
+pub(crate) fn config_error_for_layered_path<'a>(
+    layers: impl IntoIterator<Item = &'a ConfigLayerEntry>,
+    synthetic_override: Option<&TomlValue>,
+    path: &[ConfigPathSegment<'_>],
+    message: &str,
+    config_toml_file: &str,
+) -> Option<ConfigError> {
+    if synthetic_override.is_some_and(|overlay| {
+        !matches!(layer_value_at_path(overlay, path), LayerValueMatch::Absent)
+    }) {
+        return None;
+    }
+    let mut winner = None;
     for layer in layers {
-        if layer.is_disabled() || layer.config.clone().try_into::<T>().is_ok() {
+        if layer.is_disabled() {
             continue;
         }
-        let Some(contents) = layer.raw_toml() else {
-            continue;
-        };
-        let Some(base_dir) = layer.raw_toml_base_dir() else {
-            continue;
-        };
-        let source_name = format_config_layer_source(&layer.name, config_toml_file);
-        let path = config_path_for_layer(layer, config_toml_file);
-        let source = match path.as_deref() {
-            Some(path) => ConfigDiagnosticSource::Path(path),
-            None => ConfigDiagnosticSource::DisplayName(&source_name),
-        };
-        let _guard = AbsolutePathBufGuard::new(base_dir.as_path());
-        if let Some(error) = config_error_from_typed_toml_for_source::<T>(source, contents) {
-            return Some(error);
+        match layer_value_at_path(&layer.config, path) {
+            LayerValueMatch::Absent => continue,
+            LayerValueMatch::Blocked => break,
+            LayerValueMatch::Found {
+                raw_path_len,
+                may_merge,
+            } => {
+                if winner.is_some() {
+                    // Two contributing tables cannot uniquely locate a
+                    // container-level error (for example, a missing field).
+                    if may_merge {
+                        return None;
+                    }
+                    break;
+                }
+                if matches!(
+                    path,
+                    [
+                        ConfigPathSegment::Key("features"),
+                        ConfigPathSegment::Key("multi_agent_v2")
+                    ]
+                ) && layer
+                    .config
+                    .get("features")?
+                    .get("multi_agent_v2")?
+                    .is_bool()
+                {
+                    // This valid toggle can coexist with a lower settings
+                    // table; it is not the cause of a whole-feature error.
+                    return None;
+                }
+                winner = Some((layer, raw_path_len));
+                if !may_merge {
+                    break;
+                }
+            }
         }
     }
 
-    None
+    let (layer, raw_path_len) = winner?;
+    if matches!(path.first(), Some(ConfigPathSegment::Key("hooks")))
+        && let ConfigLayerSource::Project { dot_codex_folder } = &layer.name
+        && layer.hooks_config_folder().as_ref() != Some(dot_codex_folder)
+    {
+        // A linked worktree's effective hooks can come from the root checkout,
+        // not from the worktree TOML text retained on this layer.
+        return None;
+    }
+
+    // A winning synthetic or transformed value without a matching raw node
+    // cannot be located. Never fall back to a shadowed layer.
+    let contents = layer.raw_toml()?;
+    let doc = contents.parse::<Document<String>>().ok()?;
+    let mut node = TomlNode::Item(doc.as_item());
+    for segment in &path[..raw_path_len] {
+        node = match segment {
+            ConfigPathSegment::Key(key) => map_child(&node, key)?,
+            ConfigPathSegment::Index(index) => seq_child(&node, *index)?,
+        };
+    }
+    let range = text_range_from_span(contents, node.span()?);
+    let source = config_path_for_layer(layer, config_toml_file).unwrap_or_else(|| {
+        PathBuf::from(format_config_layer_source(&layer.name, config_toml_file))
+    });
+    Some(ConfigError::new(source, range, message).with_source(contents))
 }
 
 fn config_path_for_layer(layer: &ConfigLayerEntry, config_toml_file: &str) -> Option<PathBuf> {
@@ -246,16 +454,36 @@ pub(crate) fn text_range_from_span(contents: &str, span: std::ops::Range<usize>)
     TextRange { start, end }
 }
 
+const MAX_ERROR_MESSAGE_CHARS: usize = 512;
+const MAX_EXCERPT_CHARS: usize = 160;
+const EXCERPT_CONTEXT_BEFORE: usize = 40;
+const MAX_HIGHLIGHT_CHARS: usize = 80;
+
+fn bounded_error_message(message: &str) -> (&str, &str, &str) {
+    // Keep the end: deserializers often put the expected type after the value.
+    const TAIL_CHARS: usize = 128;
+    if let Some((head, _)) = message
+        .char_indices()
+        .nth(MAX_ERROR_MESSAGE_CHARS - TAIL_CHARS)
+        && let Some((tail, _)) = message.char_indices().rev().nth(TAIL_CHARS - 1)
+        && head < tail
+    {
+        (&message[..head], "…", &message[tail..])
+    } else {
+        (message, "", "")
+    }
+}
+
 pub fn format_config_error(error: &ConfigError, contents: &str) -> String {
     let mut output = String::new();
     let start = error.range.start;
+    let (message, ellipsis, message_end) = bounded_error_message(&error.message);
     let _ = writeln!(
         output,
-        "{}:{}:{}: {}",
+        "{}:{}:{}: {message}{ellipsis}{message_end}",
         error.path.display(),
         start.line,
-        start.column,
-        error.message
+        start.column
     );
 
     let line_index = start.line.saturating_sub(1);
@@ -266,19 +494,50 @@ pub fn format_config_error(error: &ConfigError, contents: &str) -> String {
 
     let line_number = start.line;
     let gutter = line_number.checked_ilog10().unwrap_or(0) as usize + 1;
-    let _ = writeln!(output, "{:width$} |", "", width = gutter);
-    let _ = writeln!(output, "{line_number:>gutter$} | {line}");
+    let line_chars = line.chars().count();
+    let anchor = start.column.saturating_sub(1).min(line_chars);
+    let excerpt_start = anchor
+        .saturating_sub(EXCERPT_CONTEXT_BEFORE)
+        .min(line_chars.saturating_sub(MAX_EXCERPT_CHARS));
+    let excerpt_end = (excerpt_start + MAX_EXCERPT_CHARS).min(line_chars);
+    let mut boundaries = line.char_indices().map(|(offset, _)| offset);
+    let start_byte = boundaries.nth(excerpt_start).unwrap_or(line.len());
+    let end_byte = excerpt_end
+        .checked_sub(excerpt_start + 1)
+        .and_then(|offset| boundaries.nth(offset))
+        .unwrap_or(line.len());
+    let excerpt = &line[start_byte..end_byte];
+    let leading = if excerpt_start > 0 { "…" } else { "" };
+    let trailing = if excerpt_end < line_chars { "…" } else { "" };
 
-    let highlight_len = if error.range.end.line == error.range.start.line
-        && error.range.end.column >= error.range.start.column
-    {
-        error.range.end.column - error.range.start.column + 1
-    } else {
-        1
-    };
-    let spaces = " ".repeat(start.column.saturating_sub(1));
-    let carets = "^".repeat(highlight_len.max(1));
-    let _ = writeln!(output, "{:width$} | {spaces}{carets}", "", width = gutter);
+    let _ = writeln!(output, "{:width$} |", "", width = gutter);
+    let _ = writeln!(
+        output,
+        "{line_number:>gutter$} | {leading}{excerpt}{trailing}"
+    );
+
+    let highlight_len =
+        if error.range.end.line == start.line && error.range.end.column >= start.column {
+            (error.range.end.column - start.column).saturating_add(1)
+        } else {
+            1
+        };
+    let highlight_len = highlight_len
+        .min(MAX_HIGHLIGHT_CHARS)
+        .min(excerpt_end.saturating_sub(anchor).max(1));
+    let leading_space = if leading.is_empty() { "" } else { " " };
+    let spaces: String = excerpt
+        .chars()
+        .take(anchor - excerpt_start)
+        .map(|ch| if ch == '\t' { '\t' } else { ' ' })
+        .collect();
+    let carets = "^".repeat(highlight_len);
+    let _ = writeln!(
+        output,
+        "{:width$} | {leading_space}{spaces}{carets}",
+        "",
+        width = gutter
+    );
     output.trim_end().to_string()
 }
 
@@ -315,13 +574,13 @@ enum TomlNode<'a> {
     Value(&'a Value),
 }
 
-fn span_for_path(contents: &str, path: &SerdePath) -> Option<std::ops::Range<usize>> {
-    let doc = contents.parse::<Document<String>>().ok()?;
-    let node = node_for_path(doc.as_item(), path)?;
-    match node {
-        TomlNode::Item(item) => item.span(),
-        TomlNode::Table(table) => table.span(),
-        TomlNode::Value(value) => value.span(),
+impl TomlNode<'_> {
+    fn span(&self) -> Option<std::ops::Range<usize>> {
+        match self {
+            Self::Item(item) => item.span(),
+            Self::Table(table) => table.span(),
+            Self::Value(value) => value.span(),
+        }
     }
 }
 
@@ -329,12 +588,14 @@ pub(crate) fn span_for_config_path(
     contents: &str,
     path: &SerdePath,
 ) -> Option<std::ops::Range<usize>> {
+    let doc = contents.parse::<Document<String>>().ok()?;
+    let root = doc.as_item();
     if is_features_table_path(path)
-        && let Some(span) = span_for_features_value(contents)
+        && let Some(span) = span_for_features_value(root)
     {
         return Some(span);
     }
-    span_for_path(contents, path)
+    node_for_path(root, path)?.span()
 }
 
 pub(crate) fn span_for_toml_key_path(
@@ -372,11 +633,7 @@ pub(crate) fn span_for_toml_key_path(
         node = seq_child(&node, index)?;
     }
 
-    match node {
-        TomlNode::Item(item) => item.span(),
-        TomlNode::Table(table) => table.span(),
-        TomlNode::Value(value) => value.span(),
-    }
+    node.span()
 }
 
 fn is_features_table_path(path: &SerdePath) -> bool {
@@ -385,9 +642,8 @@ fn is_features_table_path(path: &SerdePath) -> bool {
         && segments.next().is_none()
 }
 
-fn span_for_features_value(contents: &str) -> Option<std::ops::Range<usize>> {
-    let doc = contents.parse::<Document<String>>().ok()?;
-    let root = doc.as_item().as_table_like()?;
+fn span_for_features_value(root: &Item) -> Option<std::ops::Range<usize>> {
+    let root = root.as_table_like()?;
     let features_item = root.get("features")?;
     let features_table = features_item.as_table_like()?;
     for (_, item) in features_table.iter() {

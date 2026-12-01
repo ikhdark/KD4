@@ -44,7 +44,8 @@ pub struct ModelListParams {
     /// Opaque pagination cursor returned by a previous call.
     #[ts(optional = nullable)]
     pub cursor: Option<String>,
-    /// Optional page size; defaults to a reasonable server-side value.
+    /// Page size. Omitted or null means 100, zero means one, and larger values
+    /// are capped at 1,000. Follow `nextCursor` for additional pages.
     #[ts(optional = nullable)]
     pub limit: Option<u32>,
     /// When true, include models that are hidden from the default picker list.
@@ -90,6 +91,7 @@ pub struct Model {
     pub hidden: bool,
     pub supported_reasoning_efforts: Vec<ReasoningEffortOption>,
     pub default_reasoning_effort: ReasoningEffort,
+    /// Missing capability metadata advertises text only.
     #[serde(default = "default_input_modalities")]
     pub input_modalities: Vec<InputModality>,
     #[serde(default)]

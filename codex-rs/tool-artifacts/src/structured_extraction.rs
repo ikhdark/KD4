@@ -1,6 +1,13 @@
 //! Bounded, read-only row extraction shared by files and retained command logs.
+use std::collections::BTreeMap;
 use std::io::BufRead;
+use std::io::BufReader;
+use std::io::Cursor;
 use std::io::Read;
+use std::io::Seek;
+use std::sync::Mutex;
+use std::sync::OnceLock;
+use tokio_util::sync::CancellationToken;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -177,12 +184,12 @@ fn jsonl_row(reader: &mut impl BufRead) -> Option<Result<Value, String>> {
     }
 }
 
-enum Rows<R> {
+enum Rows<'a, R> {
     Jsonl(R),
-    Document(Box<dyn Iterator<Item = Result<Value, String>>>),
+    Document(Box<dyn Iterator<Item = Result<Value, String>> + 'a>),
 }
 
-impl<R: BufRead> Rows<R> {
+impl<R: BufRead> Rows<'_, R> {
     fn next(&mut self) -> Option<Result<Value, String>> {
         match self {
             Self::Jsonl(reader) => jsonl_row(reader),
@@ -209,18 +216,22 @@ impl<R: BufRead> Rows<R> {
 }
 
 /// Yields rows numbered from `start_row`; earlier rows are skipped.
-fn rows<R: BufRead>(
+fn rows<'a, R: BufRead + 'a>(
     reader: R,
     format: Format,
     pointer: &str,
     start_row: usize,
-) -> Result<Rows<R>, String> {
+    cancellation: Option<&'a CancellationToken>,
+) -> Result<Rows<'a, R>, String> {
     let skip = start_row.saturating_sub(1);
     if format == Format::Jsonl {
         let mut reader = reader;
         // A JSONL row is one line: skip earlier rows without buffering or
         // parsing them, so paging through a log stays linear.
         for _ in 0..skip {
+            if cancelled(cancellation) {
+                return Err("structured selection cancelled".into());
+            }
             match reader.skip_until(b'\n') {
                 Ok(0) => break,
                 Ok(_) => {}
@@ -242,8 +253,7 @@ fn rows<R: BufRead>(
         );
     }
     if format == Format::Json {
-        let mut document: Value = serde_json::from_slice(&bytes)
-            .map_err(|error| format!("invalid JSON document: {error}"))?;
+        let mut document = parse_snapshot_json(&bytes, cancellation)?;
         let selected = document
             .pointer_mut(pointer)
             .ok_or("JSON rows pointer was not found")?
@@ -271,7 +281,16 @@ fn rows<R: BufRead>(
     {
         return Err("CSV/TSV requires nonempty, unique column names".into());
     }
-    Ok(Rows::Document(Box::new(csv.into_records().skip(skip).map(move |record| {
+    let mut records = csv.into_records();
+    for _ in 0..skip {
+        if cancelled(cancellation) {
+            return Err("structured selection cancelled".into());
+        }
+        if records.next().is_none() {
+            break;
+        }
+    }
+    Ok(Rows::Document(Box::new(records.map(move |record| {
         let record = record.map_err(|error| error.to_string())?;
         Ok(Value::Object(
             headers
@@ -335,11 +354,229 @@ impl Page {
 /// given the widest empty page, it returns the serialized row/error entry bytes
 /// that still fit. Admission keeps a running count instead of re-serializing
 /// the accumulated page, and no returned page exceeds that bound.
-pub(crate) fn select(
+pub(crate) fn select_cancellable(
     reader: impl BufRead,
     selector: ToolOutputSelector,
     coverage_complete: bool,
+    cancellation: Option<&CancellationToken>,
     capacity: impl FnOnce(&ToolOutputSelectorResult) -> usize,
+) -> ToolOutputSelectorResult {
+    select_from(
+        selector, coverage_complete, cancellation, capacity,
+        |format, pointer, start_row| rows(reader, format, pointer, start_row, cancellation),
+    )
+}
+
+/// Pure checkpoints owned by one immutable observation, never by a path or a
+/// caller-provided offset. The on-wire continuation still carries start_row.
+#[derive(Default)]
+pub(crate) struct SnapshotRows {
+    json: OnceLock<Result<Value, String>>,
+    delimited: [Mutex<BTreeMap<usize, csv::Position>>; 2],
+}
+
+const MAX_CACHED_JSON_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RECORD_CHECKPOINTS: usize = 1024;
+
+fn cancelled(token: Option<&CancellationToken>) -> bool {
+    token.is_some_and(CancellationToken::is_cancelled)
+}
+
+fn snapshot_rows<'a>(
+    bytes: &'a [u8],
+    line_starts: &[u64],
+    cache: Option<&'a SnapshotRows>,
+    cancellation: Option<&'a CancellationToken>,
+    format: Format,
+    pointer: &str,
+    start_row: usize,
+) -> Result<Rows<'a, StructuredDocumentReader<'a>>, String> {
+    if cancelled(cancellation) {
+        return Err("structured selection cancelled".into());
+    }
+    if format == Format::Jsonl && !line_starts.is_empty() {
+        let start = line_starts.get(start_row - 1).copied()
+            .map_or(bytes.len(), |offset| (offset as usize).min(bytes.len()));
+        return Ok(Rows::Jsonl(StructuredDocumentReader {
+            input: Cursor::new(&bytes[start..]),
+            cancellation,
+        }));
+    }
+    if format == Format::Jsonl {
+        // Snapshots without a dense line index can still be read. Check
+        // cancellation between source rows while locating a legacy cursor.
+        let mut reader = StructuredDocumentReader { input: Cursor::new(bytes), cancellation };
+        for _ in 1..start_row {
+            if cancelled(cancellation) {
+                return Err("structured selection cancelled".into());
+            }
+            match reader.skip_until(b'\n') {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) => return Err(format!("row read failed: {error}")),
+            }
+        }
+        return Ok(Rows::Jsonl(reader));
+    }
+    if bytes.len() as u64 > MAX_DOCUMENT_BYTES {
+        return Err("JSON/CSV/TSV extraction supports at most 16 MiB; use JSONL for streaming logs".into());
+    }
+    if format == Format::Json {
+        let parse = || parse_snapshot_json(bytes, cancellation);
+        let document = if let Some(cache) = cache.filter(|_| bytes.len() <= MAX_CACHED_JSON_BYTES) {
+            if let Some(ready) = cache.json.get() {
+                ready.as_ref().map_err(Clone::clone)?
+            } else {
+                let parsed = parse();
+                // Never publish a cancellation-dependent failure in immutable state.
+                if cancelled(cancellation) {
+                    return Err("structured selection cancelled".into());
+                }
+                cache.json.get_or_init(|| parsed).as_ref().map_err(Clone::clone)?
+            }
+        } else {
+            let mut document: Value = parse()?;
+            let selected = document.pointer_mut(pointer)
+                .ok_or("JSON rows pointer was not found")?.take();
+            return match selected {
+                Value::Array(rows) => Ok(Rows::Document(Box::new(rows.into_iter().skip(start_row - 1).map(Ok)))),
+                row @ Value::Object(_) => Ok(Rows::Document(Box::new(std::iter::once(row).skip(start_row - 1).map(Ok)))),
+                _ => Err("JSON rows pointer must select an array or object".into()),
+            };
+        };
+        return match document.pointer(pointer).ok_or("JSON rows pointer was not found")? {
+            Value::Array(rows) => Ok(Rows::Document(Box::new(rows.iter().skip(start_row - 1).cloned().map(Ok)))),
+            row @ Value::Object(_) => Ok(Rows::Document(Box::new(std::iter::once(row).skip(start_row - 1).cloned().map(Ok)))),
+            _ => Err("JSON rows pointer must select an array or object".into()),
+        };
+    }
+    let mut csv = csv::ReaderBuilder::new()
+        .delimiter(if format == Format::Tsv { b'\t' } else { b',' })
+        .from_reader(StructuredDocumentReader { input: Cursor::new(bytes), cancellation });
+    let headers = csv.headers().map_err(|error| format!("invalid header: {error}"))?.clone();
+    let mut seen = std::collections::BTreeSet::new();
+    if headers.is_empty()
+        || headers.iter().any(|header| header.is_empty() || !seen.insert(header))
+    {
+        return Err("CSV/TSV requires nonempty, unique column names".into());
+    }
+    let checkpoints = cache.map(|cache| &cache.delimited[usize::from(format == Format::Tsv)]);
+    let mut row = 1;
+    if let Some((nearest, position)) = checkpoints.and_then(|entries| {
+        entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .range(..=start_row).next_back().map(|(&row, position)| (row, position.clone()))
+    }) {
+        csv.seek(position).map_err(|error| format!("row read failed: {error}"))?;
+        row = nearest;
+    }
+    let mut record = csv::StringRecord::new();
+    while row < start_row {
+        if cancelled(cancellation) {
+            return Err("structured selection cancelled".into());
+        }
+        if matches!(csv.read_record(&mut record), Ok(false)) {
+            return Ok(Rows::Document(Box::new(std::iter::empty())));
+        }
+        row += 1;
+    }
+    Ok(Rows::Document(Box::new(std::iter::from_fn(move || {
+        // An unselective filter may scan millions of records. Keep a bounded
+        // seek distance without locking the cache for every examined row.
+        if let Some(entries) = checkpoints
+            && (row == start_row || row % 128 == 0)
+        {
+            let mut entries = entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if entries.len() == MAX_RECORD_CHECKPOINTS && !entries.contains_key(&row) {
+                entries.pop_first();
+            }
+            entries.insert(row, csv.position().clone());
+        }
+        row = row.saturating_add(1);
+        match csv.read_record(&mut record) {
+            Ok(false) => None,
+            Err(error) => Some(Err(error.to_string())),
+            Ok(true) => Some(Ok(Value::Object(headers.iter().zip(record.iter())
+                .map(|(key, value)| (key.to_owned(), Value::String(value.to_owned())))
+                .collect()))),
+        }
+    }))))
+}
+
+fn parse_snapshot_json(
+    bytes: &[u8],
+    cancellation: Option<&CancellationToken>,
+) -> Result<Value, String> {
+    let parsed = if cancellation.is_none() {
+        serde_json::from_slice(bytes)
+    } else {
+        serde_json::from_reader(BufReader::new(StructuredDocumentReader {
+            input: Cursor::new(bytes), cancellation,
+        }))
+    };
+    parsed.map_err(|error| format!("invalid JSON document: {error}"))
+}
+
+// Structured readers operate directly on the observed bytes. Check between
+// bounded reads; neither a parsed value nor an OS read is preempted mid-operation.
+struct StructuredDocumentReader<'a> {
+    input: Cursor<&'a [u8]>,
+    cancellation: Option<&'a CancellationToken>,
+}
+
+impl Read for StructuredDocumentReader<'_> {
+    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+        if cancelled(self.cancellation) {
+            return Err(std::io::Error::other("structured selection cancelled"));
+        }
+        let max = output.len().min(16 * 1024);
+        self.input.read(&mut output[..max])
+    }
+}
+
+impl BufRead for StructuredDocumentReader<'_> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if cancelled(self.cancellation) {
+            return Err(std::io::Error::other("structured selection cancelled"));
+        }
+        let bytes = self.input.fill_buf()?;
+        Ok(match self.cancellation {
+            Some(_) => &bytes[..bytes.len().min(16 * 1024)],
+            None => bytes,
+        })
+    }
+
+    fn consume(&mut self, count: usize) {
+        self.input.consume(count);
+    }
+}
+
+impl std::io::Seek for StructuredDocumentReader<'_> {
+    fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.input.seek(position)
+    }
+}
+
+pub(crate) fn select_snapshot(
+    snapshot: &[u8],
+    line_starts: &[u64],
+    cache: Option<&SnapshotRows>,
+    selector: ToolOutputSelector,
+    coverage_complete: bool,
+    cancellation: Option<&CancellationToken>,
+    capacity: impl FnOnce(&ToolOutputSelectorResult) -> usize,
+) -> ToolOutputSelectorResult {
+    select_from(
+        selector, coverage_complete, cancellation, capacity,
+        |format, pointer, start_row| snapshot_rows(snapshot, line_starts, cache, cancellation, format, pointer, start_row),
+    )
+}
+
+fn select_from<'a, R: BufRead>(
+    selector: ToolOutputSelector,
+    coverage_complete: bool,
+    cancellation: Option<&CancellationToken>,
+    capacity: impl FnOnce(&ToolOutputSelectorResult) -> usize,
+    make_source: impl FnOnce(Format, &str, usize) -> Result<Rows<'a, R>, String>,
 ) -> ToolOutputSelectorResult {
     let ToolOutputSelector::Structured {
         format,
@@ -376,7 +613,7 @@ pub(crate) fn select(
     {
         return invalid("structured requires 1-based start_row <= end_row, max_rows 1..1000, at most 64 fields/filters, RFC 6901 pointers, and a value for every filter except exists/missing; pointer is JSON-only".into());
     }
-    let mut source = match rows(reader, *format, pointer, *start_row) {
+    let mut source = match make_source(*format, pointer, *start_row) {
         Ok(rows) => rows,
         Err(error) => return invalid(error),
     };
@@ -394,6 +631,9 @@ pub(crate) fn select(
     // and parse a JSONL row (or fail) even when that row is not selected.
     let input_rows = end_row.map_or(usize::MAX, |end| end - *start_row + 1);
     for index in 0..input_rows {
+        if cancelled(cancellation) {
+            return invalid("structured selection cancelled".into());
+        }
         if page.entries() >= *max_rows {
             let cursor = source.needs_continuation().then(|| *start_row + index);
             return page.result(&selector, coverage_complete, cursor);

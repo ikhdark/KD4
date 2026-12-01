@@ -1,8 +1,10 @@
 use crate::model_info::clear_instruction_messages;
 use crate::model_info::matches_model_slug;
 use crate::model_info::namespaced_model_suffix;
+use codex_protocol::models::default_base_instructions;
 use codex_protocol::openai_models::ModelInfo;
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use tracing::debug;
 
 /// Authoritative registration for models that use the fork's local prompt policy.
@@ -59,9 +61,10 @@ pub(crate) struct ResolvedPrompt<'a> {
 /// Catalog acquisition, local model policy, and user configuration are deliberately
 /// separate phases. This resolver makes the winning authored prompt and its
 /// normalization visible in one place for bundled, remote, and fallback models.
-pub(crate) fn resolve_prompt<'a>(
+fn resolve_prompt<'a>(
     slug: &str,
     catalog_prompt: Option<&'a str>,
+    default_prompt: impl FnOnce() -> Cow<'a, str>,
 ) -> ResolvedPrompt<'a> {
     let policy_slug = namespaced_model_suffix(slug).unwrap_or(slug);
     if LOCAL_PROMPT_POLICY_SLUGS
@@ -72,7 +75,7 @@ pub(crate) fn resolve_prompt<'a>(
             id: PromptId::LocalPolicy,
             source: PromptSource::LocalModelPolicy,
             normalization: PromptNormalization::Trim,
-            content: Cow::Owned(codex_protocol::models::default_base_instructions()),
+            content: default_prompt(),
             clears_instruction_template: true,
         };
     }
@@ -91,14 +94,40 @@ pub(crate) fn resolve_prompt<'a>(
         id: PromptId::ProtocolDefault,
         source: PromptSource::ProtocolDefault,
         normalization: PromptNormalization::Trim,
-        content: Cow::Owned(codex_protocol::models::default_base_instructions()),
+        content: default_prompt(),
         clears_instruction_template: false,
     }
 }
 
+pub(crate) fn resolve_fallback_prompt(slug: &str) -> String {
+    resolve_prompt(slug, None, || Cow::Owned(default_base_instructions()))
+        .content
+        .into_owned()
+}
+
 pub(crate) fn apply_prompt_policy(models: &mut [ModelInfo]) {
+    apply_prompt_policy_to_models(models);
+}
+
+/// Catalog snapshots with authoritative prompts opt in only for promptless records.
+pub(crate) fn apply_prompt_policy_to_promptless_models(models: &mut [ModelInfo]) {
+    apply_prompt_policy_to_models(models.iter_mut().filter(|model| {
+        model.base_instructions.is_empty()
+            && model
+                .model_messages
+                .as_ref()
+                .is_none_or(|messages| messages.instructions_template.is_none())
+    }));
+}
+
+fn apply_prompt_policy_to_models<'a>(models: impl IntoIterator<Item = &'a mut ModelInfo>) {
+    // Take one live default snapshot per pass, only if a model uses local policy.
+    // Preserve setup's ability to reuse the published prompt if a refresh is busy.
+    let default = OnceCell::new();
     for model in models {
-        let resolved = resolve_prompt(&model.slug, Some(&model.base_instructions));
+        let resolved = resolve_prompt(&model.slug, Some(&model.base_instructions), || {
+            Cow::Borrowed(default.get_or_init(default_base_instructions).as_str())
+        });
         debug!(
             model_slug = %model.slug,
             prompt_id = ?resolved.id,
@@ -108,7 +137,7 @@ pub(crate) fn apply_prompt_policy(models: &mut [ModelInfo]) {
         );
         let local_policy = (resolved.source == PromptSource::LocalModelPolicy).then(|| {
             (
-                resolved.content.to_string(),
+                resolved.content.into_owned(),
                 resolved.clears_instruction_template,
             )
         });

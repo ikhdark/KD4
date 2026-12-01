@@ -93,8 +93,16 @@ pub fn find_git_subcommand<'a>(
         return None;
     }
 
+    find_git_subcommand_in_args(&command[1..], subcommands)
+        .map(|(index, subcommand)| (index + 1, subcommand))
+}
+
+pub(super) fn find_git_subcommand_in_args<'a>(
+    args: &'a [String],
+    subcommands: &[&str],
+) -> Option<(usize, &'a str)> {
     let mut skip_next = false;
-    for (idx, arg) in command.iter().enumerate().skip(1) {
+    for (idx, arg) in args.iter().enumerate() {
         if skip_next {
             skip_next = false;
             continue;

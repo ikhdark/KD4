@@ -140,9 +140,10 @@ pub struct TurnStartParams {
     /// Override the personality for this turn and subsequent turns.
     #[ts(optional = nullable)]
     pub personality: Option<Personality>,
-    /// Optional JSON Schema used to constrain the final assistant message for
-    /// this turn.
-    #[ts(optional = nullable)]
+    /// Optional JSON Schema object used to constrain the final assistant message
+    /// for this turn. Omit it or set it to null to leave the answer unconstrained.
+    #[schemars(with = "Option<HashMap<String, JsonValue>>")]
+    #[ts(as = "Option<HashMap<String, JsonValue>>", optional = nullable)]
     pub output_schema: Option<JsonValue>,
     /// Allow an exactly empty completed final answer for this request only.
     /// Defaults to false. Does not waive required work or completion hooks,
@@ -174,6 +175,11 @@ pub struct TurnStartResponse {
 #[ts(export_to = "v2/")]
 pub struct TurnSteerParams {
     pub thread_id: String,
+    /// Optional retry identity scoped to this thread and `expectedTurnId`.
+    /// While an acceptance receipt is retained, retrying the same steering
+    /// contents returns the original turn ID without appending input again.
+    /// Reusing the identity with different contents is rejected. Requests
+    /// without an identity are not deduplicated.
     #[ts(optional = nullable)]
     pub client_user_message_id: Option<String>,
     pub input: Vec<UserInput>,
@@ -189,8 +195,9 @@ pub struct TurnSteerParams {
     /// Optional client-provided context fragments keyed by an opaque source identifier.
     #[ts(optional = nullable)]
     pub additional_context: Option<IndexMap<String, AdditionalContextEntry>>,
-    /// Required active turn id precondition. The request fails when it does not
-    /// match the currently active turn.
+    /// Required turn ID. New steering requires this to match the active turn.
+    /// A retry with a retained acceptance receipt can return that turn's ID
+    /// even if it is no longer active.
     pub expected_turn_id: String,
 }
 
@@ -214,7 +221,12 @@ pub struct TurnInterruptParams {
 #[ts(export_to = "v2/")]
 pub struct TurnInterruptResponse {}
 
+// Keep timestamps exact in clients that parse JSON integers as JavaScript Numbers.
+const MAX_CLIENT_OUTPUT_TIMESTAMP_NS: u64 = (1_u64 << 53) - 1;
+
 /// One frontend-owned output occurrence, measured entirely on its own clock.
+/// Timestamps are elapsed nanoseconds from a frontend monotonic origin (not
+/// Unix epoch time), with a maximum of 2^53 - 1 to preserve JavaScript precision.
 /// Revision is a content-free revision ID or digest, never output text. An
 /// acknowledgement for a coalesced-away revision must not be reported as paint.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -227,9 +239,13 @@ pub struct ClientOutputObservation {
     pub turn_id: String,
     pub output_id: String,
     pub revision: String,
+    #[schemars(range(max = "MAX_CLIENT_OUTPUT_TIMESTAMP_NS"))]
     pub received_at_ns: u64,
+    #[schemars(range(max = "MAX_CLIENT_OUTPUT_TIMESTAMP_NS"))]
     pub dequeued_at_ns: Option<u64>,
+    #[schemars(range(max = "MAX_CLIENT_OUTPUT_TIMESTAMP_NS"))]
     pub scheduled_at_ns: Option<u64>,
+    #[schemars(range(max = "MAX_CLIENT_OUTPUT_TIMESTAMP_NS"))]
     pub painted_at_ns: Option<u64>,
     pub displayed_thread_id: Option<String>,
     pub ui_id: Option<String>,
@@ -253,7 +269,7 @@ impl ClientOutputObservation {
             if endpoint < previous { return false; }
             previous = endpoint;
         }
-        previous < (1_u64 << 53)
+        previous <= MAX_CLIENT_OUTPUT_TIMESTAMP_NS
             && (self.painted_at_ns.is_none() || self.displayed_thread_id.is_some())
     }
 }
@@ -455,6 +471,8 @@ pub struct Usage {
 #[ts(export_to = "v2/")]
 pub struct TurnCompletedNotification {
     pub thread_id: String,
+    /// A terminal snapshot, never a turn with status `inProgress`.
+    #[schemars(schema_with = "completed_turn_schema")]
     pub turn: Turn,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -462,6 +480,15 @@ pub struct TurnCompletedNotification {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub surfaced_result: Option<SurfacedToolResult>,
+}
+
+fn completed_turn_schema(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    crate::protocol::serde_helpers::schema_excluding_fields::<Turn>(
+        generator,
+        &[("status", "inProgress")],
+    )
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]

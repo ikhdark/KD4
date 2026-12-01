@@ -16,32 +16,98 @@ use codex_protocol::protocol::SamplingGenerationId;
 use codex_protocol::protocol::ToolExecutionId;
 use codex_protocol::protocol::ToolLifecycleBoundary;
 use codex_protocol::protocol::ToolLifecycleTimerWait;
+use codex_protocol::protocol::TurnTimingToolDurationsNs;
 use codex_protocol::protocol::TurnTimingToolLifecycleEvent;
 
 static NEXT_TOOL_EXECUTION_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Appends `wait`, folding a re-armed wake into the previous record. Each
-/// output wake re-arms the same wait toward the same deadline, and one record
-/// per wake grew a single long command to thousands of identical entries in
-/// every persisted turn profile. `sequence` is the ordinal of the latest wake a
-/// record covers, so the gap from the previous record still counts each wake.
-pub fn push_timer_wait(
+/// Adjacent re-arms of the same wait are folded into one retained record.
+/// `sequence` is the ordinal of the latest wake that record covers. Once a
+/// distinct wake is omitted, keep the exact retained prefix and count every
+/// later wake as omitted rather than folding across the gap.
+pub fn push_bounded_timer_wait(
     waits: &mut Vec<ToolLifecycleTimerWait>,
+    omitted_count: &mut u32,
     mut wait: ToolLifecycleTimerWait,
 ) {
-    let sequence = waits
-        .last()
-        .map_or(1, |last| last.sequence.saturating_add(1));
-    if let Some(last) = waits.last_mut()
-        && last.wait_kind == wait.wait_kind
-        && last.wake_reason == wait.wake_reason
-        && last.deadline_at_ms == wait.deadline_at_ms
-    {
-        last.sequence = sequence;
-        return;
+    const MAX_TIMER_WAIT_RECORDS: usize = 256;
+    if *omitted_count == 0 {
+        let sequence = waits
+            .last()
+            .map_or(1, |last| last.sequence.saturating_add(1));
+        if let Some(last) = waits.last_mut()
+            && last.wait_kind == wait.wait_kind
+            && last.wake_reason == wait.wake_reason
+            && last.deadline_at_ms == wait.deadline_at_ms
+        {
+            last.sequence = sequence;
+            return;
+        }
+        if waits.len() < MAX_TIMER_WAIT_RECORDS {
+            wait.sequence = sequence;
+            waits.push(wait);
+            return;
+        }
     }
-    wait.sequence = sequence;
-    waits.push(wait);
+    *omitted_count = omitted_count.saturating_add(1);
+}
+
+#[derive(Debug, Default)]
+struct TimerWaitHistory {
+    waits: Vec<ToolLifecycleTimerWait>,
+    omitted_count: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct HandlerTiming {
+    first_entry: Option<Instant>,
+    active_entry: Option<Instant>,
+    final_exit: Option<Instant>,
+    completed_duration: Duration,
+    entries: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PhaseTiming {
+    last_handler_entries: Option<u32>,
+    duration: Option<Duration>,
+}
+
+impl PhaseTiming {
+    fn record(&mut self, handler_entries: u32, duration: Duration) {
+        // Some phases publish a fallback observation later in the same
+        // invocation. Keep the original, then accept a new invocation's phase.
+        if self.last_handler_entries != Some(handler_entries) {
+            self.last_handler_entries = Some(handler_entries);
+            self.duration = Some(self.duration.unwrap_or_default().saturating_add(duration));
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ToolPhaseTimings {
+    authorization_state_coordination: PhaseTiming,
+    workspace_evidence_before: PhaseTiming,
+    workspace_evidence_after: PhaseTiming,
+    pre_tool_hook: PhaseTiming,
+    post_tool_hook: PhaseTiming,
+    output_projection: PhaseTiming,
+    history_persistence: PhaseTiming,
+}
+
+#[derive(Debug, Default)]
+struct ToolLifecycleTrace {
+    events: Vec<TurnTimingToolLifecycleEvent>,
+    open_gate_boundaries: [bool; 4],
+    // A recorded start can be a bypass or an uncontended acquisition.
+    owned_live_gates: [bool; 4],
+    relay_queued: bool,
+    relay_delivered_at: Option<Instant>,
+    outcome: Option<&'static str>,
+    handler: HandlerTiming,
+    phases: ToolPhaseTimings,
+    exec_process_spawned_at: Option<Instant>,
+    exec_process_exited_at: Option<Instant>,
 }
 
 tokio::task_local! {
@@ -55,6 +121,8 @@ pub struct ToolDispatchTimingSnapshot {
     pub sampling_generation_id: SamplingGenerationId,
     pub lifecycle_events: Vec<TurnTimingToolLifecycleEvent>,
     pub timer_waits: Vec<ToolLifecycleTimerWait>,
+    pub timer_waits_omitted_count: u32,
+    pub duration_ns: TurnTimingToolDurationsNs,
     pub retry_count: u32,
     pub reentry_count: u32,
     pub outcome: Option<&'static str>,
@@ -100,29 +168,17 @@ pub struct ToolDispatchTiming {
     turn_timing: Arc<TurnTimingState>,
     execution_id: ToolExecutionId,
     sampling_generation_id: SamplingGenerationId,
-    lifecycle_events: StdMutex<Vec<TurnTimingToolLifecycleEvent>>,
-    timer_waits: StdMutex<Vec<ToolLifecycleTimerWait>>,
+    lifecycle: StdMutex<ToolLifecycleTrace>,
+    timer_waits: StdMutex<TimerWaitHistory>,
     retry_count: AtomicU32,
     reentry_count: AtomicU32,
     item_accepted_at: Instant,
     first_poll_at: OnceLock<Instant>,
     first_poll_at_ms: OnceLock<u64>,
     parallel_gate_admitted_at: OnceLock<Instant>,
-    authorization_state_coordination: OnceLock<Duration>,
-    handler_entry_at: OnceLock<Instant>,
-    handler_exit_at: OnceLock<Instant>,
-    workspace_evidence_before: OnceLock<Duration>,
     workspace_evidence_before_cache_hit: OnceLock<bool>,
     workspace_evidence_before_timed_out_git_dependencies: OnceLock<Vec<String>>,
-    workspace_evidence_after: OnceLock<Duration>,
-    pre_tool_hook: OnceLock<Duration>,
-    post_tool_hook: OnceLock<Duration>,
-    output_projection: OnceLock<Duration>,
-    history_persistence: OnceLock<Duration>,
     output_collected_at: OnceLock<Instant>,
-    exec_process_spawned_at: OnceLock<Instant>,
-    exec_process_exited_at: OnceLock<Instant>,
-    outcome: OnceLock<&'static str>,
     exec_cleanup_state_recorded: AtomicBool,
     exec_background_process_expected: AtomicBool,
     exec_running_process_after_cleanup: AtomicBool,
@@ -148,29 +204,17 @@ impl ToolDispatchTiming {
             turn_timing,
             execution_id,
             sampling_generation_id,
-            lifecycle_events: StdMutex::new(Vec::new()),
-            timer_waits: StdMutex::new(Vec::new()),
+            lifecycle: StdMutex::default(),
+            timer_waits: StdMutex::default(),
             retry_count: AtomicU32::new(0),
             reentry_count: AtomicU32::new(0),
             item_accepted_at,
             first_poll_at: OnceLock::new(),
             first_poll_at_ms: OnceLock::new(),
             parallel_gate_admitted_at: OnceLock::new(),
-            authorization_state_coordination: OnceLock::new(),
-            handler_entry_at: OnceLock::new(),
-            handler_exit_at: OnceLock::new(),
-            workspace_evidence_before: OnceLock::new(),
             workspace_evidence_before_cache_hit: OnceLock::new(),
             workspace_evidence_before_timed_out_git_dependencies: OnceLock::new(),
-            workspace_evidence_after: OnceLock::new(),
-            pre_tool_hook: OnceLock::new(),
-            post_tool_hook: OnceLock::new(),
-            output_projection: OnceLock::new(),
-            history_persistence: OnceLock::new(),
             output_collected_at: OnceLock::new(),
-            exec_process_spawned_at: OnceLock::new(),
-            exec_process_exited_at: OnceLock::new(),
-            outcome: OnceLock::new(),
             exec_cleanup_state_recorded: AtomicBool::new(false),
             exec_background_process_expected: AtomicBool::new(false),
             exec_running_process_after_cleanup: AtomicBool::new(false),
@@ -207,23 +251,53 @@ impl ToolDispatchTiming {
         boundary: ToolLifecycleBoundary,
         publish_live_gate: bool,
     ) -> bool {
-        let turn_timing = &self.turn_timing;
-        let mut events = self
-            .lifecycle_events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if events.iter().any(|event| event.boundary == boundary) {
-            return false;
+        match boundary {
+            ToolLifecycleBoundary::RelayEnqueue => return self.mark_relay_enqueue(),
+            ToolLifecycleBoundary::RelayDelivery => {
+                return self.mark_relay_delivery(&self.execution_id);
+            }
+            _ => {}
         }
-        events.push(TurnTimingToolLifecycleEvent {
+        let mut lifecycle = self.lifecycle();
+        self.record_boundary_locked(&mut lifecycle, boundary, publish_live_gate)
+    }
+
+    fn lifecycle(&self) -> std::sync::MutexGuard<'_, ToolLifecycleTrace> {
+        self.lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lifecycle_event(&self, boundary: ToolLifecycleBoundary) -> TurnTimingToolLifecycleEvent {
+        TurnTimingToolLifecycleEvent {
             boundary,
-            at_ms: turn_timing.monotonic_offset_ms(),
-            context: turn_timing.lifecycle_context(),
+            at_ms: self.turn_timing.monotonic_offset_ms(),
+            context: self.turn_timing.lifecycle_context(),
             retry_count: self.retry_count.load(Ordering::Acquire),
             reentry_count: self.reentry_count.load(Ordering::Acquire),
-        });
-        if publish_live_gate && let Some((gate, entering)) = live_gate_boundary(boundary) {
-            turn_timing.adjust_live_gate(gate, entering);
+        }
+    }
+
+    fn record_boundary_locked(
+        &self,
+        lifecycle: &mut ToolLifecycleTrace,
+        boundary: ToolLifecycleBoundary,
+        publish_live_gate: bool,
+    ) -> bool {
+        if lifecycle.events.iter().any(|event| event.boundary == boundary) {
+            return false;
+        }
+        lifecycle.events.push(self.lifecycle_event(boundary));
+        if let Some((gate, entering)) = live_gate_boundary(boundary) {
+            lifecycle.open_gate_boundaries[gate] = entering;
+            if entering {
+                if publish_live_gate {
+                    self.turn_timing.adjust_live_gate(gate, true);
+                    lifecycle.owned_live_gates[gate] = true;
+                }
+            } else if std::mem::take(&mut lifecycle.owned_live_gates[gate]) {
+                self.turn_timing.adjust_live_gate(gate, false);
+            }
         }
         true
     }
@@ -237,11 +311,15 @@ impl ToolDispatchTiming {
     }
 
     pub fn record_timer_wait(&self, wait: ToolLifecycleTimerWait) {
-        let mut waits = self
+        let mut history = self
             .timer_waits
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        push_timer_wait(&mut waits, wait);
+        let TimerWaitHistory {
+            waits,
+            omitted_count,
+        } = &mut *history;
+        push_bounded_timer_wait(waits, omitted_count, wait);
     }
 
     pub fn deadline_after_ms(&self, timeout_ms: u64) -> Option<u64> {
@@ -261,55 +339,71 @@ impl ToolDispatchTiming {
     pub fn capture_gate_admission(&self) -> ToolDispatchGateAdmission {
         ToolDispatchGateAdmission {
             at: Instant::now(),
-            event: TurnTimingToolLifecycleEvent {
-                boundary: ToolLifecycleBoundary::Admitted,
-                at_ms: self.turn_timing.monotonic_offset_ms(),
-                context: self.turn_timing.lifecycle_context(),
-                retry_count: self.retry_count.load(Ordering::Acquire),
-                reentry_count: self.reentry_count.load(Ordering::Acquire),
-            },
+            event: self.lifecycle_event(ToolLifecycleBoundary::Admitted),
         }
     }
 
     pub fn mark_captured_gate_admission(&self, admission: ToolDispatchGateAdmission) {
         if self.parallel_gate_admitted_at.set(admission.at).is_ok() {
-            self.lifecycle_events
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(admission.event);
+            self.lifecycle().events.push(admission.event);
         }
     }
 
     pub fn record_authorization_state_coordination(&self, duration: Duration) {
-        let _ = self.authorization_state_coordination.set(duration);
+        self.record_phase(duration, |phases| {
+            &mut phases.authorization_state_coordination
+        });
     }
 
     pub fn mark_handler_entry(&self) {
-        if self.handler_entry_at.set(Instant::now()).is_err() {
-            self.reentry_count.fetch_add(1, Ordering::AcqRel);
+        let mut lifecycle = self.lifecycle();
+        if lifecycle.handler.active_entry.is_some() {
             return;
         }
-        self.record_boundary(ToolLifecycleBoundary::HandlerStart);
+        let at = Instant::now();
+        if lifecycle.handler.entries > 0 {
+            self.increment_reentry_count();
+        }
+        lifecycle.handler.entries = lifecycle.handler.entries.saturating_add(1);
+        lifecycle.handler.first_entry.get_or_insert(at);
+        lifecycle.handler.active_entry = Some(at);
+        lifecycle
+            .events
+            .push(self.lifecycle_event(ToolLifecycleBoundary::HandlerStart));
     }
 
     pub fn mark_handler_exit(&self) {
-        if self.handler_exit_at.set(Instant::now()).is_ok() {
-            self.record_boundary(ToolLifecycleBoundary::HandlerReturn);
-        }
+        let mut lifecycle = self.lifecycle();
+        let Some(entry) = lifecycle.handler.active_entry.take() else {
+            return;
+        };
+        let at = Instant::now();
+        lifecycle.handler.completed_duration = lifecycle
+            .handler
+            .completed_duration
+            .saturating_add(at.saturating_duration_since(entry));
+        lifecycle.handler.final_exit = Some(at);
+        lifecycle
+            .events
+            .push(self.lifecycle_event(ToolLifecycleBoundary::HandlerReturn));
     }
 
     pub fn mark_handler_exit_if_entered(&self) {
-        if self.handler_entry_at.get().is_some() {
-            self.mark_handler_exit();
-        }
+        self.mark_handler_exit();
     }
 
-    fn record_phase(target: &OnceLock<Duration>, duration: Duration) {
-        let _ = target.set(duration);
+    fn record_phase(
+        &self,
+        duration: Duration,
+        phase: impl FnOnce(&mut ToolPhaseTimings) -> &mut PhaseTiming,
+    ) {
+        let mut lifecycle = self.lifecycle();
+        let handler_entries = lifecycle.handler.entries;
+        phase(&mut lifecycle.phases).record(handler_entries, duration);
     }
 
     pub fn record_workspace_evidence_before(&self, duration: Duration) {
-        Self::record_phase(&self.workspace_evidence_before, duration);
+        self.record_phase(duration, |phases| &mut phases.workspace_evidence_before);
     }
 
     pub fn record_workspace_evidence_before_attribution(
@@ -324,23 +418,23 @@ impl ToolDispatchTiming {
     }
 
     pub fn record_workspace_evidence_after(&self, duration: Duration) {
-        Self::record_phase(&self.workspace_evidence_after, duration);
+        self.record_phase(duration, |phases| &mut phases.workspace_evidence_after);
     }
 
     pub fn record_pre_tool_hook(&self, duration: Duration) {
-        Self::record_phase(&self.pre_tool_hook, duration);
+        self.record_phase(duration, |phases| &mut phases.pre_tool_hook);
     }
 
     pub fn record_post_tool_hook(&self, duration: Duration) {
-        Self::record_phase(&self.post_tool_hook, duration);
+        self.record_phase(duration, |phases| &mut phases.post_tool_hook);
     }
 
     pub fn record_output_projection(&self, duration: Duration) {
-        Self::record_phase(&self.output_projection, duration);
+        self.record_phase(duration, |phases| &mut phases.output_projection);
     }
 
     pub fn record_history_persistence(&self, duration: Duration) {
-        Self::record_phase(&self.history_persistence, duration);
+        self.record_phase(duration, |phases| &mut phases.history_persistence);
     }
 
     pub fn mark_output_collected(&self) {
@@ -348,99 +442,81 @@ impl ToolDispatchTiming {
     }
 
     pub fn mark_exec_process_spawned(&self) {
-        if self.exec_process_spawned_at.set(Instant::now()).is_ok() {
+        let mut lifecycle = self.lifecycle();
+        if lifecycle.exec_process_spawned_at.is_none() {
+            lifecycle.exec_process_spawned_at = Some(Instant::now());
             self.turn_timing.record_process_spawned();
+            self.record_boundary_locked(&mut lifecycle, ToolLifecycleBoundary::ProcessSpawn, false);
         }
-        self.record_boundary(ToolLifecycleBoundary::ProcessSpawn);
     }
 
     pub fn mark_exec_process_exited(&self) {
-        if self.exec_process_exited_at.set(Instant::now()).is_ok() {
-            if self.exec_process_spawned_at.get().is_some() {
+        let mut lifecycle = self.lifecycle();
+        if lifecycle.exec_process_exited_at.is_none() {
+            lifecycle.exec_process_exited_at = Some(Instant::now());
+            if lifecycle.exec_process_spawned_at.is_some() {
                 self.turn_timing.record_process_exited();
             }
-            self.record_boundary(ToolLifecycleBoundary::ProcessExit);
+            self.record_boundary_locked(&mut lifecycle, ToolLifecycleBoundary::ProcessExit, false);
         }
     }
 
     pub fn mark_relay_enqueue(&self) -> bool {
-        if self.has_boundary(ToolLifecycleBoundary::RelayEnqueue) {
+        let mut lifecycle = self.lifecycle();
+        if lifecycle
+            .events
+            .iter()
+            .any(|event| event.boundary == ToolLifecycleBoundary::RelayEnqueue)
+        {
             return false;
         }
         self.turn_timing.adjust_relay_queue_depth(1);
-        if self.record_boundary(ToolLifecycleBoundary::RelayEnqueue) {
-            true
-        } else {
-            self.turn_timing.adjust_relay_queue_depth(-1);
-            false
-        }
+        lifecycle.relay_queued = true;
+        lifecycle
+            .events
+            .push(self.lifecycle_event(ToolLifecycleBoundary::RelayEnqueue));
+        true
     }
 
     pub fn mark_relay_delivery(&self, execution_id: &ToolExecutionId) -> bool {
         if execution_id != &self.execution_id {
             return false;
         }
-        let turn_timing = &self.turn_timing;
-        let mut events = self
-            .lifecycle_events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !events
-            .iter()
-            .any(|event| event.boundary == ToolLifecycleBoundary::RelayEnqueue)
-            || events
-                .iter()
-                .any(|event| event.boundary == ToolLifecycleBoundary::RelayDelivery)
-        {
+        let mut lifecycle = self.lifecycle();
+        if !std::mem::take(&mut lifecycle.relay_queued) {
             return false;
         }
-        // Delivery admission and queue accounting form one transition. Competing
-        // deliveries must not decrement another tool's outstanding relay count.
-        turn_timing.adjust_relay_queue_depth(-1);
-        events.push(TurnTimingToolLifecycleEvent {
-            boundary: ToolLifecycleBoundary::RelayDelivery,
-            at_ms: turn_timing.monotonic_offset_ms(),
-            context: turn_timing.lifecycle_context(),
-            retry_count: self.retry_count.load(Ordering::Acquire),
-            reentry_count: self.reentry_count.load(Ordering::Acquire),
-        });
+        // Delivery and abandonment both release the trace's own enqueue at most once.
+        self.turn_timing.adjust_relay_queue_depth(-1);
+        lifecycle.relay_delivered_at = Some(Instant::now());
+        lifecycle
+            .events
+            .push(self.lifecycle_event(ToolLifecycleBoundary::RelayDelivery));
         true
     }
 
-    fn has_boundary(&self, boundary: ToolLifecycleBoundary) -> bool {
-        self.lifecycle_events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .any(|event| event.boundary == boundary)
+    /// Release an enqueue whose result cannot be delivered without recording a delivery.
+    pub fn abandon_relay(&self) {
+        let mut lifecycle = self.lifecycle();
+        if std::mem::take(&mut lifecycle.relay_queued) {
+            self.turn_timing.adjust_relay_queue_depth(-1);
+        }
     }
 
     pub fn record_outcome(&self, outcome: &'static str) {
-        let _ = self.outcome.set(outcome);
-        let open = {
-            let events = self
-                .lifecycle_events
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut open = [false; 4];
-            for event in events.iter() {
-                if let Some((gate, entering)) = live_gate_boundary(event.boundary) {
-                    open[gate] = entering;
-                }
-            }
-            open
-        };
-        for (end, waiting) in [
+        let mut lifecycle = self.lifecycle();
+        lifecycle.outcome.get_or_insert(outcome);
+        for (gate, end) in [
             ToolLifecycleBoundary::ResourceResolutionEnd,
             ToolLifecycleBoundary::DiffTrackerWaitEnd,
             ToolLifecycleBoundary::WorkspaceGateWaitEnd,
             ToolLifecycleBoundary::EvidenceTrackerWaitEnd,
         ]
         .into_iter()
-        .zip(open)
+        .enumerate()
         {
-            if waiting {
-                self.record_boundary(end);
+            if lifecycle.open_gate_boundaries[gate] {
+                self.record_boundary_locked(&mut lifecycle, end, false);
             }
         }
     }
@@ -459,57 +535,128 @@ impl ToolDispatchTiming {
     }
 
     pub fn snapshot(&self, completed_at: Instant) -> ToolDispatchTimingSnapshot {
+        self.snapshot_with_delivery_fallback(completed_at, None)
+    }
+
+    /// Nested results do not have their own model relay. Their existing local
+    /// delivery metrics describe handoff to the parent tool at completion.
+    pub fn snapshot_for_nested_result(&self, completed_at: Instant) -> ToolDispatchTimingSnapshot {
+        self.snapshot_with_delivery_fallback(completed_at, Some(completed_at))
+    }
+
+    fn snapshot_with_delivery_fallback(
+        &self,
+        completed_at: Instant,
+        delivery_fallback: Option<Instant>,
+    ) -> ToolDispatchTimingSnapshot {
         let first_poll_at = self.first_poll_at.get().copied();
         let parallel_gate_admitted_at = self.parallel_gate_admitted_at.get().copied();
-        let handler_entry_at = self.handler_entry_at.get().copied();
-        let handler_exit_at = self.handler_exit_at.get().copied();
-        let exec_process_spawned_at = self.exec_process_spawned_at.get().copied();
-        let exec_process_exited_at = self.exec_process_exited_at.get().copied();
+        // Process markers and their duration endpoints must describe the same
+        // observation even when a background watcher races the relay snapshot.
+        let (
+            lifecycle_events,
+            outcome,
+            handler,
+            phases,
+            exec_process_spawned_at,
+            exec_process_exited_at,
+            relay_delivered_at,
+        ) = {
+            let lifecycle = self.lifecycle();
+            (
+                lifecycle.events.clone(),
+                lifecycle.outcome,
+                lifecycle.handler,
+                lifecycle.phases,
+                lifecycle.exec_process_spawned_at,
+                lifecycle.exec_process_exited_at,
+                lifecycle.relay_delivered_at,
+            )
+        };
+        let (timer_waits, timer_waits_omitted_count) = {
+            let history = self
+                .timer_waits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (history.waits.clone(), history.omitted_count)
+        };
         let output_collected_at = self.output_collected_at.get().copied();
+        let item_to_first_poll =
+            first_poll_at.map(|at| at.saturating_duration_since(self.item_accepted_at));
+        let parallel_gate_wait = first_poll_at
+            .zip(parallel_gate_admitted_at)
+            .map(|(polled, admitted)| admitted.saturating_duration_since(polled));
+        let authorization_state_coordination = phases.authorization_state_coordination.duration;
+        let first_poll_to_handler_entry = first_poll_at
+            .zip(handler.first_entry)
+            .map(|(polled, entered)| entered.saturating_duration_since(polled));
+        let handler_duration = handler
+            .final_exit
+            .filter(|_| handler.active_entry.is_none())
+            .map(|_| handler.completed_duration);
+        let workspace_evidence_before = phases.workspace_evidence_before.duration;
+        let workspace_evidence_after = phases.workspace_evidence_after.duration;
+        let pre_tool_hook = phases.pre_tool_hook.duration;
+        let post_tool_hook = phases.post_tool_hook.duration;
+        let output_projection = phases.output_projection.duration;
+        let history_persistence = phases.history_persistence.duration;
+        let first_poll_to_output_collected = first_poll_at
+            .zip(output_collected_at)
+            .map(|(polled, collected)| collected.saturating_duration_since(polled));
+        let exec_request_to_spawn = exec_process_spawned_at
+            .map(|spawned| spawned.saturating_duration_since(self.item_accepted_at));
+        let exec_spawn_to_exit = exec_process_spawned_at
+            .zip(exec_process_exited_at)
+            .and_then(|(spawned, exited)| exited.checked_duration_since(spawned));
+        let delivery_cutoff = relay_delivered_at.or(delivery_fallback);
+        let exec_exit_to_delivery = delivery_cutoff.zip(exec_process_exited_at)
+            .and_then(|(delivered, exited)| delivered.checked_duration_since(exited));
+        let exec_spawn_to_delivery = delivery_cutoff.zip(exec_process_spawned_at)
+            .and_then(|(delivered, spawned)| delivered.checked_duration_since(spawned));
+        let post_handler = handler
+            .final_exit
+            .filter(|_| handler.active_entry.is_none())
+            .map(|exited| completed_at.saturating_duration_since(exited));
+        let total_duration = first_poll_at.map(|at| completed_at.saturating_duration_since(at));
+
         ToolDispatchTimingSnapshot {
             execution_id: self.execution_id.clone(),
             sampling_generation_id: self.sampling_generation_id.clone(),
-            lifecycle_events: self
-                .lifecycle_events
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone(),
-            timer_waits: self
-                .timer_waits
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone(),
+            lifecycle_events,
+            timer_waits,
+            timer_waits_omitted_count,
+            duration_ns: TurnTimingToolDurationsNs {
+                item_to_first_poll: item_to_first_poll.and_then(duration_ns),
+                parallel_gate_wait: parallel_gate_wait.and_then(duration_ns),
+                authorization_state_coordination: authorization_state_coordination
+                    .and_then(duration_ns),
+                first_poll_to_handler_entry: first_poll_to_handler_entry.and_then(duration_ns),
+                handler_duration: handler_duration.and_then(duration_ns),
+                workspace_evidence_before: workspace_evidence_before.and_then(duration_ns),
+                workspace_evidence_after: workspace_evidence_after.and_then(duration_ns),
+                pre_tool_hook: pre_tool_hook.and_then(duration_ns),
+                post_tool_hook: post_tool_hook.and_then(duration_ns),
+                output_projection: output_projection.and_then(duration_ns),
+                history_persistence: history_persistence.and_then(duration_ns),
+                first_poll_to_output_collected: first_poll_to_output_collected.and_then(duration_ns),
+                exec_request_to_spawn: exec_request_to_spawn.and_then(duration_ns),
+                exec_spawn_to_exit: exec_spawn_to_exit.and_then(duration_ns),
+                exec_exit_to_delivery: exec_exit_to_delivery.and_then(duration_ns),
+                exec_spawn_to_delivery: exec_spawn_to_delivery.and_then(duration_ns),
+                post_handler: post_handler.and_then(duration_ns),
+                total_duration: total_duration.and_then(duration_ns),
+            },
             retry_count: self.retry_count.load(Ordering::Acquire),
             reentry_count: self.reentry_count.load(Ordering::Acquire),
-            outcome: self.outcome.get().copied(),
+            outcome,
             first_poll_at_ms: self.first_poll_at_ms.get().copied(),
-            item_to_first_poll_ms: first_poll_at
-                .and_then(|at| duration_ms(at.saturating_duration_since(self.item_accepted_at))),
-            parallel_gate_wait_ms: first_poll_at.zip(parallel_gate_admitted_at).and_then(
-                |(first_poll_at, admitted_at)| {
-                    duration_ms(admitted_at.saturating_duration_since(first_poll_at))
-                },
-            ),
-            authorization_state_coordination_ms: self
-                .authorization_state_coordination
-                .get()
-                .copied()
+            item_to_first_poll_ms: item_to_first_poll.and_then(duration_ms),
+            parallel_gate_wait_ms: parallel_gate_wait.and_then(duration_ms),
+            authorization_state_coordination_ms: authorization_state_coordination
                 .and_then(duration_ms),
-            first_poll_to_handler_entry_ms: first_poll_at.zip(handler_entry_at).and_then(
-                |(first_poll_at, handler_entry_at)| {
-                    duration_ms(handler_entry_at.saturating_duration_since(first_poll_at))
-                },
-            ),
-            handler_duration_ms: handler_entry_at.zip(handler_exit_at).and_then(
-                |(handler_entry_at, handler_exit_at)| {
-                    duration_ms(handler_exit_at.saturating_duration_since(handler_entry_at))
-                },
-            ),
-            workspace_evidence_before_ms: self
-                .workspace_evidence_before
-                .get()
-                .copied()
-                .and_then(duration_ms),
+            first_poll_to_handler_entry_ms: first_poll_to_handler_entry.and_then(duration_ms),
+            handler_duration_ms: handler_duration.and_then(duration_ms),
+            workspace_evidence_before_ms: workspace_evidence_before.and_then(duration_ms),
             workspace_evidence_before_cache_hit: self
                 .workspace_evidence_before_cache_hit
                 .get()
@@ -519,40 +666,18 @@ impl ToolDispatchTiming {
                 .get()
                 .cloned()
                 .unwrap_or_default(),
-            workspace_evidence_after_ms: self
-                .workspace_evidence_after
-                .get()
-                .copied()
-                .and_then(duration_ms),
-            pre_tool_hook_ms: self.pre_tool_hook.get().copied().and_then(duration_ms),
-            post_tool_hook_ms: self.post_tool_hook.get().copied().and_then(duration_ms),
-            output_projection_ms: self.output_projection.get().copied().and_then(duration_ms),
-            history_persistence_ms: self
-                .history_persistence
-                .get()
-                .copied()
-                .and_then(duration_ms),
-            first_poll_to_output_collected_ms: first_poll_at.zip(output_collected_at).and_then(
-                |(first_poll_at, output_collected_at)| {
-                    duration_ms(output_collected_at.saturating_duration_since(first_poll_at))
-                },
-            ),
-            exec_request_to_spawn_ms: exec_process_spawned_at.and_then(|spawned_at| {
-                duration_ms(spawned_at.saturating_duration_since(self.item_accepted_at))
-            }),
-            exec_spawn_to_exit_ms: exec_process_spawned_at
-                .zip(exec_process_exited_at)
-                .and_then(|(spawned_at, exited_at)| {
-                    duration_ms(exited_at.saturating_duration_since(spawned_at))
-                }),
-            exec_exit_to_delivery_ms: exec_process_exited_at.and_then(|exited_at| {
-                duration_ms(completed_at.saturating_duration_since(exited_at))
-            }),
-            exec_spawn_to_delivery_ms: exec_process_spawned_at.and_then(|spawned_at| {
-                duration_ms(completed_at.saturating_duration_since(spawned_at))
-            }),
-            exec_process_alive_at_delivery: exec_process_spawned_at.is_some()
-                && exec_process_exited_at.is_none(),
+            workspace_evidence_after_ms: workspace_evidence_after.and_then(duration_ms),
+            pre_tool_hook_ms: pre_tool_hook.and_then(duration_ms),
+            post_tool_hook_ms: post_tool_hook.and_then(duration_ms),
+            output_projection_ms: output_projection.and_then(duration_ms),
+            history_persistence_ms: history_persistence.and_then(duration_ms),
+            first_poll_to_output_collected_ms: first_poll_to_output_collected.and_then(duration_ms),
+            exec_request_to_spawn_ms: exec_request_to_spawn.and_then(duration_ms),
+            exec_spawn_to_exit_ms: exec_spawn_to_exit.and_then(duration_ms),
+            exec_exit_to_delivery_ms: exec_exit_to_delivery.and_then(duration_ms),
+            exec_spawn_to_delivery_ms: exec_spawn_to_delivery.and_then(duration_ms),
+            exec_process_alive_at_delivery: exec_spawn_to_delivery.is_some()
+                && exec_exit_to_delivery.is_none(),
             exec_cleanup_state_observed: self.exec_cleanup_state_recorded.load(Ordering::Acquire),
             exec_background_process_expected: self
                 .exec_cleanup_state_recorded
@@ -566,10 +691,8 @@ impl ToolDispatchTiming {
                 && self
                     .exec_running_process_after_cleanup
                     .load(Ordering::Acquire),
-            post_handler_ms: handler_exit_at
-                .and_then(|at| duration_ms(completed_at.saturating_duration_since(at))),
-            total_duration_ms: first_poll_at
-                .and_then(|at| duration_ms(completed_at.saturating_duration_since(at))),
+            post_handler_ms: post_handler.and_then(duration_ms),
+            total_duration_ms: total_duration.and_then(duration_ms),
             parallel_gate_admitted: parallel_gate_admitted_at.is_some(),
             eager: self.eager,
         }
@@ -578,6 +701,10 @@ impl ToolDispatchTiming {
 
 fn duration_ms(duration: Duration) -> Option<u64> {
     u64::try_from(duration.as_millis()).ok()
+}
+
+fn duration_ns(duration: Duration) -> Option<u64> {
+    u64::try_from(duration.as_nanos()).ok()
 }
 
 fn live_gate_boundary(boundary: ToolLifecycleBoundary) -> Option<(usize, bool)> {
@@ -597,22 +724,19 @@ fn live_gate_boundary(boundary: ToolLifecycleBoundary) -> Option<(usize, bool)> 
 
 impl Drop for ToolDispatchTiming {
     fn drop(&mut self) {
-        let turn = &self.turn_timing;
-        // A cancelled admission future may never reach its matching End boundary.
-        let events = self
-            .lifecycle_events
+        let lifecycle = self
+            .lifecycle
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut outstanding = [false; 4];
-        for event in events {
-            if let Some((gate, entering)) = live_gate_boundary(event.boundary) {
-                outstanding[gate] = entering;
+        // Cancelled admission may have no End, and an abandoned result may
+        // have no Delivery. Unwind only shared increments this trace owns.
+        for (gate, owned) in lifecycle.owned_live_gates.into_iter().enumerate() {
+            if owned {
+                self.turn_timing.adjust_live_gate(gate, false);
             }
         }
-        for (gate, waiting) in outstanding.into_iter().enumerate() {
-            if waiting {
-                turn.adjust_live_gate(gate, false);
-            }
+        if lifecycle.relay_queued {
+            self.turn_timing.adjust_relay_queue_depth(-1);
         }
     }
 }

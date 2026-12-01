@@ -1,7 +1,11 @@
 //! Canonical source snapshot assembly and recovery recipes.
 use codex_tools::CanonicalToolResult;
 use crate::{ReadToolOutputResult, ReadToolOutputError, ToolOutputSelector, raw_json_pointer_index};
-use serde_json::json;
+use serde_json::{Value, json};
+use std::collections::HashSet;
+
+const RECOVERY_RECIPE_MAX_BYTES: usize = 16 * 1024;
+const SCRIPT_MAX_BYTES_PLACEHOLDER: usize = 1024 * 1024;
 
 pub fn file_snapshot(
     contents: String,
@@ -25,9 +29,85 @@ pub fn file_recovery_recipe(
     artifact_id: &str,
     max_selectors: usize,
 ) -> Option<serde_json::Value> {
-    let mut pending = Vec::new();
+    // Include the escaped envelope, byte count fields, array separators and
+    // both copies of the accepted selectors in the bound. The core adapter may
+    // add the reserved max_bytes value after constructing the recipe.
+    let mut recipe = json!({
+        "tool":"read_tool_output",
+        "snapshot": {
+            "artifact_id":artifact_id,
+            "canonical_sha256":output.get("canonical_sha256").unwrap_or(&output["source_sha256"]),
+            "canonical_bytes":output["canonical_bytes"],
+        },
+        "selection_complete":output["complete"] == true,
+        "file_complete":output["file_complete"] == true,
+        "retained_artifact_complete":output["retained_artifact_complete"] == true,
+        "remaining_selectors":[],
+        "omitted_selectors":usize::MAX,
+        "remaining_selector_source":"read_file_result_v1",
+        "arguments":{
+            "artifact_id":artifact_id,
+            "selectors":[],
+            "max_bytes":SCRIPT_MAX_BYTES_PLACEHOLDER,
+        },
+    });
+
+    let mut bytes = recipe.to_string().len();
+    let mut seen = HashSet::new();
+    let mut selectors = Vec::new();
+    let mut omitted = 0;
+    visit_recovery_selectors(output, |selector| {
+        // Value equality ignores object key order; preserve that identity
+        // even when preserve_order is enabled. Do not store the entire
+        // undelivered plan in a second Vec beside its source receipt.
+        let mut canonical = selector.clone();
+        canonical.sort_all_objects();
+        let key = canonical.to_string();
+        let next = bytes
+            .saturating_add(key.len().saturating_mul(2))
+            .saturating_add(2 * usize::from(!selectors.is_empty()));
+        if !seen.insert(key) {
+            return;
+        }
+        if selectors.len() < max_selectors && next <= RECOVERY_RECIPE_MAX_BYTES {
+            bytes = next;
+            selectors.push(selector.clone());
+        } else {
+            omitted += 1;
+        }
+    });
+    if seen.is_empty() {
+        return None;
+    }
+
+    let fields = recipe.as_object_mut().expect("recovery recipe object");
+    if omitted == 0 {
+        fields.remove("omitted_selectors");
+        fields.remove("remaining_selector_source");
+    } else {
+        fields.insert("omitted_selectors".into(), json!(omitted));
+    }
+    if selectors.is_empty() {
+        // No executable inline batch. Calling read_tool_output with no
+        // selectors would instead read an unrelated default prefix.
+        fields.remove("arguments");
+    } else {
+        let arguments = fields.get_mut("arguments").and_then(Value::as_object_mut)
+            .expect("recovery arguments");
+        arguments.remove("max_bytes");
+        arguments.insert("selectors".into(), json!(&selectors));
+        fields.insert("remaining_selectors".into(), json!(selectors));
+    }
+    Some(recipe)
+}
+
+/// Full selector order for `recovery.remaining_selector_source:read_file_result_v1`.
+/// The bounded inline selectors are a subset, not a cursor: omit selectors
+/// already admitted when batching the remaining unique entries against the
+/// same snapshot. Everything needed is in the original read_file receipt.
+fn visit_recovery_selectors(output: &Value, mut visit: impl FnMut(&Value)) {
     if let Some(continuation) = output.get("continuation").filter(|value| !value.is_null()) {
-        pending.push(continuation.clone());
+        visit(continuation);
     }
     for result in output["results"]
         .as_array()
@@ -42,7 +122,7 @@ pub fn file_recovery_recipe(
                 .as_array()
                 .is_some_and(Vec::is_empty);
         if missing_context || result["status"] != "ok" {
-            pending.extend(children.into_iter().flatten().cloned());
+            children.into_iter().flatten().for_each(&mut visit);
             // Direct overflow may advertise just the first bounded byte child.
             // Include its unconsumed suffix rather than silently losing it.
             if let Some(end) = result["canonical_range"]["end"].as_u64()
@@ -54,7 +134,7 @@ pub fn file_recovery_recipe(
                     .max()
                 && last < end
             {
-                pending.push(json!({"kind":"bytes", "start":last, "end":end}));
+                visit(&json!({"kind":"bytes", "start":last, "end":end}));
             }
         }
         if let Some(continuation) = result.get("continuation").filter(|value| !value.is_null()) {
@@ -71,54 +151,14 @@ pub fn file_recovery_recipe(
                 if remaining > 0 {
                     let mut continuation = continuation.clone();
                     continuation["max_results"] = json!(remaining);
-                    pending.push(continuation);
+                    visit(&continuation);
                 }
             } else if result["selector"]["kind"] == "search" || children.is_none_or(Vec::is_empty) {
                 // Exact overflows with child ranges already describe their remainder.
-                pending.push(continuation.clone());
+                visit(continuation);
             }
         }
     }
-    let mut unique = Vec::new();
-    for selector in pending {
-        if !unique.contains(&selector) {
-            unique.push(selector);
-        }
-    }
-    let mut selectors = Vec::new();
-    let mut bytes = 0usize;
-    let mut omitted = 0;
-    for selector in &unique {
-        let size = selector.to_string().len();
-        if selectors.len() < max_selectors
-            && bytes.saturating_add(size) <= 16 * 1024
-        {
-            bytes += size;
-            selectors.push(selector.clone());
-        } else {
-            omitted += 1;
-        }
-    }
-    if selectors.is_empty() {
-        return None;
-    }
-    let mut recipe = json!({
-        "tool":"read_tool_output",
-        "snapshot": {
-            "artifact_id":artifact_id,
-            "canonical_sha256":output.get("canonical_sha256").unwrap_or(&output["source_sha256"]),
-            "canonical_bytes":output["canonical_bytes"],
-        },
-        "selection_complete":output["complete"] == true,
-        "file_complete":output["file_complete"] == true,
-        "retained_artifact_complete":output["retained_artifact_complete"] == true,
-        "remaining_selectors":unique,
-        "arguments":{"artifact_id":artifact_id, "selectors":selectors},
-    });
-    if omitted > 0 {
-        recipe["omitted_selectors"] = json!(omitted);
-    }
-    Some(recipe)
 }
 
 /// Coverage belongs to delivered bytes, not requested ranges or retained storage.

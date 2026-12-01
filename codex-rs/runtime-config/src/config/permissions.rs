@@ -285,96 +285,83 @@ fn insert_scoped_filesystem_permission_toml(
 }
 
 
-pub(crate) fn compile_permission_profile(
+pub(super) fn validate_permission_profile(
     permissions: &PermissionsToml,
+    profile_name: &str,
+) -> io::Result<()> {
+    let profile = resolve_permission_profile(permissions, profile_name)?;
+    visit_filesystem_permissions(
+        profile.filesystem.as_ref(),
+        /*entries*/ None,
+        /*startup_warnings*/ None,
+    )?;
+    Ok(())
+}
+
+fn compile_resolved_permission_profile(
+    profile: &PermissionProfileToml,
     profile_name: &str,
     startup_warnings: &mut Vec<String>,
 ) -> io::Result<(FileSystemSandboxPolicy, NetworkSandboxPolicy)> {
-    let profile = resolve_permission_profile(permissions, profile_name)?;
-    let mut file_system_sandbox_policy = FileSystemSandboxPolicy::restricted(Vec::new());
-    let base_network_sandbox_policy = NetworkSandboxPolicy::Restricted;
-    if let Some(filesystem) = profile.filesystem.as_ref() {
-        if filesystem.is_empty() && file_system_sandbox_policy.entries.is_empty() {
-            push_warning(
-                startup_warnings,
-                missing_filesystem_entries_warning(profile_name),
-            );
-        } else {
-            {
-                for pattern in unsupported_read_write_glob_paths(filesystem) {
-                    push_warning(
-                        startup_warnings,
-                        format!(
-                            "Filesystem glob `{pattern}` uses `read` or `write` access, which is not fully supported by this platform's sandboxing. Use an exact path or trailing `/**` subtree rule instead. `deny` globs are supported."
-                        ),
-                    );
-                }
-                for pattern in unbounded_unreadable_globstar_paths(filesystem) {
-                    push_warning(
-                        startup_warnings,
-                        format!(
-                            "Filesystem deny-read glob `{pattern}` uses `**`. Windows sandboxing does not support unbounded `**` natively; set `glob_scan_max_depth` in this filesystem profile to cap glob expansion and silence this warning, or enumerate explicit depths such as `*.env`, `*/*.env`, and `*/*/*.env`."
-                        ),
-                    );
-                }
-            }
-            for (path, permission) in &filesystem.entries {
-                file_system_sandbox_policy
-                    .entries
-                    .extend(compile_filesystem_permission(
-                        path,
-                        permission,
-                        startup_warnings,
-                    )?);
+    let mut file_system = FileSystemSandboxPolicy::restricted(Vec::new());
+    match profile
+        .filesystem
+        .as_ref()
+        .filter(|filesystem| !filesystem.is_empty())
+    {
+        None => startup_warnings.push(missing_filesystem_entries_warning(profile_name)),
+        Some(filesystem) => {
+            for pattern in unsupported_read_write_glob_paths(filesystem) {
+                startup_warnings.push(format!(
+                    "Filesystem glob `{pattern}` uses `read` or `write` access, which is not fully supported by this platform's sandboxing. Use an exact path or trailing `/**` subtree rule instead. `deny` globs are supported."
+                ));
             }
         }
-    } else if file_system_sandbox_policy.entries.is_empty() {
-        push_warning(
-            startup_warnings,
-            missing_filesystem_entries_warning(profile_name),
-        );
     }
-    let glob_scan_max_depth = validate_glob_scan_max_depth(
-        profile
-            .filesystem
-            .as_ref()
-            .and_then(|filesystem| filesystem.glob_scan_max_depth),
+    file_system.glob_scan_max_depth = visit_filesystem_permissions(
+        profile.filesystem.as_ref(),
+        Some(&mut file_system.entries),
+        Some(startup_warnings),
     )?;
-    if let Some(glob_scan_max_depth) = glob_scan_max_depth {
-        file_system_sandbox_policy.glob_scan_max_depth = Some(glob_scan_max_depth);
+    let network =
+        compile_network_sandbox_policy(profile.network.as_ref(), NetworkSandboxPolicy::Restricted);
+    Ok((file_system, network))
+}
+
+// Share path validation and error ordering between catalog checks and policy construction.
+// Catalog checks retain neither entries nor diagnostics from unselected profiles.
+fn visit_filesystem_permissions(
+    filesystem: Option<&FilesystemPermissionsToml>,
+    mut entries: Option<&mut Vec<FileSystemSandboxEntry>>,
+    mut startup_warnings: Option<&mut Vec<String>>,
+) -> io::Result<Option<usize>> {
+    if let Some(filesystem) = filesystem {
+        for (path, permission) in &filesystem.entries {
+            visit_filesystem_permission(
+                path,
+                permission,
+                entries.as_deref_mut(),
+                startup_warnings.as_deref_mut(),
+            )?;
+        }
     }
-    let network_sandbox_policy =
-        compile_network_sandbox_policy(profile.network.as_ref(), base_network_sandbox_policy);
-    Ok((file_system_sandbox_policy, network_sandbox_policy))
+    validate_glob_scan_max_depth(filesystem.and_then(|filesystem| filesystem.glob_scan_max_depth))
 }
 
 pub(crate) fn compile_permission_profile_selection(
     permissions: Option<&PermissionsToml>,
     profile_name: &str,
     workspace_write: Option<&SandboxWorkspaceWrite>,
-    startup_warnings: &mut Vec<String>,
-) -> io::Result<(FileSystemSandboxPolicy, NetworkSandboxPolicy)> {
-    if let Some(permission_profile) = builtin_permission_profile(profile_name, workspace_write) {
-        return Ok(permission_profile.to_runtime_permissions());
-    }
-    reject_unknown_builtin_permission_profile(profile_name)?;
-
-    let permissions = permissions.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "default_permissions requires a `[permissions]` table",
-        )
-    })?;
-    compile_permission_profile(permissions, profile_name, startup_warnings)
-}
-
-pub(crate) fn compile_permission_profile_workspace_roots(
-    permissions: Option<&PermissionsToml>,
-    profile_name: &str,
     policy_cwd: &Path,
-) -> io::Result<Vec<AbsolutePathBuf>> {
-    if is_builtin_permission_profile_name(profile_name) {
-        return Ok(Vec::new());
+    startup_warnings: &mut Vec<String>,
+) -> io::Result<(
+    FileSystemSandboxPolicy,
+    NetworkSandboxPolicy,
+    Vec<AbsolutePathBuf>,
+)> {
+    if let Some(permission_profile) = builtin_permission_profile(profile_name, workspace_write) {
+        let (file_system, network) = permission_profile.to_runtime_permissions();
+        return Ok((file_system, network, Vec::new()));
     }
     reject_unknown_builtin_permission_profile(profile_name)?;
 
@@ -385,10 +372,14 @@ pub(crate) fn compile_permission_profile_workspace_roots(
         )
     })?;
     let profile = resolve_permission_profile(permissions, profile_name)?;
-    Ok(compile_workspace_roots(
-        profile.workspace_roots.as_ref(),
-        policy_cwd,
-    ))
+    let warnings_start = startup_warnings.len();
+    let compiled = compile_resolved_permission_profile(&profile, profile_name, startup_warnings);
+    for message in &startup_warnings[warnings_start..] {
+        tracing::warn!(target: "codex_core::config::permissions", "{message}");
+    }
+    let (file_system, network) = compiled?;
+    let workspace_roots = compile_workspace_roots(profile.workspace_roots.as_ref(), policy_cwd);
+    Ok((file_system, network, workspace_roots))
 }
 
 fn compile_workspace_roots(
@@ -429,18 +420,23 @@ fn compile_network_sandbox_policy(
     }
 }
 
-fn compile_filesystem_permission(
+fn visit_filesystem_permission(
     path: &str,
     permission: &FilesystemPermissionToml,
-    startup_warnings: &mut Vec<String>,
-) -> io::Result<Vec<FileSystemSandboxEntry>> {
-    let mut entries = Vec::new();
+    mut entries: Option<&mut Vec<FileSystemSandboxEntry>>,
+    mut startup_warnings: Option<&mut Vec<String>>,
+) -> io::Result<()> {
+    let mut add_entry = |path, access| {
+        if let Some(entries) = entries.as_deref_mut() {
+            entries.push(FileSystemSandboxEntry { path, access });
+        }
+    };
     match permission {
         FilesystemPermissionToml::Access(access) => {
-            entries.push(FileSystemSandboxEntry {
-                path: compile_filesystem_access_path(path, *access, startup_warnings)?,
-                access: *access,
-            });
+            add_entry(
+                compile_filesystem_access_path(path, *access, startup_warnings)?,
+                *access,
+            );
         }
         FilesystemPermissionToml::Scoped(scoped_entries) => {
             for (subpath, access) in scoped_entries {
@@ -449,34 +445,27 @@ fn compile_filesystem_permission(
                     Some(FileSystemSpecialPath::ProjectRoots { .. }) | None => true,
                     Some(_) => false,
                 };
-                if has_glob && *access == FileSystemAccessMode::Deny && can_compile_as_pattern {
-                    // Scoped glob syntax is a first-class filesystem policy
-                    // pattern entry. Literal scoped paths continue through the
-                    // exact-path parser so existing path semantics stay intact.
-                    let entry = FileSystemSandboxEntry {
-                        path: FileSystemPath::GlobPattern {
+                let compiled_path =
+                    if has_glob && *access == FileSystemAccessMode::Deny && can_compile_as_pattern {
+                        // Scoped glob syntax is a first-class filesystem policy pattern.
+                        FileSystemPath::GlobPattern {
                             pattern: compile_scoped_filesystem_pattern(path, subpath, *access)?,
-                        },
-                        access: *access,
+                        }
+                    } else {
+                        let subpath = compile_read_write_glob_path(subpath, *access)?;
+                        compile_scoped_filesystem_path(path, subpath, startup_warnings.as_deref_mut())?
                     };
-                    entries.push(entry);
-                } else {
-                    let subpath = compile_read_write_glob_path(subpath, *access)?;
-                    entries.push(FileSystemSandboxEntry {
-                        path: compile_scoped_filesystem_path(path, subpath, startup_warnings)?,
-                        access: *access,
-                    });
-                }
+                add_entry(compiled_path, *access);
             }
         }
     }
-    Ok(entries)
+    Ok(())
 }
 
 fn compile_filesystem_access_path(
     path: &str,
     access: FileSystemAccessMode,
-    startup_warnings: &mut Vec<String>,
+    startup_warnings: Option<&mut Vec<String>>,
 ) -> io::Result<FileSystemPath> {
     if !contains_glob_chars(path) {
         return compile_filesystem_path(path, startup_warnings);
@@ -498,7 +487,7 @@ fn compile_filesystem_access_path(
 
 fn compile_filesystem_path(
     path: &str,
-    startup_warnings: &mut Vec<String>,
+    startup_warnings: Option<&mut Vec<String>>,
 ) -> io::Result<FileSystemPath> {
     if let Some(special) = parse_special_path(path) {
         maybe_push_unknown_special_path_warning(&special, startup_warnings);
@@ -512,7 +501,7 @@ fn compile_filesystem_path(
 fn compile_scoped_filesystem_path(
     path: &str,
     subpath: &str,
-    startup_warnings: &mut Vec<String>,
+    startup_warnings: Option<&mut Vec<String>>,
 ) -> io::Result<FileSystemPath> {
     if subpath == "." {
         return compile_filesystem_path(path, startup_warnings);
@@ -612,32 +601,6 @@ fn unsupported_read_write_glob_paths(filesystem: &FilesystemPermissionsToml) -> 
                     if *access != FileSystemAccessMode::Deny
                         && contains_glob_chars(remove_trailing_glob_suffix(subpath))
                     {
-                        patterns.push(format!("{path}/{subpath}"));
-                    }
-                }
-            }
-        }
-    }
-    patterns
-}
-
-fn unbounded_unreadable_globstar_paths(filesystem: &FilesystemPermissionsToml) -> Vec<String> {
-    if filesystem.glob_scan_max_depth.is_some() {
-        return Vec::new();
-    }
-
-    let mut patterns = Vec::new();
-    for (path, permission) in &filesystem.entries {
-        match permission {
-            FilesystemPermissionToml::Access(FileSystemAccessMode::Deny) => {
-                if path.contains("**") {
-                    patterns.push(path.clone());
-                }
-            }
-            FilesystemPermissionToml::Access(_) => {}
-            FilesystemPermissionToml::Scoped(scoped_entries) => {
-                for (subpath, access) in scoped_entries {
-                    if *access == FileSystemAccessMode::Deny && subpath.contains("**") {
                         patterns.push(format!("{path}/{subpath}"));
                     }
                 }
@@ -762,35 +725,30 @@ fn parse_relative_subpath(subpath: &str) -> io::Result<PathBuf> {
     ))
 }
 
-fn push_warning(startup_warnings: &mut Vec<String>, message: String) {
-    tracing::warn!(target: "codex_core::config::permissions", "{message}");
-    startup_warnings.push(message);
-}
-
 fn missing_filesystem_entries_warning(profile_name: &str) -> String {
     format!(
-        "Permissions profile `{profile_name}` does not define any recognized filesystem entries for this version of Codex. Filesystem access will remain restricted. Upgrade Codex if this profile expects filesystem permissions."
+        "Permissions profile `{profile_name}` does not define any recognized filesystem entries for this version of Codex. This legacy profile describes restricted filesystem access. Upgrade Codex if this profile expects filesystem permissions."
     )
 }
 
 fn maybe_push_unknown_special_path_warning(
     special: &FileSystemSpecialPath,
-    startup_warnings: &mut Vec<String>,
+    startup_warnings: Option<&mut Vec<String>>,
 ) {
+    let Some(startup_warnings) = startup_warnings else {
+        return;
+    };
     let FileSystemSpecialPath::Unknown { path, subpath } = special else {
         return;
     };
-    push_warning(
-        startup_warnings,
-        match subpath.as_deref() {
-            Some(subpath) => format!(
-                "Configured filesystem path `{path}` with nested entry `{}` is not recognized by this version of Codex and will be ignored. Upgrade Codex if this path is required.",
-                subpath.display()
-            ),
-            None => format!(
-                "Configured filesystem path `{path}` is not recognized by this version of Codex and will be ignored. Upgrade Codex if this path is required."
-            ),
-        },
-    );
+    startup_warnings.push(match subpath.as_deref() {
+        Some(subpath) => format!(
+            "Configured filesystem path `{path}` with nested entry `{}` is not recognized by this version of Codex and will be ignored. Upgrade Codex if this path is required.",
+            subpath.display()
+        ),
+        None => format!(
+            "Configured filesystem path `{path}` is not recognized by this version of Codex and will be ignored. Upgrade Codex if this path is required."
+        ),
+    });
 }
 

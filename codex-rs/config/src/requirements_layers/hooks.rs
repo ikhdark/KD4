@@ -127,7 +127,9 @@ impl HookMergeState {
         };
 
         match existing {
-            Some(existing_value) if existing_value != &incoming => {
+            Some(existing_value)
+                if !same_managed_hook_directory(field, existing_value, &incoming) =>
+            {
                 let existing_source = self
                     .dir_sources
                     .get(&field)
@@ -174,6 +176,59 @@ impl HookMergeState {
             false
         }
     }
+}
+
+fn same_managed_hook_directory(
+    field: HookDirectoryField,
+    left: &std::path::Path,
+    right: &std::path::Path,
+) -> bool {
+    left == right
+        || (cfg!(windows)
+            && field == HookDirectoryField::WindowsManagedDir
+            && same_windows_hook_directory_with_different_case(left, right))
+}
+
+/// Component casing cannot prove identity on Windows: a directory may be
+/// configured case-sensitive. Probe only plain drive paths that differ by
+/// ASCII case, and don't accept a canonical destination reached through a
+/// junction, UNC alias, short name, or parent traversal.
+fn same_windows_hook_directory_with_different_case(
+    left: &std::path::Path,
+    right: &std::path::Path,
+) -> bool {
+    use std::path::Component;
+    use std::path::Prefix;
+
+    fn is_plain_drive_path(path: &std::path::Path) -> bool {
+        let mut components = path.components();
+        matches!(components.next(), Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::Disk(_)))
+            && matches!(components.next(), Some(Component::RootDir))
+            && components.all(|part| matches!(part, Component::Normal(_)))
+    }
+
+    let (Some(left_text), Some(right_text)) = (left.to_str(), right.to_str()) else {
+        return false;
+    };
+    if !left_text.eq_ignore_ascii_case(right_text)
+        || !is_plain_drive_path(left)
+        || !is_plain_drive_path(right)
+    {
+        return false;
+    }
+    let (Ok(left_path), Ok(right_path)) = (
+        std::fs::canonicalize(left),
+        std::fs::canonicalize(right),
+    ) else {
+        return false;
+    };
+    left_path == right_path
+        && left_path
+            .to_str()
+            .and_then(|path| path.strip_prefix(r"\\?\"))
+            .is_some_and(|path| path.eq_ignore_ascii_case(left_text))
+        && left_path.is_dir()
 }
 
 fn take_hook_dir(

@@ -4,8 +4,10 @@ use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::SessionMetaLine;
 use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::ThreadHistoryMode;
 use codex_rollout::RolloutRecorder;
 use codex_rollout::find_thread_name_by_id;
+use codex_rollout::load_rollout_history_with_summary;
 use codex_rollout::read_session_meta_line;
 use codex_rollout::read_thread_item_from_rollout_including_empty_preview;
 use codex_rollout::read_thread_preview_from_rollout;
@@ -39,7 +41,11 @@ pub(super) async fn read_thread_with_payload_versions(
     params: ReadThreadParams,
     mut payload_versions: Option<&mut Option<Vec<codex_rollout::PayloadDependencyVersion>>>,
 ) -> ThreadStoreResult<StoredThread> {
+    if let Some(versions) = payload_versions.as_deref_mut() {
+        *versions = None;
+    }
     let thread_id = params.thread_id;
+    let mut failed_hint = None;
     if let Some((metadata, header)) =
         visible_sqlite_metadata(store, thread_id, params.include_archived).await?
     {
@@ -48,16 +54,22 @@ pub(super) async fn read_thread_with_payload_versions(
         let mut thread = stored_thread_from_resolved_sqlite_metadata(store, metadata, name, header);
         reject_paginated_history(&thread, params.include_history)?;
         let preloaded_history = if params.include_history {
-            load_history_items_for_thread_with_versions(
-                &rollout_path,
-                thread_id,
-                payload_versions.as_deref_mut(),
-            )
-            .await
-            // Even an unreadable SQLite hint may point to a relocated rollout.
-            // Preserve the diagnostic on the final read of the resolved path.
-            .ok()
-            .flatten()
+            match codex_rollout::try_existing_rollout_path(&rollout_path).await {
+                Ok(Some(target)) => {
+                    match load_matching_history(&target, thread_id, payload_versions.as_deref_mut()).await {
+                        Ok(history) => history,
+                        Err(error) => {
+                            failed_hint = Some((target, error));
+                            None
+                        }
+                    }
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    failed_hint = Some((rollout_path, error));
+                    None
+                }
+            }
         } else {
             None
         };
@@ -88,7 +100,25 @@ pub(super) async fn read_thread_with_payload_versions(
     } else {
         RolloutSummaryRead::ReportErrors
     };
-    read_thread_from_resolved_rollout(store, params, payload_versions, summary_read).await
+    let path = resolve_materialized_rollout(store, thread_id, params.include_archived).await?;
+    // Let relocation and representation changes reach the new target, but
+    // don't decode the same failing file again.
+    if let Some((failed_target, error)) = failed_hint
+        && error.kind() != std::io::ErrorKind::NotFound
+        && let Some(resolved_target) = codex_rollout::existing_rollout_path(&path).await
+        && same_rollout_target(&failed_target, &resolved_target).await
+    {
+        return Err(history_load_error(&resolved_target, thread_id, error));
+    }
+    read_thread_from_resolved_rollout(store, params, path, payload_versions, summary_read).await
+}
+
+async fn same_rollout_target(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let (a, b) = tokio::join!(tokio::fs::canonicalize(a), tokio::fs::canonicalize(b));
+    matches!((a, b), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Returns the rollout path a summary read would report, with the same visibility and identity
@@ -102,6 +132,13 @@ pub(super) async fn read_thread_rollout_path(
         let foreign = header.as_ref().is_some_and(|line| line.meta.id != metadata.id);
         return Ok((!foreign).then(|| codex_rollout::plain_rollout_path(&metadata.rollout_path)));
     }
+    let path = resolve_materialized_rollout(store, thread_id, include_archived).await?;
+    if let Ok(header) = read_session_meta_line(&path).await {
+        check_rollout_visibility(store, &path, thread_id, header.meta.id, include_archived)?;
+        return Ok(Some(codex_rollout::plain_rollout_path(&path)));
+    }
+    // Keep the recoverable legacy suffix and its diagnostics when no
+    // canonical header can establish identity.
     read_thread_from_resolved_rollout(
         store,
         ReadThreadParams {
@@ -109,11 +146,39 @@ pub(super) async fn read_thread_rollout_path(
             include_archived,
             include_history: false,
         },
+        path,
         None,
         RolloutSummaryRead::BestEffort,
     )
     .await
     .map(|thread| thread.rollout_path)
+}
+
+pub(super) async fn read_thread_history_mode(
+    store: &LocalThreadStore,
+    thread_id: codex_protocol::ThreadId,
+    include_archived: bool,
+) -> ThreadStoreResult<ThreadHistoryMode> {
+    if let Some((metadata, header)) = visible_sqlite_metadata(store, thread_id, include_archived).await? {
+        return Ok(header
+            .filter(|line| line.meta.id == thread_id)
+            .map_or(metadata.history_mode, |line| line.meta.history_mode));
+    }
+    // Preserve legacy scan and error behavior where SQLite has no visible row.
+    let path = resolve_materialized_rollout(store, thread_id, include_archived).await?;
+    read_thread_from_resolved_rollout(
+        store,
+        ReadThreadParams {
+            thread_id,
+            include_archived,
+            include_history: false,
+        },
+        path,
+        None,
+        RolloutSummaryRead::ReportErrors,
+    )
+    .await
+    .map(|thread| thread.history_mode)
 }
 
 /// SQLite metadata for a thread, when present and visible under `include_archived`.
@@ -135,40 +200,64 @@ async fn visible_sqlite_metadata(
     Ok(visible.then_some((metadata, header)))
 }
 
+async fn resolve_materialized_rollout(
+    store: &LocalThreadStore,
+    thread_id: codex_protocol::ThreadId,
+    include_archived: bool,
+) -> ThreadStoreResult<std::path::PathBuf> {
+    resolve_rollout_path(store, thread_id, include_archived, /*require_materialized*/ true)
+        .await?
+        .map(|resolved| resolved.path)
+        .ok_or(ThreadStoreError::ThreadNotFound { thread_id })
+}
+
+fn check_rollout_visibility(
+    store: &LocalThreadStore,
+    path: &std::path::Path,
+    expected: codex_protocol::ThreadId,
+    actual: codex_protocol::ThreadId,
+    include_archived: bool,
+) -> ThreadStoreResult<()> {
+    if actual != expected {
+        return Err(ThreadStoreError::InvalidRequest {
+            message: format!(
+                "rollout session metadata id mismatch: expected {expected}, found {actual}",
+            ),
+        });
+    }
+    if !include_archived && rollout_path_is_archived(store.config.codex_home.as_path(), path) {
+        return Err(ThreadStoreError::InvalidRequest {
+            message: format!("thread {actual} is archived"),
+        });
+    }
+    Ok(())
+}
+
 async fn read_thread_from_resolved_rollout(
     store: &LocalThreadStore,
     params: ReadThreadParams,
+    path: std::path::PathBuf,
     payload_versions: Option<&mut Option<Vec<codex_rollout::PayloadDependencyVersion>>>,
     summary_read: RolloutSummaryRead,
 ) -> ThreadStoreResult<StoredThread> {
     let thread_id = params.thread_id;
-    let path = resolve_rollout_path(
-        store,
-        thread_id,
-        params.include_archived,
-        /*require_materialized*/ true,
-    )
-    .await?
-    .map(|resolved| resolved.path)
-    .ok_or(ThreadStoreError::ThreadNotFound { thread_id })?;
-
-    let mut thread = read_thread_from_rollout_path(store, path, summary_read).await?;
+    if params.include_history
+        && let Ok(header) = read_session_meta_line(&path).await
+        && header.meta.id == thread_id
+        && header.meta.history_mode == ThreadHistoryMode::Legacy
+        && (params.include_archived || !rollout_path_is_archived(&store.config.codex_home, &path))
+    {
+        let mut thread = read_legacy_rollout_with_history(store, path, header, payload_versions).await?;
+        if let Some(metadata) = read_sqlite_metadata(store, thread_id).await? {
+            thread.name = sqlite_metadata_name(store, &metadata).await;
+        }
+        return Ok(thread);
+    }
+    let mut thread = read_thread_from_rollout_path(store, path.clone(), summary_read).await?;
     if let Some(metadata) = read_sqlite_metadata(store, thread_id).await? {
         thread.name = sqlite_metadata_name(store, &metadata).await;
     }
-    if thread.thread_id != thread_id {
-        return Err(ThreadStoreError::InvalidRequest {
-            message: format!(
-                "rollout session metadata id mismatch: expected {thread_id}, found {}",
-                thread.thread_id
-            ),
-        });
-    }
-    if !params.include_archived && thread.archived_at.is_some() {
-        return Err(ThreadStoreError::InvalidRequest {
-            message: format!("thread {} is archived", thread.thread_id),
-        });
-    }
+    check_rollout_visibility(store, &path, thread_id, thread.thread_id, params.include_archived)?;
     reject_paginated_history(&thread, params.include_history)?;
     attach_history_if_requested(&mut thread, params.include_history, payload_versions).await?;
     Ok(thread)
@@ -185,6 +274,14 @@ async fn load_history_items_for_thread_with_versions(
     if codex_rollout::try_existing_rollout_path(path).await?.is_none() {
         return Ok(None);
     }
+    load_matching_history(path, thread_id, payload_versions).await
+}
+
+async fn load_matching_history(
+    path: &std::path::Path,
+    thread_id: codex_protocol::ThreadId,
+    payload_versions: Option<&mut Option<Vec<codex_rollout::PayloadDependencyVersion>>>,
+) -> std::io::Result<Option<StoredThreadHistory>> {
     let (items, loaded_thread_id, _, observed, diagnostic_origins) =
         RolloutRecorder::load_rollout_items_with_origins(path, payload_versions.is_some()).await?;
     if loaded_thread_id != Some(thread_id) {
@@ -220,6 +317,26 @@ pub(super) async fn read_thread_by_rollout_path_with_payload_versions(
     payload_versions: Option<&mut Option<Vec<codex_rollout::PayloadDependencyVersion>>>,
 ) -> ThreadStoreResult<StoredThread> {
     let path = resolve_requested_rollout_path(store, rollout_path).await?;
+    let archived = rollout_path_is_archived(store.config.codex_home.as_path(), &path);
+    // The legacy archive timestamp comes from the rollout summary. Active
+    // rows need only the verified physical identity and the SQLite projection.
+    let mut checked_missing_sqlite_id = None;
+    if !archived && let Ok(header) = read_session_meta_line(&path).await {
+        if let Some(mut metadata) = read_sqlite_metadata(store, header.meta.id).await? {
+            metadata.rollout_path = path;
+            metadata.archived_at = None;
+            let name = sqlite_metadata_name(store, &metadata).await;
+            let mut thread =
+                stored_thread_from_resolved_sqlite_metadata(store, metadata, name, Some(header));
+            reject_paginated_history(&thread, include_history)?;
+            attach_history_if_requested(&mut thread, include_history, payload_versions).await?;
+            return Ok(thread);
+        }
+        if include_history && header.meta.history_mode == ThreadHistoryMode::Legacy {
+            return read_legacy_rollout_with_history(store, path, header, payload_versions).await;
+        }
+        checked_missing_sqlite_id = Some(header.meta.id);
+    }
     let mut thread =
         read_thread_from_rollout_path(store, path, RolloutSummaryRead::BestEffort).await?;
     if !include_archived && thread.archived_at.is_some() {
@@ -227,7 +344,9 @@ pub(super) async fn read_thread_by_rollout_path_with_payload_versions(
             message: format!("thread {} is archived", thread.thread_id),
         });
     }
-    if let Some(mut metadata) = read_sqlite_metadata(store, thread.thread_id).await? {
+    if checked_missing_sqlite_id != Some(thread.thread_id)
+        && let Some(mut metadata) = read_sqlite_metadata(store, thread.thread_id).await?
+    {
         // The requested, verified physical location owns archive/path state;
         // the current row owns explicit metadata (including Git null clears).
         metadata.rollout_path = thread.rollout_path.clone().unwrap_or(metadata.rollout_path);
@@ -237,6 +356,26 @@ pub(super) async fn read_thread_by_rollout_path_with_payload_versions(
     reject_paginated_history(&thread, include_history)?;
     attach_history_if_requested(&mut thread, include_history, payload_versions).await?;
     Ok(thread)
+}
+
+pub(super) async fn thread_id_at_rollout_path(
+    store: &LocalThreadStore,
+    rollout_path: std::path::PathBuf,
+) -> ThreadStoreResult<codex_protocol::ThreadId> {
+    let path = resolve_requested_rollout_path(store, rollout_path).await?;
+    match read_session_meta_line(&path).await {
+        Ok(line) => Ok(line.meta.id),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Legacy recoverable suffixes may only have the filename identity.
+            // Let the existing reader decide whether that history is readable.
+            read_thread_from_rollout_path(store, path, RolloutSummaryRead::BestEffort)
+                .await
+                .map(|thread| thread.thread_id)
+        }
+        Err(error) => Err(ThreadStoreError::Internal {
+            message: format!("failed to read session metadata {}: {error}", path.display()),
+        }),
+    }
 }
 
 fn reject_paginated_history(thread: &StoredThread, include_history: bool) -> ThreadStoreResult<()> {
@@ -330,9 +469,7 @@ async fn attach_history_if_requested(
     };
     let history = load_history_items_for_thread_with_versions(&path, thread_id, payload_versions)
         .await
-        .map_err(|error| ThreadStoreError::Internal {
-            message: format!("failed to load thread history {} for {thread_id}: {error}", path.display()),
-        })?
+        .map_err(|error| history_load_error(&path, thread_id, error))?
         .ok_or_else(|| ThreadStoreError::Internal {
             message: format!(
                 "failed to load matching thread history {} for {thread_id}",
@@ -341,6 +478,51 @@ async fn attach_history_if_requested(
         })?;
     thread.history = Some(history);
     Ok(())
+}
+
+async fn read_legacy_rollout_with_history(
+    store: &LocalThreadStore,
+    path: std::path::PathBuf,
+    header: SessionMetaLine,
+    mut payload_versions: Option<&mut Option<Vec<codex_rollout::PayloadDependencyVersion>>>,
+) -> ThreadStoreResult<StoredThread> {
+    if let Some(versions) = payload_versions.as_deref_mut() {
+        *versions = None;
+    }
+    let thread_id = header.meta.id;
+    let history = load_rollout_history_with_summary(path.clone(), payload_versions.is_some())
+        .await
+        .map_err(|error| history_load_error(&path, thread_id, error))?;
+    let mut thread =
+        project_rollout_summary(store, path.clone(), history.summary, Some(header)).await?;
+    reject_paginated_history(&thread, true)?;
+    if history.thread_id != Some(thread_id) || thread.thread_id != thread_id {
+        return Err(ThreadStoreError::Internal {
+            message: format!(
+                "failed to load matching thread history {} for {thread_id}",
+                path.display(),
+            ),
+        });
+    }
+    if let Some(versions) = payload_versions {
+        *versions = Some(history.payload_versions);
+    }
+    thread.history = Some(StoredThreadHistory {
+        thread_id,
+        items: history.items,
+        diagnostic_origins: history.diagnostic_origins,
+    });
+    Ok(thread)
+}
+
+fn history_load_error(
+    path: &std::path::Path,
+    thread_id: codex_protocol::ThreadId,
+    error: std::io::Error,
+) -> ThreadStoreError {
+    ThreadStoreError::Internal {
+        message: format!("failed to load thread history {} for {thread_id}: {error}", path.display()),
+    }
 }
 
 enum RolloutSummaryRead {
@@ -365,13 +547,23 @@ async fn read_thread_from_rollout_path(
                 })?
         }
     };
+    project_rollout_summary(store, path, item, None).await
+}
+
+async fn project_rollout_summary(
+    store: &LocalThreadStore,
+    path: std::path::PathBuf,
+    item: Option<codex_rollout::ThreadItem>,
+    header: Option<SessionMetaLine>,
+) -> ThreadStoreResult<StoredThread> {
+    let archived = rollout_path_is_archived(store.config.codex_home.as_path(), path.as_path());
     let Some(item) = item else {
-        return stored_thread_from_session_meta(store, path).await;
+        return stored_thread_from_session_meta(store, path, archived, header).await;
     };
     if item.preview.is_none() && item.source.is_some() {
         // Keep the legacy head-based fallback for creation facts before
         // the first preview; only its Git projection comes from the full scan.
-        let mut thread = stored_thread_from_session_meta(store, path).await?;
+        let mut thread = stored_thread_from_session_meta(store, path, archived, header).await?;
         if item.thread_id == Some(thread.thread_id) {
             let git_info = git_info_from_parts(item.git_sha, item.git_branch, item.git_origin_url);
             if git_info.is_some() || thread.git_info.as_ref().is_some_and(|git| {
@@ -382,7 +574,6 @@ async fn read_thread_from_rollout_path(
         }
         return Ok(thread);
     }
-    let archived = rollout_path_is_archived(store.config.codex_home.as_path(), path.as_path());
     let mut thread = stored_thread_from_rollout_item(
         item,
         archived,
@@ -392,7 +583,11 @@ async fn read_thread_from_rollout_path(
         message: format!("failed to read thread id from {}", path.display()),
     })?;
     thread.rollout_path = Some(codex_rollout::plain_rollout_path(path.as_path()));
-    match read_session_meta_line(path.as_path()).await {
+    let header = match header {
+        Some(header) => Ok(header),
+        None => read_session_meta_line(path.as_path()).await,
+    };
+    match header {
         Ok(meta_line) => {
             if meta_line.meta.id != thread.thread_id {
                 return Err(ThreadStoreError::InvalidRequest {
@@ -585,9 +780,13 @@ fn stored_thread_from_resolved_sqlite_metadata(
 async fn stored_thread_from_session_meta(
     store: &LocalThreadStore,
     path: std::path::PathBuf,
+    archived: bool,
+    header: Option<SessionMetaLine>,
 ) -> ThreadStoreResult<StoredThread> {
-    let meta_line = read_required_session_meta_line(path.as_path()).await?;
-    let archived = rollout_path_is_archived(store.config.codex_home.as_path(), path.as_path());
+    let meta_line = match header {
+        Some(header) => header,
+        None => read_required_session_meta_line(path.as_path()).await?,
+    };
     Ok(stored_thread_from_meta_line(store, meta_line, path, archived).await)
 }
 

@@ -7,4 +7,9 @@ export type ImageGenerationUsage = { model: string | null,
 /**
  * False means a response was observed but supplied no usable usage object.
  */
-reported: boolean, inputTokens: number | null, outputTokens: number | null, totalTokens: number | null, inputTokensDetails: ImageTokenDetails | null, outputTokensDetails: ImageTokenDetails | null, };
+reported: boolean,
+/**
+ * Total image-model input tokens, not an uncached count.
+ * The cached/uncached split is unknown.
+ */
+inputTokens: number | null, outputTokens: number | null, totalTokens: number | null, inputTokensDetails: ImageTokenDetails | null, outputTokensDetails: ImageTokenDetails | null, };

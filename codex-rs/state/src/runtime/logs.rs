@@ -3,22 +3,77 @@ use super::*;
 const LOG_RETENTION_DAYS: i64 = 10;
 const MAX_PENDING_RETENTION_KEYS: usize = 256;
 const RETENTION_QUERY_KEY_BATCH: usize = 200;
-const RETENTION_AGE_ROW_BATCH: i64 = 1000;
-// Bounded vacuum steps keep each write transaction short for concurrent log writers.
+const RETENTION_DELETE_ROW_BATCH: i64 = 1000;
+const RETENTION_STEPS_PER_PASS: usize = 4;
+// Both the pages in a statement and the statements in a pass are bounded.
 const INCREMENTAL_VACUUM_STEP: &str = "PRAGMA incremental_vacuum(2048)";
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct LogRetentionScope {
-    reconcile_all: bool,
+    reconciliation: Option<Reconciliation>,
+    age: AgeRetention,
     thread_ids: BTreeSet<String>,
     threadless_process_uuids: BTreeSet<String>,
     has_threadless_null_process_uuid: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum AgeRetention {
+    #[default]
+    Pending,
+    Through { cutoff: i64, id: i64 },
+    Finished,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Reconciliation {
+    Keys {
+        partition: LogPartition,
+        after: Option<String>,
+        through: Option<String>,
+    },
+    NullProcess,
+    Vacuum,
+}
+
+impl Reconciliation {
+    fn keys(partition: LogPartition) -> Self {
+        Self::Keys {
+            partition,
+            after: None,
+            through: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LogPartition {
+    Thread,
+    Process,
+    NullProcess,
+}
+
+impl LogPartition {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Thread => "thread_id",
+            Self::Process | Self::NullProcess => "process_uuid",
+        }
+    }
+
+    fn predicate(self) -> &'static str {
+        match self {
+            Self::Thread => "thread_id IS NOT NULL",
+            Self::Process => "thread_id IS NULL AND process_uuid IS NOT NULL",
+            Self::NullProcess => "thread_id IS NULL AND process_uuid IS NULL",
+        }
+    }
+}
+
 impl LogRetentionScope {
     pub(crate) fn for_reconciliation() -> Self {
         Self {
-            reconcile_all: true,
+            reconciliation: Some(Reconciliation::keys(LogPartition::Thread)),
             ..Self::default()
         }
     }
@@ -33,12 +88,17 @@ impl LogRetentionScope {
             } else {
                 scope.has_threadless_null_process_uuid = true;
             }
+            if scope.key_limit_exceeded() {
+                return Self::for_reconciliation();
+            }
         }
         scope
     }
 
+    // Only queued dirty work is merged. The writer owns the active cursor
+    // separately so overflow cannot repeatedly restart the same reconciliation.
     pub(crate) fn merge(&mut self, other: Self) {
-        if self.reconcile_all || other.reconcile_all {
+        if self.reconciliation.is_some() || other.reconciliation.is_some() {
             *self = Self::for_reconciliation();
             return;
         }
@@ -46,52 +106,185 @@ impl LogRetentionScope {
         self.threadless_process_uuids
             .extend(other.threadless_process_uuids);
         self.has_threadless_null_process_uuid |= other.has_threadless_null_process_uuid;
-        if self.thread_ids.len() + self.threadless_process_uuids.len() > MAX_PENDING_RETENTION_KEYS
-        {
+        if self.key_limit_exceeded() {
             *self = Self::for_reconciliation();
         }
     }
 
-    fn is_empty(&self) -> bool {
-        !self.reconcile_all
-            && self.thread_ids.is_empty()
-            && self.threadless_process_uuids.is_empty()
-            && !self.has_threadless_null_process_uuid
+    fn key_limit_exceeded(&self) -> bool {
+        self.thread_ids.len() + self.threadless_process_uuids.len() > MAX_PENDING_RETENTION_KEYS
     }
 
-    fn into_query_batches(self) -> Vec<Self> {
-        let mut batches = Vec::new();
-        let thread_ids = self.thread_ids.into_iter().collect::<Vec<_>>();
-        for ids in thread_ids.chunks(RETENTION_QUERY_KEY_BATCH) {
-            batches.push(Self {
-                thread_ids: ids.iter().cloned().collect(),
-                ..Self::default()
-            });
+    fn size_batch(&self) -> Option<(LogPartition, Vec<String>)> {
+        let (partition, keys) = if !self.thread_ids.is_empty() {
+            (LogPartition::Thread, &self.thread_ids)
+        } else if !self.threadless_process_uuids.is_empty() {
+            (LogPartition::Process, &self.threadless_process_uuids)
+        } else {
+            return self
+                .has_threadless_null_process_uuid
+                .then(|| (LogPartition::NullProcess, Vec::new()));
+        };
+        Some((
+            partition,
+            keys.iter().take(RETENTION_QUERY_KEY_BATCH).cloned().collect(),
+        ))
+    }
+
+    fn complete_size_batch(&mut self, partition: LogPartition, keys: Vec<String>) {
+        let pending = match partition {
+            LogPartition::Thread => &mut self.thread_ids,
+            LogPartition::Process => &mut self.threadless_process_uuids,
+            LogPartition::NullProcess => {
+                self.has_threadless_null_process_uuid = false;
+                return;
+            }
+        };
+        for key in keys {
+            pending.remove(&key);
         }
-        let process_uuids = self
-            .threadless_process_uuids
-            .into_iter()
-            .collect::<Vec<_>>();
-        for ids in process_uuids.chunks(RETENTION_QUERY_KEY_BATCH) {
-            batches.push(Self {
-                threadless_process_uuids: ids.iter().cloned().collect(),
-                ..Self::default()
-            });
-        }
-        if self.has_threadless_null_process_uuid {
-            batches.push(Self {
-                has_threadless_null_process_uuid: true,
-                ..Self::default()
-            });
-        }
-        batches
     }
 }
 
+enum RetentionDeletion<'a> {
+    Age { cutoff: i64, through_id: i64 },
+    Size { partition: LogPartition, keys: &'a [String] },
+}
 
 
+const DELETED_LOG_CLEANUP_THREAD_BATCH: i64 = 32;
+const DELETED_LOG_CLEANUP_ROW_BATCH: i64 = 1000;
+const DELETED_LOG_CLEANUP_RETRY: Duration = Duration::from_secs(2);
+const DELETED_LOG_CLEANUP_RETRIES: usize = 3;
 
+#[derive(Default)]
+pub(super) struct DeletedThreadLogCleanup {
+    requested: std::sync::atomic::AtomicBool,
+    owner: Arc<tokio::sync::Mutex<()>>,
+}
 
+impl StateRuntime {
+    /// Coalesce deletion and startup wakes into one bounded-batch owner. The
+    /// durable queue remains after cancellation, shutdown or repeated failure.
+    pub(super) fn schedule_deleted_thread_log_cleanup(&self) {
+        use std::sync::atomic::Ordering;
+
+        let cleanup = &self.deleted_thread_log_cleanup;
+        cleanup.requested.store(true, Ordering::SeqCst);
+        let Ok(owner) = Arc::clone(&cleanup.owner).try_lock_owned() else {
+            return;
+        };
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            let cleanup = &runtime.deleted_thread_log_cleanup;
+            let mut failures = 0;
+            while !runtime.is_closed() {
+                cleanup.requested.store(false, Ordering::SeqCst);
+                match runtime.drain_deleted_thread_logs(None).await {
+                    Ok(false) => break,
+                    Ok(true) => {
+                        failures = 0;
+                        tokio::task::yield_now().await;
+                    }
+                    Err(error) => {
+                        failures += 1;
+                        if failures >= DELETED_LOG_CLEANUP_RETRIES {
+                            warn!(%error, "deleted thread log cleanup deferred until the next runtime wake");
+                            break;
+                        }
+                        tokio::time::sleep(DELETED_LOG_CLEANUP_RETRY).await;
+                    }
+                }
+            }
+            drop(owner);
+            // A commit could arrive after the last empty read while this owner
+            // was still held. Re-admit that wake after releasing custody.
+            if !runtime.is_closed() && cleanup.requested.load(Ordering::SeqCst) {
+                runtime.schedule_deleted_thread_log_cleanup();
+            }
+        });
+    }
+
+    /// Drain one bounded quantum. Select and verify the state fence only after
+    /// reserving the log writer, matching insertion's lock order.
+    pub(super) async fn drain_deleted_thread_logs(
+        &self,
+        only_thread_ids_json: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        let pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pending_deleted_thread_log_cleanup
+              WHERE ?1 IS NULL OR thread_id IN (SELECT value FROM json_each(?1)))",
+        )
+        .bind(only_thread_ids_json)
+        .fetch_one(self.pool.as_ref())
+        .await?;
+        if !pending {
+            return Ok(false);
+        }
+
+        let mut logs = self.logs_pool().await?.acquire().await?;
+        let mut state = self.pool.acquire().await?;
+        let mut tx = sqlx::Connection::begin_with(&mut *logs, "BEGIN IMMEDIATE").await?;
+        let candidates: Vec<(String, String, bool)> = sqlx::query_as(
+            "SELECT pending.thread_id, pending.deletion_token, deleted.thread_id IS NOT NULL
+             FROM pending_deleted_thread_log_cleanup AS pending
+             LEFT JOIN deleted_thread_owners AS deleted USING (thread_id)
+             WHERE ?1 IS NULL OR pending.thread_id IN (SELECT value FROM json_each(?1))
+             ORDER BY pending.thread_id LIMIT ?2",
+        )
+        .bind(only_thread_ids_json)
+        .bind(DELETED_LOG_CLEANUP_THREAD_BATCH)
+        .fetch_all(&mut *state)
+        .await?;
+        drop(state);
+        if candidates.is_empty() {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let fenced: Vec<_> = candidates.iter().filter_map(|(id, _, fenced)| fenced.then_some(id)).collect();
+        let fenced = serde_json::to_string(&fenced)?;
+        sqlx::query(
+            "DELETE FROM logs WHERE id IN (
+                 SELECT id FROM logs WHERE thread_id IN (SELECT value FROM json_each(?)) LIMIT ?
+             )",
+        )
+        .bind(&fenced)
+        .bind(DELETED_LOG_CLEANUP_ROW_BATCH)
+        .execute(&mut *tx)
+        .await?;
+        let remaining: BTreeSet<String> = sqlx::query_scalar::<_, String>(
+            "SELECT value FROM json_each(?) AS selected
+             WHERE EXISTS (SELECT 1 FROM logs WHERE thread_id = selected.value)",
+        )
+        .bind(&fenced)
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .collect();
+        tx.commit().await?;
+        drop(logs);
+
+        let acknowledged: Vec<_> = candidates
+            .into_iter()
+            .filter_map(|(id, token, _)| (!remaining.contains(&id)).then_some((id, token)))
+            .collect();
+        if !acknowledged.is_empty() {
+            // A crash before this ACK just replays an idempotent purge. Never
+            // consume another deletion's token after a restore and re-delete.
+            sqlx::query(
+                "DELETE FROM pending_deleted_thread_log_cleanup
+                 WHERE (thread_id, deletion_token) IN (
+                     SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]')
+                     FROM json_each(?)
+                 )",
+            )
+            .bind(serde_json::to_string(&acknowledged)?)
+            .execute(self.pool.as_ref())
+            .await?;
+        }
+        Ok(true)
+    }
+}
 
 impl StateRuntime {
     pub(crate) fn record_log_retention_event(&self, event: &'static str) {
@@ -108,11 +301,18 @@ impl StateRuntime {
             return Ok(LogRetentionScope::default());
         }
 
-        let scope = LogRetentionScope::from_entries(entries);
+        let thread_ids: BTreeSet<&str> = entries
+            .iter()
+            .filter_map(|entry| entry.thread_id.as_deref())
+            .collect();
+        let thread_ids_json = (!thread_ids.is_empty())
+            .then(|| serde_json::to_string(&thread_ids))
+            .transpose()?;
         let observation_started = tracing::enabled!(target: "codex_state::log_batch_observation", tracing::Level::TRACE)
             .then(Instant::now);
+        let pool = self.logs_pool().await?;
         let started = Instant::now();
-        let connection_result = self.logs_pool.acquire().await.map_err(anyhow::Error::from);
+        let connection_result = pool.acquire().await.map_err(anyhow::Error::from);
         crate::telemetry::record_log_phase(
             self.db_telemetry.as_deref(),
             "insert",
@@ -121,6 +321,23 @@ impl StateRuntime {
             &connection_result,
         );
         let mut connection = connection_result?;
+        // Get the metadata slot without owning the log writer. Do not start a
+        // metadata read transaction: the fence SELECT must see committed
+        // deletions after we have reserved the log writer.
+        let metadata = if let Some(thread_ids_json) = thread_ids_json {
+            let started = Instant::now();
+            let result = self.pool.acquire().await.map_err(anyhow::Error::from);
+            crate::telemetry::record_log_phase(
+                self.db_telemetry.as_deref(),
+                "insert",
+                "fence_pool_acquire",
+                started.elapsed(),
+                &result,
+            );
+            Some((result?, thread_ids_json))
+        } else {
+            None
+        };
         let started = Instant::now();
         // Reserve the log writer before consulting the durable deletion fence.
         // Deletion releases its state transaction before purging logs, so a
@@ -135,18 +352,17 @@ impl StateRuntime {
             &transaction_result,
         );
         let mut tx = transaction_result?;
-        let deleted = if scope.thread_ids.is_empty() {
-            BTreeSet::new()
-        } else {
-            let thread_ids = scope.thread_ids.iter().collect::<Vec<_>>();
+        let deleted = if let Some((mut metadata, thread_ids_json)) = metadata {
             sqlx::query_scalar::<_, String>(
                 "SELECT thread_id FROM deleted_thread_owners WHERE thread_id IN (SELECT value FROM json_each(?))",
             )
-            .bind(serde_json::to_string(&thread_ids)?)
-            .fetch_all(self.pool.as_ref())
+            .bind(thread_ids_json)
+            .fetch_all(&mut *metadata)
             .await?
             .into_iter()
             .collect::<BTreeSet<_>>()
+        } else {
+            BTreeSet::new()
         };
         let admitted = entries.iter().filter(|entry| {
             entry.thread_id.as_ref().is_none_or(|id| !deleted.contains(id))
@@ -228,88 +444,177 @@ impl StateRuntime {
                 );
             }
         }
-        Ok(scope)
+        Ok(LogRetentionScope::from_entries(entries))
     }
 
+    /// Run one bounded quantum, returning true only when all of its work is done.
+    /// Progress is advanced only after the corresponding database work succeeds.
     pub(crate) async fn prune_log_retention(
         &self,
-        mut scope: LogRetentionScope,
-    ) -> anyhow::Result<()> {
-        let reconcile_all = scope.reconcile_all;
-        let started = Instant::now();
-        let decision_result: anyhow::Result<()> = async {
-            if reconcile_all {
-                scope.thread_ids = sqlx::query_scalar::<_, String>(
-                    "SELECT DISTINCT thread_id FROM logs WHERE thread_id IS NOT NULL",
-                )
-                .fetch_all(self.logs_pool.as_ref())
-                .await?
-                .into_iter()
-                .collect();
-                scope.threadless_process_uuids = sqlx::query_scalar::<_, String>(
-                    "SELECT DISTINCT process_uuid FROM logs WHERE thread_id IS NULL AND process_uuid IS NOT NULL",
-                )
-                .fetch_all(self.logs_pool.as_ref())
-                .await?
-                .into_iter()
-                .collect();
-                scope.has_threadless_null_process_uuid = sqlx::query_scalar::<_, i64>(
-                    "SELECT EXISTS(SELECT 1 FROM logs WHERE thread_id IS NULL AND process_uuid IS NULL)",
-                )
-                .fetch_one(self.logs_pool.as_ref())
-                .await?
-                    != 0;
-                scope.reconcile_all = false;
+        scope: &mut LogRetentionScope,
+    ) -> anyhow::Result<bool> {
+        for _ in 0..RETENTION_STEPS_PER_PASS {
+            if scope.age == AgeRetention::Pending {
+                let started = Instant::now();
+                let result = async {
+                    let Some(cutoff) = Utc::now()
+                        .checked_sub_signed(chrono::Duration::days(LOG_RETENTION_DAYS))
+                        .map(|cutoff| cutoff.timestamp())
+                    else {
+                        return Ok(AgeRetention::Finished);
+                    };
+                    let id = max_log_id(self.logs_pool().await?, &LogQuery::default()).await?;
+                    Ok(AgeRetention::Through { cutoff, id })
+                }
+                .await;
+                crate::telemetry::record_log_phase(
+                    self.db_telemetry.as_deref(),
+                    "retention",
+                    "decision",
+                    started.elapsed(),
+                    &result,
+                );
+                scope.age = result?;
             }
-            Ok(())
-        }
-        .await;
-        crate::telemetry::record_log_phase(
-            self.db_telemetry.as_deref(),
-            "retention",
-            "decision",
-            started.elapsed(),
-            &decision_result,
-        );
-        decision_result?;
-        if scope.is_empty() && !reconcile_all {
-            return Ok(());
-        }
-
-        if let Some(cutoff) = Utc::now()
-            .checked_sub_signed(chrono::Duration::days(LOG_RETENTION_DAYS))
-            .map(|cutoff| cutoff.timestamp())
-        {
-            // Fence this pass against concurrent inserts with old timestamps. Each
-            // bounded deletion commits before the next one takes writer ownership.
-            let last_id: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM logs")
-                .fetch_one(self.logs_pool.as_ref())
-                .await?;
-            loop {
-                let removed = self
-                    .prune_log_retention_batch(None, Some((cutoff, last_id)))
+            if let AgeRetention::Through { cutoff, id } = scope.age {
+                // Fence age work against concurrent insertion of older timestamps.
+                let deleted = self
+                    .prune_log_retention_batch(RetentionDeletion::Age {
+                        cutoff,
+                        through_id: id,
+                    })
                     .await?;
-                if removed < RETENTION_AGE_ROW_BATCH as u64 {
-                    break;
+                if deleted < RETENTION_DELETE_ROW_BATCH as u64 {
+                    scope.age = AgeRetention::Finished;
+                }
+                continue;
+            }
+            if let Some((partition, keys)) = scope.size_batch() {
+                let deleted = self
+                    .prune_log_retention_batch(RetentionDeletion::Size {
+                        partition,
+                        keys: &keys,
+                    })
+                    .await?;
+                if deleted < RETENTION_DELETE_ROW_BATCH as u64 {
+                    scope.complete_size_batch(partition, keys);
+                }
+                continue;
+            }
+
+            match scope.reconciliation.clone() {
+                None => return Ok(true),
+                Some(Reconciliation::Keys {
+                    partition,
+                    after,
+                    through,
+                }) => {
+                    let started = Instant::now();
+                    let result = self
+                        .load_reconciliation_page(partition, after.as_deref(), through)
+                        .await;
+                    crate::telemetry::record_log_phase(
+                        self.db_telemetry.as_deref(),
+                        "retention",
+                        "decision",
+                        started.elapsed(),
+                        &result,
+                    );
+                    match result? {
+                        Some((mut keys, through)) => {
+                            let after = keys.last().cloned();
+                            match partition {
+                                LogPartition::Thread => scope.thread_ids.append(&mut keys),
+                                LogPartition::Process => {
+                                    scope.threadless_process_uuids.append(&mut keys);
+                                }
+                                LogPartition::NullProcess => {
+                                    unreachable!("NULL is not a keyed partition")
+                                }
+                            }
+                            scope.reconciliation = Some(Reconciliation::Keys {
+                                partition,
+                                after,
+                                through: Some(through),
+                            });
+                        }
+                        None => {
+                            scope.reconciliation = Some(match partition {
+                                LogPartition::Thread => Reconciliation::keys(LogPartition::Process),
+                                _ => Reconciliation::NullProcess,
+                            });
+                        }
+                    }
+                }
+                Some(Reconciliation::NullProcess) => {
+                    scope.has_threadless_null_process_uuid = true;
+                    scope.reconciliation = Some(Reconciliation::Vacuum);
+                }
+                Some(Reconciliation::Vacuum) => {
+                    // Do not spend the rest of this quantum reclaiming pages.
+                    return self.reclaim_free_log_pages().await;
                 }
             }
         }
-        for batch in scope.into_query_batches() {
-            self.prune_log_retention_batch(Some(&batch), None).await?;
+        Ok(false)
+    }
+
+    async fn load_reconciliation_page(
+        &self,
+        partition: LogPartition,
+        after: Option<&str>,
+        through: Option<String>,
+    ) -> anyhow::Result<Option<(BTreeSet<String>, String)>> {
+        let pool = self.logs_pool().await?;
+        let key = partition.key();
+        let predicate = partition.predicate();
+        let through = match through {
+            Some(through) => through,
+            None => {
+                let sql = format!(
+                    "SELECT {key} FROM logs WHERE {predicate} ORDER BY {key} DESC LIMIT 1"
+                );
+                let Some(through) = sqlx::query_scalar::<_, String>(&sql).fetch_optional(pool).await?
+                else {
+                    return Ok(None);
+                };
+                through
+            }
+        };
+        // Index-seek successive distinct keys; a large single partition must
+        // not turn discovery of the next partition into a scan over its rows.
+        let mut page = QueryBuilder::<Sqlite>::new("WITH RECURSIVE keys(key) AS (SELECT (");
+        let seek = format!("SELECT {key} FROM logs WHERE {predicate} AND {key} <= ");
+        page.push(&seek).push_bind(&through);
+        if let Some(after) = after {
+            page.push(" AND ").push(key).push(" > ").push_bind(after);
         }
-        if reconcile_all {
-            self.reclaim_free_log_pages().await;
-        }
-        Ok(())
+        page.push(" ORDER BY ").push(key).push(" LIMIT 1) UNION ALL SELECT (");
+        page.push(&seek)
+            .push_bind(&through)
+            .push(" AND ")
+            .push(key)
+            .push(" > keys.key ORDER BY ")
+            .push(key)
+            .push(" LIMIT 1) FROM keys WHERE key IS NOT NULL LIMIT ")
+            .push_bind(RETENTION_QUERY_KEY_BATCH as i64)
+            .push(") SELECT key FROM keys WHERE key IS NOT NULL");
+        let keys: BTreeSet<String> = page
+            .build_query_scalar::<String>()
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .collect();
+        Ok((!keys.is_empty()).then_some((keys, through)))
     }
 
     async fn prune_log_retention_batch(
         &self,
-        scope: Option<&LogRetentionScope>,
-        age_bound: Option<(i64, i64)>,
+        deletion: RetentionDeletion<'_>,
     ) -> anyhow::Result<u64> {
+        let pool = self.logs_pool().await?;
         let started = Instant::now();
-        let connection_result = self.logs_pool.acquire().await.map_err(anyhow::Error::from);
+        let connection_result = pool.acquire().await.map_err(anyhow::Error::from);
         crate::telemetry::record_log_phase(
             self.db_telemetry.as_deref(),
             "retention",
@@ -319,7 +624,11 @@ impl StateRuntime {
         );
         let mut connection = connection_result?;
         let started = Instant::now();
-        let transaction_result = connection.begin().await.map_err(anyhow::Error::from);
+        // Reserve the writer before evaluating usage, so a WAL snapshot can
+        // never go stale between the size decision and deletion.
+        let transaction_result = sqlx::Connection::begin_with(&mut *connection, "BEGIN IMMEDIATE")
+            .await
+            .map_err(anyhow::Error::from);
         crate::telemetry::record_log_phase(
             self.db_telemetry.as_deref(),
             "retention",
@@ -329,25 +638,21 @@ impl StateRuntime {
         );
         let mut tx = transaction_result?;
         let started = Instant::now();
-        let deletion_result: anyhow::Result<u64> = async {
-            let mut removed = 0;
-            if let Some((cutoff, last_id)) = age_bound {
-                removed = sqlx::query(
-                    "DELETE FROM logs WHERE id IN (SELECT id FROM logs WHERE ts < ? AND id <= ? ORDER BY ts, ts_nanos, id LIMIT ?)",
-                )
-                .bind(cutoff)
-                .bind(last_id)
-                .bind(RETENTION_AGE_ROW_BATCH)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
+        let deletion_result: anyhow::Result<u64> = match deletion {
+            RetentionDeletion::Age { cutoff, through_id } => sqlx::query(
+                "DELETE FROM logs WHERE id IN (SELECT id FROM logs WHERE ts < ? AND id <= ? ORDER BY ts, ts_nanos, id LIMIT ?)",
+            )
+            .bind(cutoff)
+            .bind(through_id)
+            .bind(RETENTION_DELETE_ROW_BATCH)
+            .execute(&mut *tx)
+            .await
+            .map(|result| result.rows_affected())
+            .map_err(anyhow::Error::from),
+            RetentionDeletion::Size { partition, keys } => {
+                prune_log_partition_size(&mut tx, partition, keys).await
             }
-            if let Some(scope) = scope {
-                self.prune_logs_for_scope(scope, &mut tx).await?;
-            }
-            Ok(removed)
-        }
-        .await;
+        };
         crate::telemetry::record_log_phase(
             self.db_telemetry.as_deref(),
             "retention",
@@ -366,30 +671,31 @@ impl StateRuntime {
             &commit_result,
         );
         commit_result?;
-        // Return the pool slot before a following batch or reclamation acquires one.
-        drop(connection);
         Ok(removed)
     }
 
-    /// Return free pages to the filesystem on reconciliation passes. Incremental auto-vacuum
-    /// only shrinks the file when asked, so without this a one-time spike (a schema copy or a
-    /// retention backlog) stays on disk for the life of the database.
-    async fn reclaim_free_log_pages(&self) {
+    /// Return free pages to the filesystem without draining an arbitrary
+    /// freelist in one pass. A later tick resumes from the current freelist.
+    async fn reclaim_free_log_pages(&self) -> anyhow::Result<bool> {
         let started = Instant::now();
         let result = async {
-            let mut free_pages = log_freelist_count(self.logs_pool.as_ref()).await?;
-            while free_pages > 0 {
+            let pool = self.logs_pool().await?;
+            let mut free_pages = log_freelist_count(pool).await?;
+            for _ in 0..RETENTION_STEPS_PER_PASS {
+                if free_pages == 0 {
+                    return Ok(true);
+                }
                 sqlx::query(INCREMENTAL_VACUUM_STEP)
-                    .execute(self.logs_pool.as_ref())
+                    .execute(pool)
                     .await?;
-                let remaining = log_freelist_count(self.logs_pool.as_ref()).await?;
+                let remaining = log_freelist_count(pool).await?;
                 if remaining >= free_pages {
-                    // Databases created without incremental auto-vacuum cannot shrink this way.
-                    break;
+                    // Databases without incremental auto-vacuum cannot shrink this way.
+                    return Ok(true);
                 }
                 free_pages = remaining;
             }
-            anyhow::Ok(())
+            Ok(free_pages == 0)
         }
         .await;
         crate::telemetry::record_log_phase(
@@ -399,256 +705,15 @@ impl StateRuntime {
             started.elapsed(),
             &result,
         );
-        if let Err(err) = result {
+        if let Err(err) = &result {
             warn!("failed to reclaim free log database pages: {err}");
         }
-    }
-
-    /// Enforce per-partition retained-log-content caps after a successful batch insert.
-    ///
-    /// We maintain two independent budgets:
-    /// - Thread logs: rows with `thread_id IS NOT NULL`, capped per `thread_id`.
-    /// - Threadless process logs: rows with `thread_id IS NULL` ("threadless"),
-    ///   capped per `process_uuid` (including `process_uuid IS NULL` as its own
-    ///   threadless partition).
-    ///
-    /// "Threadless" means the log row is not associated with any conversation
-    /// thread, so retention is keyed by process identity instead.
-    ///
-    async fn prune_logs_for_scope(
-        &self,
-        scope: &LogRetentionScope,
-        tx: &mut SqliteConnection,
-    ) -> anyhow::Result<()> {
-        // Phase diagnostics are exempt from the noisy row-count budget, but
-        // still obey the existing byte and age limits.
-        let thread_ids: BTreeSet<&str> = scope.thread_ids.iter().map(String::as_str).collect();
-        if !thread_ids.is_empty() {
-            // Cheap precheck: only run the heavier window-function prune for
-            // threads that are currently above the cap.
-            let mut over_limit_threads_query =
-                QueryBuilder::<Sqlite>::new("SELECT thread_id FROM logs WHERE thread_id IN (");
-            {
-                let mut separated = over_limit_threads_query.separated(", ");
-                for thread_id in &thread_ids {
-                    separated.push_bind(*thread_id);
-                }
-            }
-            over_limit_threads_query.push(") GROUP BY thread_id HAVING SUM(");
-            over_limit_threads_query.push("estimated_bytes");
-            over_limit_threads_query.push(") > ");
-            over_limit_threads_query.push_bind(LOG_PARTITION_SIZE_LIMIT_BYTES);
-            over_limit_threads_query
-                .push(" OR SUM(target != 'codex_core::tools::execution_phase') > ");
-            over_limit_threads_query.push_bind(LOG_PARTITION_ROW_LIMIT);
-            let over_limit_thread_ids: Vec<String> = over_limit_threads_query
-                .build()
-                .fetch_all(&mut *tx)
-                .await?
-                .into_iter()
-                .map(|row| row.try_get("thread_id"))
-                .collect::<Result<_, _>>()?;
-            if !over_limit_thread_ids.is_empty() {
-                // Enforce a strict per-thread cap by deleting every row whose
-                // newest-first cumulative bytes exceed the partition budget.
-                let mut prune_threads = QueryBuilder::<Sqlite>::new(
-                    r#"
-DELETE FROM logs
-WHERE id IN (
-    SELECT id
-    FROM (
-        SELECT
-            id,
-            target,
-            SUM(
-"#,
-                );
-                prune_threads.push("estimated_bytes");
-                prune_threads.push(
-                    r#"
-            ) OVER (
-                PARTITION BY thread_id
-                ORDER BY ts DESC, ts_nanos DESC, id DESC
-            ) AS cumulative_bytes,
-            SUM(target != 'codex_core::tools::execution_phase') OVER (
-                PARTITION BY thread_id
-                ORDER BY ts DESC, ts_nanos DESC, id DESC
-            ) AS row_number
-        FROM logs
-        WHERE thread_id IN (
-"#,
-                );
-                {
-                    let mut separated = prune_threads.separated(", ");
-                    for thread_id in &over_limit_thread_ids {
-                        separated.push_bind(thread_id);
-                    }
-                }
-                prune_threads.push(
-                    r#"
-        )
-    )
-    WHERE cumulative_bytes >
-"#,
-                );
-                prune_threads.push_bind(LOG_PARTITION_SIZE_LIMIT_BYTES);
-                prune_threads
-                    .push(" OR (target != 'codex_core::tools::execution_phase' AND row_number > ");
-                prune_threads.push_bind(LOG_PARTITION_ROW_LIMIT);
-                prune_threads.push(")\n)");
-                prune_threads.build().execute(&mut *tx).await?;
-            }
-        }
-
-        let threadless_process_uuids: BTreeSet<&str> = scope
-            .threadless_process_uuids
-            .iter()
-            .map(String::as_str)
-            .collect();
-        let has_threadless_null_process_uuid = scope.has_threadless_null_process_uuid;
-        if !threadless_process_uuids.is_empty() {
-            // Threadless logs are budgeted separately per process UUID.
-            let mut over_limit_processes_query = QueryBuilder::<Sqlite>::new(
-                "SELECT process_uuid FROM logs WHERE thread_id IS NULL AND process_uuid IN (",
-            );
-            {
-                let mut separated = over_limit_processes_query.separated(", ");
-                for process_uuid in &threadless_process_uuids {
-                    separated.push_bind(*process_uuid);
-                }
-            }
-            over_limit_processes_query.push(") GROUP BY process_uuid HAVING SUM(");
-            over_limit_processes_query.push("estimated_bytes");
-            over_limit_processes_query.push(") > ");
-            over_limit_processes_query.push_bind(LOG_PARTITION_SIZE_LIMIT_BYTES);
-            over_limit_processes_query
-                .push(" OR SUM(target != 'codex_core::tools::execution_phase') > ");
-            over_limit_processes_query.push_bind(LOG_PARTITION_ROW_LIMIT);
-            let over_limit_process_uuids: Vec<String> = over_limit_processes_query
-                .build()
-                .fetch_all(&mut *tx)
-                .await?
-                .into_iter()
-                .map(|row| row.try_get("process_uuid"))
-                .collect::<Result<_, _>>()?;
-            if !over_limit_process_uuids.is_empty() {
-                // Same strict cap policy as thread pruning, but only for
-                // threadless rows in the affected process UUIDs.
-                let mut prune_threadless_process_logs = QueryBuilder::<Sqlite>::new(
-                    r#"
-DELETE FROM logs
-WHERE id IN (
-    SELECT id
-    FROM (
-        SELECT
-            id,
-            target,
-            SUM(
-"#,
-                );
-                prune_threadless_process_logs.push("estimated_bytes");
-                prune_threadless_process_logs.push(
-                    r#"
-            ) OVER (
-                PARTITION BY process_uuid
-                ORDER BY ts DESC, ts_nanos DESC, id DESC
-            ) AS cumulative_bytes,
-            SUM(target != 'codex_core::tools::execution_phase') OVER (
-                PARTITION BY process_uuid
-                ORDER BY ts DESC, ts_nanos DESC, id DESC
-            ) AS row_number
-        FROM logs
-        WHERE thread_id IS NULL
-          AND process_uuid IN (
-"#,
-                );
-                {
-                    let mut separated = prune_threadless_process_logs.separated(", ");
-                    for process_uuid in &over_limit_process_uuids {
-                        separated.push_bind(process_uuid);
-                    }
-                }
-                prune_threadless_process_logs.push(
-                    r#"
-          )
-    )
-    WHERE cumulative_bytes >
-"#,
-                );
-                prune_threadless_process_logs.push_bind(LOG_PARTITION_SIZE_LIMIT_BYTES);
-                prune_threadless_process_logs
-                    .push(" OR (target != 'codex_core::tools::execution_phase' AND row_number > ");
-                prune_threadless_process_logs.push_bind(LOG_PARTITION_ROW_LIMIT);
-                prune_threadless_process_logs.push(")\n)");
-                prune_threadless_process_logs
-                    .build()
-                    .execute(&mut *tx)
-                    .await?;
-            }
-        }
-        if has_threadless_null_process_uuid {
-            // Rows without a process UUID still need a cap; treat NULL as its
-            // own threadless partition.
-            let mut null_process_usage_query = QueryBuilder::<Sqlite>::new("SELECT SUM(");
-            null_process_usage_query.push("estimated_bytes");
-            null_process_usage_query.push(
-                ") AS total_bytes, COUNT(CASE WHEN target != 'codex_core::tools::execution_phase' THEN 1 END) AS row_count FROM logs WHERE thread_id IS NULL AND process_uuid IS NULL",
-            );
-            let null_process_usage = null_process_usage_query.build().fetch_one(&mut *tx).await?;
-            let total_null_process_bytes: Option<i64> =
-                null_process_usage.try_get("total_bytes")?;
-            let null_process_row_count: i64 = null_process_usage.try_get("row_count")?;
-
-            if total_null_process_bytes.unwrap_or(0) > LOG_PARTITION_SIZE_LIMIT_BYTES
-                || null_process_row_count > LOG_PARTITION_ROW_LIMIT
-            {
-                let mut prune_threadless_null_process_logs = QueryBuilder::<Sqlite>::new(
-                    r#"
-DELETE FROM logs
-WHERE id IN (
-    SELECT id
-    FROM (
-        SELECT
-            id,
-            target,
-            SUM(
-"#,
-                );
-                prune_threadless_null_process_logs.push("estimated_bytes");
-                prune_threadless_null_process_logs.push(
-                    r#"
-            ) OVER (
-                PARTITION BY process_uuid
-                ORDER BY ts DESC, ts_nanos DESC, id DESC
-            ) AS cumulative_bytes,
-            SUM(target != 'codex_core::tools::execution_phase') OVER (
-                PARTITION BY process_uuid
-                ORDER BY ts DESC, ts_nanos DESC, id DESC
-            ) AS row_number
-        FROM logs
-        WHERE thread_id IS NULL
-          AND process_uuid IS NULL
-    )
-    WHERE cumulative_bytes >
-"#,
-                );
-                prune_threadless_null_process_logs.push_bind(LOG_PARTITION_SIZE_LIMIT_BYTES);
-                prune_threadless_null_process_logs
-                    .push(" OR (target != 'codex_core::tools::execution_phase' AND row_number > ");
-                prune_threadless_null_process_logs.push_bind(LOG_PARTITION_ROW_LIMIT);
-                prune_threadless_null_process_logs.push(")\n)");
-                prune_threadless_null_process_logs
-                    .build()
-                    .execute(&mut *tx)
-                    .await?;
-            }
-        }
-        Ok(())
+        result
     }
 
     /// Query logs with optional filters.
     pub async fn query_logs(&self, query: &LogQuery) -> anyhow::Result<Vec<LogRow>> {
-        query_logs(self.logs_pool.as_ref(), query).await
+        query_logs(self.logs_pool().await?, query, None).await
     }
 
     /// Query feedback logs for a set of threads, capped to the SQLite retention budget.
@@ -660,100 +725,237 @@ WHERE id IN (
             return Ok(Vec::new());
         }
 
-        let max_bytes = usize::try_from(LOG_PARTITION_SIZE_LIMIT_BYTES).unwrap_or(usize::MAX);
-        // Bound the fetched rows in SQL first so over-retained partitions do not have to load
-        // every row into memory, then apply the exact whole-line byte cap after formatting.
-        let mut builder = QueryBuilder::<Sqlite>::new(
-            r#"
-WITH requested_threads(thread_id) AS (
-    VALUES
-            "#,
-        );
-        {
-            let mut separated = builder.separated(", ");
-            for thread_id in thread_ids {
-                separated
-                    .push("(")
-                    .push_bind_unseparated(*thread_id)
-                    .push_unseparated(")");
-            }
+        // The durable deletion fence takes effect before physical purge.
+        // Feedback must not attach residual logs from a deleted partition.
+        let thread_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT requested.value FROM json_each(?) AS requested
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM deleted_thread_owners WHERE thread_id = requested.value
+             )",
+        )
+        .bind(sqlx::types::Json(thread_ids))
+        .fetch_all(self.pool.as_ref())
+        .await?;
+        if thread_ids.is_empty() {
+            return Ok(Vec::new());
         }
-        builder.push(
+
+        let max_bytes = usize::try_from(LOG_PARTITION_SIZE_LIMIT_BYTES).unwrap_or(usize::MAX);
+        // Use one read snapshot for process selection, pagination, and bodies.
+        let mut tx = self.logs_pool().await?.begin().await?;
+        let heads = sqlx::query_as::<_, FeedbackHead>(
             r#"
+WITH requested_threads(key) AS MATERIALIZED (
+    SELECT DISTINCT value FROM json_each(?)
 ),
-latest_processes AS (
+latest_processes(key) AS MATERIALIZED (
     SELECT (
-        SELECT process_uuid
-        FROM logs
-        WHERE logs.thread_id = requested_threads.thread_id AND process_uuid IS NOT NULL
+        SELECT process_uuid FROM logs
+        WHERE thread_id = requested_threads.key AND process_uuid IS NOT NULL
         ORDER BY ts DESC, ts_nanos DESC, id DESC
         LIMIT 1
-    ) AS process_uuid
-    FROM requested_threads
+    ) FROM requested_threads
 ),
-feedback_logs AS (
-    SELECT ts, ts_nanos, level, feedback_log_body, estimated_bytes, id
-    FROM logs
-    WHERE feedback_log_body IS NOT NULL AND (
-        thread_id IN (SELECT thread_id FROM requested_threads)
-        OR (
-            thread_id IS NULL
-            AND process_uuid IN (
-                SELECT process_uuid
-                FROM latest_processes
-                WHERE process_uuid IS NOT NULL
-            )
-        )
-    )
+processes(key) AS (
+    SELECT DISTINCT key FROM latest_processes WHERE key IS NOT NULL
 ),
-bounded_feedback_logs AS (
-    SELECT
-        ts,
-        ts_nanos,
-        level,
-        feedback_log_body,
-        id,
-        SUM(estimated_bytes) OVER (
-            ORDER BY ts DESC, ts_nanos DESC, id DESC
-        ) AS cumulative_estimated_bytes
-    FROM feedback_logs
+heads(partition_key, threadless, id) AS MATERIALIZED (
+    SELECT key, FALSE, (
+        SELECT id FROM logs
+        WHERE thread_id = requested_threads.key AND feedback_log_body IS NOT NULL
+        ORDER BY ts DESC, ts_nanos DESC, id DESC
+        LIMIT 1
+    ) FROM requested_threads
+    UNION ALL
+    SELECT key, TRUE, (
+        SELECT id FROM logs
+        WHERE thread_id IS NULL AND process_uuid = processes.key
+          AND feedback_log_body IS NOT NULL
+        ORDER BY ts DESC, ts_nanos DESC, id DESC
+        LIMIT 1
+    ) FROM processes
 )
-SELECT ts, ts_nanos, level, feedback_log_body
-FROM bounded_feedback_logs
-WHERE cumulative_estimated_bytes <=
-"#,
-        );
-        builder.push_bind(LOG_PARTITION_SIZE_LIMIT_BYTES);
-        builder.push(" ORDER BY ts DESC, ts_nanos DESC, id DESC");
-        let rows = builder
-            .build_query_as::<FeedbackLogRow>()
-            .fetch_all(self.logs_pool.as_ref())
-            .await?;
+SELECT heads.partition_key, heads.threadless, logs.ts, logs.ts_nanos, logs.id
+FROM heads CROSS JOIN logs ON logs.id = heads.id
+            "#,
+        )
+        .bind(sqlx::types::Json(&thread_ids))
+        .fetch_all(&mut *tx)
+        .await?;
+
+        // Merge the partition indexes by the same global chronology as the
+        // original query. Unselected partitions and older tails are not sorted
+        // or loaded into memory to find the next matching page.
+        let mut heap = std::collections::BinaryHeap::new();
+        let mut cursors = Vec::with_capacity(heads.len());
+        for head in heads {
+            heap.push(((head.ts, head.ts_nanos, head.id), cursors.len()));
+            cursors.push(FeedbackCursor {
+                partition_key: head.partition_key,
+                threadless: head.threadless,
+                older: Vec::new(),
+                next_page_size: 1,
+                exhausted: false,
+            });
+        }
 
         let mut lines = Vec::new();
         let mut total_bytes = 0usize;
-        for row in rows {
-            let line =
-                format_feedback_log_line(row.ts, row.ts_nanos, &row.level, &row.feedback_log_body);
-            if total_bytes.saturating_add(line.len()) > max_bytes {
-                break;
+        let mut estimated_bytes = 0i64;
+        'pages: while !heap.is_empty() {
+            let mut ids = Vec::with_capacity(FEEDBACK_PAGE_ROWS);
+            while ids.len() < FEEDBACK_PAGE_ROWS {
+                let Some((key, index)) = heap.pop() else {
+                    break;
+                };
+                ids.push(key.2);
+                if let Some(next) = cursors[index].next(&mut tx, key).await? {
+                    heap.push((next, index));
+                }
             }
-            total_bytes += line.len();
-            lines.push(line);
+
+            let candidates = sqlx::query_as::<_, FeedbackBodyCandidate>(
+                r#"
+SELECT logs.id, length(CAST(feedback_log_body AS BLOB)) + length(CAST(level AS BLOB)) AS raw_bytes
+FROM json_each(?) AS requested CROSS JOIN logs ON logs.id = requested.value
+WHERE estimated_bytes <= ?
+ORDER BY requested.key
+                "#,
+            )
+            .bind(sqlx::types::Json(ids))
+            .bind(LOG_PARTITION_SIZE_LIMIT_BYTES)
+            .fetch_all(&mut *tx)
+            .await?;
+
+            // An individually oversized line cannot poison the prefix. Read
+            // bodies in groups bounded by raw bytes as well as page length.
+            let mut candidates = candidates
+                .into_iter()
+                .filter(|candidate| candidate.raw_bytes < LOG_PARTITION_SIZE_LIMIT_BYTES)
+                .peekable();
+            while candidates.peek().is_some() {
+                let mut ids = Vec::new();
+                let mut raw_bytes = 0i64;
+                while let Some(candidate) = candidates.peek() {
+                    if raw_bytes + candidate.raw_bytes > LOG_PARTITION_SIZE_LIMIT_BYTES {
+                        break;
+                    }
+                    raw_bytes += candidate.raw_bytes;
+                    ids.push(candidate.id);
+                    candidates.next();
+                }
+                let rows = sqlx::query_as::<_, FeedbackLogRow>(
+                    r#"
+SELECT ts, ts_nanos, level, feedback_log_body, estimated_bytes
+FROM json_each(?) AS requested CROSS JOIN logs ON logs.id = requested.value
+ORDER BY requested.key
+                    "#,
+                )
+                .bind(sqlx::types::Json(ids))
+                .fetch_all(&mut *tx)
+                .await?;
+                for row in rows {
+                    let line = format_feedback_log_line(
+                        row.ts,
+                        row.ts_nanos,
+                        &row.level,
+                        &row.feedback_log_body,
+                    );
+                    if line.len() > max_bytes {
+                        continue;
+                    }
+                    if estimated_bytes.saturating_add(row.estimated_bytes)
+                        > LOG_PARTITION_SIZE_LIMIT_BYTES
+                        || total_bytes + line.len() > max_bytes
+                    {
+                        break 'pages;
+                    }
+                    estimated_bytes += row.estimated_bytes;
+                    total_bytes += line.len();
+                    lines.push(line);
+                }
+                if total_bytes == max_bytes {
+                    break 'pages;
+                }
+            }
         }
+        tx.commit().await?;
 
         let mut ordered_bytes = Vec::with_capacity(total_bytes);
         for line in lines.into_iter().rev() {
             ordered_bytes.extend_from_slice(line.as_bytes());
         }
-
         Ok(ordered_bytes)
     }
 
     /// Return the max log id matching optional filters.
     pub async fn max_log_id(&self, query: &LogQuery) -> anyhow::Result<i64> {
-        max_log_id(self.logs_pool.as_ref(), query).await
+        max_log_id(self.logs_pool().await?, query).await
     }
+}
+
+/// Enforce independent byte/ordinary-row caps for thread, threadless process,
+/// and threadless NULL-process partitions. Phase records count for bytes and
+/// age but are exempt from the ordinary row cap.
+async fn prune_log_partition_size(
+    tx: &mut SqliteConnection,
+    partition: LogPartition,
+    keys: &[String],
+) -> anyhow::Result<u64> {
+    let key = partition.key();
+    let predicate = partition.predicate();
+    let mut query = QueryBuilder::<Sqlite>::new("WITH over_limit AS (SELECT ");
+    query
+        .push(key)
+        .push(" FROM logs WHERE ")
+        .push(predicate);
+    if partition != LogPartition::NullProcess {
+        query.push(" AND ").push(key).push(" IN (SELECT value FROM json_each(");
+        query.push_bind(sqlx::types::Json(keys)).push("))");
+    }
+    query
+        .push(" GROUP BY ")
+        .push(key)
+        .push(" HAVING SUM(estimated_bytes) > ")
+        .push_bind(LOG_PARTITION_SIZE_LIMIT_BYTES)
+        .push(" OR SUM(target != 'codex_core::tools::execution_phase') > ")
+        .push_bind(LOG_PARTITION_ROW_LIMIT)
+        .push(r#"
+), ranked AS (
+    SELECT id, ts, ts_nanos, target, estimated_bytes,
+        SUM(CASE WHEN estimated_bytes <= "#)
+        .push_bind(LOG_PARTITION_SIZE_LIMIT_BYTES)
+        .push(r#" THEN estimated_bytes ELSE 0 END) OVER chronology AS kept_bytes,
+        SUM(target != 'codex_core::tools::execution_phase' AND estimated_bytes <= "#)
+        .push_bind(LOG_PARTITION_SIZE_LIMIT_BYTES)
+        .push(r#") OVER chronology AS kept_ordinary_rows
+    FROM logs
+    WHERE "#)
+        .push(predicate);
+    if partition == LogPartition::NullProcess {
+        query.push(" AND EXISTS (SELECT 1 FROM over_limit)");
+    } else {
+        query.push(" AND ").push(key).push(" IN (SELECT ").push(key).push(" FROM over_limit)");
+    }
+    query
+        .push(" WINDOW chronology AS (PARTITION BY ")
+        .push(key)
+        .push(" ORDER BY ts DESC, ts_nanos DESC, id DESC)")
+        .push(r#"
+)
+DELETE FROM logs WHERE id IN (
+    SELECT id FROM ranked WHERE estimated_bytes > "#)
+        .push_bind(LOG_PARTITION_SIZE_LIMIT_BYTES)
+        .push(" OR kept_bytes > ")
+        .push_bind(LOG_PARTITION_SIZE_LIMIT_BYTES)
+        .push(" OR (target != 'codex_core::tools::execution_phase' AND kept_ordinary_rows > ")
+        .push_bind(LOG_PARTITION_ROW_LIMIT)
+        // Oldest first: deleting row-count overflow in another order could
+        // shrink the byte prefix and change which older rows survive.
+        .push(") ORDER BY ts ASC, ts_nanos ASC, id ASC LIMIT ")
+        .push_bind(RETENTION_DELETE_ROW_BATCH)
+        .push(")");
+    Ok(query.build().execute(tx).await?.rows_affected())
 }
 
 /// Read-only access to an existing logs database, without initializing other stores.
@@ -775,7 +977,16 @@ impl LogReader {
     }
 
     pub async fn query_logs(&self, query: &LogQuery) -> anyhow::Result<Vec<LogRow>> {
-        query_logs(&self.pool, query).await
+        query_logs(&self.pool, query, None).await
+    }
+
+    /// Query a fixed ID interval without changing the caller's filters.
+    pub async fn query_logs_through(
+        &self,
+        query: &LogQuery,
+        through_id: i64,
+    ) -> anyhow::Result<Vec<LogRow>> {
+        query_logs(&self.pool, query, Some(through_id)).await
     }
 
     pub async fn max_log_id(&self, query: &LogQuery) -> anyhow::Result<i64> {
@@ -783,11 +994,18 @@ impl LogReader {
     }
 }
 
-async fn query_logs(pool: &SqlitePool, query: &LogQuery) -> anyhow::Result<Vec<LogRow>> {
+async fn query_logs(
+    pool: &SqlitePool,
+    query: &LogQuery,
+    through_id: Option<i64>,
+) -> anyhow::Result<Vec<LogRow>> {
     let mut builder = QueryBuilder::<Sqlite>::new(
         "SELECT id, ts, ts_nanos, level, target, feedback_log_body AS message, thread_id, process_uuid, file, line FROM logs WHERE 1 = 1",
     );
     push_log_filters(&mut builder, query);
+    if let Some(through_id) = through_id {
+        builder.push(" AND id <= ").push_bind(through_id);
+    }
     if query.descending {
         builder.push(" ORDER BY id DESC");
     } else {
@@ -817,12 +1035,78 @@ async fn max_log_id(pool: &SqlitePool, query: &LogQuery) -> anyhow::Result<i64> 
     Ok(max_id.unwrap_or(0))
 }
 
+const FEEDBACK_PAGE_ROWS: usize = 64;
+type FeedbackKey = (i64, i64, i64); // ts, ts_nanos, id
+
+#[derive(sqlx::FromRow)]
+struct FeedbackHead {
+    partition_key: String,
+    threadless: bool,
+    ts: i64,
+    ts_nanos: i64,
+    id: i64,
+}
+
+struct FeedbackCursor {
+    partition_key: String,
+    threadless: bool,
+    older: Vec<FeedbackKey>,
+    next_page_size: usize,
+    exhausted: bool,
+}
+
+impl FeedbackCursor {
+    async fn next(
+        &mut self,
+        tx: &mut SqliteConnection,
+        before: FeedbackKey,
+    ) -> anyhow::Result<Option<FeedbackKey>> {
+        if self.older.is_empty() && !self.exhausted {
+            let sql = if self.threadless {
+                r#"
+SELECT ts, ts_nanos, id FROM logs
+WHERE thread_id IS NULL AND process_uuid = ? AND feedback_log_body IS NOT NULL
+  AND (ts, ts_nanos, id) < (?, ?, ?)
+ORDER BY ts DESC, ts_nanos DESC, id DESC LIMIT ?
+                "#
+            } else {
+                r#"
+SELECT ts, ts_nanos, id FROM logs
+WHERE thread_id = ? AND feedback_log_body IS NOT NULL
+  AND (ts, ts_nanos, id) < (?, ?, ?)
+ORDER BY ts DESC, ts_nanos DESC, id DESC LIMIT ?
+                "#
+            };
+            self.older = sqlx::query_as::<_, FeedbackKey>(sql)
+                .bind(&self.partition_key)
+                .bind(before.0)
+                .bind(before.1)
+                .bind(before.2)
+                .bind(self.next_page_size as i64)
+                .fetch_all(tx)
+                .await?;
+            self.exhausted = self.older.len() < self.next_page_size;
+            // Grow only for partitions actually consumed by the merge.
+            self.next_page_size = (self.next_page_size * 2).min(FEEDBACK_PAGE_ROWS);
+            self.older.reverse();
+        }
+        Ok(self.older.pop())
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct FeedbackBodyCandidate {
+    id: i64,
+    raw_bytes: i64,
+}
+
 #[derive(sqlx::FromRow)]
 struct FeedbackLogRow {
     ts: i64,
     ts_nanos: i64,
     level: String,
     feedback_log_body: String,
+    estimated_bytes: i64,
 }
 
 fn format_feedback_log_line(
@@ -894,22 +1178,23 @@ fn push_like_filters(builder: &mut QueryBuilder<Sqlite>, column: &str, filters: 
     if filters.is_empty() {
         return;
     }
-    builder.push(" AND (");
-    for (idx, filter) in filters.iter().enumerate() {
-        if idx > 0 {
-            builder.push(" OR ");
-        }
-        builder
-            .push(column)
-            .push(" LIKE '%' || ")
-            .push_bind(
+    let patterns = filters
+        .iter()
+        .map(|filter| {
+            format!(
+                "%{}%",
                 filter
                     .replace('\\', "\\\\")
                     .replace('%', "\\%")
-                    .replace('_', "\\_"),
+                    .replace('_', "\\_")
             )
-            .push(" || '%' ESCAPE '\\'");
-    }
-    builder.push(")");
+        })
+        .collect::<BTreeSet<_>>();
+    builder
+        .push(" AND EXISTS (SELECT 1 FROM json_each(")
+        .push_bind(sqlx::types::Json(patterns))
+        .push(") AS pattern WHERE ")
+        .push(column)
+        .push(" LIKE pattern.value ESCAPE '\\')");
 }
 

@@ -28,7 +28,7 @@ static PARSED_SOURCES: std::sync::LazyLock<std::sync::Mutex<std::collections::Ve
 const PARSED_SOURCE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 
-fn parsed_source(path: &str, source: &str, sha256: &str) -> Option<(std::sync::Arc<[CodeItem]>, bool)> {
+fn parsed_source(path: &str, source: &str, sha256: &str, deadline: Instant) -> Option<(std::sync::Arc<[CodeItem]>, bool)> {
     if let Some(items) = PARSED_SOURCES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter().find(|entry| entry.path == path && entry.sha256 == sha256)
         .map(|entry| entry.items.clone())
@@ -38,8 +38,11 @@ fn parsed_source(path: &str, source: &str, sha256: &str) -> Option<(std::sync::A
     // Parsing and allocation never hold the cache lock. Concurrent cold misses
     // may parse twice rather than serialize unrelated readers behind a parser.
     let (items, complete) = code_sections::parse_with_completeness(
-        path, source, sha256, Instant::now() + Duration::from_secs(2),
+        path, source, sha256, deadline,
     )?;
+    if Instant::now() >= deadline {
+        return None;
+    }
     let bytes = path.len().saturating_add(sha256.len()).saturating_add(
         items.iter().map(|item| {
             std::mem::size_of::<CodeItem>() + item.id.capacity() + item.name.capacity()
@@ -124,16 +127,17 @@ pub enum StructureSelector {
     },
 }
 
-fn enclosing(items: &[CodeItem], line: usize) -> Result<&CodeItem, ReadToolOutputError> {
+fn enclosing(items: &[CodeItem], line: usize, deadline: Instant) -> Result<&CodeItem, ReadToolOutputError> {
     let candidates = || {
-        items
-            .iter()
+        within_deadline(items, deadline)
             .filter(|item| line > 0 && item.start_line <= line && line <= item.end_line)
     };
     let item = candidates()
         .min_by_key(|item| item.end - item.start)
         .ok_or_else(|| {
-            ReadToolOutputError::InvalidRange(format!("no enclosing code item at line {line}"))
+            if Instant::now() >= deadline { lookup_timeout() } else {
+                ReadToolOutputError::InvalidRange(format!("no enclosing code item at line {line}"))
+            }
         })?;
     if candidates().any(|other| other.start > item.start || other.end < item.end) {
         return Err(ReadToolOutputError::InvalidRange(format!(
@@ -143,37 +147,108 @@ fn enclosing(items: &[CodeItem], line: usize) -> Result<&CodeItem, ReadToolOutpu
     Ok(item)
 }
 
-fn symbol_matches(item: &CodeItem, name: &str) -> bool {
-    if item.kind == "impl" && !name.starts_with("impl ") && !name.contains("::impl ") {
-        return false;
+// Prepare selector-derived keys once, including the diagnostic-only spelling.
+struct SymbolRequest<'a> {
+    name: &'a str,
+    rust_suffix: String,
+    python_suffix: String,
+    impl_request: bool,
+    trait_request: bool,
+    compact_header: Option<(String, String)>,
+    identifiers: std::collections::BTreeSet<&'a str>,
+    leaf: &'a str,
+}
+
+fn is_impl_request(name: &str) -> bool {
+    fn is_impl(header: &str) -> bool {
+        header.strip_prefix("impl").is_some_and(|rest|
+            rest.starts_with('<') || rest.starts_with(char::is_whitespace))
     }
-    (item.kind != "impl" && item.name == name)
-        || item.qualified_name == name
-        || item.qualified_name.ends_with(&format!("::{name}"))
-        || item.qualified_name.ends_with(&format!(".{name}"))
+    is_impl(name) || name.match_indices("::").any(|(index, _)| is_impl(&name[index + 2..]))
 }
 
-// Type::method where the parsed owner is a trait implementation. Like the
-// Rust path, it resolves only when exactly one such method answers.
-fn trait_method_candidate(item: &CodeItem, name: &str) -> bool {
-    name.contains("::")
-        && item
-            .trait_method_alias
-            .as_ref()
-            .is_some_and(|alias| alias == name || alias.ends_with(&format!("::{name}")))
+fn identifier_tokens(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+        .filter(|token| !token.is_empty() && !matches!(*token, "impl" | "for" | "as"))
 }
 
-/// The outline names an impl by its header without generic parameters or a
-/// where clause: `impl<T: Ord> Set<T> where T: Copy {` is `impl Set<T>`.
-/// `None` when the request is not such a source header.
-fn outline_impl_spelling(name: &str) -> Option<String> {
+impl<'a> SymbolRequest<'a> {
+    fn new(name: &'a str) -> Self {
+        let impl_request = is_impl_request(name.trim_start());
+        let trait_request = name.starts_with('<') || name.contains("::<");
+        let header = outline_impl_header(name);
+        let compact_header = header.map(|header| {
+            let compact = format!("impl{}", compact_header(header));
+            let suffix = format!("::{compact}");
+            (compact, suffix)
+        });
+        Self {
+            name,
+            rust_suffix: format!("::{name}"),
+            python_suffix: format!(".{name}"),
+            impl_request,
+            trait_request,
+            compact_header,
+            identifiers: if impl_request || trait_request {
+                identifier_tokens(header.unwrap_or(name)).collect()
+            } else {
+                Default::default()
+            },
+            leaf: name.rsplit([':', '.']).next().unwrap_or(name),
+        }
+    }
+
+    fn direct(&self, item: &CodeItem) -> bool {
+        (item.kind != "impl" || self.impl_request)
+            && ((item.kind != "impl" && item.name == self.name)
+                || item.qualified_name == self.name
+                || item.qualified_name.ends_with(&self.rust_suffix)
+                || item.qualified_name.ends_with(&self.python_suffix))
+    }
+
+    // Type::method without the trait owner, or an impl with its full source header.
+    fn alias(&self, item: &CodeItem) -> bool {
+        (self.name.contains("::") && item.trait_method_alias.as_ref().is_some_and(
+            |alias| alias == self.name || alias.ends_with(&self.rust_suffix),
+        )) || (item.kind == "impl" && self.compact_header.as_ref().is_some_and(|(header, suffix)| {
+            let qualified = compact_header(&item.qualified_name);
+            qualified == *header || qualified.ends_with(suffix)
+        }))
+    }
+
+    // Diagnostic only; not an executable alias.
+    fn similar_header(&self, item: &CodeItem) -> bool {
+        if self.identifiers.is_empty() || self.impl_request != (item.kind == "impl")
+            || (!self.impl_request && !self.trait_request)
+            || self.name.contains(" for ") != item.qualified_name.contains(" for ")
+            || self.name.contains(" as ") != item.qualified_name.contains(" as ")
+            || (!self.impl_request && self.name.rsplit("::").next() != Some(item.name.as_str()))
+        {
+            return false;
+        }
+        let candidate = identifier_tokens(&item.qualified_name)
+            .collect::<std::collections::BTreeSet<_>>();
+        self.identifiers.is_subset(&candidate)
+    }
+}
+
+fn compact_header(text: &str) -> String {
+    text.split_whitespace().collect()
+}
+
+/// Parse the bounds and where clause out of a source-style impl spelling.
+/// A where token must be separated from the type rather than embedded in it.
+fn outline_impl_header(name: &str) -> Option<&str> {
     let mut rest = name.trim().strip_prefix("impl")?;
+    if !rest.starts_with('<') && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    rest = rest.trim_start();
     if let Some(parameters) = rest.strip_prefix('<') {
         let (mut depth, mut previous, mut end) = (1_usize, ' ', None);
         for (index, ch) in parameters.char_indices() {
             match ch {
                 '<' => depth += 1,
-                // `->` in a closure bound is not a closing bracket.
                 '>' if previous != '-' => {
                     depth -= 1;
                     if depth == 0 {
@@ -186,75 +261,44 @@ fn outline_impl_spelling(name: &str) -> Option<String> {
             previous = ch;
         }
         rest = &parameters[end? + 1..];
-    } else if !rest.starts_with(char::is_whitespace) {
-        return None;
     }
-    let header = rest
-        .split(" where ")
-        .next()?
-        .trim()
-        .trim_end_matches('{')
-        .trim();
-    let spelled = format!("impl {header}");
-    (!header.is_empty() && spelled != name).then_some(spelled)
+    let where_start = rest.match_indices("where").find_map(|(index, token)| {
+        let before = rest[..index].chars().next_back();
+        let after = rest[index + token.len()..].chars().next();
+        let identifier = |ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '#');
+        (before.is_some_and(|ch| !identifier(ch))
+            && after.is_none_or(|ch| !identifier(ch)))
+            .then_some(index)
+    });
+    let header = rest[..where_start.unwrap_or(rest.len())].trim().trim_end_matches('{').trim();
+    (!header.is_empty()).then_some(header)
 }
 
-fn same_impl_header(qualified_name: &str, header: &str) -> bool {
-    let compact = |text: &str| text.split_whitespace().collect::<String>();
-    let (qualified_name, header) = (compact(qualified_name), compact(header));
-    qualified_name == header || qualified_name.ends_with(&format!("::{header}"))
+fn excerpt(text: &str) -> &str {
+    &text[..text.floor_char_boundary(text.len().min(96))]
+}
+
+fn display_symbol(name: &str) -> String {
+    let prefix = excerpt(name);
+    let omitted = if prefix.len() < name.len() { "…" } else { "" };
+    format!("{prefix:?}{omitted}")
 }
 
 fn ambiguous_symbol(name: &str) -> ReadToolOutputError {
     ReadToolOutputError::InvalidRange(format!(
-        "symbol {name:?} is ambiguous; use a qualified name such as Type::method or <Type as Trait>::method (Python: Class.method), or enclosing with a known line"
+        "symbol {} is ambiguous; use a qualified name such as Type::method or <Type as Trait>::method (Python: Class.method), or enclosing with a known line",
+        display_symbol(name),
     ))
 }
 
-/// A trait method named `Type::method`, or an impl named by its source header,
-/// when exactly one item answers. Several answers are ambiguous.
-fn unique_alias<'a>(
-    items: &'a [CodeItem],
-    name: &str,
-) -> Result<Option<&'a CodeItem>, ReadToolOutputError> {
-    let header = outline_impl_spelling(name);
-    let mut aliases = items.iter().filter(|item| {
-        trait_method_candidate(item, name)
-            || header.as_deref().is_some_and(|header| {
-                item.kind == "impl" && same_impl_header(&item.qualified_name, header)
-            })
-    });
-    match (aliases.next(), aliases.next()) {
-        (Some(item), None) => Ok(Some(item)),
-        (Some(_), Some(_)) => Err(ambiguous_symbol(name)),
-        (None, _) => Ok(None),
-    }
+// A scan can stop early, but a stopped scan can never prove uniqueness or absence.
+fn within_deadline(items: &[CodeItem], deadline: Instant) -> impl Iterator<Item = &CodeItem> {
+    items.iter().enumerate().take_while(move |(index, _)| {
+        index % 128 != 0 || Instant::now() < deadline
+    }).map(|(_, item)| item)
 }
 
-// Diagnostic-only repair for impl and <Type as Trait> requests whose paths or
-// generic arguments differ from the source header, which the caller cannot
-// know before reading the file. Never an executable selector.
-fn header_spelling_candidate(item: &CodeItem, name: &str) -> bool {
-    let header = outline_impl_spelling(name);
-    let name = header.as_deref().unwrap_or(name);
-    let impl_request = name.starts_with("impl ") || name.contains("::impl ");
-    let trait_request = name.starts_with('<') || name.contains("::<");
-    if !(impl_request || trait_request) || impl_request != (item.kind == "impl") {
-        return false;
-    }
-    let identifiers = |text: &str| {
-        text.split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
-            .filter(|token| !token.is_empty() && !matches!(*token, "impl" | "for" | "as"))
-            .map(str::to_owned)
-            .collect::<std::collections::BTreeSet<_>>()
-    };
-    let requested = identifiers(name);
-    !requested.is_empty()
-        && requested.is_subset(&identifiers(&item.qualified_name))
-        && name.contains(" for ") == item.qualified_name.contains(" for ")
-        && name.contains(" as ") == item.qualified_name.contains(" as ")
-        && (impl_request || name.rsplit("::").next() == Some(item.name.as_str()))
-}
+const PARSE_LIMIT_MESSAGE: &str = "symbol, enclosing and enclosing search require .rs or .py; sections also support .md and .markdown. Parsing and selection must finish within the time limit; use lines or ordinary search otherwise";
 
 pub fn resolve_batch(
     path: &str,
@@ -268,290 +312,384 @@ pub fn resolve_batch(
     let Some(selectors) = selectors else {
         return (None, Vec::new(), Vec::new());
     };
-    let needs_items = selectors.iter().any(|selector| {
-        matches!(
-            selector,
-            FileSelector::Structure(
-                StructureSelector::Symbol { .. }
-                    | StructureSelector::Enclosing { .. }
-            ) | FileSelector::Exact(
-                ToolOutputSelector::Section { .. }
-                    | ToolOutputSelector::Search {
-                        enclosing: true,
-                        ..
-                    }
-            )
-        )
-    });
-    let parsed = needs_items
-        .then(|| {
-            std::str::from_utf8(&canonical.bytes)
-                .ok()
-                .and_then(|source| {
-                    parsed_source(path, source, &canonical.sha256)
-                })
-        })
-        .flatten();
-    let parse_complete = parsed.as_ref().is_some_and(|(_, complete)| *complete);
-    let items = parsed.map(|(items, _)| items);
-    if let Some(items) = &items {
-        canonical.sections = code_sections::sections(items);
-        for section in &mut canonical.sections {
-            if let Some(value) = section.value.as_mut() {
-                value["parse_complete"] = parse_complete.into();
-                if !parse_complete {
-                    value["warning"] = "Parser recovery omitted unindexed syntax; use exact bytes or lines for full source coverage.".into();
-                    value["fallback"] = serde_json::json!({"kind":"bytes", "start":0, "end":canonical.exact_bytes});
-                }
-            }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let needs_items = selectors.iter().any(needs_structure);
+    let needs_sections = selectors.iter().any(|selector| matches!(
+        selector, FileSelector::Exact(ToolOutputSelector::Section { .. } |
+            ToolOutputSelector::Search { enclosing: true, .. })
+    ));
+    let needs_outline = selectors.iter().any(|selector| matches!(
+        selector, FileSelector::Exact(ToolOutputSelector::Section { id }) if is_outline(id)
+    ));
+    let source = needs_items.then(|| std::str::from_utf8(&canonical.bytes).ok()).flatten();
+    let parsed = source.and_then(|source| parsed_source(path, source, &canonical.sha256, deadline));
+    let parse_complete = parsed.as_ref().map(|(_, complete)| *complete);
+    let items = parsed.as_ref().map(|(items, _)| items.as_ref());
+    let mut sections_ready = false;
+    let mut outline_ready = false;
+    let mut has_markdown = false;
+    if let Some(items) = items {
+        if needs_sections && let Some(sections) =
+            code_sections::item_sections(items, parse_complete == Some(true), deadline)
+        {
+            canonical.sections = sections;
+            sections_ready = true;
         }
-    }
-    let markdown = selectors.iter().any(|selector| matches!(selector,
-        FileSelector::Exact(ToolOutputSelector::Section { .. })))
-        .then(|| std::str::from_utf8(&canonical.bytes).ok().and_then(|source|
-            markdown_sections::sections(path, source, &canonical.sha256,
-                Instant::now() + Duration::from_secs(2))))
-        .flatten();
-    let has_markdown = markdown.is_some();
-    if let Some(sections) = markdown {
+        if needs_outline && sections_ready && let Some(outline) =
+            annotated_outline(items, parse_complete == Some(true), canonical.exact_bytes, deadline)
+        {
+            canonical.sections.extend(outline);
+            outline_ready = true;
+        }
+    } else if needs_sections && let Some(sections) = source.and_then(|source|
+        markdown_sections::sections(path, source, &canonical.sha256, deadline, needs_outline))
+    {
         canonical.sections = sections;
+        has_markdown = true;
+        sections_ready = true;
+        outline_ready = needs_outline;
     }
+
+    if (items.is_some() || has_markdown) && !outline_ready {
+        // Authenticated snapshot recovery may ask for an outline or enclosing
+        // search later. Persist the parse locator, not every unrequested row.
+        canonical.sections.push(codex_tools::ToolProjectionSection {
+            id: DEFERRED_STRUCTURE.into(),
+            value: Some(serde_json::json!({"path":path, "markdown":has_markdown})),
+            exact_bytes: 0,
+            inclusion: codex_tools::ToolProjectionInclusion::Directory,
+            canonical_range: None,
+            children: Vec::new(),
+            recovery_chunk_bytes: None,
+        });
+    }
+
     let mut resolved = Vec::new();
     let mut failures = Vec::new();
     let mut bindings = Vec::new();
+    // All failure identities are preserved by index. Optional candidates and
+    // excerpts share a separate byte allowance across the entire batch.
+    let mut diagnostic_bytes = 16 * 1024;
+    let mut import_bytes = 1024 * 1024;
     for (index, selector) in selectors.into_iter().enumerate() {
-        let requires_items = matches!(
-            &selector,
-            FileSelector::Structure(
-                StructureSelector::Symbol { .. }
-                    | StructureSelector::Enclosing { .. }
-            ) | FileSelector::Exact(
-                ToolOutputSelector::Section { .. }
-                    | ToolOutputSelector::Search {
-                        enclosing: true,
-                        ..
-                    }
-            )
-        );
-        let markdown_section = has_markdown && matches!(&selector,
-            FileSelector::Exact(ToolOutputSelector::Section { .. }));
-        let result = if requires_items && items.is_none() && !markdown_section {
-            Err(ReadToolOutputError::InvalidRange("symbol, enclosing and enclosing search require .rs or .py; sections also support .md and .markdown. Parsing must finish within the time limit; use lines or ordinary search otherwise".into()))
+        let request = match &selector {
+            FileSelector::Structure(StructureSelector::Symbol { name })
+                if items.is_some() && Instant::now() < deadline =>
+                Some(SymbolRequest::new(name)),
+            _ => None,
+        };
+        let available = match &selector {
+            FileSelector::Exact(ToolOutputSelector::Section { id }) =>
+                sections_ready && (!is_outline(id) || outline_ready),
+            FileSelector::Exact(ToolOutputSelector::Search { enclosing: true, .. }) =>
+                sections_ready && !has_markdown,
+            FileSelector::Structure(_) => items.is_some() && Instant::now() < deadline,
+            _ => true,
+        };
+        let result = if available {
+            resolve_item(items.unwrap_or_default(), &selector, request.as_ref(), deadline)
         } else {
-            resolve_item(items.as_deref().unwrap_or_default(), selector.clone())
+            Err(ReadToolOutputError::InvalidRange(PARSE_LIMIT_MESSAGE.into()))
         };
         match result {
             Ok((resolved_selector, item)) => {
-                if matches!(
-                    &selector,
-                    FileSelector::Structure(
-                        StructureSelector::Symbol { .. } | StructureSelector::Enclosing { .. }
-                    )
-                ) {
+                if let Some(item) = item {
                     let mut binding = serde_json::json!({"selector_index":index,
-                        "resolved_selectors":[resolved_selector]});
-                    // A bare name or line otherwise arrives without its owner.
-                    // Parser-derived identity, like failure candidates; not type resolution.
-                    if let Some(item) = item {
-                        if item.qualified_name.len() <= 1024 {
-                            binding["qualified_name"] = item.qualified_name.as_str().into();
-                        }
-                        binding["kind"] = item.kind.into();
-                        if item.syntax_error {
-                            binding["syntax_error"] = true.into();
-                        }
+                        "resolved_selectors":[resolved_selector], "kind":item.kind,
+                        "start_line":item.start_line, "end_line":item.end_line,
+                        "parse_complete":parse_complete == Some(true)});
+                    if item.qualified_name.len() <= 1024 {
+                        binding["qualified_name"] = item.qualified_name.as_str().into();
+                    }
+                    if item.syntax_error {
+                        binding["syntax_error"] = true.into();
                     }
                     bindings.push(binding);
                 }
                 resolved.push(resolved_selector);
             }
             Err(error) => {
-                // Enrichment failure must not suppress an executable search.
-                // Keep the error on the requested selector, alongside plain evidence.
-                match &selector {
-                    FileSelector::Exact(ToolOutputSelector::Search { .. }) => {
-                        if let FileSelector::Exact(mut search) = selector.clone() {
-                            if let ToolOutputSelector::Search { enclosing, .. } = &mut search {
-                                *enclosing = false;
-                            }
-                            resolved.push(search);
-                        }
-                    }
-                    _ => {}
-                }
-                let mut candidates = Vec::new();
-                let mut candidate_count = 0;
-                let mut imported = false;
-                let mut message_suffix: Option<&str> = None;
-                let mut elsewhere = None;
-                if let FileSelector::Structure(StructureSelector::Symbol { name }) = &selector {
-                    let mut matches = items
-                        .iter()
-                        .flat_map(|items| items.iter())
-                        .filter(|item| {
-                            symbol_matches(item, name)
-                                || trait_method_candidate(item, name)
-                                || header_spelling_candidate(item, name)
-                        })
-                        .collect::<Vec<_>>();
-                    // Diagnostic-only repair for a wrong owner: the item exists in this
-                    // file under another one. Like the trait alias, never executable.
-                    if matches.is_empty()
-                        && let Some((_, last)) =
-                            name.rsplit_once("::").or_else(|| name.rsplit_once('.'))
-                    {
-                        matches.extend(
-                            items
-                                .iter()
-                                .flat_map(|items| items.iter())
-                                .filter(|item| item.kind != "impl" && item.name == last),
-                        );
-                    }
-                    // Tokens may be path prefixes, renamed-away names or names in
-                    // another scope. Offer source evidence, not import resolution.
-                    if matches.is_empty() {
-                        let leaf = name.rsplit([':', '.']).next().unwrap_or(name);
-                        matches.extend(
-                            items.iter().flat_map(|items| items.iter()).filter(|item| {
-                                item.kind == "use"
-                                    && item
-                                        .signature
-                                        .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
-                                        .any(|token| token == leaf)
-                            }),
-                        );
-                        imported = !matches.is_empty();
-                    }
-                    for item in matches {
-                        candidate_count += 1;
-                        let identity = if item.kind == "use" {
-                            &item.signature
-                        } else {
-                            &item.qualified_name
-                        };
-                        if candidates.len() < 8 && identity.len() <= 1024 {
-                            candidates.push(serde_json::json!({"qualified_name":identity,
-                                "selector":{"kind":"lines", "start":item.start_line, "end":item.end_line}}));
-                        }
-                    }
-                    // This index covers selected declarations, not every symbol.
-                    if candidate_count == 0 && items.is_some() {
-                        if name.eq_ignore_ascii_case("outline") {
-                            // Recorded sessions asked for the item listing as a
-                            // symbol. Every parsed snapshot has the outline section.
-                            candidate_count += 1;
-                            candidates.push(serde_json::json!({"qualified_name":"outline",
-                                "selector":{"kind":"section", "id":"outline"}}));
-                            message_suffix = Some(
-                                " The outline is a section, not a symbol: the candidate {\"kind\":\"section\",\"id\":\"outline\"} lists this file's items.",
-                            );
-                        } else {
-                            let leaf = name.rsplit([':', '.']).next().unwrap_or(name);
-                            elsewhere = Some(format!(
-                                " No matching indexed item for {leaf:?} in this snapshot. Assignments, fields, variants and generated items may not be indexed. Use fixed-string search or lines on this retained snapshot; widen the search if needed."
-                            ));
-                        }
-                    }
-                } else if let FileSelector::Structure(StructureSelector::Enclosing { line }) =
-                    &selector
+                if let FileSelector::Exact(mut search @ ToolOutputSelector::Search { .. }) =
+                    selector.clone()
                 {
-                    // A failed enclosing lookup otherwise dead-ends with an empty
-                    // candidate list, forcing a raw-line guess. Offer the items
-                    // nearest the requested line as exact line selectors. These
-                    // are proximity suggestions, not resolved enclosure.
-                    let mut nearby = items
-                        .iter()
-                        .flat_map(|items| items.iter())
-                        .filter(|item| item.kind != "impl")
-                        .map(|item| {
-                            let distance = if *line < item.start_line {
-                                item.start_line - *line
-                            } else {
-                                (*line).saturating_sub(item.end_line)
-                            };
-                            (distance, item)
-                        })
-                        .collect::<Vec<_>>();
-                    nearby.sort_by_key(|(distance, item)| (*distance, item.start_line));
-                    for (_, item) in nearby {
-                        candidate_count += 1;
-                        if candidates.len() < 8 && item.qualified_name.len() <= 1024 {
-                            candidates.push(serde_json::json!({"qualified_name":item.qualified_name,
-                                "selector":{"kind":"lines", "start":item.start_line, "end":item.end_line}}));
-                        }
+                    // Enrichment failure must not suppress ordinary search.
+                    if let ToolOutputSelector::Search { enclosing, .. } = &mut search {
+                        *enclosing = false;
                     }
-                    if !candidates.is_empty() {
-                        message_suffix = Some(
-                            " The candidates are the code items nearest the requested line, offered as exact line selectors. Proximity does not establish enclosure; confirm the owner before relying on one.",
-                        );
-                    }
+                    resolved.push(search);
                 }
                 let mut message = error.for_model();
-                if imported {
-                    message.push_str(" The candidates are lexical token matches in use declarations, not resolved imports or re-exports. Check aliases, scope and cfg before following a possible owner; no definition or reference relationship is established.");
+                let (mut candidates, candidate_count) = if let Some(items) = items
+                    && diagnostic_bytes > 0 && Instant::now() < deadline
+                {
+                    lookup_candidates(items, request.as_ref(), &selector, source.unwrap_or_default(),
+                        &mut import_bytes, deadline, &mut message)
+                } else {
+                    (Vec::new(), 0)
+                };
+                if parse_complete == Some(false) {
+                    message.push_str(" The parser recovered only part of this source; use exact bytes or lines for complete coverage.");
                 }
-                if let Some(suffix) = message_suffix {
-                    message.push_str(suffix);
+                let (mut echoed, mut selector_excerpt) = match &selector {
+                    FileSelector::Structure(StructureSelector::Symbol { name }) =>
+                        (serde_json::json!({"kind":"symbol", "name":excerpt(name)}),
+                         name.len() > excerpt(name).len()),
+                    FileSelector::Exact(ToolOutputSelector::Section { id }) =>
+                        (serde_json::json!({"kind":"section", "id":excerpt(id)}),
+                         id.len() > excerpt(id).len()),
+                    FileSelector::Exact(ToolOutputSelector::Search { query, .. })
+                        if query.len() > excerpt(query).len() =>
+                            (serde_json::json!({"kind":"search", "query":excerpt(query)}), true),
+                    other => (serde_json::json!(other), false),
+                };
+                let echo_bytes = serde_json::to_vec(&echoed).map_or(usize::MAX, |bytes| bytes.len());
+                if let Some(remaining) = diagnostic_bytes.checked_sub(echo_bytes) {
+                    diagnostic_bytes = remaining;
+                } else {
+                    echoed = serde_json::json!({"kind": echoed["kind"]});
+                    selector_excerpt = true;
                 }
-                if let Some(elsewhere) = &elsewhere {
-                    message.push_str(elsewhere);
+                let mut failure = serde_json::json!({"selector_index":index, "selector":echoed,
+                    "status":"invalid_selector", "complete":false,
+                    "message":"Structural lookup failed; use the original selector index to retry.",
+                    "source_sha256":canonical.sha256, "candidates":[],
+                    "omitted_candidates":candidate_count,
+                    "parse_complete":parse_complete == Some(true)});
+                if selector_excerpt {
+                    failure["selector_excerpt"] = true.into();
                 }
-                failures.push(
-                    serde_json::json!({"selector_index":index, "selector":selector,
-                    "status":"invalid_selector", "complete":false, "message":message,
-                    "source_sha256":canonical.sha256, "candidates":candidates,
-                    "omitted_candidates":candidate_count - candidates.len()}),
-                );
+                let charge = |value: &serde_json::Value, budget: &mut usize| {
+                    let size = serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len());
+                    if let Some(remaining) = budget.checked_sub(size.saturating_add(1)) {
+                        *budget = remaining;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                let detail = serde_json::Value::String(message);
+                if charge(&detail, &mut diagnostic_bytes) {
+                    failure["message"] = detail;
+                }
+                candidates.retain(|candidate| charge(candidate, &mut diagnostic_bytes));
+                failure["omitted_candidates"] = (candidate_count - candidates.len()).into();
+                failure["candidates"] = candidates.into();
+                failures.push(failure);
             }
         }
     }
     (Some(resolved), failures, bindings)
 }
 
-/// Resolve one selector and its optional symbol/enclosing item binding.
-fn resolve_item(
+pub(crate) const DEFERRED_STRUCTURE: &str = "_deferred_source_structure";
+
+/// Recreate only the requested metadata from authenticated retained bytes.
+/// This never visits the original path or trusts it as filesystem authority.
+pub(crate) fn deferred_sections(
+    path: &str,
+    markdown: bool,
+    snapshot: &[u8],
+    sha256: &str,
+    include_outline: bool,
+) -> Option<Vec<codex_tools::ToolProjectionSection>> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let source = std::str::from_utf8(snapshot).ok()?;
+    if markdown {
+        return markdown_sections::sections(path, source, sha256, deadline, include_outline);
+    }
+    let (items, complete) = parsed_source(path, source, sha256, deadline)?;
+    let mut sections = code_sections::item_sections(&items, complete, deadline)?;
+    if include_outline {
+        sections.extend(annotated_outline(&items, complete, snapshot.len() as u64, deadline)?);
+    }
+    Some(sections)
+}
+
+fn annotated_outline(
     items: &[CodeItem],
-    selector: FileSelector,
-) -> Result<(ToolOutputSelector, Option<&CodeItem>), ReadToolOutputError> {
-    let error = |message: String| ReadToolOutputError::InvalidRange(message);
-    let structure = match selector {
-        FileSelector::Exact(selector) => return Ok((selector, None)),
-        FileSelector::Structure(structure) => structure,
-    };
-    let item = match structure {
-        StructureSelector::Symbol { name } => {
-            // A nested suffix must not obscure an exact qualified name.
-            // Bare names still require uniqueness across the whole file.
-            let exact =
-                (name.contains("::") || name.contains('.') || name.starts_with("impl "))
-                    && items
-                        .iter()
-                        .any(|item| item.qualified_name == name && symbol_matches(item, &name));
-            let mut matches = items.iter().filter(|item| {
-                symbol_matches(item, &name) && (!exact || item.qualified_name == name)
-            });
-            let first = matches.next();
-            if first.is_some() && matches.next().is_some() {
-                return Err(ambiguous_symbol(&name));
-            }
-            match first {
-                Some(item) => item,
-                None => unique_alias(items, &name)?.ok_or_else(|| {
-                    error(format!(
-                        "symbol {name:?} not found (macros are not expanded)"
-                    ))
-                })?,
+    parse_complete: bool,
+    exact_bytes: u64,
+    deadline: Instant,
+) -> Option<Vec<codex_tools::ToolProjectionSection>> {
+    let mut outline = code_sections::code_outline_sections(items, deadline)?;
+    for section in &mut outline {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        if let Some(value) = section.value.as_mut() {
+            value["parse_complete"] = parse_complete.into();
+            if !parse_complete {
+                value["warning"] = "Parser recovery omitted unindexed syntax; use exact bytes or lines for full source coverage.".into();
+                value["fallback"] = serde_json::json!({"kind":"bytes", "start":0, "end":exact_bytes});
             }
         }
-        StructureSelector::Enclosing { line } => enclosing(items, line)?,
-    };
-    Ok((
-        ToolOutputSelector::Lines {
-            start: item.start_line,
-            end: item.end_line,
-        },
-        Some(item),
+    }
+    Some(outline)
+}
+
+pub(crate) fn is_outline(id: &str) -> bool {
+    id == "outline" || id.starts_with("outline:")
+}
+
+fn needs_structure(selector: &FileSelector) -> bool {
+    matches!(selector, FileSelector::Structure(_) | FileSelector::Exact(
+        ToolOutputSelector::Section { .. } | ToolOutputSelector::Search { enclosing: true, .. }
     ))
 }
 
+fn lookup_candidates(
+    items: &[CodeItem],
+    request: Option<&SymbolRequest<'_>>,
+    selector: &FileSelector,
+    source: &str,
+    import_bytes: &mut usize,
+    deadline: Instant,
+    message: &mut String,
+) -> (Vec<serde_json::Value>, usize) {
+    let mut candidates = Vec::new();
+    let mut count = 0;
+    let mut push = |item: &CodeItem| {
+        count += 1;
+        let identity = if item.kind == "use" { &item.signature } else { &item.qualified_name };
+        if candidates.len() < 8 && identity.len() <= 1024 {
+            candidates.push(serde_json::json!({"qualified_name":identity,
+                "selector":{"kind":"lines", "start":item.start_line, "end":item.end_line}}));
+        }
+    };
+    if let Some(request) = request {
+        let mut found = false;
+        for item in within_deadline(items, deadline).filter(|item|
+            request.direct(item) || request.alias(item) || request.similar_header(item))
+        {
+            found = true;
+            push(item);
+        }
+        if !found && let Some((_, last)) =
+            request.name.rsplit_once("::").or_else(|| request.name.rsplit_once('.'))
+        {
+            for item in within_deadline(items, deadline)
+                .filter(|item| item.kind != "impl" && item.name == last)
+            {
+                found = true;
+                push(item);
+            }
+        }
+        if !found {
+            let mut skipped = false;
+            for item in within_deadline(items, deadline).filter(|item| item.kind == "use") {
+                let Some(import) = source.get(item.start..item.end) else { continue };
+                if import.len() > *import_bytes {
+                    skipped = true;
+                    continue;
+                }
+                *import_bytes -= import.len();
+                if import.split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                    .any(|token| !token.is_empty() && token == request.leaf)
+                {
+                    found = true;
+                    push(item);
+                }
+            }
+            if found {
+                message.push_str(" Candidates are lexical token matches in use declarations, not resolved imports or re-exports. Check aliases, scope and cfg before following a possible owner.");
+            }
+            if skipped {
+                message.push_str(" Some imports exceeded the diagnostic scan budget; use fixed-string search for the name.");
+            }
+        }
+        if !found && Instant::now() < deadline {
+            if request.name.eq_ignore_ascii_case("outline") {
+                count += 1;
+                candidates.push(serde_json::json!({"qualified_name":"outline",
+                    "selector":{"kind":"section", "id":"outline"}}));
+                message.push_str(" Request the outline as a section, not a symbol.");
+            } else {
+                message.push_str(" Assignments, fields, variants and generated items may not be indexed. Use fixed-string search or lines for exact source.");
+            }
+        }
+    } else if let FileSelector::Structure(StructureSelector::Enclosing { line }) = selector {
+        let mut nearest = Vec::with_capacity(8);
+        for item in within_deadline(items, deadline).filter(|item| item.kind != "impl") {
+            count += 1;
+            if item.qualified_name.len() > 1024 {
+                continue;
+            }
+            let distance = item.start_line.saturating_sub(*line).max(line.saturating_sub(item.end_line));
+            let key = (distance, item.start_line);
+            let at = nearest.partition_point(|(other_key, _)| *other_key <= key);
+            if at < 8 {
+                if nearest.len() == 8 {
+                    nearest.pop();
+                }
+                nearest.insert(at, (key, item));
+            }
+        }
+        candidates.extend(nearest.into_iter().map(|(_, item)| serde_json::json!({
+            "qualified_name":item.qualified_name,
+            "selector":{"kind":"lines","start":item.start_line,"end":item.end_line}
+        })));
+        if !candidates.is_empty() {
+            message.push_str(" Candidates are nearby code items, not verified enclosures.");
+        }
+    }
+    if Instant::now() >= deadline {
+        message.push_str(" Candidate search stopped at the structural deadline.");
+    }
+    (candidates, count)
+}
 
+/// Resolve one selector and its optional symbol/enclosing item binding.
+fn resolve_item<'a>(
+    items: &'a [CodeItem],
+    selector: &FileSelector,
+    request: Option<&SymbolRequest<'_>>,
+    deadline: Instant,
+) -> Result<(ToolOutputSelector, Option<&'a CodeItem>), ReadToolOutputError> {
+    let item = match selector {
+        FileSelector::Exact(selector) => return Ok((selector.clone(), None)),
+        FileSelector::Structure(StructureSelector::Enclosing { line }) =>
+            enclosing(items, *line, deadline)?,
+        FileSelector::Structure(StructureSelector::Symbol { .. }) => {
+            let request = request.ok_or_else(lookup_timeout)?;
+            // An exact qualified name outranks a suffix match; bare names
+            // still require uniqueness across the entire index.
+            let qualified = request.name.contains("::") || request.name.contains('.')
+                || request.impl_request;
+            let mut exact = None;
+            let mut exact_ambiguous = false;
+            let mut first = None;
+            let mut ambiguous = false;
+            for item in within_deadline(items, deadline).filter(|item| request.direct(item)) {
+                if qualified && item.qualified_name == request.name {
+                    exact_ambiguous |= exact.replace(item).is_some();
+                }
+                ambiguous |= first.replace(item).is_some();
+            }
+            if Instant::now() >= deadline {
+                return Err(lookup_timeout());
+            }
+            if let Some(exact) = exact {
+                if exact_ambiguous { return Err(ambiguous_symbol(request.name)); }
+                exact
+            } else if let Some(first) = first {
+                if ambiguous { return Err(ambiguous_symbol(request.name)); }
+                first
+            } else {
+                let mut aliases = within_deadline(items, deadline).filter(|item| request.alias(item));
+                let first = aliases.next();
+                if aliases.next().is_some() { return Err(ambiguous_symbol(request.name)); }
+                if Instant::now() >= deadline { return Err(lookup_timeout()); }
+                first.ok_or_else(|| ReadToolOutputError::InvalidRange(
+                    format!("symbol {} not found (macros are not expanded)", display_symbol(request.name))))?
+            }
+        }
+    };
+    if Instant::now() >= deadline {
+        return Err(lookup_timeout());
+    }
+    Ok((ToolOutputSelector::Bytes { start: item.start as u64, end: item.end as u64 }, Some(item)))
+}
+
+fn lookup_timeout() -> ReadToolOutputError {
+    ReadToolOutputError::InvalidRange(PARSE_LIMIT_MESSAGE.into())
+}

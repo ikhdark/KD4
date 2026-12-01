@@ -269,16 +269,17 @@ fn standalone_install_method(
     codex_home: Option<&Path>,
     package_layout: Option<&CodexPackageLayout>,
 ) -> Option<InstallMethod> {
-    let canonical_codex_home = canonical_absolute_path(codex_home?)?;
+    let releases_root = codex_home?
+        .join("packages")
+        .join(STANDALONE_PACKAGES_DIRNAME)
+        .join(RELEASES_DIRNAME);
+    // Resolve links and junctions in the installer path before comparing identities.
+    let releases_root = canonical_absolute_path(&releases_root)?;
     let release_dir = if let Some(package_layout) = package_layout {
         package_layout.package_dir.clone()
     } else {
         canonical_absolute_path(exe_path)?.parent()?
     };
-    let releases_root = canonical_codex_home
-        .join("packages")
-        .join(STANDALONE_PACKAGES_DIRNAME)
-        .join(RELEASES_DIRNAME);
     // Only immediate release children belong to the installer. A nested helper
     // or an unrelated executable in the releases root is not an update target.
     if release_dir.parent().as_ref() != Some(&releases_root) {

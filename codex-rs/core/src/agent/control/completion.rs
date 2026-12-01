@@ -12,10 +12,12 @@ use codex_agent_task_store::StoreResult;
 use codex_protocol::AgentPath;
 use codex_protocol::ThreadId;
 use codex_protocol::timing::observations;
+use futures::StreamExt;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -57,29 +59,30 @@ impl AgentControl {
         let store = coordinator.store().ok_or_else(|| {
             StoreError::InvalidAssignment("completion wait task store is unavailable".into())
         })?;
-        let bindings = coordinator.bindings_for_recovery();
         let prefix = format!("{caller}/");
-        let mut seen = HashSet::new();
-        let mut pending = Vec::new();
-        for child in children {
-            if !seen.insert(*child) {
-                continue;
+        let selected = children.iter().copied().collect::<HashSet<_>>();
+        let mut bindings = HashMap::with_capacity(selected.len());
+        for binding in coordinator.bindings_for_threads(&selected) {
+            if binding.root_session_id == root
+                && binding.agent_path.starts_with(&prefix)
+                && let Some(id) = binding.thread_id.as_deref().and_then(|id| ThreadId::try_from(id).ok())
+            {
+                bindings.entry(id).or_insert(binding);
             }
-            let id = child.to_string();
-            let binding = bindings
-                .iter()
-                .find(|binding| {
-                    binding.thread_id.as_deref() == Some(id.as_str())
-                        && binding.root_session_id == root
-                        && binding.agent_path.starts_with(&prefix)
-                })
-                .ok_or_else(|| {
+        }
+        let mut seen = HashSet::with_capacity(selected.len());
+        let pending = children
+            .iter()
+            .filter(|child| seen.insert(**child))
+            .map(|child| {
+                // Preserve the caller's order for Any and result envelopes.
+                bindings.remove(child).ok_or_else(|| {
                     StoreError::InvalidAssignment(format!(
                         "completion target {child} is not a bound descendant of {caller}"
                     ))
-                })?;
-            pending.push(binding.clone());
-        }
+                })
+            })
+            .collect::<StoreResult<Vec<_>>>()?;
         if pending.is_empty() {
             return Err(StoreError::InvalidAssignment(
                 "completion targets cannot be empty".into(),
@@ -92,6 +95,8 @@ impl AgentControl {
             pending,
             acceptance: "not_evaluated",
         };
+        let mut completed = vec![false; result.pending.len()];
+        let mut remaining = completed.len();
         let work = async {
             // Snapshot before state inspection: events committed during inspection
             // are replayed by wait_for_wake_events, including before registration.
@@ -102,21 +107,35 @@ impl AgentControl {
                 .map(|binding| binding.assignment_id)
                 .collect::<HashSet<_>>();
             loop {
-                let mut index = 0;
-                while index < result.pending.len() {
-                    let binding = &result.pending[index];
-                    if !changed.contains(&binding.assignment_id) {
-                        index += 1;
-                        continue;
-                    }
-                    let (attempt, receipt) = store
-                        .get_agent_attempt(binding.assignment_id, binding.attempt_id)
-                        .await?;
-                    let join_state = match attempt.state {
-                        AttemptState::Active => {
-                            index += 1;
-                            continue;
+                // Read independent exact attempts concurrently, but consume
+                // them in target order. Dropping the stream cancels only these
+                // read futures and preserves every outcome already published.
+                let reads = result
+                    .pending
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, binding)| {
+                        !completed[*index] && changed.contains(&binding.assignment_id)
+                    })
+                    .map(|(index, binding)| (index, binding.assignment_id, binding.attempt_id))
+                    .collect::<Vec<_>>();
+                let reads = futures::stream::iter(reads)
+                    .map(|(index, assignment, attempt)| {
+                        let store = &store;
+                        async move {
+                            store
+                                .get_agent_attempt(assignment, attempt)
+                                .await
+                                .map(|(attempt, receipt)| (index, attempt, receipt))
                         }
+                    })
+                    .buffered(8);
+                tokio::pin!(reads);
+                while let Some(read) = reads.next().await {
+                    let (index, attempt, receipt) = read?;
+                    let binding = &result.pending[index];
+                    let join_state = match attempt.state {
+                        AttemptState::Active => continue,
                         AttemptState::Completed => observations::AgentJoinState::Completed,
                         AttemptState::NeedsMain => observations::AgentJoinState::NeedsMain,
                         AttemptState::Violated => observations::AgentJoinState::Violated,
@@ -152,16 +171,17 @@ impl AgentControl {
                             "assignment_id": binding.assignment_id, "attempt_id": binding.attempt_id
                         }}
                     }));
-                    // No await separates publication from removing the
-                    // obligation; cancellation keeps every partial outcome.
-                    result.pending.remove(index);
+                    // No await separates publication from resolving this
+                    // pending obligation. Partition once when the wait ends.
+                    completed[index] = true;
+                    remaining -= 1;
                     if matches!(mode, CompletionMode::Any) {
                         return Ok::<(), StoreError>(());
                     }
                 }
                 // Ready drains this scan without waiting for a second wake.
                 // Any already returned at the first terminal attempt.
-                if result.pending.is_empty()
+                if remaining == 0
                     || matches!(mode, CompletionMode::Ready) && !result.outcomes.is_empty()
                 {
                     return Ok::<(), StoreError>(());
@@ -172,7 +192,8 @@ impl AgentControl {
                     result
                         .pending
                         .iter()
-                        .map(|binding| binding.assignment_id)
+                        .zip(&completed)
+                        .filter_map(|(binding, done)| (!*done).then_some(binding.assignment_id))
                         .collect()
                 } else {
                     wake.updated_agents
@@ -194,6 +215,10 @@ impl AgentControl {
             _ = timeout => result.reason = "timed_out",
             outcome = work => outcome?,
         }
+        let mut completed = completed.into_iter();
+        result
+            .pending
+            .retain(|_| !completed.next().expect("one state per selected binding"));
         Ok(result)
     }
 }

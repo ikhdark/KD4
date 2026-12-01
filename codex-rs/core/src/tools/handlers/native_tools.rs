@@ -167,7 +167,7 @@ pub(crate) fn consolidate_native_tools(runtimes: &mut Vec<RegisteredTool>, defer
                     .push((operation, index));
             }
         }
-        for (namespace, members) in namespaces {
+        for (namespace, mut members) in namespaces {
             if members.len() < 2 {
                 continue;
             }
@@ -185,6 +185,9 @@ pub(crate) fn consolidate_native_tools(runtimes: &mut Vec<RegisteredTool>, defer
             {
                 continue;
             }
+            // Both input and output schemas use positional references. Keep
+            // their indices stable for equivalent registry memberships.
+            members.sort_by_key(|(operation, _)| *operation);
             let selected = members
                 .iter()
                 .map(|((operation, _), i)| (*operation, &runtimes[*i]))
@@ -293,7 +296,7 @@ impl NativeToolGroup {
             // shapes, or unknown when any operation has no output contract.
             // Use anyOf, not oneOf: valid operation outputs may overlap.
             output_schema: if outputs.len() == members.len() {
-                merge_output_schemas(outputs).map(Into::into)
+                Some(merge_output_schemas(outputs)?.into())
             } else {
                 None
             },
@@ -364,39 +367,66 @@ fn merge_output_schemas(schemas: Vec<Value>) -> Option<Value> {
     (!variants.is_empty()).then(|| json!({"anyOf": variants}))
 }
 
-// Rebase schema-position references only. Enum/default values are caller data,
-// not schema trees; never walk or rewrite them.
+// Rebase references only in schema positions. Data and annotation values can
+// contain objects spelled like schemas but must remain unchanged. Unknown
+// vocabulary or resource identities keep the original tool contracts.
 fn relocate_schema(schema: &mut Value, prefix: &str) -> Option<()> {
     let Some(fields) = schema.as_object_mut() else {
         return schema.is_boolean().then_some(());
     };
-    if fields.contains_key("$id") || fields.contains_key("$anchor") {
-        return None;
-    }
-    if let Some(reference) = fields.get_mut("$ref") {
-        let original = reference.as_str()?;
-        if original != "#" && !original.starts_with("#/") {
-            return None;
-        }
-        *reference = json!(format!("{prefix}{}", &original[1..]));
-    }
-    for key in ["properties", "$defs", "definitions"] {
-        if let Some(children) = fields.get_mut(key) {
-            for child in children.as_object_mut()?.values_mut() {
-                relocate_schema(child, prefix)?;
+    for (key, value) in fields {
+        match key.as_str() {
+            "$ref" => {
+                let original = value.as_str()?;
+                if original != "#" && !original.starts_with("#/") {
+                    return None;
+                }
+                *value = json!(format!("{prefix}{}", &original[1..]));
             }
-        }
-    }
-    for key in ["anyOf", "oneOf", "allOf"] {
-        if let Some(children) = fields.get_mut(key) {
-            for child in children.as_array_mut()? {
-                relocate_schema(child, prefix)?;
+            "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas" => {
+                for child in value.as_object_mut()?.values_mut() {
+                    relocate_schema(child, prefix)?;
+                }
             }
-        }
-    }
-    for key in ["items", "additionalProperties"] {
-        if let Some(child) = fields.get_mut(key) {
-            relocate_schema(child, prefix)?;
+            "dependencies" => {
+                for child in value.as_object_mut()?.values_mut() {
+                    if !child.is_array() {
+                        relocate_schema(child, prefix)?;
+                    }
+                }
+            }
+            "anyOf" | "oneOf" | "allOf" | "prefixItems" => {
+                for child in value.as_array_mut()? {
+                    relocate_schema(child, prefix)?;
+                }
+            }
+            "items" if value.is_array() => {
+                for child in value.as_array_mut()? {
+                    relocate_schema(child, prefix)?;
+                }
+            }
+            "items"
+            | "additionalItems"
+            | "unevaluatedItems"
+            | "contains"
+            | "not"
+            | "if"
+            | "then"
+            | "else"
+            | "additionalProperties"
+            | "unevaluatedProperties"
+            | "propertyNames"
+            | "contentSchema" => relocate_schema(value, prefix)?,
+            "$comment" | "title" | "description" | "default" | "deprecated" | "readOnly"
+            | "writeOnly" | "examples" | "type" | "const" | "enum" | "multipleOf" | "maximum"
+            | "exclusiveMaximum" | "minimum" | "exclusiveMinimum" | "maxLength" | "minLength"
+            | "pattern" | "maxItems" | "minItems" | "uniqueItems" | "maxContains"
+            | "minContains" | "maxProperties" | "minProperties" | "required"
+            | "dependentRequired" | "format" | "contentEncoding" | "contentMediaType"
+            | "encrypted" => {}
+            // In particular, identities, explicit dialects and dynamic
+            // references cannot be moved by prefixing static pointers.
+            _ => return None,
         }
     }
     Some(())

@@ -27,6 +27,12 @@ const REMOTE_PLUGIN_INSTALL_METADATA_SCHEMA_VERSION: u8 = 1;
 // leading dot keeps them out of the plugin-name namespace, which never admits `.`.
 const INSTALL_TRANSACTION_PREFIX: &str = ".plugin-install-";
 const PLUGIN_INSTALL_METADATA_FILE: &str = ".codex-plugin-install.json";
+const MAX_PLUGIN_INSTALL_METADATA_BYTES: usize = 65_536;
+// A local source directory is the package, including dependencies and ordinary
+// dotfiles. Budget traversal rather than guessing which names are disposable.
+const MAX_LOCAL_PLUGIN_SOURCE_ENTRIES: usize = 100_000;
+const MAX_LOCAL_PLUGIN_SOURCE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_LOCAL_PLUGIN_SOURCE_DEPTH: usize = 128;
 
 /// Stored in the same publication as the plugin files, not a parallel cache registry.
 #[derive(Debug, Serialize, Deserialize)]
@@ -34,14 +40,57 @@ struct PluginInstallMetadata {
     publication_id: String,
     #[serde(default)]
     marketplace_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plugin_source_revision: Option<String>,
+}
+
+impl PluginInstallMetadata {
+    fn installation_identity(&self) -> Result<String, PluginStoreError> {
+        #[derive(Serialize)]
+        struct Publication<'a> {
+            publication_id: &'a str,
+            marketplace_source: Option<&'a str>,
+        }
+
+        // Acquisition provenance can advance for an identical tree. It is
+        // not part of the effective publication observed by skills or MCP.
+        serde_json::to_string(&Publication {
+            publication_id: &self.publication_id,
+            marketplace_source: self.marketplace_source.as_deref(),
+        })
+        .map_err(|err| PluginStoreError::Invalid(format!("invalid plugin installation identity: {err}")))
+    }
 }
 
 pub(crate) struct PluginReadLease {
     pub(crate) root: Option<AbsolutePathBuf>,
     pub(crate) installation_id: Option<String>,
-    pub(crate) marketplace_source: Option<String>,
+    marketplace_source: Option<String>,
+    plugin_source_revision: Option<String>,
     _entry_lock: fs::File,
 }
+
+impl PluginReadLease {
+    pub(crate) fn plugin_source_revision(&self) -> Option<&str> {
+        self.plugin_source_revision.as_deref()
+    }
+
+    pub(crate) fn matches_publication(&self, publication_id: &str) -> bool {
+        self.installation_id.as_deref()
+            .and_then(|record| serde_json::from_str::<PluginInstallMetadata>(record).ok())
+            .is_some_and(|record| record.publication_id == publication_id)
+    }
+
+    pub(crate) fn matches_marketplace_source(&self, expected: &str) -> bool {
+        self.marketplace_source.as_deref().is_some_and(|recorded| {
+            recorded == expected
+                || crate::marketplace_upgrade::recorded_git_marketplace_source_matches(
+                    recorded, expected,
+                )
+        })
+    }
+}
+
 const UNINSTALL_TRANSACTION_PREFIX: &str = ".plugin-uninstall-";
 
 /// Whether an entry beside plugin cache roots is reserved store state (a live transaction, or
@@ -72,12 +121,15 @@ pub(crate) struct PendingPluginInstall<G = ()> {
     target_root: PathBuf,
     staged_root: PathBuf,
     backup_root: Option<PathBuf>,
-    transaction_dir: Option<tempfile::TempDir>,
     committed: bool,
     published: bool,
     publication_id: String,
-    // Drop after staging cleanup, including rollback after configuration failure.
+    marketplace_source: Option<String>,
+    plugin_source_revision: Option<String>,
+    // Field drop follows the rollback Drop impl. Release entry ownership before
+    // recursive cleanup, just like the publication guard.
     _entry_lock: fs::File,
+    transaction_dir: Option<tempfile::TempDir>,
 }
 
 impl<G> PendingPluginInstall<G> {
@@ -86,16 +138,45 @@ impl<G> PendingPluginInstall<G> {
     }
 
     pub(crate) fn bind_marketplace_source(&mut self, source: &str) -> Result<(), PluginStoreError> {
-        let metadata = serde_json::to_vec(&PluginInstallMetadata {
-            publication_id: self.publication_id.clone(),
-            marketplace_source: Some(source.to_string()),
-        }).map_err(|err| PluginStoreError::Invalid(format!("failed to serialize plugin source identity: {err}")))?;
+        self.marketplace_source = Some(source.to_string());
+        self.persist_marketplace_provenance()
+    }
+
+    pub(crate) fn bind_marketplace_plugin_source_revision(
+        &mut self,
+        identity: &str,
+    ) -> Result<(), PluginStoreError> {
+        self.plugin_source_revision = Some(identity.to_string());
+        self.persist_marketplace_provenance()
+    }
+
+    fn persist_marketplace_provenance(&mut self) -> Result<(), PluginStoreError> {
+        let metadata = loop {
+            let bytes = serde_json::to_vec(&PluginInstallMetadata {
+                publication_id: self.publication_id.clone(),
+                marketplace_source: self.marketplace_source.clone(),
+                plugin_source_revision: self.plugin_source_revision.clone(),
+            })
+            .map_err(|err| PluginStoreError::Invalid(format!("failed to serialize plugin source identity: {err}")))?;
+            if bytes.len() <= MAX_PLUGIN_INSTALL_METADATA_BYTES {
+                break bytes;
+            }
+            // Acquisition proof is optional. Do not let it make an otherwise
+            // readable transaction fail or commit an unreadable publication.
+            if self.plugin_source_revision.take().is_none() {
+                return Err(PluginStoreError::Invalid("plugin installation identity is too large".to_string()));
+            }
+        };
         write_bytes_atomically(&self.target_root.join(PLUGIN_INSTALL_METADATA_FILE), &metadata)
             .map_err(|err| PluginStoreError::io("failed to bind plugin marketplace source", err))
     }
 
     pub(crate) fn commit(self) -> Result<PluginInstallResult, PluginStoreError> {
         self.commit_or_restore(|| {})
+    }
+
+    pub(crate) fn publication_id(&self) -> &str {
+        &self.publication_id
     }
 
     /// Commit like [`Self::commit`]. If the commit boundary fails, run
@@ -179,6 +260,29 @@ pub(crate) struct PendingPluginUninstall {
 impl PendingPluginUninstall {
     pub(crate) fn commit(mut self) {
         self.committed = true;
+    }
+
+    pub(crate) fn commit_with_retired_root(mut self) -> Option<RetiredPluginRoot> {
+        self.committed = true;
+        let base = self.backup_root.take()?;
+        let transaction_dir = self.transaction_dir.take()?;
+        Some(RetiredPluginRoot { base, _transaction_dir: transaction_dir })
+    }
+}
+
+pub(crate) struct RetiredPluginRoot {
+    base: PathBuf,
+    _transaction_dir: tempfile::TempDir,
+}
+
+impl RetiredPluginRoot {
+    pub(crate) fn active_root(&self) -> Option<AbsolutePathBuf> {
+        let version = active_plugin_version_in(&self.base)?;
+        AbsolutePathBuf::try_from(self.base.join(version)).ok()
+    }
+
+    pub(crate) fn remote_plugin_id(&self) -> Result<Option<String>, PluginStoreError> {
+        read_remote_plugin_install_metadata_at(&self.base.join(REMOTE_PLUGIN_INSTALL_METADATA_FILE))
     }
 }
 
@@ -343,14 +447,7 @@ impl PluginStore {
     }
 
     pub fn active_plugin_version(&self, plugin_id: &PluginId) -> Option<String> {
-        let entries = fs::read_dir(self.plugin_base_root(plugin_id).as_path()).ok()?;
-        select_active_plugin_version(entries.map(|entry| {
-            let entry = entry?;
-            if !entry.file_type()?.is_dir() {
-                return Ok(None);
-            }
-            Ok(entry.file_name().into_string().ok())
-        }))
+        active_plugin_version_in(self.plugin_base_root(plugin_id).as_path())
     }
 
     pub fn active_plugin_root(&self, plugin_id: &PluginId) -> Option<AbsolutePathBuf> {
@@ -375,13 +472,13 @@ impl PluginStore {
         let entry_lock = self.lock_committed_plugin(&base)?;
         let root = self.active_plugin_root(plugin_id);
         let metadata_path = base.join(PLUGIN_INSTALL_METADATA_FILE);
-        let installation_id = match fs::File::open(metadata_path.as_path()) {
+        let contents = match fs::File::open(metadata_path.as_path()) {
             Ok(file) => {
                 use std::io::Read;
                 let mut contents = String::new();
-                file.take(65537).read_to_string(&mut contents)
+                file.take(MAX_PLUGIN_INSTALL_METADATA_BYTES as u64 + 1).read_to_string(&mut contents)
                     .map_err(|err| PluginStoreError::io("failed to read plugin installation identity", err))?;
-                if contents.len() > 65536 {
+                if contents.len() > MAX_PLUGIN_INSTALL_METADATA_BYTES {
                     return Err(PluginStoreError::Invalid("plugin installation identity is too large".to_string()));
                 }
                 Some(contents)
@@ -389,16 +486,77 @@ impl PluginStore {
             Err(err) if err.kind() == io::ErrorKind::NotFound => None,
             Err(err) => return Err(PluginStoreError::io("failed to read plugin installation identity", err)),
         };
-        let metadata = installation_id.as_deref().map(serde_json::from_str::<PluginInstallMetadata>)
+        let metadata = contents.as_deref().map(serde_json::from_str::<PluginInstallMetadata>)
             .transpose().map_err(|err| PluginStoreError::Invalid(format!("invalid plugin installation identity: {err}")))?;
         if metadata.as_ref().is_some_and(|metadata| metadata.publication_id.is_empty()) {
             return Err(PluginStoreError::Invalid("empty plugin installation identity".to_string()));
         }
+        let installation_id = metadata.as_ref()
+            .map(PluginInstallMetadata::installation_identity)
+            .transpose()?;
+        let (marketplace_source, plugin_source_revision) = metadata
+            .map(|metadata| (metadata.marketplace_source, metadata.plugin_source_revision))
+            .unwrap_or_default();
         Ok(PluginReadLease {
             root, installation_id,
-            marketplace_source: metadata.and_then(|metadata| metadata.marketplace_source),
+            marketplace_source,
+            plugin_source_revision,
             _entry_lock: entry_lock,
         })
+    }
+
+    /// Backfill or advance artifact provenance after the caller compared the
+    /// staged and committed trees. A concurrent publication invalidates that
+    /// comparison, so never update a different installation's metadata.
+    pub(crate) fn record_plugin_source_revision_if_current(
+        &self,
+        plugin_id: &PluginId,
+        expected_installation: &str,
+        revision: &str,
+    ) -> Result<bool, PluginStoreError> {
+        use std::io::Read;
+
+        let base = self.plugin_base_root(plugin_id);
+        let _entry_lock = match try_lock_plugin_cache_entry(base.as_path()) {
+            Ok(lock) => lock,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+            Err(error) => return Err(PluginStoreError::io("failed to lock plugin provenance", error)),
+        };
+        if base.join(".codex-install-owner").as_path().try_exists()
+            .map_err(|err| PluginStoreError::io("failed to inspect plugin publication state", err))?
+        {
+            return Ok(false);
+        }
+        let path = base.join(PLUGIN_INSTALL_METADATA_FILE);
+        let mut current = Vec::new();
+        match fs::File::open(path.as_path()) {
+            Ok(file) => file.take(MAX_PLUGIN_INSTALL_METADATA_BYTES as u64 + 1)
+                .read_to_end(&mut current)
+                .map_err(|err| PluginStoreError::io("failed to recheck plugin provenance", err))?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(PluginStoreError::io("failed to open plugin provenance", error)),
+        };
+        if current.len() > MAX_PLUGIN_INSTALL_METADATA_BYTES {
+            return Ok(false);
+        }
+        let mut metadata: PluginInstallMetadata = serde_json::from_slice(&current)
+            .map_err(|err| PluginStoreError::Invalid(format!("invalid plugin provenance: {err}")))?;
+        if metadata.installation_identity()? != expected_installation {
+            return Ok(false);
+        }
+        if metadata.plugin_source_revision.as_deref() == Some(revision) {
+            return Ok(true);
+        }
+        metadata.plugin_source_revision = Some(revision.to_string());
+        let bytes = serde_json::to_vec(&metadata)
+            .map_err(|err| PluginStoreError::Invalid(format!("failed to serialize plugin provenance: {err}")))?;
+        // Keep the sidecar inside the bound enforced by read_plugin.
+        if bytes.len() > MAX_PLUGIN_INSTALL_METADATA_BYTES {
+            return Ok(false);
+        }
+        write_bytes_atomically(path.as_path(), &bytes)
+            .map_err(|err| PluginStoreError::io("failed to update plugin provenance", err))?;
+        Ok(true)
     }
 
     pub fn is_installed(&self, plugin_id: &PluginId) -> bool {
@@ -422,7 +580,7 @@ impl PluginStore {
     ) -> Option<String> {
         let _lease = self.lock_committed_plugin(&self.plugin_base_root(plugin_id)).ok()?;
         let version = self.active_plugin_version(plugin_id)?;
-        if let Some(stored_id) = self.remote_plugin_id(plugin_id).ok()?
+        if let Some(stored_id) = self.read_remote_plugin_install_metadata(plugin_id).ok()?
             && Some(stored_id.as_str()) != expected_remote_id
         {
             return None;
@@ -447,37 +605,15 @@ impl PluginStore {
         if !self.is_installed(plugin_id) {
             return Ok(None);
         }
+        self.read_remote_plugin_install_metadata(plugin_id)
+    }
+
+    fn read_remote_plugin_install_metadata(
+        &self,
+        plugin_id: &PluginId,
+    ) -> Result<Option<String>, PluginStoreError> {
         let path = self.remote_plugin_install_metadata_path(plugin_id);
-        let contents = match fs::read_to_string(path.as_path()) {
-            Ok(contents) => contents,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => {
-                return Err(PluginStoreError::io(
-                    "failed to read remote plugin install metadata",
-                    err,
-                ));
-            }
-        };
-        let metadata: RemotePluginInstallMetadata =
-            serde_json::from_str(&contents).map_err(|err| {
-                PluginStoreError::Invalid(format!(
-                    "failed to parse remote plugin install metadata: {err}"
-                ))
-            })?;
-        if metadata.schema_version != REMOTE_PLUGIN_INSTALL_METADATA_SCHEMA_VERSION {
-            return Err(PluginStoreError::Invalid(format!(
-                "unsupported remote plugin install metadata schema version: {}",
-                metadata.schema_version
-            )));
-        }
-        let remote_plugin_id = metadata.remote_plugin_id.trim();
-        if remote_plugin_id.is_empty() {
-            return Err(PluginStoreError::Invalid(
-                "invalid remote plugin install metadata: remote plugin id must not be blank"
-                    .to_string(),
-            ));
-        }
-        Ok(Some(remote_plugin_id.to_string()))
+        read_remote_plugin_install_metadata_at(path.as_path())
     }
 
     pub fn write_remote_plugin_id(
@@ -561,17 +697,22 @@ impl PluginStore {
         plugin_id: PluginId,
         plugin_version: String,
     ) -> Result<PendingPluginInstall, PluginStoreError> {
-        self.begin_install_with_version_and_publication_guard(
+        self.begin_install_with_version_and_manifest(
             source_path,
             plugin_id,
             plugin_version,
+            InstallManifest::OnDisk,
+            None,
             || Ok(()),
         )
     }
 
-    pub(crate) fn begin_install_with_version_and_publication_guard<G>(
+    /// Adopt an already validated, exclusively owned archive extraction. Local
+    /// and marketplace sources use the separate borrowing/copying path.
+    pub(crate) fn begin_install_from_extracted_bundle<G>(
         &self,
         source_path: AbsolutePathBuf,
+        extraction: tempfile::TempDir,
         plugin_id: PluginId,
         plugin_version: String,
         before_publication: impl FnOnce() -> Result<G, PluginStoreError>,
@@ -581,6 +722,7 @@ impl PluginStore {
             plugin_id,
             plugin_version,
             InstallManifest::OnDisk,
+            Some(extraction),
             before_publication,
         )
     }
@@ -598,6 +740,7 @@ impl PluginStore {
             plugin_id,
             plugin_version,
             InstallManifest::Fallback(manifest_contents),
+            None,
             || Ok(()),
         )
     }
@@ -615,6 +758,7 @@ impl PluginStore {
             plugin_id,
             plugin_version,
             manifest,
+            None,
             || Ok(()),
         )
     }
@@ -625,6 +769,7 @@ impl PluginStore {
         plugin_id: PluginId,
         plugin_version: String,
         manifest: InstallManifest<'_>,
+        extraction: Option<tempfile::TempDir>,
         before_publication: impl FnOnce() -> Result<G, PluginStoreError>,
     ) -> Result<PendingPluginInstall<G>, PluginStoreError> {
         if !source_path.as_path().is_dir() {
@@ -644,10 +789,12 @@ impl PluginStore {
         }
         validate_plugin_version_segment(&plugin_version).map_err(PluginStoreError::Invalid)?;
         let installed_path = self.plugin_root(&plugin_id, &plugin_version);
+        let target_root = self.plugin_base_root(&plugin_id);
         replace_plugin_root_atomically(
             source_path.as_path(),
-            self.plugin_base_root(&plugin_id).as_path(),
-            &plugin_version,
+            extraction,
+            self,
+            target_root.as_path(),
             manifest,
             PluginInstallResult {
                 plugin_id,
@@ -872,8 +1019,9 @@ fn open_plugin_cache_entry_lock(target_root: &Path) -> io::Result<fs::File> {
 
 fn replace_plugin_root_atomically<G>(
     source: &Path,
+    extraction: Option<tempfile::TempDir>,
+    store: &PluginStore,
     target_root: &Path,
-    plugin_version: &str,
     manifest: InstallManifest<'_>,
     result: PluginInstallResult,
     before_publication: impl FnOnce() -> Result<G, PluginStoreError>,
@@ -887,9 +1035,6 @@ fn replace_plugin_root_atomically<G>(
 
     fs::create_dir_all(parent)
         .map_err(|err| PluginStoreError::io("failed to create plugin cache directory", err))?;
-    let entry_lock = try_lock_plugin_cache_entry(target_root)
-        .map_err(|err| PluginStoreError::io("plugin cache entry is busy or unavailable", err))?;
-
     let staged_dir = tempfile::Builder::new()
         .prefix(INSTALL_TRANSACTION_PREFIX)
         .tempdir_in(parent)
@@ -898,6 +1043,31 @@ fn replace_plugin_root_atomically<G>(
         })?;
     let canonical_source = fs::canonicalize(source)
         .map_err(|err| PluginStoreError::io("failed to resolve plugin source", err))?;
+    let canonical_target = fs::canonicalize(parent)
+        .map_err(|err| PluginStoreError::io("failed to resolve plugin cache parent", err))?
+        .join(result.plugin_id.plugin_name());
+    // A source inside our own destination still needs exclusive authority
+    // during staging: another publisher could otherwise remove it mid-copy.
+    let lock_target = || {
+        try_lock_plugin_cache_entry(target_root)
+            .map_err(|err| PluginStoreError::io("plugin cache entry is busy or unavailable", err))
+    };
+    let self_install = canonical_source.starts_with(&canonical_target)
+        || source.starts_with(target_root)
+        || fs::canonicalize(target_root)
+            .is_ok_and(|target| canonical_source.starts_with(target));
+    let same_entry_lock = if self_install {
+        Some(lock_target()?)
+    } else {
+        None
+    };
+    let source_lease = if !self_install && extraction.is_none() {
+        cache_entry_containing_source(store, &canonical_source)?
+            .map(|entry| store.lock_committed_plugin(&entry))
+            .transpose()?
+    } else {
+        None
+    };
     let canonical_staging = fs::canonicalize(staged_dir.path())
         .map_err(|err| PluginStoreError::io("failed to resolve plugin staging directory", err))?;
     if canonical_staging.starts_with(&canonical_source) {
@@ -906,8 +1076,33 @@ fn replace_plugin_root_atomically<G>(
         ));
     }
     let staged_root = staged_dir.path().join("new-plugin-root");
-    let staged_version_root = staged_root.join(plugin_version);
-    copy_dir_recursive(source, &staged_version_root)?;
+    let staged_version_root = staged_root.join(&result.plugin_version);
+    if let Some(extraction) = extraction {
+        let extraction_root = fs::canonicalize(extraction.path()).map_err(|err| {
+            PluginStoreError::io("failed to resolve plugin extraction directory", err)
+        })?;
+        if canonical_source == extraction_root || !canonical_source.starts_with(&extraction_root) {
+            return Err(PluginStoreError::Invalid(
+                "plugin bundle source is not inside its owned extraction directory".to_string(),
+            ));
+        }
+        fs::create_dir(&staged_root)
+            .map_err(|err| PluginStoreError::io("failed to create plugin target directory", err))?;
+        match fs::rename(&canonical_source, &staged_version_root) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
+                // Archive extraction already applied its own entry/payload limits.
+                copy_dir_recursive(&canonical_source, &staged_version_root, None, 0)?;
+            }
+            Err(err) => {
+                return Err(PluginStoreError::io("failed to stage extracted plugin tree", err));
+            }
+        }
+    } else {
+        let mut budget = CopyBudget::default();
+        copy_dir_recursive(&canonical_source, &staged_version_root, Some(&mut budget), 0)?;
+    }
+    drop(source_lease);
     if let InstallManifest::Fallback(contents) = manifest {
         // Inject the generated manifest into Store's existing atomic copy so install does not
         // mutate the original source or require a second staging directory.
@@ -935,11 +1130,17 @@ fn replace_plugin_root_atomically<G>(
     let metadata = serde_json::to_vec(&PluginInstallMetadata {
         publication_id: publication_id.clone(),
         marketplace_source: None,
+        plugin_source_revision: None,
     }).map_err(|err| PluginStoreError::Invalid(format!("failed to serialize plugin installation identity: {err}")))?;
     fs::write(staged_root.join(PLUGIN_INSTALL_METADATA_FILE), metadata)
         .map_err(|err| PluginStoreError::io("failed to write plugin installation identity", err))?;
+    // Independent staging finishes before destination readers are excluded.
+    let entry_lock = match same_entry_lock {
+        Some(lock) => lock,
+        None => lock_target()?,
+    };
     // Downloads, extraction and source copying do not hold snapshot authority.
-    // Revalidate only after staging, while the per-entry lock is still owned.
+    // Revalidate only after staging, under the per-entry publication lock.
     let publication_guard = before_publication()?;
     let backup_root = target_root
         .exists()
@@ -955,11 +1156,13 @@ fn replace_plugin_root_atomically<G>(
         target_root: target_root.to_path_buf(),
         staged_root,
         backup_root,
-        transaction_dir: Some(staged_dir),
         committed: false,
         published: false,
         publication_id,
+        marketplace_source: None,
+        plugin_source_revision: None,
         _entry_lock: entry_lock,
+        transaction_dir: Some(staged_dir),
     };
     if let Err(err) = fs::rename(&transaction.staged_root, target_root) {
         return Err(PluginStoreError::io(
@@ -969,6 +1172,27 @@ fn replace_plugin_root_atomically<G>(
     }
     transaction.published = true;
     Ok(transaction)
+}
+
+fn cache_entry_containing_source(
+    store: &PluginStore,
+    canonical_source: &Path,
+) -> Result<Option<AbsolutePathBuf>, PluginStoreError> {
+    let canonical_cache = fs::canonicalize(store.root().as_path())
+        .map_err(|err| PluginStoreError::io("failed to resolve plugin cache root", err))?;
+    let Ok(relative) = canonical_source.strip_prefix(&canonical_cache) else {
+        return Ok(None);
+    };
+    let mut components = relative.components();
+    let (Some(marketplace), Some(plugin)) = (components.next(), components.next()) else {
+        return Ok(None);
+    };
+    if plugin.as_os_str().to_string_lossy().starts_with('.') {
+        return Ok(None);
+    }
+    AbsolutePathBuf::try_from(canonical_cache.join(marketplace).join(plugin))
+        .map(Some)
+        .map_err(|err| PluginStoreError::Invalid(format!("invalid cached plugin source: {err}")))
 }
 
 fn stage_plugin_uninstall(path: &Path) -> Result<PendingPluginUninstall, PluginStoreError> {
@@ -1016,27 +1240,68 @@ fn stage_plugin_uninstall(path: &Path) -> Result<PendingPluginUninstall, PluginS
     })
 }
 
+fn active_plugin_version_in(base: &Path) -> Option<String> {
+    let entries = fs::read_dir(base).ok()?;
+    select_active_plugin_version(entries.map(|entry| {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            return Ok(None);
+        }
+        Ok(entry.file_name().into_string().ok())
+    }))
+}
+
+fn read_remote_plugin_install_metadata_at(path: &Path) -> Result<Option<String>, PluginStoreError> {
+    let contents = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(PluginStoreError::io(
+                "failed to read remote plugin install metadata",
+                err,
+            ));
+        }
+    };
+    let metadata: RemotePluginInstallMetadata =
+        serde_json::from_str(&contents).map_err(|err| {
+            PluginStoreError::Invalid(format!(
+                "failed to parse remote plugin install metadata: {err}"
+            ))
+        })?;
+    if metadata.schema_version != REMOTE_PLUGIN_INSTALL_METADATA_SCHEMA_VERSION {
+        return Err(PluginStoreError::Invalid(format!(
+            "unsupported remote plugin install metadata schema version: {}",
+            metadata.schema_version
+        )));
+    }
+    let remote_plugin_id = metadata.remote_plugin_id.trim();
+    if remote_plugin_id.is_empty() {
+        return Err(PluginStoreError::Invalid(
+            "invalid remote plugin install metadata: remote plugin id must not be blank"
+                .to_string(),
+        ));
+    }
+    Ok(Some(remote_plugin_id.to_string()))
+}
+
 // Choose an active version only after successfully inspecting every directory entry.
 fn select_active_plugin_version(
     entries: impl IntoIterator<Item = io::Result<Option<String>>>,
 ) -> Option<String> {
-    let mut discovered_versions = Vec::new();
+    let mut selected: Option<String> = None;
     for entry in entries {
         if let Some(version) = entry.ok()?
             && validate_plugin_version_segment(&version).is_ok()
+            && (version == DEFAULT_PLUGIN_VERSION
+                || selected.as_deref().is_none_or(|previous| {
+                    previous != DEFAULT_PLUGIN_VERSION
+                        && compare_plugin_versions(&version, previous) == Ordering::Greater
+                }))
         {
-            discovered_versions.push(version);
+            selected = Some(version);
         }
     }
-    discovered_versions.sort_unstable_by(|left, right| compare_plugin_versions(left, right));
-    if discovered_versions
-        .iter()
-        .any(|version| version == DEFAULT_PLUGIN_VERSION)
-    {
-        Some(DEFAULT_PLUGIN_VERSION.to_string())
-    } else {
-        discovered_versions.pop()
-    }
+    selected
 }
 
 fn compare_plugin_versions(left: &str, right: &str) -> Ordering {
@@ -1048,7 +1313,28 @@ fn compare_plugin_versions(left: &str, right: &str) -> Ordering {
     }
 }
 
-fn copy_dir_recursive(source: &Path, target: &Path) -> Result<(), PluginStoreError> {
+#[derive(Default)]
+struct CopyBudget {
+    entries: usize,
+    bytes: u64,
+}
+
+fn local_copy_budget_exceeded(dimension: &str, limit: impl std::fmt::Display) -> PluginStoreError {
+    PluginStoreError::Invalid(format!("local plugin source exceeds {dimension} limit of {limit}"))
+}
+
+fn copy_dir_recursive(
+    source: &Path,
+    target: &Path,
+    mut budget: Option<&mut CopyBudget>,
+    depth: usize,
+) -> Result<(), PluginStoreError> {
+    if budget.is_some() && depth > MAX_LOCAL_PLUGIN_SOURCE_DEPTH {
+        return Err(local_copy_budget_exceeded(
+            "depth",
+            MAX_LOCAL_PLUGIN_SOURCE_DEPTH,
+        ));
+    }
     fs::create_dir_all(target)
         .map_err(|err| PluginStoreError::io("failed to create plugin target directory", err))?;
 
@@ -1057,6 +1343,15 @@ fn copy_dir_recursive(source: &Path, target: &Path) -> Result<(), PluginStoreErr
     {
         let entry =
             entry.map_err(|err| PluginStoreError::io("failed to enumerate plugin source", err))?;
+        if let Some(budget) = budget.as_deref_mut() {
+            if budget.entries == MAX_LOCAL_PLUGIN_SOURCE_ENTRIES {
+                return Err(local_copy_budget_exceeded(
+                    "entry count",
+                    MAX_LOCAL_PLUGIN_SOURCE_ENTRIES,
+                ));
+            }
+            budget.entries += 1;
+        }
         let source_path = entry.path();
         let target_path = target.join(entry.file_name());
         let file_type = entry
@@ -1064,10 +1359,34 @@ fn copy_dir_recursive(source: &Path, target: &Path) -> Result<(), PluginStoreErr
             .map_err(|err| PluginStoreError::io("failed to inspect plugin source entry", err))?;
 
         if file_type.is_dir() {
-            copy_dir_recursive(&source_path, &target_path)?;
+            copy_dir_recursive(&source_path, &target_path, budget.as_deref_mut(), depth + 1)?;
         } else if file_type.is_file() {
-            fs::copy(&source_path, &target_path)
+            if let Some(budget) = budget.as_deref_mut() {
+                let size = entry
+                    .metadata()
+                    .map_err(|err| PluginStoreError::io("failed to inspect plugin source file", err))?
+                    .len();
+                if size > MAX_LOCAL_PLUGIN_SOURCE_BYTES - budget.bytes {
+                    return Err(local_copy_budget_exceeded(
+                        "total file bytes",
+                        MAX_LOCAL_PLUGIN_SOURCE_BYTES,
+                    ));
+                }
+            }
+            // Preserve filesystem copy semantics (including permissions and
+            // filesystem acceleration). Check actual bytes as well as the
+            // preflight size in case an independently edited source grew.
+            let copied = fs::copy(&source_path, &target_path)
                 .map_err(|err| PluginStoreError::io("failed to copy plugin file", err))?;
+            if let Some(budget) = budget.as_deref_mut() {
+                if copied > MAX_LOCAL_PLUGIN_SOURCE_BYTES - budget.bytes {
+                    return Err(local_copy_budget_exceeded(
+                        "total file bytes",
+                        MAX_LOCAL_PLUGIN_SOURCE_BYTES,
+                    ));
+                }
+                budget.bytes += copied;
+            }
         } else {
             return Err(PluginStoreError::Invalid(format!(
                 "unsupported plugin source entry type: {}",

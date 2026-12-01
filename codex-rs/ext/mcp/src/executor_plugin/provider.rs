@@ -42,6 +42,15 @@ pub(super) enum ExecutorPluginMcpProviderError {
     },
 }
 
+impl ExecutorPluginMcpProviderError {
+    pub(super) fn is_validation_error(&self) -> bool {
+        match self {
+            Self::ReadConfig { .. } => false,
+            Self::InvalidConfigPath { .. } | Self::ParseConfig { .. } => true,
+        }
+    }
+}
+
 /// Returns MCP servers declared by `plugin`, bound to its environment.
 pub(super) async fn load_executor_plugin_mcp_servers(
     plugin: &ResolvedExecutorPlugin,

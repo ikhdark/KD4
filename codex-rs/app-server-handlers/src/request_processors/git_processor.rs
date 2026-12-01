@@ -3,14 +3,14 @@ use super::GitDiffToRemoteParams;
 use super::GitDiffToRemoteResponse;
 use super::JSONRPCErrorError;
 use super::Result;
-use super::git_diff_to_remote;
+use super::git_diff_to_remote_result;
 use super::invalid_request;
 
 pub(crate) async fn git_diff_to_remote_response(
     params: GitDiffToRemoteParams,
 ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
     let cwd = params.cwd;
-    git_diff_to_remote(&cwd)
+    git_diff_to_remote_result(&cwd)
         .await
         .map(|value| {
             Some(
@@ -21,9 +21,9 @@ pub(crate) async fn git_diff_to_remote_response(
                 .into(),
             )
         })
-        .ok_or_else(|| {
+        .map_err(|error| {
             invalid_request(format!(
-                "failed to compute git diff to remote for cwd: {cwd:?}"
+                "failed to compute git diff to remote for cwd {cwd:?}: {error}"
             ))
         })
 }

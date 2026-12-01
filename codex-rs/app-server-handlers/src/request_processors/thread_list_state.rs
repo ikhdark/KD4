@@ -14,6 +14,7 @@ use tokio::sync::RwLockWriteGuard;
 #[derive(Default)]
 pub(crate) struct ThreadListState {
     state: Arc<RwLock<()>>,
+    mutation_delivery: Arc<tokio::sync::Mutex<()>>,
     resumes: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
 }
 
@@ -49,6 +50,12 @@ fn record_wait(gate: &'static str, started: Option<Instant>) {
 }
 
 impl ThreadListState {
+    /// Take before the state write permit, then hold through metadata delivery
+    /// after releasing the write permit. Readers never wait on delivery.
+    pub(super) async fn acquire_mutation_delivery(&self) -> OwnedMutexGuard<()> {
+        Arc::clone(&self.mutation_delivery).lock_owned().await
+    }
+
     pub(super) async fn acquire_publication(&self) -> OwnedRwLockReadGuard<()> {
         let started = wait_start();
         let guard = Arc::clone(&self.state).read_owned().await;

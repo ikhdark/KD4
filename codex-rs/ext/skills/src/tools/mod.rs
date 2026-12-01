@@ -30,6 +30,8 @@ mod list;
 pub(crate) mod read;
 mod schema;
 
+pub(crate) use list::ListProjections;
+
 const SKILLS_NAMESPACE: &str = "skills";
 const MAX_HANDLE_BYTES: usize = 2_048;
 
@@ -59,23 +61,31 @@ struct SkillToolContext {
 }
 
 impl SkillToolContext {
-    async fn continue_catalog(&self, turn_id: &str, expected_len: usize) -> Arc<SkillCatalog> {
+    fn catalog_query(&self, turn_id: &str) -> SkillListQuery {
+        SkillListQuery {
+            continuation: None,
+            turn_id: turn_id.to_string(),
+            bound_executor_roots: Vec::new(),
+            executor_roots: Vec::new(),
+            executor_file_system_sandboxes: Vec::new(),
+            host_snapshot: None,
+            include_host_skills: false,
+            include_bundled_skills: false,
+            include_orchestrator_skills: true,
+            mcp_resources: self.mcp_resources.clone(),
+        }
+    }
+
+    async fn continue_catalog(
+        &self,
+        turn_id: &str,
+        expected: &Arc<SkillCatalog>,
+    ) -> Arc<SkillCatalog> {
         self.thread_state
             .continue_orchestrator_catalog_shared(
                 &self.providers,
-                SkillListQuery {
-                    continuation: None,
-                    turn_id: turn_id.to_string(),
-                    bound_executor_roots: Vec::new(),
-                    executor_roots: Vec::new(),
-                    executor_file_system_sandboxes: Vec::new(),
-                    host_snapshot: None,
-                    include_host_skills: false,
-                    include_bundled_skills: false,
-                    include_orchestrator_skills: true,
-                    mcp_resources: self.mcp_resources.clone(),
-                },
-                expected_len,
+                self.catalog_query(turn_id),
+                expected,
             )
             .await
     }
@@ -85,20 +95,20 @@ impl SkillToolContext {
             SkillToolAuthority::Orchestrator => {
                 self.thread_state
                     .orchestrator_catalog_snapshot_shared(
-                        self.mcp_resources.as_deref(),
-                        self.providers.list_orchestrator_for_turn(SkillListQuery {
-                            continuation: None,
-                            turn_id: turn_id.to_string(),
-                            bound_executor_roots: Vec::new(),
-                            executor_roots: Vec::new(),
-                            executor_file_system_sandboxes: Vec::new(),
-                            host_snapshot: None,
-                            include_host_skills: false,
-                            include_bundled_skills: false,
-                            include_orchestrator_skills: true,
-                            mcp_resources: self.mcp_resources.clone(),
-                        }),
+                        &self.providers,
+                        self.catalog_query(turn_id),
+                        None,
                     )
+                    .await
+            }
+        }
+    }
+
+    async fn retry_catalog(&self, turn_id: &str, authority: SkillToolAuthority) -> Arc<SkillCatalog> {
+        match authority {
+            SkillToolAuthority::Orchestrator => {
+                self.thread_state
+                    .retry_orchestrator_catalog_shared(&self.providers, self.catalog_query(turn_id))
                     .await
             }
         }

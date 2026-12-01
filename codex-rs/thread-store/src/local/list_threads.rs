@@ -7,6 +7,7 @@ use codex_rollout::RolloutConfig;
 use codex_rollout::RolloutRecorder;
 use codex_rollout::find_thread_names_by_ids;
 use codex_rollout::parse_cursor;
+use tokio::task::JoinSet;
 
 use super::LocalThreadStore;
 use super::helpers::distinct_thread_metadata_title;
@@ -26,6 +27,7 @@ use crate::types::ThreadListStoragePath;
 const THREAD_LIST_CURSOR_PREFIX: &str = "thread-list-v1:";
 const STATE_DB_CURSOR_PREFIX: &str = "state-db:";
 const SCAN_AND_REPAIR_CURSOR_PREFIX: &str = "scan-and-repair:";
+const LIST_SESSION_HEADER_CONCURRENCY: usize = 8;
 
 pub(super) struct BoundThreadListCursor {
     pub(super) storage_path: ThreadListStoragePath,
@@ -171,17 +173,9 @@ pub(super) async fn list_threads(
                 }
             }
         }
-        if thread.session_id.is_none()
-            && let Some(path) = thread.rollout_path.as_deref()
-            && let Ok(header) = codex_rollout::read_session_meta_line(path).await
-            && header.meta.id == thread.thread_id
-        {
-            thread.session_id = Some(header.meta.session_id);
-            thread.forked_from_id = header.meta.forked_from_id;
-            thread.thread_source = header.meta.thread_source;
-        }
         items.push(thread);
     }
+    hydrate_missing_session_headers(&mut items).await?;
 
     let thread_ids = items
         .iter()
@@ -218,6 +212,43 @@ pub(super) async fn list_threads(
     })
 }
 
+async fn hydrate_missing_session_headers(
+    items: &mut [crate::StoredThread],
+) -> ThreadStoreResult<()> {
+    let mut next = 0..items.len();
+    let mut pending = JoinSet::new();
+    loop {
+        while pending.len() < LIST_SESSION_HEADER_CONCURRENCY {
+            let Some(index) = next.next() else {
+                break;
+            };
+            let thread = &items[index];
+            if thread.session_id.is_none()
+                && let Some(path) = thread.rollout_path.clone()
+            {
+                pending.spawn(async move {
+                    (index, codex_rollout::read_session_meta_line(&path).await)
+                });
+            }
+        }
+        let Some(result) = pending.join_next().await else {
+            return Ok(());
+        };
+        let (index, header) = result.map_err(|error| ThreadStoreError::Internal {
+            message: format!("thread-list session header worker failed: {error}"),
+        })?;
+        let thread = &mut items[index];
+        if let Ok(header) = header
+            && header.meta.id == thread.thread_id
+        {
+            // Completion order is unrelated to page or cursor order.
+            thread.session_id = Some(header.meta.session_id);
+            thread.forked_from_id = header.meta.forked_from_id;
+            thread.thread_source = header.meta.thread_source;
+        }
+    }
+}
+
 pub(super) async fn select_rollout_threads(
     state_db: Option<codex_rollout::StateDbHandle>,
     config: &RolloutConfig,
@@ -233,6 +264,8 @@ pub(super) async fn select_rollout_threads(
         Some(state_db)
             if cursor.is_none()
                 && params.storage_mode == ThreadListStorageMode::PreferStateDb
+                && params.project_id.is_none()
+                && params.relation_filter.is_none()
                 && params.sort_direction == SortDirection::Desc =>
         {
             thread_index_recently_certified(state_db).await

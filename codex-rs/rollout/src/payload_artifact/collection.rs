@@ -1,10 +1,13 @@
 //! Explicit cutover: only cooperating publishers and home-local recovery sources.
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
 
 // Per-pass bounds, not a removal quota. If a complete inventory does not fit,
 // defer collection rather than treating an unvisited reference as absent.
@@ -14,38 +17,62 @@ const MAX_RETAINED_HASHES: usize = 1_000_000;
 const MAX_MARK_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_COMPRESSED_MARK_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
+const POLICY_FILE: &str = "archive-retention.policy";
+// Larger or compressed config redirects are ambiguous, not safe to exempt.
+const MAX_CONFIG_REDIRECT_PROBE_BYTES: u64 = 1024 * 1024;
+const FIRST_CAPACITY_RETRY: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_CAPACITY_RETRY: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const MAX_DEFERRED_HOMES: usize = 16;
+
 type PayloadHash = [u8; 64];
 
+static CAPACITY_DEFERRALS: Mutex<Vec<CapacityDeferral>> = Mutex::new(Vec::new());
+
 pub fn home_retention_enabled(home: &Path) -> bool {
-    let path = home.join("archive-retention.policy");
+    let path = home.join(POLICY_FILE);
     let expected = b"local-home-only:7-days\n";
     fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == expected.len() as u64)
         && fs::read(path).is_ok_and(|bytes| bytes == expected)
 }
 
 pub async fn collect_home_payloads(home: &Path) -> io::Result<usize> {
-    let policy_home = home.to_path_buf();
-    if !tokio::task::spawn_blocking(move || home_retention_enabled(&policy_home))
-        .await
-        .map_err(io::Error::other)?
-    {
-        return Ok(0);
-    }
-    let Some(moves) = crate::try_lock_rollout_moves(home).await? else {
+    let home = home.to_path_buf();
+    let Some(home) = tokio::task::spawn_blocking(move || {
+        if !home_retention_enabled(&home) {
+            return Ok::<_, io::Error>(None);
+        }
+        let home = fs::canonicalize(home)?;
+        // A deferred inventory need not take the move owner or scan staging.
+        if unchanged_capacity_deferral(&home)
+            .is_some_and(|deferred| Instant::now() < deferred.retry_at)
+        {
+            return Ok(None);
+        }
+        Ok(Some(home))
+    })
+    .await
+    .map_err(io::Error::other)??
+    else {
         return Ok(0);
     };
-    if crate::has_recoverable_delete_staging(home).await? {
+    let Some(moves) = crate::try_lock_rollout_moves(&home).await? else {
+        return Ok(0);
+    };
+    if crate::has_recoverable_delete_staging(&home).await? {
         return Ok(0);
     }
-    let home = home.to_path_buf();
     tokio::task::spawn_blocking(move || {
         let _moves = moves;
-        let home = fs::canonicalize(home)?;
         let dir = home.join(super::PAYLOAD_DIRECTORY);
         if !dir.try_exists()? {
             return Ok(0);
         }
         direct(&dir)?;
+        // Another pass may have recorded a deferral before we took the owner.
+        let unchanged = unchanged_capacity_deferral(&home);
+        if unchanged.as_ref().is_some_and(|deferred| Instant::now() < deferred.retry_at) {
+            return Ok(0);
+        }
         let owner = File::options()
             .read(true)
             .write(true)
@@ -64,33 +91,24 @@ pub async fn collect_home_payloads(home: &Path) -> io::Result<usize> {
             Err(err) => return Err(err.into()),
         }
         let mut budget = InventoryBudget::new(signal);
-        let retained = mark_home(&home, &dir, &mut budget)?;
-        let mut garbage = Vec::new();
-        for entry in fs::read_dir(&dir)? {
-            let entry = entry?;
-            budget.visit_entry()?;
-            let name = entry.file_name();
-            let Some((hash, chunk)) = name.to_str().and_then(|s| {
-                s.strip_suffix(".json")
-                    .map(|h| (h, false))
-                    .or_else(|| s.strip_suffix(".replay-zst").map(|h| (h, true)))
-            }) else {
-                continue;
-            };
-            let Ok(hash) = <&PayloadHash>::try_from(hash.as_bytes()) else {
-                continue;
-            };
-            if hash
-                .iter()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
-                && !retained.contains(&(*hash, chunk))
-                && entry.file_type()?.is_file()
-            {
-                direct(&entry.path())?;
-                // Keep just the bounded filename, not a full path per candidate.
-                garbage.push(name);
+        let garbage = match inventory_garbage(&home, &dir, &mut budget) {
+            Ok(garbage) => {
+                clear_capacity_deferral(&home);
+                garbage
             }
-        }
+            Err(err) => {
+                if let Some(limit) = err
+                    .get_ref()
+                    .and_then(|cause| cause.downcast_ref::<InventoryCapacity>())
+                {
+                    let delay = unchanged.map_or(FIRST_CAPACITY_RETRY, |deferred| {
+                        (deferred.delay * 2).min(MAX_CAPACITY_RETRY)
+                    });
+                    defer_capacity(&home, limit, delay);
+                }
+                return Err(err);
+            }
+        };
         // Neither marking nor candidate enumeration can leave a partial
         // inventory eligible for deletion.
         if !home_retention_enabled(&home) {
@@ -109,6 +127,41 @@ pub async fn collect_home_payloads(home: &Path) -> io::Result<usize> {
     .map_err(io::Error::other)?
 }
 
+fn inventory_garbage(
+    home: &Path,
+    dir: &Path,
+    budget: &mut InventoryBudget,
+) -> io::Result<Vec<OsString>> {
+    let retained = mark_home(home, dir, budget)?;
+    let mut garbage = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        budget.visit_entry(dir)?;
+        let name = entry.file_name();
+        let Some((hash, chunk)) = name.to_str().and_then(|s| {
+            s.strip_suffix(".json")
+                .map(|h| (h, false))
+                .or_else(|| s.strip_suffix(".replay-zst").map(|h| (h, true)))
+        }) else {
+            continue;
+        };
+        let Ok(hash) = <&PayloadHash>::try_from(hash.as_bytes()) else {
+            continue;
+        };
+        if hash
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+            && !retained.contains(&(*hash, chunk))
+            && entry.file_type()?.is_file()
+        {
+            direct(&entry.path())?;
+            // Keep just the bounded filename, not a full path per candidate.
+            garbage.push(name);
+        }
+    }
+    Ok(garbage)
+}
+
 fn direct(path: &Path) -> io::Result<()> {
     if fs::canonicalize(path)? != path {
         return Err(io::Error::other("indirect retention path"));
@@ -124,19 +177,27 @@ fn mark_home(
     let mut retained = HashSet::new();
     let sessions = home.join(crate::SESSIONS_SUBDIR);
     let archives = home.join(crate::ARCHIVED_SESSIONS_SUBDIR);
-    // root(path) resolves loose home files to this store too. A legacy explicit
-    // resume path need not have a conventional filename.
+    // Authoritative sources: sessions, archives, loose legacy files (with
+    // arbitrary names), and JSONL exports outside reserved bookkeeping.
     for entry in fs::read_dir(home)? {
         let entry = entry?;
-        budget.visit_entry()?;
-        let p = entry.path();
-        let m = fs::symlink_metadata(&p)?;
-        direct(&p)?;
-        if m.is_file() && (m.len() >= 64 || is_zstd(&p)) {
-            mark_file(&p, &mut retained, false, budget)?;
-        } else if m.is_dir() && p != payload_directory && p != sessions && p != archives {
+        budget.yield_if_busy()?;
+        let name = entry.file_name();
+        let kind = entry.file_type()?;
+        let path = entry.path();
+        if is_home_bookkeeping(&path, &name, kind, budget)? {
+            continue;
+        }
+        budget.visit_entry(home)?;
+        direct(&path)?;
+        if kind.is_file()
+            && (entry.metadata()?.len() >= 64 || is_zstd(&path))
+            && !is_home_database_file(&path, &name)?
+        {
+            mark_file(&path, &mut retained, false, budget)?;
+        } else if kind.is_dir() && path != payload_directory && path != sessions && path != archives {
             mark_tree(
-                &p,
+                &path,
                 MarkTree::Exports(payload_directory),
                 0,
                 &mut retained,
@@ -144,12 +205,135 @@ fn mark_home(
             )?;
         }
     }
-    for p in [sessions, archives] {
-        if p.try_exists()? {
-            mark_tree(&p, MarkTree::History, 0, &mut retained, budget)?;
+    // Resolve the named histories explicitly even on filesystems where the
+    // directory iterator can return a different spelling. A dangling link is
+    // not the same as an absent history root.
+    for path in [sessions, archives] {
+        match fs::symlink_metadata(&path) {
+            Ok(_) => mark_tree(&path, MarkTree::History, 0, &mut retained, budget)?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+            Err(err) => return Err(err),
         }
     }
     Ok(retained)
+}
+
+fn is_home_bookkeeping(
+    path: &Path,
+    name: &OsStr,
+    kind: fs::FileType,
+    budget: &InventoryBudget,
+) -> io::Result<bool> {
+    let Some(name) = name.to_str() else {
+        return Ok(false);
+    };
+    // These directories are reserved for ownership, not export or recovery.
+    // In particular, never walk or remove persistent per-thread lock files.
+    let lock_directory = matches!(name, "thread-writer-locks" | "thread-queue-locks");
+    if !kind.is_symlink() {
+        return Ok(lock_directory && kind.is_dir());
+    }
+    // Regular loose configuration-named files retain legacy handling. Only
+    // recognized bookkeeping redirects may bypass the direct-path check; a
+    // wrong-kind target can still be an export tree or a loose rollout.
+    let config = matches!(name, "config.toml" | "auth.json" | ".env" | POLICY_FILE);
+    let database = home_database_kind(name);
+    if !lock_directory && !config && database.is_none() {
+        return Ok(false);
+    }
+    match fs::metadata(path) {
+        Ok(target) if lock_directory => Ok(target.is_dir()),
+        Ok(target) if config && target.is_file() => {
+            is_non_reference_config_redirect(&fs::canonicalize(path)?, budget)
+        }
+        Ok(target) if target.is_file() => {
+            is_home_database_file(&fs::canonicalize(path)?, OsStr::new(name))
+        }
+        Ok(_) => Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(err) => Err(err),
+    }
+}
+
+fn is_non_reference_config_redirect(path: &Path, budget: &InventoryBudget) -> io::Result<bool> {
+    if is_zstd(path) {
+        return Ok(false);
+    }
+    let (file, _) = codex_file_system::open_regular_file_for_read(path)?;
+    let mut bytes = Vec::new();
+    MarkReader {
+        inner: file,
+        budget,
+        bytes_left: &budget.mark_bytes_left,
+        limit: CapacityLimit::DecodedBytes,
+        path,
+    }
+    .take(MAX_CONFIG_REDIRECT_PROBE_BYTES + 1)
+    .read_to_end(&mut bytes)?;
+
+    // Every valid legacy reference recognized by mark_file contains this
+    // literal marker. Do not follow a potential reference or accept a partial
+    // classification of what may be a recovery source.
+    Ok((bytes.len() as u64) <= MAX_CONFIG_REDIRECT_PROBE_BYTES
+        && !bytes
+            .windows(super::KIND_BYTES.len())
+            .any(|window| window == super::KIND_BYTES))
+}
+
+enum HomeDatabase {
+    Main,
+    Wal,
+    SharedMemory,
+    Journal,
+}
+
+fn home_database_kind(name: &str) -> Option<HomeDatabase> {
+    // Versioned state, log and bug-report databases and their SQLite sidecars
+    // are Codex-owned. No generic extension is reserved for loose rollouts.
+    let (name, kind) = if let Some(name) = name.strip_suffix("-wal") {
+        (name, HomeDatabase::Wal)
+    } else if let Some(name) = name.strip_suffix("-shm") {
+        (name, HomeDatabase::SharedMemory)
+    } else if let Some(name) = name.strip_suffix("-journal") {
+        (name, HomeDatabase::Journal)
+    } else {
+        (name, HomeDatabase::Main)
+    };
+    let stem = name.strip_suffix(".sqlite")?;
+    ["state_", "logs_", "bugs_"]
+        .into_iter()
+        .any(|prefix| {
+            stem.strip_prefix(prefix).is_some_and(|version| {
+                !version.is_empty() && version.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        })
+        .then_some(kind)
+}
+
+fn is_home_database_file(path: &Path, name: &OsStr) -> io::Result<bool> {
+    let Some(kind) = name.to_str().and_then(home_database_kind) else {
+        return Ok(false);
+    };
+    // A loose legacy rollout can have an unconventional name, even a database
+    // name. Skip regular files only with positive evidence of the binary format.
+    let mut header = [0; 16];
+    let (mut file, _) = codex_file_system::open_regular_file_for_read(path)?;
+    match file.read_exact(&mut header) {
+        Ok(()) => (),
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+        Err(err) => return Err(err),
+    }
+    Ok(match kind {
+        HomeDatabase::Main => &header == b"SQLite format 3\0",
+        HomeDatabase::Wal => {
+            header.starts_with(&[0x37, 0x7f, 0x06, 0x82])
+                || header.starts_with(&[0x37, 0x7f, 0x06, 0x83])
+        }
+        HomeDatabase::SharedMemory => header.starts_with(&3_007_000_u32.to_ne_bytes()),
+        HomeDatabase::Journal => {
+            header.starts_with(&[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7])
+        }
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -166,7 +350,7 @@ fn mark_tree(
     budget: &mut InventoryBudget,
 ) -> io::Result<()> {
     if depth >= MAX_MARK_DEPTH {
-        return Err(incomplete_inventory("mark directory depth limit"));
+        return Err(capacity_error(CapacityLimit::Depth, parent));
     }
     budget.yield_if_busy()?;
     if matches!(tree, MarkTree::History) {
@@ -175,7 +359,7 @@ fn mark_tree(
     // Traverse depth-first without accumulating every sibling path.
     for entry in fs::read_dir(parent)? {
         let entry = entry?;
-        budget.visit_entry()?;
+        budget.visit_entry(parent)?;
         let p = entry.path();
         match tree {
             MarkTree::History => {
@@ -213,10 +397,114 @@ fn mark_tree(
     Ok(())
 }
 
-fn incomplete_inventory(reason: &str) -> io::Error {
-    io::Error::other(format!(
-        "incomplete home payload inventory: {reason}; sweep skipped"
-    ))
+#[derive(Clone, Copy, Debug)]
+enum CapacityLimit {
+    Depth,
+    Entries,
+    RetainedHashes,
+    DecodedBytes,
+    CompressedBytes,
+}
+
+#[derive(Debug)]
+struct InventoryCapacity {
+    limit: CapacityLimit,
+    at: PathBuf,
+}
+
+impl fmt::Display for InventoryCapacity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let reason = match self.limit {
+            CapacityLimit::Depth => "mark directory depth limit",
+            CapacityLimit::Entries => "directory entry limit",
+            CapacityLimit::RetainedHashes => "retained hash limit",
+            CapacityLimit::DecodedBytes => "decoded mark byte limit",
+            CapacityLimit::CompressedBytes => "compressed mark byte limit",
+        };
+        write!(
+            f,
+            "home payload inventory capacity exceeded: {reason}; sweep skipped"
+        )
+    }
+}
+
+impl std::error::Error for InventoryCapacity {}
+
+fn capacity_error(limit: CapacityLimit, at: &Path) -> io::Error {
+    io::Error::other(InventoryCapacity {
+        limit,
+        at: at.to_path_buf(),
+    })
+}
+
+#[derive(Clone, PartialEq)]
+struct CapacityObservation([Option<(SystemTime, u64)>; 7]);
+
+impl CapacityObservation {
+    fn for_home(home: &Path, at: &Path) -> Self {
+        Self(
+            [
+                home,
+                &home.join(POLICY_FILE),
+                &home.join(crate::SESSIONS_SUBDIR),
+                &home.join(crate::ARCHIVED_SESSIONS_SUBDIR),
+                &home.join(super::PAYLOAD_DIRECTORY),
+                at,
+                at.parent().unwrap_or(at),
+            ]
+            .map(|path| {
+                let metadata = fs::symlink_metadata(path).ok()?;
+                Some((metadata.modified().ok()?, metadata.len()))
+            }),
+        )
+    }
+}
+
+#[derive(Clone)]
+struct CapacityDeferral {
+    home: PathBuf,
+    at: PathBuf,
+    observation: CapacityObservation,
+    retry_at: Instant,
+    delay: Duration,
+}
+
+fn unchanged_capacity_deferral(home: &Path) -> Option<CapacityDeferral> {
+    let deferred = CAPACITY_DEFERRALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|deferred| deferred.home == home)
+        .cloned()?;
+    (deferred.observation == CapacityObservation::for_home(home, &deferred.at)).then_some(deferred)
+}
+
+fn defer_capacity(home: &Path, limit: &InventoryCapacity, delay: Duration) {
+    // This is a process-local retry hint, not a cache of marks. A cheap
+    // observation rearms common changes immediately; a bounded retry detects
+    // nested edits that don't affect any of these metadata stamps.
+    let deferred = CapacityDeferral {
+        home: home.to_path_buf(),
+        at: limit.at.clone(),
+        observation: CapacityObservation::for_home(home, &limit.at),
+        retry_at: Instant::now() + delay,
+        delay,
+    };
+    let mut entries = CAPACITY_DEFERRALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    entries.retain(|previous| previous.home != home);
+    if entries.len() == MAX_DEFERRED_HOMES {
+        entries.remove(0);
+    }
+    entries.push(deferred);
+}
+
+fn clear_capacity_deferral(home: &Path) {
+    CAPACITY_DEFERRALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|deferred| deferred.home != home);
 }
 
 struct InventoryBudget {
@@ -251,12 +539,12 @@ impl InventoryBudget {
         Ok(())
     }
 
-    fn visit_entry(&mut self) -> io::Result<()> {
+    fn visit_entry(&mut self, parent: &Path) -> io::Result<()> {
         self.yield_if_busy()?;
         self.entries_left = self
             .entries_left
             .checked_sub(1)
-            .ok_or_else(|| incomplete_inventory("directory entry limit"))?;
+            .ok_or_else(|| capacity_error(CapacityLimit::Entries, parent))?;
         Ok(())
     }
 }
@@ -265,7 +553,8 @@ struct MarkReader<'a, R> {
     inner: R,
     budget: &'a InventoryBudget,
     bytes_left: &'a Cell<u64>,
-    limit_reason: &'static str,
+    limit: CapacityLimit,
+    path: &'a Path,
 }
 
 impl<R: Read> Read for MarkReader<'_, R> {
@@ -279,7 +568,7 @@ impl<R: Read> Read for MarkReader<'_, R> {
         let n = self.inner.read(&mut buf[..len])?;
         let remaining = remaining
             .checked_sub(n as u64)
-            .ok_or_else(|| incomplete_inventory(self.limit_reason))?;
+            .ok_or_else(|| capacity_error(self.limit, self.path))?;
         self.bytes_left.set(remaining);
         Ok(n)
     }
@@ -296,7 +585,7 @@ fn mark_file(
     history: bool,
     budget: &InventoryBudget,
 ) -> io::Result<()> {
-    let file = File::open(path)?;
+    let (file, _) = codex_file_system::open_regular_file_for_read(path)?;
     let input: Box<dyn Read> = if is_zstd(path) {
         // Limit encoded input too: a decoder can consume many bytes without
         // producing output (for example when it skips frames).
@@ -304,7 +593,8 @@ fn mark_file(
             inner: file,
             budget,
             bytes_left: &budget.compressed_bytes_left,
-            limit_reason: "compressed mark byte limit",
+            limit: CapacityLimit::CompressedBytes,
+            path,
         })?)
     } else {
         Box::new(file)
@@ -315,7 +605,8 @@ fn mark_file(
             inner: input,
             budget,
             bytes_left: &budget.mark_bytes_left,
-            limit_reason: "decoded mark byte limit",
+            limit: CapacityLimit::DecodedBytes,
+            path,
         },
     );
     let mut line = Vec::new();
@@ -347,8 +638,8 @@ fn mark_file(
                     "ambiguous payload reference; sweep skipped",
                 ));
             }
-            // Root siblings also include SQLite pages and pretty-printed reports.
-            // Only independently decodable records can act as loose rollout references.
+            // Other root siblings can still be non-rollout files. Only
+            // independently decodable records can be loose rollout references.
             continue;
         };
         if record["type"] == super::KIND {
@@ -359,7 +650,7 @@ fn mark_file(
                 .ok_or_else(|| io::Error::other("invalid payload reference; sweep skipped"))?;
             hash.make_ascii_lowercase();
             if retained.len() >= MAX_RETAINED_HASHES && !retained.contains(&(hash, false)) {
-                return Err(incomplete_inventory("retained hash limit"));
+                return Err(capacity_error(CapacityLimit::RetainedHashes, path));
             }
             retained.insert((hash, false));
             if let Some(blocks) = super::replay_chunks::manifest(&record["payload"])? {
@@ -369,7 +660,7 @@ fn mark_file(
                         true,
                     );
                     if retained.len() >= MAX_RETAINED_HASHES && !retained.contains(&key) {
-                        return Err(incomplete_inventory("retained hash limit"));
+                        return Err(capacity_error(CapacityLimit::RetainedHashes, path));
                     }
                     retained.insert(key);
                 }

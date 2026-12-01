@@ -15,6 +15,7 @@ use serde::Serialize;
 use serde_json::value::RawValue;
 use sha2::Digest;
 use sha2::Sha256;
+use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -181,6 +182,7 @@ type PromptContributionsByItem = Arc<BTreeMap<[u8; 32], Arc<[Option<PromptContex
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PromptItemProvenance {
     categories: Arc<[Option<PromptContextCategory>]>,
+    exact_categories: Option<Arc<[Option<PromptContextCategory>]>>,
     current_input: bool,
 }
 
@@ -188,8 +190,13 @@ impl PromptItemProvenance {
     fn new(categories: Vec<Option<PromptContextCategory>>, current_input: bool) -> Self {
         Self {
             categories: categories.into(),
+            exact_categories: None,
             current_input,
         }
+    }
+
+    fn categories(&self) -> &[Option<PromptContextCategory>] {
+        self.exact_categories.as_deref().unwrap_or(&self.categories)
     }
 }
 
@@ -297,6 +304,7 @@ impl AlignedPromptItems {
 #[derive(Clone, Debug, Default)]
 pub struct PromptProvenanceSidecar {
     contributions_by_item: PromptContributionsByItem,
+    exact_contributions: Option<PromptContributionsByItem>,
     aligned_items: AlignedPromptItems,
     current_turn_id: Option<String>,
     current_input_fingerprint: Option<[u8; 32]>,
@@ -421,6 +429,7 @@ impl PromptProvenanceSidecar {
 
         Self {
             contributions_by_item: Arc::new(contributions_by_item),
+            exact_contributions: None,
             aligned_items: aligned_items.into(),
             current_turn_id: current_turn_id.map(str::to_string),
             current_input_fingerprint,
@@ -428,11 +437,10 @@ impl PromptProvenanceSidecar {
     }
 
 
-    /// Adds provenance for multiple built-in fragments in one history pass.
+    /// Recomputes the built-in fragment overlay for the supplied candidate set.
     /// Message positions and contents must still match the assembled sequence;
     /// tool-output compaction may change non-message items in place.
-    /// If assembly supplied the same text more than once, the last category
-    /// wins, matching repeated `with_exact_fragment` calls.
+    /// If assembly supplied the same text more than once, the last category wins.
     pub fn with_exact_fragments<'a>(
         &self,
         items: &[ResponseItem],
@@ -448,7 +456,7 @@ impl PromptProvenanceSidecar {
             .into_iter()
             .map(|(text, category)| (text, category, Occurrence::Absent))
             .collect::<Vec<_>>();
-        if fragments.is_empty() {
+        if fragments.is_empty() && self.exact_contributions.is_none() {
             return self.clone();
         }
 
@@ -487,9 +495,10 @@ impl PromptProvenanceSidecar {
         matches.sort_unstable_by_key(|&(item_index, part_index, _)| (item_index, part_index));
 
         let mut attributed = self.clone();
-        if self.aligned_items.len != items.len() {
-            // Preserve fingerprint/current-input recovery for an unaligned
-            // tail, and discard excess alignment for a shorter sequence.
+        let had_exact = attributed.exact_contributions.take().is_some();
+        if self.aligned_items.len != items.len() || had_exact {
+            // Drop the prior exact overlay without removing stable or explicit
+            // categories. Recover base hints for an unaligned tail.
             attributed.aligned_items = items
                 .iter()
                 .zip(self.aligned_items_with_offset(0))
@@ -497,13 +506,20 @@ impl PromptProvenanceSidecar {
                     let ResponseItem::Message { content, .. } = item else {
                         return PromptItemProvenance::default();
                     };
-                    aligned.cloned().unwrap_or_else(|| PromptItemProvenance {
-                        categories: self.contributions(item).map_or_else(
-                            || vec![None; content.len()].into(),
-                            Arc::from,
-                        ),
-                        current_input: self.is_current_input(item),
-                    })
+                    if let Some(aligned) = aligned {
+                        let mut provenance = aligned.clone();
+                        provenance.exact_categories = None;
+                        provenance
+                    } else {
+                        PromptItemProvenance {
+                            categories: self
+                                .base_contributions(item)
+                                .cloned()
+                                .unwrap_or_else(|| vec![None; content.len()].into()),
+                            exact_categories: None,
+                            current_input: self.is_current_input(item),
+                        }
+                    }
                 })
                 .collect::<Vec<_>>()
                 .into();
@@ -520,22 +536,25 @@ impl PromptProvenanceSidecar {
                 .replacements
                 .get_or_insert_with(Arc::default),
         );
+        let mut exact_contributions = BTreeMap::new();
         for group in matches.chunk_by(|left, right| left.0 == right.0) {
             let item_index = group[0].0;
             let mut provenance = aligned
                 .find(|(index, _)| *index == item_index)
                 .map(|(_, provenance)| provenance.clone())
                 .expect("exact fragment position is aligned");
-            let categories = Arc::make_mut(&mut provenance.categories);
+            let mut exact_categories = Arc::clone(&provenance.categories);
+            let categories = Arc::make_mut(&mut exact_categories);
             for &(_, part_index, category) in group {
                 categories[part_index] = Some(category);
             }
             if let Some(fingerprint) = response_item_fingerprint(&items[item_index]) {
-                Arc::make_mut(&mut attributed.contributions_by_item)
-                    .insert(fingerprint, Arc::clone(&provenance.categories));
+                exact_contributions.insert(fingerprint, Arc::clone(&exact_categories));
             }
+            provenance.exact_categories = Some(exact_categories);
             replacements.insert(item_index, provenance);
         }
+        attributed.exact_contributions = Some(Arc::new(exact_contributions));
         attributed
     }
 
@@ -558,12 +577,21 @@ impl PromptProvenanceSidecar {
             return self.clone();
         };
         aligned.categories = vec![Some(category); content.len()].into();
-        let mut contributions_by_item = self.contributions_by_item.as_ref().clone();
+        aligned.exact_categories = None;
+        let mut contributions_by_item = Arc::clone(&self.contributions_by_item);
+        let mut exact_contributions = self.exact_contributions.clone();
         if let Some(fingerprint) = response_item_fingerprint(item) {
-            contributions_by_item.insert(fingerprint, vec![Some(category); content.len()].into());
+            Arc::make_mut(&mut contributions_by_item)
+                .insert(fingerprint, Arc::clone(&aligned.categories));
+            if let Some(exact) = &mut exact_contributions
+                && exact.contains_key(&fingerprint)
+            {
+                Arc::make_mut(exact).remove(&fingerprint);
+            }
         }
         Self {
-            contributions_by_item: Arc::new(contributions_by_item),
+            contributions_by_item,
+            exact_contributions,
             aligned_items: aligned_items.into(),
             current_turn_id: self.current_turn_id.clone(),
             current_input_fingerprint: self.current_input_fingerprint,
@@ -587,7 +615,7 @@ impl PromptProvenanceSidecar {
     pub fn for_reprojected_items(
         &self,
         original: &[ResponseItem],
-        items: &[ResponseItem],
+        items: &[impl Borrow<ResponseItem>],
     ) -> Self {
         if self.aligned_items.len == 0 {
             return Self {
@@ -607,6 +635,7 @@ impl PromptProvenanceSidecar {
         }
         let fingerprints = items
             .iter()
+            .map(Borrow::borrow)
             .map(response_item_fingerprint)
             .collect::<Vec<_>>();
         let mut counts = HashMap::<_, usize>::new();
@@ -646,7 +675,11 @@ impl PromptProvenanceSidecar {
     /// aligns as a suffix. Each aligned occurrence keeps its own provenance;
     /// an unaligned message keeps fingerprint and current-input recovery, as
     /// in `with_exact_fragments`.
-    pub fn for_sent_order(&self, items: &[ResponseItem], logical_positions: &[usize]) -> Self {
+    pub fn for_sent_order(
+        &self,
+        items: &[impl Borrow<ResponseItem>],
+        logical_positions: &[usize],
+    ) -> Self {
         if items.len() != logical_positions.len() || self.aligned_items.len == 0 {
             // Without alignment every item is recovered by fingerprint, which
             // does not depend on order.
@@ -661,16 +694,27 @@ impl PromptProvenanceSidecar {
             .iter()
             .zip(logical_positions)
             .map(|(item, &position)| {
+                let item = item.borrow();
                 if let Some(aligned) = logical.get(position).copied().flatten() {
                     return aligned.clone();
                 }
                 let ResponseItem::Message { content, .. } = item else {
                     return PromptItemProvenance::default();
                 };
+                let fingerprint = if self.contributions_by_item.is_empty()
+                    && self.exact_contributions.is_none()
+                {
+                    None
+                } else {
+                    response_item_fingerprint(item)
+                };
                 PromptItemProvenance {
-                    categories: self
-                        .contributions(item)
-                        .map_or_else(|| vec![None; content.len()].into(), Arc::from),
+                    categories: fingerprint
+                        .and_then(|key| self.contributions_by_item.get(&key).cloned())
+                        .unwrap_or_else(|| vec![None; content.len()].into()),
+                    exact_categories: fingerprint.and_then(|key| {
+                        self.exact_contributions.as_ref()?.get(&key).cloned()
+                    }),
                     current_input: self.is_current_input(item),
                 }
             })
@@ -681,13 +725,22 @@ impl PromptProvenanceSidecar {
         }
     }
 
-    fn contributions(&self, item: &ResponseItem) -> Option<&[Option<PromptContextCategory>]> {
+    fn base_contributions(&self, item: &ResponseItem) -> Option<&Arc<[Option<PromptContextCategory>]>> {
         if self.contributions_by_item.is_empty() {
             return None;
         }
+        self.contributions_by_item.get(&response_item_fingerprint(item)?)
+    }
+
+    fn contributions(&self, item: &ResponseItem) -> Option<&[Option<PromptContextCategory>]> {
+        if self.contributions_by_item.is_empty() && self.exact_contributions.is_none() {
+            return None;
+        }
         let fingerprint = response_item_fingerprint(item)?;
-        self.contributions_by_item
-            .get(&fingerprint)
+        self.exact_contributions
+            .as_ref()
+            .and_then(|exact| exact.get(&fingerprint))
+            .or_else(|| self.contributions_by_item.get(&fingerprint))
             .map(AsRef::as_ref)
     }
 
@@ -751,11 +804,34 @@ pub struct PromptContextBreakdown {
     categories: BTreeMap<PromptContextCategory, CategoryAccumulator>,
 }
 
+struct CheckpointJsonWriter<'a, F> {
+    bytes: Vec<u8>,
+    checkpoint: &'a F,
+}
+
+impl<F: Fn() -> serde_json::Result<()>> std::io::Write for CheckpointJsonWriter<'_, F> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        for chunk in bytes.chunks(64 * 1024) {
+            (self.checkpoint)().map_err(std::io::Error::other)?;
+            self.bytes.extend_from_slice(chunk);
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        (self.checkpoint)().map_err(std::io::Error::other)
+    }
+}
+
 impl PromptContextBreakdown {
-    fn tool_origins(items: &[ResponseItem]) -> HashMap<&str, Option<(&str, Option<&str>)>> {
+    fn tool_origins<'a>(
+        items: &'a [impl Borrow<ResponseItem>],
+        checkpoint: &impl Fn() -> serde_json::Result<()>,
+    ) -> serde_json::Result<HashMap<&'a str, Option<(&'a str, Option<&'a str>)>>> {
         let mut origins = HashMap::new();
         for item in items {
-            let (call_id, name, namespace) = match item {
+            checkpoint()?;
+            let (call_id, name, namespace) = match item.borrow() {
                 ResponseItem::FunctionCall { call_id, name, namespace, .. }
                 | ResponseItem::CustomToolCall { call_id, name, namespace, .. } =>
                     (call_id.as_str(), name.as_str(), namespace.as_deref()),
@@ -768,23 +844,48 @@ impl PromptContextBreakdown {
                 }
             }).or_insert(origin);
         }
-        origins
+        Ok(origins)
     }
 
     pub fn from_response_items(
         items: &[ResponseItem],
         sidecar: &PromptProvenanceSidecar,
     ) -> serde_json::Result<Self> {
+        Self::from_response_items_with_embedded_base(items, sidecar, None)
+    }
+
+    /// Logical measurement with the same indexed BaseSystem override as wire measurement.
+    pub fn from_response_items_with_embedded_base(
+        items: &[ResponseItem],
+        sidecar: &PromptProvenanceSidecar,
+        embedded_base_index: Option<usize>,
+    ) -> serde_json::Result<Self> {
+        Self::from_response_items_with_checkpoint(items, sidecar, embedded_base_index, &|| Ok(()))
+    }
+
+    pub fn from_response_items_with_checkpoint(
+        items: &[impl Borrow<ResponseItem>],
+        sidecar: &PromptProvenanceSidecar,
+        embedded_base_index: Option<usize>,
+        checkpoint: &impl Fn() -> serde_json::Result<()>,
+    ) -> serde_json::Result<Self> {
         let mut breakdown = Self::default();
-        let origins = Self::tool_origins(items);
+        let origins = Self::tool_origins(items, checkpoint)?;
         let aligned_offset = items.len().saturating_sub(sidecar.aligned_items.len);
         let aligned = sidecar.aligned_items_with_offset(aligned_offset);
         for (index, (item, aligned)) in items.iter().zip(aligned).enumerate() {
+            checkpoint()?;
+            let item = item.borrow();
             let serialization_started = (matches!(item,
                 ResponseItem::FunctionCallOutput { .. } | ResponseItem::CustomToolCallOutput { .. })
                 && tracing::enabled!(target: "codex.prompt_measurement", tracing::Level::DEBUG))
                 .then(std::time::Instant::now);
-            let serialized_item = serde_json::to_vec(item)?;
+            let mut writer = CheckpointJsonWriter {
+                bytes: Vec::new(),
+                checkpoint,
+            };
+            serde_json::to_writer(&mut writer, item)?;
+            let serialized_item = writer.bytes;
             if let Some(started) = serialization_started {
                 tracing::debug!(target: "codex.prompt_measurement",
                     measurement_phase = "tool_result_serialization", input_index = index,
@@ -792,9 +893,18 @@ impl PromptContextBreakdown {
                     elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
                     "logical prompt measurement");
             }
-            breakdown.record_tool_result(index, item, &serialized_item, &origins);
             let before = breakdown.contribution_counts();
-            breakdown.record_response_item(item, &serialized_item, sidecar, aligned)?;
+            let embedded_base = embedded_base_index == Some(index);
+            if !breakdown.record_tool_result(index, item, &serialized_item, &origins, embedded_base) {
+                breakdown.record_response_item(
+                    item,
+                    &serialized_item,
+                    None,
+                    sidecar,
+                    aligned,
+                    embedded_base,
+                )?;
+            }
             breakdown.observe_prefix_item(index, before);
         }
         // The array envelope grows with the item count. Keep its bytes in the
@@ -818,6 +928,22 @@ impl PromptContextBreakdown {
         sidecar: &PromptProvenanceSidecar,
         embedded_base_index: Option<usize>,
     ) -> serde_json::Result<Self> {
+        Self::from_serialized_response_items_with_checkpoint(
+            items,
+            serialized_items,
+            sidecar,
+            embedded_base_index,
+            &|| Ok(()),
+        )
+    }
+
+    pub fn from_serialized_response_items_with_checkpoint(
+        items: &[impl Borrow<ResponseItem>],
+        serialized_items: &[&RawValue],
+        sidecar: &PromptProvenanceSidecar,
+        embedded_base_index: Option<usize>,
+        checkpoint: &impl Fn() -> serde_json::Result<()>,
+    ) -> serde_json::Result<Self> {
         if items.len() != serialized_items.len() {
             return Err(serde_json::Error::io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -827,19 +953,25 @@ impl PromptContextBreakdown {
         let aligned_offset = items.len().saturating_sub(sidecar.aligned_items.len);
         let aligned = sidecar.aligned_items_with_offset(aligned_offset);
         let mut breakdown = Self::default();
-        let origins = Self::tool_origins(items);
+        let origins = Self::tool_origins(items, checkpoint)?;
         for (index, ((item, raw_item), aligned)) in
             items.iter().zip(serialized_items).zip(aligned).enumerate()
         {
+            checkpoint()?;
+            let item = item.borrow();
             let serialized_item = raw_item.get().as_bytes();
-            breakdown.record_tool_result(index, item, serialized_item, &origins);
             let before = breakdown.contribution_counts();
-            if embedded_base_index == Some(index) {
-                breakdown.record_serialized(PromptContextCategory::BaseSystem, serialized_item);
-                breakdown.observe_prefix_item(index, before);
-                continue;
+            let embedded_base = embedded_base_index == Some(index);
+            if !breakdown.record_tool_result(index, item, serialized_item, &origins, embedded_base) {
+                breakdown.record_response_item(
+                    item,
+                    serialized_item,
+                    Some(*raw_item),
+                    sidecar,
+                    aligned,
+                    embedded_base,
+                )?;
             }
-            breakdown.record_serialized_response_item(item, serialized_item, raw_item, aligned)?;
             breakdown.observe_prefix_item(index, before);
         }
         breakdown.record_overhead_unhashed(
@@ -855,13 +987,14 @@ impl PromptContextBreakdown {
         item: &ResponseItem,
         serialized: &[u8],
         origins: &HashMap<&str, Option<(&str, Option<&str>)>>,
-    ) {
+        embedded_base: bool,
+    ) -> bool {
         let (kind, call_id, output) = match item {
             ResponseItem::FunctionCallOutput { call_id, output, .. } =>
                 ("function_call_output", call_id, output),
             ResponseItem::CustomToolCallOutput { call_id, output, .. } =>
                 ("custom_tool_call_output", call_id, output),
-            _ => return,
+            _ => return false,
         };
         let text_only = match &output.body {
             FunctionCallOutputBody::Text(_) => true,
@@ -896,7 +1029,18 @@ impl PromptContextBreakdown {
                 elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
                 "logical prompt measurement");
         }
+        self.record(
+            if embedded_base {
+                PromptContextCategory::BaseSystem
+            } else {
+                PromptContextCategory::ToolOutputs
+            },
+            attribution.serialized_bytes,
+            attribution.estimated_tokens,
+            serialized,
+        );
         self.tool_result_attribution.push(attribution);
+        true
     }
 
     fn contribution_counts(&self) -> (usize, usize) {
@@ -980,31 +1124,29 @@ impl PromptContextBreakdown {
         &mut self,
         item: &ResponseItem,
         serialized_item: &[u8],
+        raw_item: Option<&RawValue>,
         sidecar: &PromptProvenanceSidecar,
         provenance: Option<&PromptItemProvenance>,
+        embedded_base: bool,
     ) -> serde_json::Result<()> {
+        if embedded_base {
+            self.record_serialized(PromptContextCategory::BaseSystem, serialized_item);
+            return Ok(());
+        }
         if matches!(item, ResponseItem::AdditionalTools { .. }) {
             self.record_serialized(PromptContextCategory::ToolSchemas, serialized_item);
             return Ok(());
         }
         if contains_discovered_tool_schemas(item) {
-            self.record_serialized(
-                PromptContextCategory::DiscoveredToolSchemas,
-                serialized_item,
-            );
+            self.record_serialized(PromptContextCategory::DiscoveredToolSchemas, serialized_item);
             return Ok(());
         }
         let ResponseItem::Message { role, content, .. } = item else {
-            let category = if is_tool_output_item(item) {
-                PromptContextCategory::ToolOutputs
-            } else {
-                PromptContextCategory::History
-            };
-            self.record_serialized(category, serialized_item);
+            self.record_serialized(PromptContextCategory::History, serialized_item);
             return Ok(());
         };
         let fallback = if role == "user"
-            && provenance.map_or_else(|| sidecar.is_current_input(item), |item| item.current_input)
+            && provenance.map_or_else(|| sidecar.is_current_input(item), |value| value.current_input)
         {
             PromptContextCategory::TaskInput
         } else if role == "developer" {
@@ -1012,108 +1154,50 @@ impl PromptContextBreakdown {
         } else {
             PromptContextCategory::History
         };
-        let categories = provenance
-            .map(|item| item.categories.as_ref())
-            .or_else(|| sidecar.contributions(item))
-            .map(|categories| {
-                categories
-                    .iter()
-                    .map(|category| category.unwrap_or(fallback))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_else(|| vec![fallback; content.len()]);
-        let first = categories.first().copied().unwrap_or(fallback);
-        if categories.iter().all(|category| *category == first) {
+        let hints = provenance
+            .map(PromptItemProvenance::categories)
+            .or_else(|| sidecar.contributions(item));
+        let categories = (0..content.len()).map(|index| {
+            hints.and_then(|values| values.get(index).copied().flatten())
+                .unwrap_or(fallback)
+        });
+        let first = categories.clone().next().unwrap_or(fallback);
+        if categories.clone().all(|category| category == first) {
             self.record_serialized(first, serialized_item);
             return Ok(());
         }
 
         let mut content_bytes = 0_u64;
-        for (content_item, category) in content.iter().zip(categories) {
-            let serialized_content = serde_json::to_vec(content_item)?;
-            content_bytes = content_bytes
-                .saturating_add(u64::try_from(serialized_content.len()).unwrap_or(u64::MAX));
-            self.record_serialized(category, &serialized_content);
-        }
-        self.record_overhead(
-            PromptContextCategory::OtherInjected,
-            u64::try_from(serialized_item.len())
-                .unwrap_or(u64::MAX)
-                .saturating_sub(content_bytes),
-            b"mixed_message_envelope",
-        );
-        Ok(())
-    }
+        if let Some(raw_item) = raw_item {
+            #[derive(Deserialize)]
+            struct RawMessage<'a> {
+                #[serde(borrow)]
+                content: Vec<&'a RawValue>,
+            }
 
-    fn record_serialized_response_item(
-        &mut self,
-        item: &ResponseItem,
-        serialized_item: &[u8],
-        raw_item: &RawValue,
-        provenance: Option<&PromptItemProvenance>,
-    ) -> serde_json::Result<()> {
-        if matches!(item, ResponseItem::AdditionalTools { .. }) {
-            self.record_serialized(PromptContextCategory::ToolSchemas, serialized_item);
-            return Ok(());
-        }
-        if contains_discovered_tool_schemas(item) {
-            self.record_serialized(
-                PromptContextCategory::DiscoveredToolSchemas,
-                serialized_item,
-            );
-            return Ok(());
-        }
-        let ResponseItem::Message { role, content, .. } = item else {
-            let category = if is_tool_output_item(item) {
-                PromptContextCategory::ToolOutputs
-            } else {
-                PromptContextCategory::History
-            };
-            self.record_serialized(category, serialized_item);
-            return Ok(());
-        };
-        let fallback = if role == "user" && provenance.is_some_and(|value| value.current_input) {
-            PromptContextCategory::TaskInput
-        } else if role == "developer" {
-            PromptContextCategory::OtherInjected
+            let raw_message: RawMessage<'_> = serde_json::from_str(raw_item.get())?;
+            if raw_message.content.len() != content.len() {
+                return Err(serde_json::Error::io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "serialized message content does not match logical content",
+                )));
+            }
+            for (part, category) in raw_message.content.into_iter().zip(categories) {
+                let bytes = part.get().as_bytes();
+                content_bytes = content_bytes
+                    .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+                self.record_serialized(category, bytes);
+            }
         } else {
-            PromptContextCategory::History
-        };
-        let categories = provenance
-            .map(|value| {
-                value
-                    .categories
-                    .iter()
-                    .map(|category| category.unwrap_or(fallback))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_else(|| vec![fallback; content.len()]);
-        let first = categories.first().copied().unwrap_or(fallback);
-        if categories.iter().all(|category| *category == first) {
-            self.record_serialized(first, serialized_item);
-            return Ok(());
+            for (part, category) in content.iter().zip(categories) {
+                let bytes = serde_json::to_vec(part)?;
+                content_bytes = content_bytes
+                    .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+                self.record_serialized(category, &bytes);
+            }
         }
-
-        #[derive(Deserialize)]
-        struct RawMessage<'a> {
-            #[serde(borrow)]
-            content: Vec<&'a RawValue>,
-        }
-
-        let raw_message: RawMessage<'_> = serde_json::from_str(raw_item.get())?;
-        if raw_message.content.len() != content.len() {
-            return Err(serde_json::Error::io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "serialized message content does not match logical content",
-            )));
-        }
-        let mut content_bytes = 0_u64;
-        for (serialized_content, category) in raw_message.content.iter().zip(categories) {
-            let serialized_content = serialized_content.get().as_bytes();
-            content_bytes = content_bytes
-                .saturating_add(u64::try_from(serialized_content.len()).unwrap_or(u64::MAX));
-            self.record_serialized(category, serialized_content);
-        }
+        // Category hashes attribute content; ordered per-item wire digests
+        // independently compare the actual envelope and request order.
         self.record_overhead(
             PromptContextCategory::OtherInjected,
             u64::try_from(serialized_item.len())
@@ -1192,15 +1276,6 @@ fn contains_discovered_tool_schemas(item: &ResponseItem) -> bool {
     matches!(item, ResponseItem::ToolSearchOutput { tools, .. }
         if tools.iter().any(|tool|
             codex_tools::LoadableToolSpec::callable_names_from_value(tool).is_some()))
-}
-
-/// Results of client-executed tools. Their calls, reasoning and retired
-/// discovery receipts stay history, so repeated tool output is attributable.
-fn is_tool_output_item(item: &ResponseItem) -> bool {
-    matches!(
-        item,
-        ResponseItem::FunctionCallOutput { .. } | ResponseItem::CustomToolCallOutput { .. }
-    )
 }
 
 fn response_item_fingerprint(item: &ResponseItem) -> Option<[u8; 32]> {

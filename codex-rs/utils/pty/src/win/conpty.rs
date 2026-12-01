@@ -87,8 +87,11 @@ impl RawConPty {
     }
 }
 
-impl PtySystem for ConPtySystem {
-    fn openpty(&self, size: PtySize) -> anyhow::Result<PtyPair> {
+impl ConPtySystem {
+    pub(crate) fn open_owned(
+        &self,
+        size: PtySize,
+    ) -> anyhow::Result<(ConPtyMasterPty, ConPtySlavePty)> {
         let (con, writable, readable) = create_conpty_handles(size)?;
 
         let master = ConPtyMasterPty {
@@ -104,6 +107,13 @@ impl PtySystem for ConPtySystem {
             inner: master.inner.clone(),
         };
 
+        Ok((master, slave))
+    }
+}
+
+impl PtySystem for ConPtySystem {
+    fn openpty(&self, size: PtySize) -> anyhow::Result<PtyPair> {
+        let (master, slave) = self.open_owned(size)?;
         Ok(PtyPair {
             master: Box::new(master),
             slave: Box::new(slave),
@@ -215,6 +225,18 @@ impl MasterPty for ConPtyMasterPty {
                 .take()
                 .ok_or_else(|| anyhow::anyhow!("writer already taken"))?,
         ))
+    }
+}
+
+impl ConPtySlavePty {
+    pub(crate) fn spawn_prepared(
+        &self,
+        command: super::psuedocon::PreparedConPtyCommand,
+        managed: &Arc<crate::ManagedRootProcess>,
+        launch: &crate::managed_process::WindowsOperation,
+    ) -> anyhow::Result<super::WinChild> {
+        let inner = self.inner.lock().unwrap();
+        inner.con.spawn_managed_command(command, managed, launch)
     }
 }
 

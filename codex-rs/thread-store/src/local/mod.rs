@@ -262,22 +262,17 @@ impl LocalThreadStore {
 
     /// Return the state DB handle used by local rollout writers.
     pub async fn state_db(&self) -> Option<StateDbHandle> {
-        if let Err(err) = self
-            .deletion_recovery
-            .get_or_try_init(|| async {
-                if delete_thread::recover_staged_deletes(self).await? {
-                    Ok(())
-                } else {
-                    Err(ThreadStoreError::Conflict {
-                        message: "rollout maintenance is busy; deletion recovery deferred"
-                            .to_string(),
-                    })
+        // Preserve an initial best-effort recovery before serving histories,
+        // but don't turn ordinary database access into a maintenance retry loop.
+        self.deletion_recovery
+            .get_or_init(|| async {
+                match delete_thread::recover_staged_deletes(self).await {
+                    Ok(delete_thread::DeleteRecovery::Complete) => {}
+                    Ok(status) => tracing::debug!(?status, "staged deletion recovery deferred"),
+                    Err(err) => tracing::warn!(%err, "staged deletion recovery incomplete; unresolved files retained for retry"),
                 }
             })
-            .await
-        {
-            tracing::warn!(%err, "staged deletion recovery incomplete; unresolved files retained for retry");
-        }
+            .await;
         self.state_db.clone()
     }
 
@@ -320,8 +315,14 @@ impl LocalThreadStore {
         let maintenance_busy = || ThreadStoreError::Conflict {
             message: "rollout maintenance is busy; session import recovery deferred".into(),
         };
-        if !delete_thread::recover_staged_deletes(self).await? {
-            return Err(maintenance_busy());
+        match delete_thread::recover_staged_deletes(self).await? {
+            delete_thread::DeleteRecovery::Complete => {}
+            delete_thread::DeleteRecovery::More => {
+                return Err(ThreadStoreError::Conflict {
+                    message: "more staged deletion recovery remains; session import deferred".into(),
+                });
+            }
+            delete_thread::DeleteRecovery::Busy => return Err(maintenance_busy()),
         }
         if self.live_recorder(thread_id).await.is_ok() {
             return Ok(false);
@@ -620,11 +621,11 @@ impl ThreadStore for LocalThreadStore {
                 params.items.as_slice(),
                 ThreadHistoryMode::Legacy,
             );
-            let (projection, _operation) =
-                projection::initialized_entry_for_append(self, thread_id).await?;
             if persisted_items.is_empty() {
                 return Ok(());
             }
+            let (projection, _operation) =
+                projection::initialized_entry_for_append(self, thread_id).await?;
             let store = self.clone();
             tokio::spawn(async move {
                 let _operation = _operation;
@@ -647,15 +648,16 @@ impl ThreadStore for LocalThreadStore {
                 params.items.as_slice(),
                 ThreadHistoryMode::Legacy,
             );
+            if persisted_items.is_empty() {
+                return Ok(());
+            }
             let (projection, _operation) =
                 projection::initialized_entry_for_append(self, thread_id).await?;
             let store = self.clone();
             tokio::spawn(async move {
                 let _operation = _operation;
                 live_writer::append_persisted_items_ordered(&store, thread_id, &persisted_items).await?;
-                if !persisted_items.is_empty() {
-                    projection.append_pending(persisted_items).await;
-                }
+                projection.append_pending(persisted_items).await;
                 Ok(())
             })
             .await
@@ -810,6 +812,13 @@ impl ThreadStore for LocalThreadStore {
         Box::pin(LocalThreadStore::read_thread_by_rollout_path_params(
             self, params,
         ))
+    }
+
+    fn thread_id_at_rollout_path(
+        &self,
+        rollout_path: PathBuf,
+    ) -> ThreadStoreFuture<'_, ThreadId> {
+        Box::pin(read_thread::thread_id_at_rollout_path(self, rollout_path))
     }
 
     fn supports_projects(&self) -> bool {

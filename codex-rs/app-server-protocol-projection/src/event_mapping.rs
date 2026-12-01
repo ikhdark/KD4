@@ -2,6 +2,7 @@ use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_types::build_command_execution_begin_item;
 use codex_app_server_protocol_types::build_command_execution_end_item;
 use codex_app_server_protocol_types::convert_patch_changes;
+use codex_app_server_protocol_types::is_valid_reasoning_part_index;
 use codex_app_server_protocol_types::AgentMessageDeltaNotification;
 use codex_app_server_protocol_types::CollabAgentState;
 use codex_app_server_protocol_types::CollabAgentTool;
@@ -20,6 +21,25 @@ use codex_app_server_protocol_types::TerminalInteractionNotification;
 use codex_app_server_protocol_types::ThreadItem;
 use codex_protocol::protocol::EventMsg;
 use std::collections::HashMap;
+
+/// Project a live or active-replay item event, skipping reasoning data whose part
+/// index cannot be represented by the v2 wire contract.
+pub fn stream_item_event_to_server_notification(
+    msg: EventMsg,
+    thread_id: &str,
+    turn_id: &str,
+) -> Option<ServerNotification> {
+    let part_index = match &msg {
+        EventMsg::ReasoningContentDelta(event) => Some(event.summary_index),
+        EventMsg::ReasoningRawContentDelta(event) => Some(event.content_index),
+        EventMsg::AgentReasoningSectionBreak(event) => Some(event.summary_index),
+        _ => None,
+    };
+    if part_index.is_some_and(|index| !is_valid_reasoning_part_index(index)) {
+        return None;
+    }
+    Some(item_event_to_server_notification(msg, thread_id, turn_id))
+}
 
 /// Build the v2 app-server notification that directly corresponds to a single core event.
 ///

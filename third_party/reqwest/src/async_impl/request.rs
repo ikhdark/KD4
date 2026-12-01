@@ -22,6 +22,9 @@ use crate::header::{HeaderMap, HeaderName, HeaderValue};
 use crate::{Method, Url};
 use http::{request::Parts, Extensions, Request as HttpRequest, Version};
 
+#[derive(Clone, Copy)]
+pub(super) struct RequestDeadline(pub(super) tokio::time::Instant);
+
 /// A request which can be executed with `Client::execute()`.
 pub struct Request {
     method: Method,
@@ -125,6 +128,12 @@ impl Request {
     #[inline]
     pub fn timeout_mut(&mut self) -> &mut Option<Duration> {
         RequestConfig::<TotalTimeout>::get_mut(&mut self.extensions)
+    }
+
+    /// Caps this request and its response body at an absolute deadline.
+    #[doc(hidden)]
+    pub fn set_deadline(&mut self, deadline: tokio::time::Instant) {
+        self.extensions.insert(RequestDeadline(deadline));
     }
 
     /// Get the http version.

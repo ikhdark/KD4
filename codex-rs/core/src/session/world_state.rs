@@ -196,6 +196,8 @@ impl Session {
                 environments: &environments,
                 ready_selected_capability_roots: &ready_selected_capability_roots,
                 bound_selected_capability_roots: &step_context.selected_capability_roots,
+                selected_capability_roots_complete: step_context.selected_capability_roots.len()
+                    == self.services.selected_capability_roots.len(),
                 file_system_sandboxes: &file_system_sandboxes,
                 session_store: &self.services.session_extension_data,
                 thread_store: &self.services.thread_extension_data,

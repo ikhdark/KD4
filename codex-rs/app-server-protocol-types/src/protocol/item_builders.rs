@@ -26,6 +26,7 @@ use codex_protocol::protocol::ReviewOutputEvent;
 use codex_protocol::review_format::REVIEW_FALLBACK_MESSAGE;
 use codex_protocol::review_format::render_review_output_text;
 use codex_shell_command::parse_command::shlex_join;
+use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_absolute_path::is_windows_absolute_path;
 use codex_utils_path_uri::PathConvention;
 use codex_utils_path_uri::PathUri;
@@ -183,7 +184,13 @@ pub fn command_actions_for_path_uri(
         .filter_map(|parsed| match parsed {
             ParsedCommand::Read { cmd, name, path } => {
                 let resolved = if is_native {
-                    native_cwd.as_ref()?.join(&path).into()
+                    // The parsed operand is literal. In particular, a quoted or
+                    // direct-argv `~` is a name beneath the executor cwd, not home.
+                    AbsolutePathBuf::resolve_literal_path_against_base(
+                        &path,
+                        native_cwd.as_ref()?,
+                    )
+                    .into()
                 } else {
                     match cwd.join(path.to_string_lossy().as_ref()) {
                         Ok(path) => path.into(),
@@ -233,8 +240,13 @@ fn map_patch_change_kind(change: &FileChange) -> PatchChangeKind {
     match change {
         FileChange::Add { .. } => PatchChangeKind::Add,
         FileChange::Delete { .. } => PatchChangeKind::Delete,
-        FileChange::Update { move_path, .. } => PatchChangeKind::Update {
+        FileChange::Update {
+            move_path,
+            move_path_uri,
+            ..
+        } => PatchChangeKind::Update {
             move_path: move_path.clone(),
+            move_path_uri: move_path_uri.clone(),
         },
     }
 }
@@ -246,6 +258,7 @@ fn format_file_change_diff(change: &FileChange) -> String {
         FileChange::Update {
             unified_diff,
             move_path,
+            ..
         } => {
             if let Some(path) = move_path {
                 format!("{unified_diff}\n\nMoved to: {}", path.display())

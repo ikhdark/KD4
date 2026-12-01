@@ -1,5 +1,6 @@
 use crate::PathConvention;
 use crate::PathUri;
+use crate::is_posix_drive_like;
 use url::Url;
 
 pub(super) fn path_uri_from_segments<'a>(
@@ -32,6 +33,21 @@ pub(super) fn path_uri_from_segments<'a>(
                 has_trailing_separator = false;
             }
         }
+    }
+    if convention == PathConvention::Posix
+        && normalized_segments
+            .first()
+            .is_some_and(|segment| is_posix_drive_like(segment.as_bytes()))
+    {
+        // The first component is now final: a preceding component may have
+        // been removed by lexical normalization. Match the checked native
+        // producer's canonical absolute spelling (no trailing separator).
+        let mut native = String::new();
+        for segment in normalized_segments {
+            native.push('/');
+            native.push_str(segment);
+        }
+        return Some(PathUri::from_opaque_path_bytes(native.as_bytes()));
     }
     if has_trailing_separator
         || (convention == PathConvention::Windows && host.is_none() && depth == anchor_depth)

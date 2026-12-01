@@ -17,20 +17,44 @@ pub(super) struct Capture {
 
 impl Capture {
     pub(super) fn snapshot(&self, calls: &[TurnTimingToolCall], nested: &Value) -> Value {
-        let mut complete = self.dropped == 0 && self.actual != u64::MAX;
-        let mut rows = Vec::new();
+        let mut calls_by_execution = BTreeMap::new();
+        for call in calls {
+            // An ambiguous identity is not evidence of either endpoint.
+            calls_by_execution
+                .entry(call.execution_id.0.as_str())
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(call));
+        }
+        let mut releases_by_identity = BTreeMap::new();
+        if let Some(nested) = nested["rows"].as_array() {
+            for row in nested {
+                if let (Some(cell), Some(runtime)) =
+                    (row["cellId"].as_str(), row["runtimeCallId"].as_str())
+                {
+                    releases_by_identity
+                        .entry((cell, runtime))
+                        .and_modify(|entry| *entry = None)
+                        .or_insert_with(|| row["releasedAtMs"].as_u64());
+                }
+            }
+        }
+
+        let mut qualified = true;
+        let mut reads_qualified = true;
+        let mut commands_qualified = true;
+        let mut rows = Vec::with_capacity(self.rows.len());
         for (execution, source) in &self.rows {
             let mut row = source.clone();
-            let call = calls.iter().find(|call| call.execution_id.0 == *execution);
+            let call = calls_by_execution.get(execution.as_str()).copied().flatten();
             row["startMs"] = json!(call.and_then(|call| call.accepted_at_ms));
             row["endMs"] = json!(call.and_then(|call| {
                 if call.source == TurnTimingToolCallSource::Direct {
                     call.delivered_at_ms
                 } else {
-                    nested["rows"].as_array()?.iter().find(|row|
-                        row["cellId"].as_str() == call.parent_cell_id.as_deref()
-                        && row["runtimeCallId"].as_str() == call.runtime_tool_call_id.as_deref())?
-                        .get("releasedAtMs")?.as_u64()
+                    releases_by_identity.get(&(
+                        call.parent_cell_id.as_deref()?,
+                        call.runtime_tool_call_id.as_deref()?,
+                    )).copied().flatten()
                 }
             }));
             row["outcome"] = json!(call.and_then(|call| call.outcome.as_deref()).and_then(
@@ -41,42 +65,62 @@ impl Capture {
                     _ => None,
                 }
             ));
-            complete &= row["inputStateSha256"].is_string()
-                && row["offsetBytes"].is_u64()
-                && row["lengthBytes"].is_u64()
-                && row["startMs"]
-                    .as_u64()
-                    .zip(row["endMs"].as_u64())
-                    .is_some_and(|(start, end)| start <= end)
-                && row["outcome"].is_string();
+            let row_qualified = operation_qualified(&row);
+            qualified &= row_qualified;
+            match row["kind"].as_str() {
+                Some("read") => reads_qualified &= row_qualified,
+                Some("command") => commands_qualified &= row_qualified,
+                _ => {}
+            }
             rows.push(row);
         }
-        let inventory = |kind: &str| {
+        let inventory = |kind: &str, qualified: bool| {
             let selected = rows.iter().filter(|row| row["kind"] == kind).collect::<Vec<_>>();
             let actual = self.actual_by_kind.get(kind).copied().unwrap_or(0);
             let dropped = self.dropped_by_kind.get(kind).copied().unwrap_or(0);
-            let qualified = selected.iter().all(|row| {
-                let endpoints = row["startMs"].as_u64().zip(row["endMs"].as_u64())
-                    .is_some_and(|(start, end)| start <= end);
-                endpoints && row["outcome"].is_string() && row["inputStateSha256"].is_string()
-                    && if kind == "read" {
-                        row["resourceId"].is_string() && row["contentSha256"].is_string()
-                            && row["contentBytes"].is_u64() && row["ranges"].is_array()
-                    } else { row["commandSha256"].is_string() }
-            });
             json!({"complete":qualified && dropped == 0 && actual != u64::MAX
                     && actual == selected.len() as u64,
                 "actualCount":actual, "droppedRows":dropped, "rows":selected,
                 "rangeAccounting":if kind == "read" { Some("immutable_ranges_v1") } else { None }})
         };
-        let read_inventory = inventory("read");
-        let command_inventory = inventory("command");
-        json!({"schemaVersion":2, "complete":complete && self.actual == rows.len() as u64,
+        let read_inventory = inventory("read", reads_qualified);
+        let command_inventory = inventory("command", commands_qualified);
+        let complete = qualified && self.dropped == 0 && self.actual != u64::MAX
+            && self.actual == rows.len() as u64;
+        json!({"schemaVersion":2, "complete":complete,
             "actualCount":self.actual, "rows":rows, "droppedRows":self.dropped,
             "readInventory":read_inventory, "commandInventory":command_inventory,
             "scope":"native_command_launch_calls_and_immutable_snapshot_read_deliveries; not process child census",
             "unavailableReason":if complete { None } else { Some("exact_command_state_or_complete_immutable_read_extent_not_recorded") }})
     }
+}
+
+fn operation_qualified(row: &Value) -> bool {
+    let endpoints = row["startMs"]
+        .as_u64()
+        .zip(row["endMs"].as_u64())
+        .is_some_and(|(start, end)| start <= end);
+    endpoints && row["outcome"].is_string() && row["inputStateSha256"].is_string()
+        && match row["kind"].as_str() {
+            Some("read") => {
+                // Empty is a known zero-byte delivery. Keep independent ranges
+                // intact; the legacy scalar extent is only for a single range.
+                row["resourceId"].is_string() && row["contentSha256"].is_string()
+                    && row["contentBytes"].as_u64().is_some_and(|size| {
+                        row["ranges"].as_array().is_some_and(|ranges| {
+                            ranges.len() <= 8192 && ranges.iter().all(|range| {
+                                range.as_array().is_some_and(|span| match span.as_slice() {
+                                    [start, end] => start.as_u64().zip(end.as_u64())
+                                        .is_some_and(|(start, end)| start <= end && end <= size),
+                                    _ => false,
+                                })
+                            })
+                        })
+                    })
+            }
+            Some("command") => row["commandSha256"].is_string(),
+            _ => false,
+        }
 }
 
 impl TurnTimingState {

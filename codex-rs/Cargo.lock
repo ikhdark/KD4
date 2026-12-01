@@ -1821,6 +1821,7 @@ dependencies = [
  "anyhow",
  "codex-app-server-protocol-types",
  "codex-protocol",
+ "codex-utils-pty",
  "schemars 0.8.22",
  "serde",
  "serde_json",
@@ -1876,6 +1877,7 @@ dependencies = [
  "anyhow",
  "clap",
  "codex-app-server-protocol-types",
+ "codex-app-server-transport",
  "codex-core",
  "codex-otel",
  "codex-protocol",
@@ -1939,6 +1941,7 @@ name = "codex-apply-patch"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "async-io",
  "codex-exec-server",
  "codex-utils-absolute-path",
  "codex-utils-path-uri",
@@ -2298,6 +2301,7 @@ dependencies = [
  "codex-utils-path-uri",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -2459,6 +2463,7 @@ name = "codex-core-plugins"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "chrono",
  "codex-analytics",
  "codex-app-server-protocol",
@@ -2488,6 +2493,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "tar",
  "tempfile",
  "thiserror 2.0.21",
@@ -2686,6 +2692,7 @@ name = "codex-feedback"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "codex-file-system",
  "codex-http-client",
  "codex-login",
  "codex-protocol",
@@ -2724,7 +2731,9 @@ dependencies = [
  "fs2",
  "futures",
  "ignore",
+ "libc",
  "serde",
+ "serde_json",
  "tempfile",
  "windows-sys 0.61.2",
 ]
@@ -2835,7 +2844,6 @@ dependencies = [
  "codex-login",
  "codex-model-provider",
  "codex-model-provider-info",
- "codex-prompts",
  "codex-protocol",
  "codex-runtime-config",
  "codex-tool-artifacts",
@@ -2843,6 +2851,7 @@ dependencies = [
  "codex-utils-absolute-path",
  "codex-utils-image",
  "codex-utils-path-uri",
+ "futures",
  "http",
  "serde",
  "serde_json",
@@ -2902,6 +2911,9 @@ dependencies = [
  "codex-utils-template",
  "hex",
  "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "once_cell",
  "os_info",
  "rand 0.10.3",
@@ -2909,8 +2921,8 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "thiserror 2.0.21",
- "tiny_http",
  "tokio",
+ "tokio-util",
  "tracing",
  "url",
  "urlencoding",
@@ -2964,6 +2976,7 @@ dependencies = [
  "codex-protocol",
  "codex-runtime-config",
  "codex-utils-path-uri",
+ "futures",
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
@@ -3043,6 +3056,7 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
+ "url",
 ]
 
 [[package]]
@@ -3246,6 +3260,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "codex-file-system",
  "codex-git-utils",
  "codex-otel",
  "codex-protocol",

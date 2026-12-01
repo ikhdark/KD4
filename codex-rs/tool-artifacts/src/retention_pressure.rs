@@ -213,15 +213,39 @@ fn inventory(directory: &Path, artifact_id: &str, family_only: bool) -> std::io:
     }))
 }
 
-pub(super) fn before_eviction(path: &Path) -> Value {
-    let Some((directory, id)) = path
-        .parent()
-        .zip(path.file_stem().and_then(|name| name.to_str()))
+pub(super) fn before_eviction(base: &Path, members: &[(PathBuf, bool)]) -> Value {
+    let Some((directory, id)) = base.parent().zip(base.file_stem().and_then(|stem| stem.to_str()))
     else {
         return serde_json::json!({"status":"unknown"});
     };
-    match inventory(directory, id, true) {
-        Ok(value) => value["artifact"].clone(),
+    let mut artifact = Storage::default();
+    let observed = (|| {
+        match std::fs::symlink_metadata(directory) {
+            Ok(meta) if meta.is_dir() && !metadata_is_reparse_point(&meta) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Value::Null),
+            Err(error) => return Err(error),
+            Ok(_) => return Err(std::io::Error::other("artifact directory is not a regular directory")),
+        }
+        for (path, _) in members {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let receipt = name.strip_suffix(super::DURABLE_RECEIPT_PROTECTION_EXTENSION)
+                .and_then(|prefix| prefix.strip_suffix('.'));
+            let stem = logical_artifact_stem(name)
+                .or_else(|| name.strip_suffix(".active-tool-history"))
+                .or_else(|| name.strip_suffix(".status"))
+                .or(receipt);
+            if stem != Some(id) {
+                continue;
+            }
+            let payload = receipt.is_none() && (name.ends_with(".log") || name.contains(".segment-"));
+            artifact.add(&allocation(path)?, payload)?;
+        }
+        artifact.report()
+    })();
+    match observed {
+        Ok(value) => value,
         Err(error) => serde_json::json!({"status":"unknown", "error":error.to_string()}),
     }
 }

@@ -1,5 +1,8 @@
 use anyhow::Context;
 use anyhow::Result;
+use std::fs;
+use std::io;
+use std::io::Read;
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -14,19 +17,13 @@ pub fn write_schema_fixtures_with_options(
     options: SchemaFixtureOptions,
 ) -> Result<()> {
     std::fs::create_dir_all(schema_root)?;
-    // One lock per root, held through generation, publication and rollback.
-    // The file remains in place so all writers synchronize on the same inode.
-    let publication_lock = std::fs::OpenOptions::new()
-        .read(true).write(true).create(true).truncate(false)
-        .open(schema_root.join(".schema-publication.lock"))?;
-    publication_lock.lock().context("failed to lock schema publication root")?;
     let staging = tempfile::Builder::new()
         .prefix(".schema-staging-")
         .tempdir_in(schema_root)?;
     let typescript_out_dir = staging.path().join("typescript");
     let json_out_dir = staging.path().join("json");
 
-    crate::generate_ts_with_options(
+    crate::export::generate_ts_in_fixture_stage(
         &typescript_out_dir,
         prettier,
         crate::GenerateTsOptions {
@@ -36,11 +33,32 @@ pub fn write_schema_fixtures_with_options(
     )?;
     crate::generate_json_with_experimental(&json_out_dir, options.experimental_api)?;
 
+    // Each generation owns a staging tree. Serialize only publication and
+    // rollback, using the same persistent lock file for all writers.
+    let publication_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(schema_root.join(".schema-publication.lock"))?;
+    publication_lock
+        .lock()
+        .context("failed to lock schema publication root")?;
+
     // Publish only after both generators (including the formatter) succeed.
     // Readers can observe the rename boundary, but successful writers cannot
     // interleave generations and failures restore already-published siblings.
+    // Compare before the first rename. Unreadable entries still go through
+    // normal replacement; filesystem type and spelling are part of equality.
+    let changed = ["typescript", "json"]
+        .into_iter()
+        .filter(|label| {
+            !same_fixture_tree(&staging.path().join(label), &schema_root.join(label))
+                .unwrap_or(false)
+        })
+        .collect::<Vec<_>>();
     let mut published = Vec::new();
-    for label in ["typescript", "json"] {
+    for label in changed {
         let destination = schema_root.join(label);
         let previous = staging.path().join(format!("previous-{label}"));
         match publish_fixture_subtree(
@@ -82,7 +100,63 @@ pub fn write_schema_fixtures_with_options(
             }
         }
     }
+    drop(publication_lock);
     Ok(())
+}
+
+fn same_fixture_tree(new: &Path, existing: &Path) -> io::Result<bool> {
+    let new_info = fs::symlink_metadata(new)?;
+    let old_info = fs::symlink_metadata(existing)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if old_info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(false);
+        }
+    }
+
+    if new_info.is_dir() && old_info.is_dir() {
+        let entries = |path: &Path| -> io::Result<_> {
+            let mut entries = fs::read_dir(path)?
+                .map(|entry| entry.map(|entry| entry.file_name()))
+                .collect::<io::Result<Vec<_>>>()?;
+            entries.sort_unstable();
+            Ok(entries)
+        };
+        let names = entries(new)?;
+        if names != entries(existing)? {
+            return Ok(false);
+        }
+        for name in names {
+            if !same_fixture_tree(&new.join(&name), &existing.join(name))? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    if !new_info.is_file() || !old_info.is_file() || new_info.len() != old_info.len() {
+        return Ok(false);
+    }
+    same_file_contents(&mut fs::File::open(new)?, &mut fs::File::open(existing)?)
+}
+
+fn same_file_contents(new: &mut fs::File, existing: &mut fs::File) -> io::Result<bool> {
+    let mut new_block = [0; 8192];
+    let mut old_block = [0; 8192];
+    loop {
+        let length = match new.read(&mut new_block) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if length == 0 {
+            return Ok(existing.read(&mut old_block[..1])? == 0);
+        }
+        existing.read_exact(&mut old_block[..length])?;
+        if new_block[..length] != old_block[..length] {
+            return Ok(false);
+        }
+    }
 }
 
 fn publish_fixture_subtree(

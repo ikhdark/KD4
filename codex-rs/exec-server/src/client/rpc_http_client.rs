@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use tokio::sync::mpsc;
 
 use super::HttpResponseBodyStream;
+use super::response_body_stream::HttpBodyQueue;
 use super::response_body_stream::HttpBodyStreamRegistration;
 use crate::HttpClient;
 use crate::client::ExecServerClient;
@@ -19,9 +19,6 @@ use crate::client::ExecServerError;
 use crate::protocol::HTTP_REQUEST_METHOD;
 use crate::protocol::HttpRequestParams;
 use crate::protocol::HttpRequestResponse;
-
-/// Maximum queued body frames per streamed HTTP response.
-const HTTP_BODY_DELTA_CHANNEL_CAPACITY: usize = 256;
 
 impl ExecServerClient {
     /// Performs an HTTP request and buffers the response body.
@@ -46,9 +43,9 @@ impl ExecServerClient {
         params.stream_response = true;
         let request_id = self.inner.next_http_body_stream_request_id();
         params.request_id = request_id.clone();
-        let (tx, rx) = mpsc::channel(HTTP_BODY_DELTA_CHANNEL_CAPACITY);
+        let queue = Arc::new(HttpBodyQueue::default());
         self.inner
-            .insert_http_body_stream(request_id.clone(), tx)
+            .insert_http_body_stream(request_id.clone(), Arc::clone(&queue))
             .await?;
         let mut registration =
             HttpBodyStreamRegistration::new(Arc::clone(&self.inner), request_id.clone());
@@ -66,7 +63,7 @@ impl ExecServerClient {
         registration.disarm();
         Ok((
             response,
-            HttpResponseBodyStream::remote(Arc::clone(&self.inner), request_id, rx),
+            HttpResponseBodyStream::remote(Arc::clone(&self.inner), request_id, queue),
         ))
     }
 }

@@ -22,7 +22,6 @@ use types::schema_support::EXPERIMENTAL_CLIENT_METHODS;
 use types::schema_support::EXPERIMENTAL_SERVER_METHODS;
 use types::schema_support::EXPERIMENTAL_SERVER_NOTIFICATION_METHODS;
 
-// Header processing also visits existing user files in the output directory.
 // Support up to 64 MiB per TypeScript file without an unbounded allocation.
 const MAX_TYPESCRIPT_HEADER_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -555,7 +554,7 @@ impl Depth {
     }
 }
 
-pub(super) fn prepend_header_if_missing(path: &Path) -> Result<()> {
+pub(super) fn prepare_ts_with_header(path: &Path, normalize: bool) -> Result<()> {
     let mut bytes = Vec::new();
     fs::File::open(path)
         .with_context(|| format!("Failed to open {} for reading", path.display()))?
@@ -570,6 +569,17 @@ pub(super) fn prepend_header_if_missing(path: &Path) -> Result<()> {
     }
     let content = String::from_utf8(bytes)
         .with_context(|| format!("Failed to read {} as UTF-8", path.display()))?;
+
+    if normalize {
+        if content.starts_with(GENERATED_TS_HEADER) {
+            return write_normalized_ts(path, &content);
+        }
+        let mut with_header = String::with_capacity(GENERATED_TS_HEADER.len() + content.len());
+        with_header.push_str(GENERATED_TS_HEADER);
+        with_header.push_str(&content);
+        return fs::write(path, normalized_ts(&with_header))
+            .with_context(|| format!("Failed to write {}", path.display()));
+    }
 
     if content.starts_with(GENERATED_TS_HEADER) {
         return Ok(());
@@ -658,12 +668,21 @@ pub(super) fn normalize_ts_files(paths: &[PathBuf]) -> Result<()> {
     for path in paths {
         let content = fs::read_to_string(path)
             .with_context(|| format!("Failed to read {}", path.display()))?;
-        let documented = attach_member_jsdoc(&content);
-        let normalized = trim_trailing_line_whitespace(documented.as_deref().unwrap_or(&content));
-        if normalized != content {
-            fs::write(path, normalized)
-                .with_context(|| format!("Failed to write {}", path.display()))?;
-        }
+        write_normalized_ts(path, &content)?;
+    }
+    Ok(())
+}
+
+fn normalized_ts(content: &str) -> String {
+    let documented = attach_member_jsdoc(content);
+    trim_trailing_line_whitespace(documented.as_deref().unwrap_or(content))
+}
+
+fn write_normalized_ts(path: &Path, content: &str) -> Result<()> {
+    let normalized = normalized_ts(content);
+    if normalized != content {
+        fs::write(path, normalized)
+            .with_context(|| format!("Failed to write {}", path.display()))?;
     }
     Ok(())
 }
@@ -715,7 +734,7 @@ fn index_ts_entries(paths: &[&Path], has_v2_ts: bool) -> String {
         let _ = writeln!(entries, "export type {{ {name} }} from \"./{name}\";");
     }
     if has_v2_ts {
-        entries.push_str("export * as v2 from \"./v2\";\n");
+        entries.push_str("export type * as v2 from \"./v2\";\n");
     }
     entries
 }

@@ -16,6 +16,7 @@ pub enum StepStatus {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 pub struct PlanItemArg {
+    #[schemars(schema_with = "crate::validation::nonblank_text_schema")]
     pub step: String,
     pub status: StepStatus,
 }
@@ -26,6 +27,7 @@ pub struct UpdatePlanArgs {
     /// Arguments for the `update_plan` todo/checklist tool (not plan mode).
     #[serde(default)]
     pub explanation: Option<String>,
+    /// Checklist rows; at most one row can be in_progress.
     pub plan: Vec<PlanItemArg>,
 }
 

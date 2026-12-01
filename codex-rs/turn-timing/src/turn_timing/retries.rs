@@ -117,13 +117,20 @@ impl RetryDecision {
     fn emit(&self) {
         // Only enums, local identities and numeric timing enter this record.
         // Error messages, URLs, headers, account IDs and credentials never do.
-        if let Ok(record) = serde_json::to_string(self) {
-            tracing::info!(target: "codex_core::turn_timing::retries",
-                { event.name = "codex.retry_decision",
-                retry_decision_json = %record },
-                "retry decision observation"
-            );
-        }
+        // Defer serialization to the original event's field evaluation.
+        tracing::info!(
+            target: "codex_core::turn_timing::retries",
+            {
+                event.name = "codex.retry_decision",
+                retry_decision_json = %{
+                    let Ok(record) = serde_json::to_string(self) else {
+                        return;
+                    };
+                    record
+                },
+            },
+            "retry decision observation"
+        );
     }
 }
 

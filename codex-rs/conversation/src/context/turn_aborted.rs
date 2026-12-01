@@ -35,49 +35,16 @@ impl TurnAborted {
                 .iter()
                 .filter(|step| step.status != codex_protocol::plan_tool::StepStatus::Completed)
                 .count();
-            guidance.push_str(&format!("\nRetained checklist: {unresolved} unfinished step(s). A terminal turn does not complete the task; consult the retained task state and acceptance obligations before claiming completion."));
-        }
-        let paired = crate::tool_occurrence::pairs(history);
-        let mut calls = Vec::new();
-        for (index, item) in history.iter().enumerate().rev() {
-            let result = paired[index];
-            let (call_id, name, recorded_result) = match item {
-                ResponseItem::FunctionCall { call_id, name, .. }
-                | ResponseItem::CustomToolCall { call_id, name, .. } => {
-                    (call_id.as_str(), name.as_str(), result.is_some())
-                }
-                // Match router admission: malformed searches are recorded but not dispatched.
-                ResponseItem::ToolSearchCall {
-                    call_id: Some(call_id),
-                    execution,
-                    arguments,
-                    ..
-                } if execution == "client"
-                    && <SearchToolCallParams as serde::Deserialize>::deserialize(arguments)
-                        .is_ok() =>
-                {
-                    let recorded_result = result.is_some_and(|output| {
-                        matches!(
-                            &history[output],
-                            ResponseItem::ToolSearchOutput { execution, .. }
-                                if execution == "client"
-                        )
-                    });
-                    (call_id.as_str(), TOOL_SEARCH_TOOL_NAME, recorded_result)
-                }
-                _ => continue,
-            };
-            calls.push(serde_json::json!({
-                "call_id": codex_utils_string::truncate_middle_chars(call_id, 160),
-                "tool": codex_utils_string::truncate_middle_chars(name, 80),
-                "recorded_result": recorded_result,
-            }));
-            if calls.len() == 32 {
-                break;
+            if unresolved > 0 {
+                use std::fmt::Write;
+                let _ = write!(guidance, "\nRetained checklist: {unresolved} unfinished step(s). ");
+            } else {
+                guidance.push('\n');
             }
+            guidance.push_str("A terminal turn does not complete the task; consult the retained task state and acceptance obligations before claiming completion.");
         }
+        let calls = recent_tool_calls(history);
         if !calls.is_empty() {
-            calls.reverse();
             guidance.push_str("\nRecent tool-result index (at most 32 calls; a result is an observation, not proof of success or completed effects; absent results remain uncertain):\n");
             guidance.push_str(&serde_json::Value::Array(calls).to_string());
             guidance.push_str("\nRead retained results before relaunching work. This index does not authorize resuming work the user stopped.");
@@ -131,6 +98,89 @@ impl TurnAborted {
             guidance: guidance.into(),
         }
     }
+}
+
+fn recent_tool_calls(history: &[ResponseItem]) -> Vec<serde_json::Value> {
+    const MAX_RECENT_CALLS: usize = 32;
+    use crate::tool_occurrence::history_identity;
+
+    let mut calls = Vec::new();
+    for (index, item) in history.iter().enumerate().rev() {
+        let Some((kind, true, call_id)) = history_identity(item) else {
+            continue;
+        };
+        let name = match item {
+            ResponseItem::FunctionCall { name, .. } | ResponseItem::CustomToolCall { name, .. } => {
+                name.as_str()
+            }
+            // Match router admission: malformed searches are recorded but not dispatched.
+            ResponseItem::ToolSearchCall {
+                execution,
+                arguments,
+                ..
+            } if execution == "client"
+                && <SearchToolCallParams as serde::Deserialize>::deserialize(arguments).is_ok() =>
+            {
+                TOOL_SEARCH_TOOL_NAME
+            }
+            _ => continue,
+        };
+        calls.push((index, (kind, call_id), name));
+        if calls.len() == MAX_RECENT_CALLS {
+            break;
+        }
+    }
+    if calls.is_empty() {
+        return Vec::new();
+    }
+    calls.reverse();
+
+    // Pair only identities selected for display. An older or undisplayed call
+    // with the same identity can still make a selected occurrence ambiguous;
+    // scan the whole history for those keys and clear on every matching output.
+    // The pending flag also represents an ambiguous or undisplayed call.
+    let mut pending_by_identity = calls
+        .iter()
+        .map(|&(_, identity, _)| (identity, (false, None)))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut recorded_results = [false; MAX_RECENT_CALLS];
+    let mut next_call = 0;
+    for (index, item) in history.iter().enumerate() {
+        let Some((kind, is_call, call_id)) = history_identity(item) else {
+            continue;
+        };
+        let Some((pending, row)) = pending_by_identity.get_mut(&(kind, call_id)) else {
+            continue;
+        };
+        if is_call {
+            let selected = calls.get(next_call).is_some_and(|call| call.0 == index);
+            *row = (selected && !*pending).then_some(next_call);
+            *pending = true;
+            if selected {
+                next_call += 1;
+            }
+        } else {
+            *pending = false;
+            if let Some(row) = row.take() {
+                recorded_results[row] = match item {
+                    ResponseItem::ToolSearchOutput { execution, .. } => execution == "client",
+                    _ => true,
+                };
+            }
+        }
+    }
+
+    calls
+        .into_iter()
+        .zip(recorded_results)
+        .map(|((_, (_, call_id), name), recorded_result)| {
+            serde_json::json!({
+                "call_id": codex_utils_string::truncate_middle_chars(call_id, 160),
+                "tool": codex_utils_string::truncate_middle_chars(name, 80),
+                "recorded_result": recorded_result,
+            })
+        })
+        .collect()
 }
 
 impl ContextualUserFragment for TurnAborted {

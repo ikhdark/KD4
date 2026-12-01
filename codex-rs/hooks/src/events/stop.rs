@@ -17,6 +17,7 @@ use crate::engine::ScopedRunGate;
 use crate::engine::command_runner::CommandRunResult;
 use crate::engine::dispatcher;
 use crate::engine::output_parser;
+use crate::engine::output_parser::OutputParseError;
 use crate::schema::NullableString;
 use crate::schema::StopCommandInput;
 use crate::schema::SubagentStopCommandInput;
@@ -84,14 +85,13 @@ pub(crate) fn preview(
     request: &StopRequest,
     gate: &ScopedRunGate<'_>,
 ) -> Vec<HookRunSummary> {
-    dispatcher::select_handlers(
+    dispatcher::matching_handlers(
         handlers,
         request.target.event_name(),
         request.target.matcher_input(),
     )
-    .into_iter()
     .filter(|handler| gate.admits(handler))
-    .map(|handler| dispatcher::running_summary(&handler))
+    .map(dispatcher::running_summary)
     .collect()
 }
 
@@ -101,12 +101,13 @@ pub(crate) async fn run(
     request: StopRequest,
     gate: &ScopedRunGate<'_>,
 ) -> StopOutcome {
-    let mut matched = dispatcher::select_handlers(
+    let matched: Vec<_> = dispatcher::matching_handlers(
         handlers,
         request.target.event_name(),
         request.target.matcher_input(),
-    );
-    matched.retain(|handler| gate.claim(handler));
+    )
+    .filter_map(|handler| gate.claim(handler))
+    .collect();
     if matched.is_empty() {
         return StopOutcome {
             hook_events: Vec::new(),
@@ -130,7 +131,7 @@ pub(crate) async fn run(
                 permission_mode: request.permission_mode.clone(),
                 stop_hook_active: request.stop_hook_active,
                 last_assistant_message: NullableString::from_string(
-                    request.last_assistant_message.clone(),
+                    request.last_assistant_message,
                 ),
             };
             match serde_json::to_string(&input) {
@@ -164,7 +165,7 @@ pub(crate) async fn run(
                 agent_id,
                 agent_type,
                 last_assistant_message: NullableString::from_string(
-                    request.last_assistant_message.clone(),
+                    request.last_assistant_message,
                 ),
             };
             match serde_json::to_string(&input) {
@@ -223,86 +224,97 @@ fn parse_completed(
         }
     };
 
-    match run_result.error.as_deref() {
-        Some(error) => {
+    match (run_result.output_failure, run_result.error.as_deref()) {
+        (Some(failure), _) => {
+            // Unusable output cannot release a possible block. The diagnostic
+            // is not an instruction and must not become a continuation fragment.
+            status = HookRunStatus::Blocked;
+            should_block = true;
+            block_reason = Some(format!(
+                "{hook_event_name:?} hook blocked completion because its output could not be used: {}",
+                failure.message()
+            ));
+            entries.push(HookOutputEntry {
+                kind: HookOutputEntryKind::Error,
+                text: common::command_failure_message(failure.message(), &run_result.stderr),
+            });
+        }
+        (_, Some(error)) => {
             status = HookRunStatus::Failed;
             entries.push(HookOutputEntry {
                 kind: HookOutputEntryKind::Error,
-                text: error.to_string(),
+                text: common::command_failure_message(error, &run_result.stderr),
             });
         }
-        None => match run_result.exit_code {
+        (_, None) => match run_result.exit_code {
             Some(0) => {
-                let trimmed_stdout = run_result.stdout.trim();
-                if trimmed_stdout.is_empty() {
-                } else if let Some(parsed) = match hook_event_name {
-                    HookEventName::Stop => output_parser::parse_stop(&run_result.stdout),
-                    HookEventName::SubagentStop => {
-                        output_parser::parse_subagent_stop(&run_result.stdout)
-                    }
+                let parse: fn(&str) -> _ = match hook_event_name {
+                    HookEventName::Stop => output_parser::parse_stop,
+                    HookEventName::SubagentStop => output_parser::parse_subagent_stop,
                     _ => unreachable!("validated stop hook event"),
-                } {
-                    if let Some(system_message) = parsed.universal.system_message {
-                        entries.push(HookOutputEntry {
-                            kind: HookOutputEntryKind::Warning,
-                            text: system_message,
-                        });
-                    }
-                    let _ = parsed.universal.suppress_output;
-                    if !parsed.universal.continue_processing {
-                        status = HookRunStatus::Stopped;
-                        should_stop = true;
-                        stop_reason = parsed.universal.stop_reason.clone();
-                        if let Some(stop_reason_text) = parsed.universal.stop_reason {
+                };
+                match parse(&run_result.stdout) {
+                    Ok(parsed) => {
+                        if let Some(system_message) = parsed.universal.system_message {
                             entries.push(HookOutputEntry {
-                                kind: HookOutputEntryKind::Stop,
-                                text: stop_reason_text,
+                                kind: HookOutputEntryKind::Warning,
+                                text: system_message,
                             });
                         }
-                    } else if let Some(invalid_block_reason) = parsed.invalid_block_reason {
-                        status = HookRunStatus::Failed;
-                        entries.push(HookOutputEntry {
-                            kind: HookOutputEntryKind::Error,
-                            text: invalid_block_reason,
-                        });
-                    } else if parsed.should_block {
-                        if let Some(reason) =
-                            parsed.reason.as_deref().and_then(common::trimmed_non_empty)
-                        {
-                            status = HookRunStatus::Blocked;
-                            should_block = true;
-                            block_reason = Some(reason.clone());
-                            continuation_prompt = Some(reason.clone());
-                            entries.push(HookOutputEntry {
-                                kind: HookOutputEntryKind::Feedback,
-                                text: reason,
-                            });
-                        } else {
+                        let _ = parsed.universal.suppress_output;
+                        if !parsed.universal.continue_processing {
+                            status = HookRunStatus::Stopped;
+                            should_stop = true;
+                            stop_reason = parsed.universal.stop_reason.clone();
+                            if let Some(stop_reason_text) = parsed.universal.stop_reason {
+                                entries.push(HookOutputEntry {
+                                    kind: HookOutputEntryKind::Stop,
+                                    text: stop_reason_text,
+                                });
+                            }
+                        } else if let Some(invalid_block_reason) = parsed.invalid_block_reason {
                             status = HookRunStatus::Failed;
                             entries.push(HookOutputEntry {
                                 kind: HookOutputEntryKind::Error,
-                                text: match hook_event_name {
-                                    HookEventName::Stop => "Stop hook returned decision:block without a non-empty reason",
-                                    HookEventName::SubagentStop => "SubagentStop hook returned decision:block without a non-empty reason",
-                                    _ => unreachable!("validated stop hook event"),
-                                }
-                                .to_string(),
+                                text: invalid_block_reason,
                             });
+                        } else if parsed.should_block {
+                            if let Some(reason) =
+                                parsed.reason.as_deref().and_then(common::trimmed_non_empty)
+                            {
+                                status = HookRunStatus::Blocked;
+                                should_block = true;
+                                block_reason = Some(reason.clone());
+                                continuation_prompt = Some(reason.clone());
+                                entries.push(HookOutputEntry {
+                                    kind: HookOutputEntryKind::Feedback,
+                                    text: reason,
+                                });
+                            } else {
+                                status = HookRunStatus::Failed;
+                                entries.push(HookOutputEntry {
+                                    kind: HookOutputEntryKind::Error,
+                                    text: match hook_event_name {
+                                        HookEventName::Stop => "Stop hook returned decision:block without a non-empty reason",
+                                        HookEventName::SubagentStop => "SubagentStop hook returned decision:block without a non-empty reason",
+                                        _ => unreachable!("validated stop hook event"),
+                                    }
+                                    .to_string(),
+                                });
+                            }
                         }
                     }
-                } else {
-                    status = HookRunStatus::Failed;
-                    entries.push(HookOutputEntry {
-                        kind: HookOutputEntryKind::Error,
-                        text: match hook_event_name {
-                            HookEventName::Stop => "hook returned invalid stop hook JSON output",
-                            HookEventName::SubagentStop => {
-                                "hook returned invalid subagent stop hook JSON output"
-                            }
-                            _ => unreachable!("validated stop hook event"),
-                        }
-                        .to_string(),
-                    });
+                    Err(OutputParseError::Empty) => {}
+                    Err(error) => {
+                        status = HookRunStatus::Failed;
+                        entries.push(HookOutputEntry {
+                            kind: HookOutputEntryKind::Error,
+                            text: common::output_parse_error_message(
+                                &format!("{hook_event_name:?}"),
+                                &error,
+                            ),
+                        });
+                    }
                 }
             }
             Some(2) => {
@@ -336,14 +348,14 @@ fn parse_completed(
                 status = HookRunStatus::Failed;
                 entries.push(HookOutputEntry {
                     kind: HookOutputEntryKind::Error,
-                    text: format!("hook exited with code {exit_code}"),
+                    text: common::exit_error_message(Some(exit_code), &run_result.stderr),
                 });
             }
             None => {
                 status = HookRunStatus::Failed;
                 entries.push(HookOutputEntry {
                     kind: HookOutputEntryKind::Error,
-                    text: "hook exited without a status code".to_string(),
+                    text: common::exit_error_message(None, &run_result.stderr),
                 });
             }
         },

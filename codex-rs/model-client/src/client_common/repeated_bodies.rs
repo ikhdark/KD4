@@ -1,6 +1,8 @@
 //! Request-local sharing. Only content still included in this projection may
 //! own a reference; canonical history and native tool values are never edited.
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -21,19 +23,39 @@ const MAX_EXEC_EXCERPT_OWNER_BYTES: usize = 32 * 1024;
 const RECENT_EXEC_EXCERPT_OWNERS: usize = 8;
 
 #[derive(Clone)]
-struct IncludedBody {
-    text: String,
+struct IncludedBody<'a> {
+    text: Cow<'a, str>,
     location: Value,
+}
+
+#[derive(Default)]
+struct SourceOwners<'a> {
+    // Width class k contains lengths in [2^k, 2^(k+1)). This bounds how
+    // far before a requested range a qualifying owner could start.
+    by_width: BTreeMap<u32, BTreeMap<usize, Vec<(usize, IncludedBody<'a>)>>>,
+    next_order: usize,
+}
+
+impl<'a> SourceOwners<'a> {
+    fn insert(&mut self, start: usize, text: Cow<'a, str>, location: &Value) {
+        let order = self.next_order;
+        self.next_order += 1;
+        self.by_width.entry(text.len().ilog2()).or_default()
+            .entry(start).or_default().push((order, IncludedBody {
+                text,
+                location: location.clone(),
+            }));
+    }
 }
 
 #[derive(Default)]
 struct IncludedContent<'a> {
     user_inputs: HashMap<&'a str, Option<&'a [ContentItem]>>,
-    exact: HashMap<[u8; 32], Vec<IncludedBody>>,
+    exact: HashMap<[u8; 32], Vec<IncludedBody<'a>>>,
     literal_exec_outputs: VecDeque<(&'a str, Value)>,
     packed_evidence: HashMap<String, Value>,
-    requirements: HashMap<String, Vec<IncludedBody>>,
-    sources: HashMap<String, Vec<(usize, IncludedBody)>>,
+    requirements: HashMap<String, Vec<IncludedBody<'a>>>,
+    sources: HashMap<String, SourceOwners<'a>>,
     artifact_sources: HashMap<(String, String), String>,
     plan_calls: std::collections::HashSet<&'a str>,
     exec_calls: std::collections::HashSet<&'a str>,
@@ -184,6 +206,15 @@ fn packed_evidence_display(text: &str) -> Option<(String, usize)> {
     (tokens.saturating_add(8) <= model_token_count(text)).then_some((display, tokens))
 }
 
+fn saves_tokens(original: &str, replacement: &str) -> bool {
+    replacement.len() < original.len()
+        && model_token_count(replacement).saturating_add(8) <= model_token_count(original)
+}
+
+fn json_saves_tokens(original: &Value, replacement: &Value) -> bool {
+    saves_tokens(&original.to_string(), &replacement.to_string())
+}
+
 impl<'a> IncludedContent<'a> {
     /// Reference only an earlier literal packed display, never its hidden raw bytes.
     fn project_packed_evidence(&mut self, text: &str, location: &Value) -> Option<String> {
@@ -226,7 +257,9 @@ impl<'a> IncludedContent<'a> {
         if reference.to_string().len() + 64 >= bytes {
             return false;
         }
-        let Some(rows) = value.pointer_mut("/current_plan/plan").and_then(Value::as_array_mut) else {
+        let original = value.to_string();
+        let mut replacement = value.clone();
+        let Some(rows) = replacement.pointer_mut("/current_plan/plan").and_then(Value::as_array_mut) else {
             return false;
         };
         for row in rows {
@@ -235,22 +268,34 @@ impl<'a> IncludedContent<'a> {
                 row.remove("step");
             }
         }
-        value["current_plan"]["steps_from"] = reference;
+        replacement["current_plan"]["steps_from"] = reference;
+        if !saves_tokens(&original, &replacement.to_string()) {
+            return false;
+        }
+        *value = replacement;
         true
     }
 
     /// Share a complete nonsource payload without hiding its surrounding
     /// status, timing, recovery or other changed result metadata.
-    fn project_body(&mut self, text: &str, location: &Value) -> Option<Value> {
+    fn project_body<T>(
+        &mut self,
+        text: &str,
+        location: &Value,
+        capture: impl FnOnce() -> Cow<'a, str>,
+        project: impl FnOnce(Value) -> Option<T>,
+    ) -> Option<T> {
         if text.len() < MIN_BODY_BYTES {
             return None;
         }
         let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
         if let Some(reference) = self.exact_body_reference(text, &digest) {
-            return Some(reference);
+            // The existing literal is still eligible even if this encoding
+            // cannot pay for its wrapper.
+            return project(reference);
         }
         self.exact.entry(digest).or_default().push(IncludedBody {
-            text: text.to_string(),
+            text: capture(),
             location: location.clone(),
         });
         None
@@ -258,8 +303,7 @@ impl<'a> IncludedContent<'a> {
 
     fn exact_body_reference(&self, text: &str, digest: &[u8; 32]) -> Option<Value> {
         let owner = self.exact.get(digest)?.iter().find(|owner| owner.text == text)?;
-        let reference = reference(&owner.location, text);
-        (reference.to_string().len() + 64 < text.len()).then_some(reference)
+        Some(reference_with_digest(&owner.location, text.len(), digest))
     }
 
     fn source_key(&mut self, value: &Value) -> Option<String> {
@@ -336,21 +380,14 @@ impl<'a> IncludedContent<'a> {
             return None;
         }
         let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
-        if let Some(owner) = self
-            .exact
-            .get(&digest)
-            .into_iter()
-            .flatten()
-            .find(|owner| owner.text == text)
-        {
-            let reference =
-                json!({"already_in_context":reference(&owner.location, text)}).to_string();
-            if reference.len() < text.len() {
-                return Some(reference);
+        if let Some(reference) = self.exact_body_reference(text, &digest) {
+            let replacement = json!({"already_in_context":reference}).to_string();
+            if saves_tokens(text, &replacement) {
+                return Some(replacement);
             }
         }
-        let mut result = String::new();
-        let mut changed = false;
+        let mut result = None;
+        let mut copied_through = 0;
         let mut cursor = 0;
         let mut frames = Vec::new();
         while cursor < text.len() {
@@ -358,7 +395,7 @@ impl<'a> IncludedContent<'a> {
                 .find('\n')
                 .map_or(text.len(), |n| cursor + n + 1);
             let line = text[cursor..line_end].trim_end_matches(['\r', '\n']);
-            if let Some(mut label) = source_label(line) {
+            if let Some(label) = source_label(line) {
                 let bounds = label
                     .get("text_lines")
                     .and_then(Value::as_u64)
@@ -384,25 +421,26 @@ impl<'a> IncludedContent<'a> {
                             .all(|other| other.source == first.source)
                             .then(|| first.source.clone())
                     });
-                    let projected = if label["complete"] != false {
-                        if let Some(key) = key.as_deref() {
-                            self.project_source(body, &label, key, location)
+                    if label["complete"] != false {
+                        let project_frame = |parts| {
+                            let mut replacement_label = label.clone();
+                            replacement_label["included_content"] = parts;
+                            let replacement = format!("[source {replacement_label}]\n{}", &text[end..next]);
+                            saves_tokens(&text[cursor..next], &replacement).then_some(replacement)
+                        };
+                        let projected = if let Some(key) = key.as_deref() {
+                            self.project_source(Cow::Borrowed(body), &label["canonical_range"], key, location, project_frame)
                         } else {
-                            self.project_body(body, location)
-                                .map(|reference| json!([{"already_in_context":reference}]))
+                            self.project_body(body, location, || Cow::Borrowed(body), |reference| {
+                                project_frame(json!([{"already_in_context":reference}]))
+                            })
+                        };
+                        if let Some(replacement) = projected {
+                            let result = result.get_or_insert_with(String::new);
+                            result.push_str(&text[copied_through..cursor]);
+                            result.push_str(&replacement);
+                            copied_through = next;
                         }
-                    } else {
-                        None
-                    };
-                    if let Some(parts) = projected {
-                        label["included_content"] = parts;
-                        result.push_str("[source ");
-                        result.push_str(&label.to_string());
-                        result.push_str("]\n");
-                        result.push_str(&text[end..next]);
-                        changed = true;
-                    } else {
-                        result.push_str(&text[cursor..next]);
                     }
                     cursor = next;
                     continue;
@@ -414,28 +452,38 @@ impl<'a> IncludedContent<'a> {
                 let shared_plan = is_plan && cursor == 0 && line_end == text.len()
                     && self.project_plan_labels(&mut value, location);
                 if shaped || shared_plan {
-                    result.push_str(&value.to_string());
-                    result.push_str(&text[cursor + line.len()..line_end]);
-                    changed = true;
-                    cursor = line_end;
-                    continue;
+                    let replacement = value.to_string();
+                    if saves_tokens(line, &replacement) {
+                        let result = result.get_or_insert_with(String::new);
+                        result.push_str(&text[copied_through..cursor]);
+                        result.push_str(&replacement);
+                        result.push_str(&text[cursor + line.len()..line_end]);
+                        copied_through = line_end;
+                    }
                 }
             }
-            result.push_str(&text[cursor..line_end]);
             cursor = line_end;
+        }
+        if let Some(mut result) = result {
+            result.push_str(&text[copied_through..]);
+            // Tokenization can cross the boundaries of projected fragments.
+            if saves_tokens(text, &result) {
+                return Some(result);
+            }
         }
         // Never register the original bytes of a rewritten result: subsequent
         // references must not form chains to content that was removed above.
-        if !changed {
-            if is_exec_evidence && let Some(excerpt) = self.project_exec_excerpt(text, location) {
-                return Some(excerpt);
-            }
-            self.exact.entry(digest).or_default().push(IncludedBody {
-                text: text.to_string(),
+        if is_exec_evidence && let Some(excerpt) = self.project_exec_excerpt(text, location) {
+            return Some(excerpt);
+        }
+        let owners = self.exact.entry(digest).or_default();
+        if !owners.iter().any(|owner| owner.text == text) {
+            owners.push(IncludedBody {
+                text: Cow::Borrowed(text),
                 location: location.clone(),
             });
         }
-        changed.then_some(result)
+        None
     }
 
     fn project_json(
@@ -467,9 +515,12 @@ impl<'a> IncludedContent<'a> {
                     let text = object["effective_capabilities"].to_string();
                     let mut origin = location.clone();
                     origin["field"] = json!("effective_capabilities");
-                    if let Some(reference) = self.project_body(&text, &origin) {
-                        object.insert("effective_capabilities".into(),
-                            json!({"already_in_context":reference,"json_value":true}));
+                    let original = &object["effective_capabilities"];
+                    if let Some(replacement) = self.project_body(&text, &origin, || Cow::Owned(text.clone()), |reference| {
+                        let replacement = json!({"already_in_context":reference,"json_value":true});
+                        json_saves_tokens(original, &replacement).then_some(replacement)
+                    }) {
+                        object.insert("effective_capabilities".into(), replacement);
                         changed = true;
                     }
                 }
@@ -494,8 +545,17 @@ impl<'a> IncludedContent<'a> {
                     && let Some(key) = key
                 {
                     if let Some(text) = object.get("text").and_then(Value::as_str) {
-                        let row = Value::Object(object.clone());
-                        if let Some(parts) = self.project_source(text, &row, key, location) {
+                        if let Some(parts) = self.project_source(
+                            Cow::Owned(text.to_owned()),
+                            &object["canonical_range"],
+                            key,
+                            location,
+                            |parts| {
+                                let original = json!({"text":text}).to_string();
+                                let replacement = format!("{{\"included_content\":{parts}}}");
+                                saves_tokens(&original, &replacement).then_some(parts)
+                            },
+                        ) {
                             object.remove("text");
                             object.insert("included_content".to_string(), parts);
                             changed = true;
@@ -511,11 +571,13 @@ impl<'a> IncludedContent<'a> {
                 }
                 if !object.contains_key("canonical_range") {
                     for field in ["output", "stdout", "stderr", "content", "text"] {
-                        if let Some(text) = object.get(field).and_then(Value::as_str)
-                            && let Some(reference) = self.project_body(text, location)
+                        if let Some(original @ Value::String(text)) = object.get(field)
+                            && let Some(replacement) = self.project_body(text, location, || Cow::Owned(text.clone()), |reference| {
+                                let replacement = json!({"already_in_context":reference});
+                                json_saves_tokens(original, &replacement).then_some(replacement)
+                            })
                         {
-                            object
-                                .insert(field.to_string(), json!({"already_in_context":reference}));
+                            object.insert(field.to_string(), replacement);
                             changed = true;
                         }
                     }
@@ -527,8 +589,11 @@ impl<'a> IncludedContent<'a> {
                         && let Some(reference) =
                             self.exact_body_reference(text, &Sha256::digest(text.as_bytes()).into())
                     {
-                        object.insert("retained_output".into(), json!({"already_in_context":reference}));
-                        changed = true;
+                        let replacement = json!({"already_in_context":reference});
+                        if json_saves_tokens(&object["retained_output"], &replacement) {
+                            object.insert("retained_output".into(), replacement);
+                            changed = true;
+                        }
                     }
                 }
                 for (name, child) in object.iter_mut() {
@@ -589,14 +654,14 @@ impl<'a> IncludedContent<'a> {
             if let Some(owner) = owners.iter().find(|owner| owner.text == text) {
                 let repeated = json!({"active":true,
                     "already_in_context":reference(&owner.location, text)});
-                if repeated.to_string().len() + 64 < text.len() {
+                if json_saves_tokens(value, &repeated) {
                     *value = repeated;
                     changed = true;
                 }
             } else {
                 let mut owner = location.clone();
                 owner["requirement_id"] = Value::String(id.clone());
-                owners.push(IncludedBody { text: text.to_string(), location: owner });
+                owners.push(IncludedBody { text: Cow::Owned(text.to_owned()), location: owner });
             }
         }
         changed
@@ -639,7 +704,7 @@ impl<'a> IncludedContent<'a> {
                 "user_input":"this pin's source","content_index":index,
                 "starts_with":&text[..preview_end],"bytes":text.len()
             }});
-            if marker.to_string().len() + 64 < text.len() {
+            if json_saves_tokens(&pin["text"], &marker) {
                 pin["text"] = marker;
                 changed = true;
             }
@@ -647,41 +712,55 @@ impl<'a> IncludedContent<'a> {
         changed
     }
 
-    fn project_source(
+    fn project_source<T>(
         &mut self,
-        text: &str,
-        row: &Value,
+        text: Cow<'a, str>,
+        range: &Value,
         key: &str,
         location: &Value,
-    ) -> Option<Value> {
-        let start = usize::try_from(row["canonical_range"]["start"].as_u64()?).ok()?;
-        let end = usize::try_from(row["canonical_range"]["end"].as_u64()?).ok()?;
+        project: impl FnOnce(Value) -> Option<T>,
+    ) -> Option<T> {
+        let start = usize::try_from(range["start"].as_u64()?).ok()?;
+        let end = usize::try_from(range["end"].as_u64()?).ok()?;
         if end.checked_sub(start)? != text.len() || text.len() < MIN_BODY_BYTES {
             return None;
         }
         let owners = self.sources.entry(key.to_string()).or_default();
-        let mut overlaps = owners
-            .iter()
-            .filter_map(|(owner_start, owner)| {
-                let left = start.max(*owner_start);
-                let right = end.min(owner_start.checked_add(owner.text.len())?);
-                if right.saturating_sub(left) < MIN_BODY_BYTES {
-                    return None;
+        let mut overlaps = Vec::new();
+        for (&width, entries) in &owners.by_width {
+            let max_len = 1usize
+                .checked_shl(width + 1)
+                .map_or(usize::MAX, |bound| bound - 1);
+            let first_start = start.saturating_sub(max_len - MIN_BODY_BYTES);
+            let last_start = end - MIN_BODY_BYTES;
+            for (&owner_start, entries) in entries.range(first_start..=last_start) {
+                for (order, owner) in entries {
+                    let left = start.max(owner_start);
+                    let right = end.min(owner_start + owner.text.len());
+                    if right.saturating_sub(left) < MIN_BODY_BYTES {
+                        continue;
+                    }
+                    let wanted = text.get(left - start..right - start);
+                    let present = owner.text.get(left - owner_start..right - owner_start);
+                    // Identity and range alone never prove equality. Compare
+                    // the bytes directly, including valid UTF-8 boundaries.
+                    if let Some(wanted) = wanted && present == Some(wanted) {
+                        overlaps.push((left, right, *order, &owner.location));
+                    }
                 }
-                let wanted = text.get(left - start..right - start)?;
-                let present = owner.text.get(left - owner_start..right - owner_start)?;
-                // Identity alone never proves equality (malformed or changed
-                // ranges fail open). Compare the overlapping bytes as well.
-                (Sha256::digest(wanted.as_bytes()) == Sha256::digest(present.as_bytes())
-                    && wanted == present)
-                    .then_some((left, right, &owner.location))
-            })
-            .collect::<Vec<_>>();
-        overlaps.sort_by_key(|(left, right, _)| (*left, std::cmp::Reverse(*right)));
+            }
+        }
+        if overlaps.is_empty() {
+            owners.insert(start, text, location);
+            return None;
+        }
+        overlaps.sort_unstable_by_key(|(left, right, order, _)| {
+            (*left, std::cmp::Reverse(*right), *order)
+        });
         let mut parts = Vec::new();
         let mut unique = Vec::new();
         let mut cursor = start;
-        for (left, right, owner) in overlaps {
+        for (left, right, _, owner) in overlaps {
             let left = left.max(cursor);
             if right <= left {
                 continue;
@@ -689,7 +768,7 @@ impl<'a> IncludedContent<'a> {
             if cursor < left {
                 let part = &text[cursor - start..left - start];
                 parts.push(json!({"canonical_range":{"start":cursor,"end":left},"text":part}));
-                unique.push((cursor, part.to_string()));
+                unique.push((cursor, left));
             }
             parts.push(json!({"canonical_range":{"start":left,"end":right},
                 "already_in_context":reference(owner, &text[left - start..right - start])}));
@@ -698,31 +777,24 @@ impl<'a> IncludedContent<'a> {
         if cursor < end {
             let part = &text[cursor - start..];
             parts.push(json!({"canonical_range":{"start":cursor,"end":end},"text":part}));
-            unique.push((cursor, part.to_string()));
+            unique.push((cursor, end));
         }
-        // A compact reference must earn its overhead. Otherwise retain and
-        // index the complete original, including any small overlaps.
-        let replacement = Value::Array(parts);
-        let saved = cursor > start && replacement.to_string().len() + 32 < text.len();
-        if saved {
-            for (offset, text) in unique {
-                owners.push((
-                    offset,
-                    IncludedBody {
-                        text,
-                        location: location.clone(),
-                    },
-                ));
+        // Keep and index the complete literal if the rendered replacement
+        // cannot pay for the framing and location markers.
+        if let Some(replacement) = project(Value::Array(parts)) {
+            for (left, right) in unique {
+                let local = left - start..right - start;
+                let part = match &text {
+                    Cow::Borrowed(original) => Cow::Borrowed(&(*original)[local]),
+                    Cow::Owned(original) => Cow::Owned(original[local].to_owned()),
+                };
+                if part.len() >= MIN_BODY_BYTES {
+                    owners.insert(left, part, location);
+                }
             }
             Some(replacement)
         } else {
-            owners.push((
-                start,
-                IncludedBody {
-                    text: text.to_string(),
-                    location: location.clone(),
-                },
-            ));
+            owners.insert(start, text, location);
             None
         }
     }
@@ -755,7 +827,7 @@ fn compact_listing_cutoffs(object: &mut serde_json::Map<String, Value>) -> bool 
         }
     }
     let encoded = json!({"encoding":"consecutive_shared_fields_v1","groups":groups});
-    if encoded.to_string().len() + 32 >= object["unexplored"].to_string().len() {
+    if !json_saves_tokens(&object["unexplored"], &encoded) {
         return false;
     }
     object.insert("unexplored".into(), encoded);
@@ -805,7 +877,7 @@ fn compact_command_terminal_alias(object: &mut serde_json::Map<String, Value>) -
         return false;
     }
     let alias = json!({"same_as_observation_index":observations.len() - 1});
-    if alias.to_string().len() + 32 >= terminal.to_string().len() {
+    if !json_saves_tokens(terminal, &alias) {
         return false;
     }
     object.insert("terminal".to_string(), alias);
@@ -813,9 +885,13 @@ fn compact_command_terminal_alias(object: &mut serde_json::Map<String, Value>) -
 }
 
 fn reference(location: &Value, text: &str) -> Value {
+    reference_with_digest(location, text.len(), &Sha256::digest(text.as_bytes()).into())
+}
+
+fn reference_with_digest(location: &Value, bytes: usize, digest: &[u8; 32]) -> Value {
     let mut value = location.clone();
-    value["sha256"] = Value::String(hex::encode(Sha256::digest(text.as_bytes())));
-    value["bytes"] = json!(text.len());
+    value["sha256"] = Value::String(hex::encode(digest));
+    value["bytes"] = json!(bytes);
     value
 }
 

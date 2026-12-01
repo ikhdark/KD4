@@ -35,7 +35,8 @@ pub struct ThreadsPage {
     pub parent_thread_ids: HashMap<ThreadId, ThreadId>,
     /// The next anchor to use for pagination, if any.
     pub next_anchor: Option<Anchor>,
-    /// The number of rows scanned to produce this page.
+    /// Rows materialized by the query, including any pagination lookahead.
+    /// This does not count SQLite candidate rows visited.
     pub num_scanned_rows: usize,
 }
 

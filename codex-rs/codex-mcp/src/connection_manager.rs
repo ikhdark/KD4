@@ -8,11 +8,13 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::fmt::Display;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
+use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -27,14 +29,17 @@ use crate::elicitation::ElicitationRequestManager;
 use crate::elicitation::ElicitationRequestRouter;
 use crate::mcp::CODEX_APPS_MCP_SERVER_NAME;
 use crate::mcp::ToolPluginProvenance;
+use crate::mcp::auth::McpStatusAuthCheck;
+use crate::mcp::codex_apps_transport_uses_account_cache;
 use crate::rmcp_client::AsyncManagedClient;
 use crate::rmcp_client::CODEX_APPS_REFRESH_DURATION_METRIC;
 use crate::rmcp_client::MCP_TOOLS_LIST_DURATION_METRIC;
+use crate::rmcp_client::McpDuration;
 use crate::rmcp_client::ManagedClient;
+use crate::rmcp_client::NegotiatedCatalog;
 use crate::rmcp_client::StartupOutcomeError;
 use crate::rmcp_client::list_tools_for_client_uncached;
 use crate::runtime::McpRuntimeContext;
-use crate::runtime::emit_duration;
 use crate::server::EffectiveMcpServer;
 use crate::server::McpServerMetadata;
 use crate::tools::ToolInfo;
@@ -43,6 +48,7 @@ use crate::tools::normalize_tools_for_model_with_prefix;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
+use arc_swap::ArcSwap;
 use async_channel::Sender;
 use codex_api::SharedAuthProvider;
 use codex_config::Constrained;
@@ -64,9 +70,11 @@ use codex_protocol::protocol::McpStartupFailure;
 use codex_protocol::protocol::McpStartupFailureReason;
 use codex_protocol::protocol::McpStartupStatus;
 use codex_protocol::protocol::McpStartupUpdateEvent;
+use codex_protocol::protocol::new_mcp_startup_attempt_id;
 use codex_rmcp_client::ElicitationResponse;
 use codex_rmcp_client::McpAuthState;
 use codex_rmcp_client::McpLoginRequirement;
+use codex_rmcp_client::RmcpClient;
 use codex_rmcp_client::ToolCallObservation;
 use futures::FutureExt;
 use rmcp::model::ElicitationCapability;
@@ -86,32 +94,124 @@ use tracing::trace;
 use tracing::trace_span;
 use tracing::warn;
 
-/// Catalog of an optional local stdio server that started successfully in this
-/// process, keyed by its exact configuration and fallback working directory.
-/// Deferring sessions advertise it instead of starting an identical server.
-pub(crate) struct DeferredCatalog {
-    pub(crate) tools: Vec<ToolInfo>,
-    pub(crate) supports_resources: bool,
+/// Configuration identity for optional local stdio deferral. An explicit cwd
+/// is already in the transport config; only a missing cwd uses the fallback.
+#[derive(PartialEq)]
+struct DeferredCatalogKey {
+    server_name: String,
+    config: McpServerConfig,
+    fallback_cwd: Option<PathBuf>,
 }
 
-static DEFERRED_CATALOGS: std::sync::LazyLock<StdMutex<HashMap<String, Arc<DeferredCatalog>>>> =
+pub(crate) struct DeferredCatalogRegistration {
+    key: DeferredCatalogKey,
+    invalidation: AtomicU64,
+}
+
+impl DeferredCatalogRegistration {
+    pub(crate) fn invalidate(&self) {
+        self.invalidation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.invalidation.load(Ordering::Acquire)
+    }
+}
+
+/// A registry entry indexes the live negotiated catalog; it never owns a
+/// transport, a catalog payload, or even the config key after the owner exits.
+pub(crate) struct LiveDeferredCatalog {
+    pub(crate) registration: Arc<DeferredCatalogRegistration>,
+    pub(crate) cancel_token: CancellationToken,
+    pub(crate) client: Weak<RmcpClient>,
+    pub(crate) catalog: Arc<ArcSwap<NegotiatedCatalog>>,
+    pub(crate) refreshed_revision: AtomicU64,
+}
+
+impl LiveDeferredCatalog {
+    fn snapshot(&self) -> Option<Arc<NegotiatedCatalog>> {
+        let revision = self.registration.revision();
+        if self.cancel_token.is_cancelled()
+            || self.refreshed_revision.load(Ordering::Acquire) != revision
+        {
+            return None;
+        }
+        let client = self.client.upgrade()?;
+        let catalog = self.catalog.load_full();
+        (catalog.generation == client.session_generation()
+            && client.managed_auth_scope_is_current()
+            && self.registration.revision() == revision
+            && !self.cancel_token.is_cancelled())
+            .then_some(catalog)
+    }
+
+    pub(crate) fn register(self: &Arc<Self>) {
+        let mut catalogs = deferred_catalogs();
+        if self.cancel_token.is_cancelled() {
+            return;
+        }
+        catalogs.retain(|entry| {
+            entry.upgrade().is_some_and(|entry| {
+                !entry.cancel_token.is_cancelled() && entry.registration.key != self.registration.key
+            })
+        });
+        if catalogs.len() == MAX_DEFERRED_CATALOG_ENTRIES {
+            catalogs.pop_front();
+        }
+        catalogs.push_back(Arc::downgrade(self));
+    }
+}
+
+const MAX_DEFERRED_CATALOG_ENTRIES: usize = 128;
+static DEFERRED_CATALOGS: std::sync::LazyLock<StdMutex<VecDeque<Weak<LiveDeferredCatalog>>>> =
     std::sync::LazyLock::new(Default::default);
+
+fn deferred_catalogs() -> std::sync::MutexGuard<'static, VecDeque<Weak<LiveDeferredCatalog>>> {
+    DEFERRED_CATALOGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn find_deferred_catalog(key: &DeferredCatalogKey) -> Option<Arc<NegotiatedCatalog>> {
+    let entry = {
+        let mut catalogs = deferred_catalogs();
+        let mut matched = None;
+        catalogs.retain(|entry| {
+            let Some(entry) = entry.upgrade() else {
+                return false;
+            };
+            if entry.cancel_token.is_cancelled() {
+                return false;
+            }
+            if &entry.registration.key == key {
+                matched = Some(entry);
+            }
+            true
+        });
+        matched
+    }?;
+    entry.snapshot()
+}
 
 fn deferred_catalog_key(
     server_name: &str,
     server: &EffectiveMcpServer,
     runtime_context: &McpRuntimeContext,
-) -> Option<String> {
+) -> Option<DeferredCatalogKey> {
     let config = server.configured_config()?;
-    if !config.is_local_environment()
-        || !matches!(config.transport, McpServerTransportConfig::Stdio { .. })
-    {
+    if !config.is_local_environment() {
         return None;
     }
-    Some(format!(
-        "{server_name}\u{1f}{config:?}\u{1f}{}",
-        runtime_context.local_fallback_cwd().display()
-    ))
+    let McpServerTransportConfig::Stdio { cwd, .. } = &config.transport else {
+        return None;
+    };
+    // Startup must still be possible in this session's selected environment.
+    runtime_context.resolve_server_environment(server_name, config).ok()?;
+    Some(DeferredCatalogKey {
+        server_name: server_name.to_owned(),
+        config: config.clone(),
+        fallback_cwd: cwd.is_none().then(|| runtime_context.local_fallback_cwd()),
+    })
 }
 
 const MCP_UI_META_KEY: &str = "ui";
@@ -121,16 +221,34 @@ const MAX_MCP_SERVER_COLLECTION_ERROR_CHARS: usize = 240;
 const MAX_MCP_COLLECTION_PAGES: usize = 100;
 const MAX_MCP_COLLECTION_ITEMS: usize = 10_000;
 
-// Tool schemas come from an external server. Embedded references are fine;
-// validation must never perform I/O to resolve a reference.
-struct NoExternalSchemaRetrieval;
+/// Arguments did not match the selected MCP tool's wire contract.
+#[derive(Debug, thiserror::Error)]
+#[error("MCP tool `{server}/{tool}` requires object arguments matching its advertised input schema; no call was sent")]
+pub struct McpInputContractError {
+    server: String,
+    tool: String,
+}
 
-impl jsonschema::Retrieve for NoExternalSchemaRetrieval {
-    fn retrieve(
-        &self,
-        _uri: &jsonschema::Uri<String>,
-    ) -> std::result::Result<JsonValue, Box<dyn std::error::Error + Send + Sync>> {
-        Err("external MCP output schema references are not supported".into())
+/// The server completed a call but did not fulfill its advertised output
+/// contract. The retained response is evidence of the call, not validated data.
+#[derive(thiserror::Error)]
+#[error("MCP tool `{server}/{tool}` returned missing or invalid structured content for its advertised output schema; the call was sent. Check its effects before retrying")]
+pub struct McpOutputContractError {
+    server: String,
+    tool: String,
+    unvalidated_response: CallToolResult,
+}
+
+impl McpOutputContractError {
+    pub fn into_unvalidated_response(self) -> CallToolResult {
+        self.unvalidated_response
+    }
+}
+
+impl std::fmt::Debug for McpOutputContractError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Do not emit server payloads into diagnostic logs.
+        std::fmt::Display::fmt(self, formatter)
     }
 }
 
@@ -198,7 +316,7 @@ pub struct McpServerCollectionError {
 }
 
 impl McpServerCollectionError {
-    fn new(server: String, message: impl Display) -> Self {
+    pub(crate) fn new(server: String, message: impl Display) -> Self {
         Self {
             server,
             message: sanitize_server_collection_error(message),
@@ -398,6 +516,56 @@ async fn shutdown_clients_with_deadline<T, G, GFut, F, FFut>(
     }
 }
 
+// One initial terminal result drives both notifications. Keep the existing
+// concise status message and raw summary diagnostic as two views of a failure.
+enum StartupTerminalStatus {
+    Ready,
+    Failed {
+        status_error: String,
+        summary_error: String,
+        reason: Option<McpStartupFailureReason>,
+    },
+    Cancelled,
+}
+
+impl StartupTerminalStatus {
+    fn as_update(&self) -> McpStartupStatus {
+        match self {
+            Self::Ready => McpStartupStatus::Ready,
+            Self::Failed {
+                status_error,
+                reason,
+                ..
+            } => McpStartupStatus::Failed {
+                error: status_error.clone(),
+                reason: *reason,
+            },
+            Self::Cancelled => McpStartupStatus::Cancelled,
+        }
+    }
+}
+
+/// Submission and optional queued-refresh attribution for one manager startup.
+pub struct McpStartupOrigin {
+    submit_id: String,
+    refresh_id: Option<String>,
+}
+
+impl McpStartupOrigin {
+    pub fn new(submit_id: String, refresh_id: Option<String>) -> Self {
+        Self {
+            submit_id,
+            refresh_id,
+        }
+    }
+}
+
+impl From<String> for McpStartupOrigin {
+    fn from(submit_id: String) -> Self {
+        Self::new(submit_id, None)
+    }
+}
+
 impl McpConnectionManager {
     async fn reusable_client(
         &self,
@@ -462,10 +630,11 @@ impl McpConnectionManager {
     pub async fn has_ready_server_with_resources(&self) -> bool {
         for client in self.clients.values() {
             if client.is_deferred_unstarted()
+                && client.managed_auth_scope_is_current()
                 && client
                     .deferred_catalog
                     .as_ref()
-                    .is_some_and(|catalog| catalog.supports_resources)
+                    .is_some_and(|catalog| catalog.server_supports_resources_capability)
             {
                 return true;
             }
@@ -491,7 +660,7 @@ impl McpConnectionManager {
         keyring_backend_kind: AuthKeyringBackendKind,
         auth_entries: HashMap<String, McpAuthStatusEntry>,
         approval_policy: &Constrained<AskForApproval>,
-        submit_id: String,
+        startup_origin: impl Into<McpStartupOrigin>,
         tx_event: Sender<Event>,
         startup_cancellation_token: CancellationToken,
         initial_permission_profile: PermissionProfile,
@@ -515,7 +684,7 @@ impl McpConnectionManager {
             keyring_backend_kind,
             auth_entries,
             approval_policy,
-            submit_id,
+            startup_origin,
             tx_event,
             startup_cancellation_token,
             initial_permission_profile,
@@ -533,6 +702,7 @@ impl McpConnectionManager {
             elicitation_router,
             previous_manager,
             /*discover_tools*/ true,
+            /*status_auth_checks*/ None,
         )
         .await
     }
@@ -546,7 +716,7 @@ impl McpConnectionManager {
         keyring_backend_kind: AuthKeyringBackendKind,
         auth_entries: HashMap<String, McpAuthStatusEntry>,
         approval_policy: &Constrained<AskForApproval>,
-        submit_id: String,
+        startup_origin: impl Into<McpStartupOrigin>,
         tx_event: Sender<Event>,
         startup_cancellation_token: CancellationToken,
         initial_permission_profile: PermissionProfile,
@@ -564,6 +734,7 @@ impl McpConnectionManager {
         elicitation_router: ElicitationRequestRouter,
         previous_manager: Option<&McpConnectionManager>,
         discover_tools: bool,
+        status_auth_checks: Option<&HashMap<String, McpStatusAuthCheck>>,
     ) -> Self {
         let mut required_servers = mcp_servers
             .iter()
@@ -589,14 +760,13 @@ impl McpConnectionManager {
                 && previous
                     .client_reuse_context
                     .is_compatible_with(&client_reuse_context)
-                && previous.tool_plugin_provenance.as_ref() == tool_plugin_provenance.as_ref()
                 && previous.elicitation_requests.approval_policy.lock()
                     .is_ok_and(|policy| *policy == approval_policy.value())
                 && previous.elicitation_requests.permission_profile.lock()
                     .is_ok_and(|profile| *profile == initial_permission_profile)
         });
         let elicitation_requests = if let Some(previous) = reusable_previous_manager {
-            previous.elicitation_requests.clone()
+            previous.elicitation_requests.for_startup(&elicitation_router)
         } else {
             ElicitationRequestManager::new(
                 approval_policy.value(),
@@ -612,7 +782,11 @@ impl McpConnectionManager {
         } else {
             Arc::new(AtomicU64::new(0))
         };
-        let startup_submit_id = submit_id.clone();
+        let McpStartupOrigin {
+            submit_id: startup_submit_id,
+            refresh_id,
+        } = startup_origin.into();
+        let startup_attempt_id = new_mcp_startup_attempt_id();
         let static_chatgpt_auth_provider = auth
             .filter(|auth| auth.uses_codex_backend())
             .map(codex_model_provider::auth_provider_from_auth);
@@ -673,32 +847,33 @@ impl McpConnectionManager {
                 Some(_) => None,
                 None => None,
             };
-            if let Some(client) = reusable_client.and_then(AsyncManagedClient::retain_for_manager) {
+            if let Some(mut client) = reusable_client.and_then(AsyncManagedClient::retain_for_manager) {
+                client.tool_plugin_provenance = Arc::clone(&tool_plugin_provenance);
                 manager.clients.insert(server_name.clone(), client);
                 reused_server_names.push(server_name);
                 continue;
             }
             let cancel_token = startup_cancellation_token.child_token();
-            // Every eager success records the catalog; only deferring sessions
-            // (spawned agents) reuse it instead of starting their own server.
             let deferred_key = (discover_tools && !server.required())
                 .then(|| deferred_catalog_key(&server_name, &server, &runtime_context))
                 .flatten();
             let deferred_catalog = deferred_key
                 .as_ref()
                 .filter(|_| runtime_context.defers_optional_stdio_startup())
-                .and_then(|key| {
-                    DEFERRED_CATALOGS
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .get(key)
-                        .cloned()
-                });
+                .and_then(find_deferred_catalog);
+            let deferred_registration = deferred_key.map(|key| {
+                Arc::new(DeferredCatalogRegistration {
+                    key,
+                    invalidation: AtomicU64::new(0),
+                })
+            });
             let _ = emit_update(
                 startup_submit_id.as_str(),
                 &tx_event,
                 McpStartupUpdateEvent {
                     server: server_name.clone(),
+                    startup_attempt_id: Some(startup_attempt_id.clone()),
+                    refresh_id: refresh_id.clone(),
                     // A deferred server advertises its identical catalog now and
                     // starts on first use.
                     status: if deferred_catalog.is_some() {
@@ -721,10 +896,26 @@ impl McpConnectionManager {
                     } => bearer_token_env_var.is_some(),
                     McpServerTransportConfig::Stdio { .. } => false,
                 });
+            // Every explicitly opted-in ChatGPT server follows refreshes while
+            // remaining bound to its startup account and policy epoch.
+            let chatgpt_auth_provider = codex_apps_auth_provider
+                .clone()
+                .or_else(|| static_chatgpt_auth_provider.clone());
+            // If Codex Apps has an env bearer token, that is its auth path. Do
+            // not also attach the ambient CodexAuth provider.
+            let runtime_auth_provider =
+                if server_name == CODEX_APPS_MCP_SERVER_NAME && uses_env_bearer_token {
+                    None
+                } else {
+                    chatgpt_auth_provider_for_server(&server, chatgpt_auth_provider)
+                };
             let shares_codex_apps_tools_cache =
                 discover_tools
-                    && should_share_codex_apps_tools_cache(&server_name, uses_env_bearer_token)
-                    && configured_config.is_some_and(cache_transport_has_only_account_auth);
+                    && server.is_host_owned_apps()
+                    && !uses_env_bearer_token
+                    && runtime_auth_provider.is_some()
+                    && codex_apps_tools_cache_key.cacheable
+                    && configured_config.is_some_and(codex_apps_transport_uses_account_cache);
             let codex_apps_tools_cache_context = if shares_codex_apps_tools_cache
                 && let Some(configured_config) = configured_config
             {
@@ -741,20 +932,8 @@ impl McpConnectionManager {
             } else {
                 None
             };
-            // Every explicitly opted-in ChatGPT server follows refreshes while
-            // remaining bound to its startup account and policy epoch.
-            let chatgpt_auth_provider = codex_apps_auth_provider
-                .clone()
-                .or_else(|| static_chatgpt_auth_provider.clone());
-            // If Codex Apps has an env bearer token, that is its auth path. Do
-            // not also attach the ambient CodexAuth provider.
-            let runtime_auth_provider =
-                if server_name == CODEX_APPS_MCP_SERVER_NAME && uses_env_bearer_token {
-                    None
-                } else {
-                    chatgpt_auth_provider_for_server(&server, chatgpt_auth_provider)
-                };
             let auth_server = server.clone();
+            let status_auth_check = status_auth_checks.and_then(|checks| checks.get(&server_name));
             let async_managed_client = AsyncManagedClient::new(
                 server_name.clone(),
                 codex_home.clone(),
@@ -773,8 +952,9 @@ impl McpConnectionManager {
                 supports_openai_form_elicitation,
                 Arc::clone(&tool_catalog_revision),
                 discover_tools,
-            )
-            .await;
+                status_auth_check.cloned(),
+                deferred_registration,
+            );
             if let Some(catalog) = deferred_catalog {
                 // The startup future stays unpolled until an operation needs it.
                 manager
@@ -788,30 +968,24 @@ impl McpConnectionManager {
                 .insert(server_name.clone(), async_managed_client.clone());
             let tx_event = tx_event.clone();
             let submit_id = startup_submit_id.clone();
+            let server_attempt_id = startup_attempt_id.clone();
+            let server_refresh_id = refresh_id.clone();
             let auth_entry = auth_entries.get(&server_name).cloned();
+            let status_auth_check = status_auth_check.cloned();
             let auth = auth.cloned();
             let auth_codex_home = codex_home.clone();
             let auth_runtime_context = runtime_context.clone();
             join_set.spawn(async move {
-                let mut outcome = async_managed_client.client().await;
-                if let (Ok(client), Some(key)) = (&outcome, deferred_key)
-                    && let Some(catalog) = client.current_catalog()
-                {
-                    DEFERRED_CATALOGS
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(
-                            key,
-                            Arc::new(DeferredCatalog {
-                                tools: client.listed_tools(),
-                                supports_resources: catalog.server_supports_resources_capability,
-                            }),
-                        );
-                }
+                let mut outcome = async_managed_client.initial_startup_result().await;
                 // Discovery is diagnostic only: the transport performs actual
                 // authentication. Healthy servers need no extra OAuth request,
                 // and a slow provider must not block session initialization.
-                let auth_entry = if auth_entry.is_none()
+                let auth_entry = if let Some(check) = status_auth_check {
+                    tokio::select! {
+                        _ = cancel_token.cancelled() => None,
+                        entry = check => entry,
+                    }
+                } else if auth_entry.is_none()
                     && outcome
                         .as_ref()
                         .err()
@@ -834,21 +1008,19 @@ impl McpConnectionManager {
                 if cancel_token.is_cancelled() {
                     outcome = Err(StartupOutcomeError::Cancelled);
                 }
-                let status = match &outcome {
-                    Ok(_) => McpStartupStatus::Ready,
-                    Err(StartupOutcomeError::Cancelled) => McpStartupStatus::Cancelled,
-                    Err(error) => {
-                        let reason = mcp_startup_failure_reason(auth_entry.as_ref(), error);
-                        let error_str = mcp_init_error_display(
+                let should_reconnect = matches!(&outcome, Err(StartupOutcomeError::Failed { .. }));
+                let status = match outcome {
+                    Ok(()) => StartupTerminalStatus::Ready,
+                    Err(StartupOutcomeError::Cancelled) => StartupTerminalStatus::Cancelled,
+                    Err(error) => StartupTerminalStatus::Failed {
+                        reason: mcp_startup_failure_reason(auth_entry.as_ref(), &error),
+                        status_error: mcp_init_error_display(
                             server_name.as_str(),
                             auth_entry.as_ref(),
-                            error,
-                        );
-                        McpStartupStatus::Failed {
-                            error: error_str,
-                            reason,
-                        }
-                    }
+                            &error,
+                        ),
+                        summary_error: startup_outcome_error_message(error),
+                    },
                 };
 
                 let _ = emit_update(
@@ -856,33 +1028,43 @@ impl McpConnectionManager {
                     &tx_event,
                     McpStartupUpdateEvent {
                         server: server_name.clone(),
-                        status,
+                        startup_attempt_id: Some(server_attempt_id),
+                        refresh_id: server_refresh_id,
+                        status: status.as_update(),
                     },
                 )
                 .await;
 
-                if matches!(&outcome, Err(StartupOutcomeError::Failed { .. })) {
+                if should_reconnect {
                     async_managed_client.reconnect_failed_startup().await;
                 }
 
-                (server_name, outcome)
+                (server_name, status)
             });
         }
         tokio::spawn(async move {
             let outcomes = join_set.join_all().await;
-            let mut summary = McpStartupCompleteEvent::default();
-            summary.ready.extend(reused_server_names);
-            for (server_name, outcome) in outcomes {
-                match outcome {
-                    Ok(_) => summary.ready.push(server_name),
-                    Err(StartupOutcomeError::Cancelled) => summary.cancelled.push(server_name),
-                    Err(
-                        StartupOutcomeError::Failed { error, .. }
-                        | StartupOutcomeError::InvalidConfiguration { error },
-                    ) => summary.failed.push(McpStartupFailure {
-                        server: server_name,
-                        error,
-                    }),
+            let mut summary = McpStartupCompleteEvent {
+                startup_attempt_id: Some(startup_attempt_id),
+                refresh_id,
+                ready: reused_server_names,
+                ..Default::default()
+            };
+            for (server_name, status) in outcomes {
+                match status {
+                    StartupTerminalStatus::Ready => summary.ready.push(server_name),
+                    StartupTerminalStatus::Cancelled => summary.cancelled.push(server_name),
+                    StartupTerminalStatus::Failed {
+                        summary_error,
+                        reason,
+                        ..
+                    } => {
+                        summary.failed.push(McpStartupFailure {
+                            server: server_name,
+                            error: summary_error,
+                            reason,
+                        });
+                    }
                 }
             }
             let _ = crate::event_queue::send_event(
@@ -949,6 +1131,7 @@ impl McpConnectionManager {
                     failures.push(McpStartupFailure {
                         server: server_name.clone(),
                         error: format!("required MCP server `{server_name}` was not initialized"),
+                        reason: None,
                     });
                     continue;
                 };
@@ -958,6 +1141,7 @@ impl McpConnectionManager {
                     Err(error) => failures.push(McpStartupFailure {
                         server: server_name.clone(),
                         error: startup_outcome_error_message(error),
+                        reason: None,
                     }),
                 }
             }
@@ -1275,14 +1459,15 @@ impl McpConnectionManager {
             && tokio::time::Instant::now() < deadline
     }
 
-    /// Returns an immutable aggregate tool snapshot for the current catalog revision.
+    /// Returns an immutable tool view, cached only when one revision covered the build.
     #[instrument(level = "trace", skip_all, fields(mcp_server_count = self.clients.len()))]
     pub async fn list_all_tools_snapshot(&self) -> Arc<Vec<ToolInfo>> {
         for managed_client in self.clients.values() {
             managed_client.reconnect_failed_startup().await;
         }
 
-        loop {
+        // Retry one raced build, but never wait indefinitely for a quiet interval.
+        for retry in [true, false] {
             let revision = self.tool_catalog_revision();
             if self.managed_auth_scope_is_current()
                 && let Some(tools) = self.cached_tool_catalog(revision)
@@ -1301,10 +1486,14 @@ impl McpConnectionManager {
                 return Arc::new(tools);
             }
             if revision != self.tool_catalog_revision() {
-                // A hot catalog must still allow caller deadlines/cancellation
-                // to be polled even when every listing completes immediately.
-                tokio::task::yield_now().await;
-                continue;
+                if retry {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+                // Each server returned an accepted catalog, but the aggregate
+                // spans revisions. Return it to this caller only; never label it
+                // with a clean revision or store it in the shared cache.
+                return Arc::new(tools);
             }
 
             let tools = Arc::new(tools);
@@ -1317,6 +1506,7 @@ impl McpConnectionManager {
             });
             return tools;
         }
+        unreachable!("the final aggregate attempt always returns")
     }
 
     fn cached_tool_catalog(&self, revision: u64) -> Option<Arc<Vec<ToolInfo>>> {
@@ -1419,7 +1609,16 @@ impl McpConnectionManager {
     /// cache is enabled and the latest filtered tools are returned directly to
     /// the caller. On failure, existing shared cache contents remain unchanged.
     pub async fn hard_refresh_codex_apps_tools_cache(&self) -> Result<Vec<ToolInfo>> {
-        let refresh_start = Instant::now();
+        let duration = McpDuration::new(
+            CODEX_APPS_REFRESH_DURATION_METRIC,
+            [("path", "legacy"), ("trigger", "explicit")],
+        );
+        let result = self.hard_refresh_codex_apps_tools().await;
+        duration.finish(&result);
+        result
+    }
+
+    async fn hard_refresh_codex_apps_tools(&self) -> Result<Vec<ToolInfo>> {
         let managed_client = self
             .clients
             .get(CODEX_APPS_MCP_SERVER_NAME)
@@ -1429,59 +1628,63 @@ impl McpConnectionManager {
             .context("failed to get client")?;
 
         let catalog_refresh = managed_client.catalog_refresh_lock.lock().await;
-        let list_start = Instant::now();
-        let catalog = managed_client
-            .current_catalog()
-            .ok_or_else(|| anyhow!("MCP catalog is refreshing after session reinitialization"))?;
-        let fetch_ticket = managed_client
-            .codex_apps_tools_cache_context
-            .as_ref()
-            .map(|cache_context| cache_context.begin_fetch(CodexAppsToolsFetchSource::HardRefresh));
-        let tools = list_tools_for_client_uncached(
-            CODEX_APPS_MCP_SERVER_NAME,
-            /*is_codex_apps_mcp_server*/ true,
-            /*codex_apps_refresh_trigger*/ "explicit",
-            &managed_client.client,
-            managed_client.tool_timeout,
-            catalog.server_instructions.as_deref(),
-        )
-        .await
-        .with_context(|| {
-            format!("failed to refresh tools for MCP server '{CODEX_APPS_MCP_SERVER_NAME}'")
-        })?;
-
-        if managed_client.client.session_generation() != catalog.generation
-            || !managed_client.client.managed_auth_scope_is_current()
-        {
-            return Err(anyhow!("MCP session changed during tool discovery"));
-        }
-
-        let tools = match (
-            managed_client.codex_apps_tools_cache_context.as_ref(),
-            fetch_ticket,
-        ) {
-            (Some(cache_context), Some(fetch_ticket)) => {
-                // Recheck inside the publication queue. Its return remains
-                // the transport-owned list even when a different fetch wins.
-                let publication_client = Arc::clone(&managed_client.client);
-                let generation = catalog.generation;
-                cache_context
-                    .publish_if_newest_accepted(fetch_ticket, &catalog.server_info, tools, move || {
-                        publication_client.session_generation() == generation
-                            && publication_client.managed_auth_scope_is_current()
-                    })
-                    .await
-            }
-            (None, None) => tools,
-            _ => unreachable!("Codex Apps fetch ticket requires cache context"),
-        };
-        emit_duration(
+        let list_duration = McpDuration::new(
             MCP_TOOLS_LIST_DURATION_METRIC,
-            list_start.elapsed(),
-            &[("cache", "miss")],
+            [("cache", "miss"), ("trigger", "explicit")],
         );
+        let listed: Result<_> = async {
+            let catalog = managed_client
+                .current_catalog()
+                .ok_or_else(|| anyhow!("MCP catalog is refreshing after session reinitialization"))?;
+            let fetch_ticket = managed_client
+                .codex_apps_tools_cache_context
+                .as_ref()
+                .map(|cache_context| cache_context.begin_fetch(CodexAppsToolsFetchSource::HardRefresh));
+            let tools = list_tools_for_client_uncached(
+                CODEX_APPS_MCP_SERVER_NAME,
+                /*is_codex_apps_mcp_server*/ true,
+                /*codex_apps_refresh_trigger*/ "explicit",
+                &managed_client.client,
+                managed_client.tool_timeout,
+                catalog.server_instructions.as_deref(),
+            )
+            .await
+            .with_context(|| {
+                format!("failed to refresh tools for MCP server '{CODEX_APPS_MCP_SERVER_NAME}'")
+            })?;
+
+            if managed_client.client.session_generation() != catalog.generation
+                || !managed_client.client.managed_auth_scope_is_current()
+            {
+                return Err(anyhow!("MCP session changed during tool discovery"));
+            }
+
+            let tools = match (
+                managed_client.codex_apps_tools_cache_context.as_ref(),
+                fetch_ticket,
+            ) {
+                (Some(cache_context), Some(fetch_ticket)) => {
+                    // Recheck inside the publication queue. Its return remains
+                    // the transport-owned list even when a different fetch wins.
+                    let publication_client = Arc::clone(&managed_client.client);
+                    let generation = catalog.generation;
+                    cache_context
+                        .publish_if_newest_accepted(fetch_ticket, &catalog.server_info, tools, move || {
+                            publication_client.session_generation() == generation
+                                && publication_client.managed_auth_scope_is_current()
+                        })
+                        .await
+                }
+                (None, None) => tools,
+                _ => unreachable!("Codex Apps fetch ticket requires cache context"),
+            };
+            Ok((catalog.generation, tools))
+        }
+        .await;
+        list_duration.finish(&listed);
+        let (generation, tools) = listed?;
         let tools = filter_tools(tools, &managed_client.tool_filter);
-        managed_client.commit_tools(catalog.generation, tools, &self.tool_catalog_revision)?;
+        managed_client.commit_tools(generation, tools, &self.tool_catalog_revision)?;
         drop(catalog_refresh);
         let tools = self
             .list_all_tools_snapshot()
@@ -1490,11 +1693,6 @@ impl McpConnectionManager {
             .filter(|tool| tool.server_name == CODEX_APPS_MCP_SERVER_NAME)
             .cloned()
             .collect();
-        emit_duration(
-            CODEX_APPS_REFRESH_DURATION_METRIC,
-            refresh_start.elapsed(),
-            &[("path", "legacy"), ("trigger", "explicit")],
-        );
         Ok(tools)
     }
 
@@ -1929,6 +2127,7 @@ impl McpConnectionManager {
         self.call_tool_inner(
             server,
             tool,
+            None,
             arguments,
             meta,
             ToolCallObservation::default(),
@@ -1950,6 +2149,31 @@ impl McpConnectionManager {
         self.call_tool_inner(
             server,
             tool,
+            None,
+            arguments,
+            meta,
+            ToolCallObservation {
+                dispatch_started: Some(dispatch_started),
+                on_dispatch: Some(on_dispatch),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Match the approved model-facing contract against the catalog selected for dispatch.
+    pub async fn call_tool_with_contract_observing_dispatch(
+        &self,
+        expected: &ToolInfo,
+        arguments: Option<serde_json::Value>,
+        meta: Option<serde_json::Value>,
+        dispatch_started: &AtomicBool,
+        on_dispatch: &(dyn Fn() + Sync),
+    ) -> Result<CallToolResult> {
+        self.call_tool_inner(
+            &expected.server_name,
+            expected.tool.name.as_ref(),
+            Some(expected),
             arguments,
             meta,
             ToolCallObservation {
@@ -1977,6 +2201,7 @@ impl McpConnectionManager {
         let operation = self.call_tool_inner(
             server,
             tool,
+            None,
             arguments,
             meta,
             ToolCallObservation {
@@ -2001,6 +2226,7 @@ impl McpConnectionManager {
         &self,
         server: &str,
         tool: &str,
+        expected: Option<&ToolInfo>,
         arguments: Option<serde_json::Value>,
         meta: Option<serde_json::Value>,
         observation: ToolCallObservation<'_>,
@@ -2012,19 +2238,49 @@ impl McpConnectionManager {
             ));
         }
 
-        let (generation, schema) = client
-            .tool_output_contract(tool)
-            .with_context(|| format!("tool call failed for `{server}/{tool}`"))?;
-        let validator = schema
-            .map(|schema| {
-                jsonschema::options()
-                    .with_retriever(NoExternalSchemaRetrieval)
-                    .build(&JsonValue::Object(schema.as_ref().clone()))
-                    .map_err(|_| anyhow!(
-                        "MCP tool `{server}/{tool}` advertises an invalid or unsupported output schema; no call was sent"
-                    ))
-            })
-            .transpose()?;
+        let catalog = client
+            .current_catalog()
+            .ok_or_else(|| anyhow!("MCP tool catalog for `{server}` is not current; no call was sent"))?;
+        let contract = catalog
+            .tools
+            .iter()
+            .find(|entry| entry.tool.name == tool)
+            .ok_or_else(|| anyhow!("MCP tool `{server}/{tool}` is absent from the current catalog; no call was sent"))?;
+        if let Some(expected) = expected {
+            let wrapper = &self.clients[server];
+            let live = self.with_server_metadata(wrapper.prepare_tool_for_model(contract.clone()));
+            if !mcp_tool_contract_matches(expected, &live) {
+                return Err(anyhow!("MCP tool contract for `{server}/{tool}` changed since authorization; no call was sent. Refresh discovery before retrying"));
+            }
+        }
+        let input_validator = catalog
+            .input_validator(tool, &contract.tool.input_schema)
+            .await
+            .with_context(|| format!("MCP tool `{server}/{tool}` advertises an invalid or unsupported input schema; no call was sent"))?;
+        let empty_arguments = serde_json::Value::Object(serde_json::Map::new());
+        let input = arguments.as_ref().unwrap_or(&empty_arguments);
+        if !input.is_object() || !input_validator.is_valid(input) {
+            return Err(McpInputContractError {
+                server: server.to_owned(),
+                tool: tool.to_owned(),
+            }
+            .into());
+        }
+
+        let validator = catalog
+            .output_validator(tool, contract.tool.output_schema.as_ref())
+            .await
+            .with_context(|| format!("MCP tool `{server}/{tool}` advertises an invalid or unsupported output schema; no call was sent"))?;
+        // Schema preparation can await a blocking worker. Do not send a call
+        // under an approval checked against a catalog that has since changed.
+        if !client.current_catalog().is_some_and(|current| {
+            Arc::ptr_eq(&current, &catalog)
+                || (current.generation == catalog.generation
+                    && current.tools.iter().find(|entry| entry.tool.name == tool)
+                        .is_some_and(|entry| mcp_tool_contract_matches(contract, entry)))
+        }) {
+            return Err(anyhow!("MCP tool catalog for `{server}` changed before dispatch; no call was sent"));
+        }
         let result: rmcp::model::CallToolResult = client
             .client
             .call_tool_for_generation_observed(
@@ -2032,38 +2288,45 @@ impl McpConnectionManager {
                 arguments,
                 meta,
                 Some(client.tool_timeout),
-                generation,
+                catalog.generation,
                 observation,
             )
             .await
             .with_context(|| format!("tool call failed for `{server}/{tool}`"))?;
-        if result.is_error != Some(true)
-            && let Some(validator) = validator
-            && !result
-                .structured_content
-                .as_ref()
-                .is_some_and(|content| validator.is_valid(content))
-        {
-            return Err(anyhow!(
-                "MCP tool `{server}/{tool}` returned missing or invalid structured content for its advertised output schema; the call was sent. Check its effects before retrying"
-            ));
-        }
+        let invalid_output = result.is_error != Some(true)
+            && validator.is_some_and(|validator| {
+                !result
+                    .structured_content
+                    .as_ref()
+                    .is_some_and(|content| validator.is_valid(content))
+            });
 
         let content = result
             .content
             .into_iter()
-            .map(|content| {
-                serde_json::to_value(content)
-                    .unwrap_or_else(|_| serde_json::Value::String("<content>".to_string()))
-            })
-            .collect();
+            .map(serde_json::to_value)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .with_context(|| {
+                format!(
+                    "MCP tool `{server}/{tool}` completed but its content could not be encoded; the call was sent. Check its effects before retrying"
+                )
+            })?;
 
-        Ok(CallToolResult {
+        let response = CallToolResult {
             content,
             structured_content: result.structured_content,
             is_error: result.is_error,
             meta: result.meta.and_then(|meta| serde_json::to_value(meta).ok()),
-        })
+        };
+        if invalid_output {
+            return Err(McpOutputContractError {
+                server: server.to_owned(),
+                tool: tool.to_owned(),
+                unvalidated_response: response,
+            }
+            .into());
+        }
+        Ok(response)
     }
 
     pub async fn server_supports_sandbox_state_meta_capability(
@@ -2141,7 +2404,7 @@ impl McpConnectionManager {
                 continue;
             }
             if !client.startup_complete.load(Ordering::Acquire) {
-                if let Some(server_info) = client.cached_server_info.clone() {
+                if let Some(server_info) = client.cached_server_info() {
                     server_infos.insert(server_name.clone(), server_info);
                 }
                 continue;
@@ -2149,11 +2412,12 @@ impl McpConnectionManager {
             match client.client().await {
                 Ok(managed_client) => {
                     if let Some(catalog) = managed_client.current_catalog() {
-                        server_infos.insert(server_name.clone(), catalog.server_info.clone());
+                        server_infos
+                            .insert(server_name.clone(), catalog.server_info.as_ref().clone());
                     }
                 }
                 Err(_) => {
-                    if let Some(server_info) = client.cached_server_info.clone() {
+                    if let Some(server_info) = client.cached_server_info() {
                         server_infos.insert(server_name.clone(), server_info);
                     }
                 }
@@ -2188,6 +2452,16 @@ impl McpConnectionManager {
 
 }
 
+/// Callable aliases are assigned at aggregate presentation time; they do not
+/// determine the provider contract or carry authority across a catalog change.
+pub fn mcp_tool_contract_matches(sampled: &ToolInfo, live: &ToolInfo) -> bool {
+    sampled.server_name == live.server_name
+        && sampled.server_origin == live.server_origin
+        && sampled.connector_id == live.connector_id
+        && sampled.supports_parallel_tool_calls == live.supports_parallel_tool_calls
+        && sampled.tool == live.tool
+}
+
 impl Drop for McpConnectionManager {
     fn drop(&mut self) {
         if !self.shutdown_started.load(Ordering::Acquire) {
@@ -2214,24 +2488,11 @@ fn chatgpt_auth_provider_for_server(
     chatgpt_auth_provider
 }
 
-fn cache_transport_has_only_account_auth(config: &McpServerConfig) -> bool {
-    matches!(&config.transport,
-        McpServerTransportConfig::StreamableHttp { env_http_headers, http_headers, .. }
-        if env_http_headers.as_ref().is_none_or(HashMap::is_empty)
-            && http_headers.as_ref().is_none_or(|headers| headers.keys().all(|name|
-                name.eq_ignore_ascii_case("x-openai-product-sku")
-                    || name.eq_ignore_ascii_case("originator"))))
-}
-
-fn should_share_codex_apps_tools_cache(server_name: &str, uses_env_bearer_token: bool) -> bool {
-    server_name == CODEX_APPS_MCP_SERVER_NAME && !uses_env_bearer_token
-}
-
 async fn emit_update(
     submit_id: &str,
     tx_event: &Sender<Event>,
     update: McpStartupUpdateEvent,
-) -> Result<(), Box<async_channel::SendError<Event>>> {
+) -> Result<(), crate::event_queue::SendEventError> {
     crate::event_queue::send_event(
         tx_event,
         Event {
@@ -2256,6 +2517,7 @@ fn mcp_startup_failure_reason(
         }
         Some(
             McpAuthState::Unsupported
+            | McpAuthState::Unknown
             | McpAuthState::LoggedOut(McpLoginRequirement::Login)
             | McpAuthState::BearerToken
             | McpAuthState::OAuth,

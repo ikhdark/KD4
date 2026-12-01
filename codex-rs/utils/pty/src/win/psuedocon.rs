@@ -178,8 +178,54 @@ impl PsuedoCon {
     }
 
     pub fn spawn_command(&self, cmd: CommandBuilder) -> anyhow::Result<WinChild> {
+        let command = PreparedConPtyCommand::from_builder(&cmd)?;
         let job = Arc::new(JobObject::create()?);
         job.require_descendant_containment()?;
+        self.spawn_native(command, job, None).map(|(child, _initial_thread)| child)
+    }
+
+    pub(crate) fn prepare_managed_command(
+        program: &str,
+        args: &[String],
+        cwd: &Path,
+        env: &std::collections::HashMap<String, String>,
+    ) -> anyhow::Result<PreparedConPtyCommand> {
+        PreparedConPtyCommand::new(program, args, cwd, env)
+    }
+
+    pub(crate) fn spawn_managed_command(
+        &self,
+        command: PreparedConPtyCommand,
+        managed: &Arc<crate::ManagedRootProcess>,
+        launch: &crate::managed_process::WindowsOperation,
+    ) -> anyhow::Result<WinChild> {
+        let (child, initial_thread) = self.spawn_native(command, managed.conpty_job(), Some(launch))?;
+        managed.mark_conpty_contained();
+        let resume = launch.check().and_then(|()| {
+            // SAFETY: this is the owned primary thread of the suspended process.
+            let resumed = unsafe { ResumeThread(initial_thread.as_raw_handle().cast()) };
+            if resumed == u32::MAX {
+                Err(IoError::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(error) = resume {
+            // The cutoff can pass inside CreateProcessW. The child is already
+            // contained and still suspended; transfer native custody, not just
+            // its Job, until the suspended root and tree are both gone.
+            managed.reconcile_unstarted_conpty(child);
+            return Err(error.into());
+        }
+        Ok(child)
+    }
+
+    fn spawn_native(
+        &self,
+        command: PreparedConPtyCommand,
+        job: Arc<JobObject>,
+        launch: Option<&crate::managed_process::WindowsOperation>,
+    ) -> anyhow::Result<(WinChild, OwnedHandle)> {
         // SAFETY: STARTUPINFOEXW is an integer-and-pointer Windows structure with a valid all-
         // zero initial representation.
         let mut si: STARTUPINFOEXW = unsafe { mem::zeroed() };
@@ -198,11 +244,19 @@ impl PsuedoCon {
         // initial representation is valid.
         let mut pi: PROCESS_INFORMATION = unsafe { mem::zeroed() };
 
-        let (mut exe, mut cmdline) = build_cmdline(&cmd)?;
-        let cmd_os = OsString::from_wide(&cmdline);
-
-        let cwd = resolve_current_directory(&cmd)?;
-        let mut env_block = build_environment_block(&cmd)?;
+        let PreparedConPtyCommand {
+            mut exe,
+            mut cmdline,
+            cwd,
+            mut env_block,
+        } = command;
+        let flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
+        let flags = if let Some(launch) = launch {
+            launch.check()?;
+            flags | crate::WINDOWS_CREATE_SUSPENDED
+        } else {
+            flags
+        };
 
         // SAFETY: exe, cmdline, cwd, and env_block are terminated buffers retained for the
         // call; si and pi are initialized writable structures and attrs retains the console/job
@@ -214,7 +268,7 @@ impl PsuedoCon {
                 ptr::null_mut(),
                 ptr::null_mut(),
                 0,
-                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                flags,
                 env_block.as_mut_ptr() as *mut _,
                 cwd.as_ref().map_or(ptr::null(), std::vec::Vec::as_ptr),
                 &mut si.StartupInfo,
@@ -225,7 +279,7 @@ impl PsuedoCon {
             let err = IoError::last_os_error();
             let msg = format!(
                 "CreateProcessW `{:?}` in cwd `{:?}` failed: {}",
-                cmd_os,
+                OsString::from_wide(&cmdline),
                 cwd.as_ref().map(|c| OsString::from_wide(c)),
                 err
             );
@@ -242,7 +296,7 @@ impl PsuedoCon {
         job.bind_contained_root(&observation);
         // SAFETY: Successful CreateProcessW returned this new thread handle, whose sole
         // ownership is transferred to OwnedHandle.
-        let _main_thread = unsafe { OwnedHandle::from_raw_handle(pi.hThread as _) };
+        let initial_thread = unsafe { OwnedHandle::from_raw_handle(pi.hThread as _) };
         // SAFETY: Successful CreateProcessW returned this new process handle, whose sole
         // ownership is transferred to OwnedHandle.
         let proc = unsafe { OwnedHandle::from_raw_handle(pi.hProcess as _) };
@@ -252,36 +306,99 @@ impl PsuedoCon {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        Ok(WinChild::new(proc, job))
+        Ok((WinChild::new(proc, job), initial_thread))
     }
 }
 
-fn resolve_current_directory(cmd: &CommandBuilder) -> anyhow::Result<Option<Vec<u16>>> {
-    let dir = cmd.get_cwd().cloned().or_else(|| {
-        cmd.get_env("USERPROFILE")
-            .filter(|path| Path::new(path).is_dir())
-            .map(OsStr::to_os_string)
-    });
-    let Some(dir) = dir else {
+/// Exact input for CreateProcessW, independent of console and Job resources.
+pub(crate) struct PreparedConPtyCommand {
+    exe: Vec<u16>,
+    cmdline: Vec<u16>,
+    cwd: Option<Vec<u16>>,
+    env_block: Vec<u16>,
+}
+
+impl PreparedConPtyCommand {
+    pub(crate) fn new(
+        program: &str,
+        args: &[String],
+        cwd: &Path,
+        env: &std::collections::HashMap<String, String>,
+    ) -> anyhow::Result<Self> {
+        Self::prepare(
+            OsStr::new(program),
+            args,
+            Some(cwd.as_os_str()),
+            |key| crate::pipe::windows_environment_value(env, key).map(OsStr::new),
+            crate::pipe::normalized_windows_environment(env),
+        )
+    }
+
+    fn from_builder(cmd: &CommandBuilder) -> anyhow::Result<Self> {
+        let argv = cmd.get_argv();
+        let program = if cmd.is_default_prog() {
+            cmd.get_env("ComSpec").unwrap_or(OsStr::new("cmd.exe"))
+        } else {
+            argv.first().ok_or_else(|| anyhow::anyhow!("missing program name"))?
+        };
+        Self::prepare(
+            program,
+            argv.get(1..).unwrap_or_default(),
+            cmd.get_cwd().map(OsString::as_os_str),
+            |key| cmd.get_env(key),
+            cmd.iter_full_env_as_str(),
+        )
+    }
+
+    fn prepare<'a>(
+        program: &OsStr,
+        args: &[impl AsRef<OsStr>],
+        cwd: Option<&OsStr>,
+        lookup: impl Fn(&str) -> Option<&'a OsStr>,
+        environment: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> anyhow::Result<Self> {
+        ensure!(
+            !program.encode_wide().any(|c| c == 0),
+            "program name contains a null character"
+        );
+        let cwd = resolve_current_directory(cwd, lookup("USERPROFILE"))?;
+        let search_cwd = match &cwd {
+            Some(cwd) => cwd.clone(),
+            None => env::current_dir()?,
+        };
+        let exe_os = search_path(&search_cwd, lookup("PATH"), lookup("PATHEXT"), program)?;
+        let cmdline = build_cmdline(&exe_os, args)?;
+        let exe = exe_os.encode_wide().chain([0]).collect();
+        let cwd = cwd.map(|cwd| cwd.as_os_str().encode_wide().chain([0]).collect());
+        let env_block = build_environment_block(environment)?;
+        Ok(Self { exe, cmdline, cwd, env_block })
+    }
+}
+
+fn resolve_current_directory(
+    cwd: Option<&OsStr>,
+    user_profile: Option<&OsStr>,
+) -> anyhow::Result<Option<std::path::PathBuf>> {
+    let Some(dir) = cwd.or_else(|| user_profile.filter(|path| Path::new(path).is_dir())) else {
         return Ok(None);
     };
-    let dir = if Path::new(&dir).is_relative() {
-        env::current_dir()?.join(&dir)
+    let dir = if Path::new(dir).is_relative() {
+        env::current_dir()?.join(dir)
     } else {
         dir.into()
     };
-    let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
     ensure!(
-        !wide.contains(&0),
+        !dir.as_os_str().encode_wide().any(|c| c == 0),
         "current directory contains a null character"
     );
-    wide.push(0);
-    Ok(Some(wide))
+    Ok(Some(dir))
 }
 
-fn build_environment_block(cmd: &CommandBuilder) -> anyhow::Result<Vec<u16>> {
+fn build_environment_block<'a>(
+    environment: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> anyhow::Result<Vec<u16>> {
     let mut block = Vec::new();
-    for (key, value) in cmd.iter_full_env_as_str() {
+    for (key, value) in environment {
         ensure!(
             !key.contains('\0') && !value.contains('\0'),
             "environment contains a null character"
@@ -298,24 +415,7 @@ fn build_environment_block(cmd: &CommandBuilder) -> anyhow::Result<Vec<u16>> {
     Ok(block)
 }
 
-fn build_cmdline(cmd: &CommandBuilder) -> anyhow::Result<(Vec<u16>, Vec<u16>)> {
-    let requested: OsString = if cmd.is_default_prog() {
-        cmd.get_env("ComSpec")
-            .unwrap_or(OsStr::new("cmd.exe"))
-            .to_os_string()
-    } else {
-        let argv = cmd.get_argv();
-        let Some(first) = argv.first() else {
-            anyhow::bail!("missing program name");
-        };
-        first.clone()
-    };
-
-    ensure!(
-        !requested.encode_wide().any(|c| c == 0),
-        "program name contains a null character"
-    );
-    let exe_os = search_path(cmd, &requested)?;
+fn build_cmdline(exe_os: &OsStr, args: &[impl AsRef<OsStr>]) -> anyhow::Result<Vec<u16>> {
     // Batch argv needs CMD-specific escaping, not the native argv encoder below.
     // Refuse before dispatch instead of launching an invalid image or interpolating
     // caller arguments into an unsafe shell script.
@@ -325,12 +425,11 @@ fn build_cmdline(cmd: &CommandBuilder) -> anyhow::Result<(Vec<u16>, Vec<u16>)> {
         }),
         "ConPTY cannot execute batch argv directly; invoke cmd.exe /d /c with an explicit shell script"
     );
-    let argv = cmd.get_argv();
-    let args = argv.get(1..).unwrap_or_default();
-    let cmd_payload_index = crate::windows_cmd_payload_index(&exe_os, args);
+    let cmd_payload_index = crate::windows_cmd_payload_index(exe_os, args);
     let mut cmdline = Vec::new();
-    append_quoted(&exe_os, &mut cmdline);
+    append_quoted(exe_os, &mut cmdline);
     for (index, arg) in args.iter().enumerate() {
+        let arg = arg.as_ref();
         cmdline.push(' ' as u16);
         ensure!(
             !arg.encode_wide().any(|c| c == 0),
@@ -346,20 +445,17 @@ fn build_cmdline(cmd: &CommandBuilder) -> anyhow::Result<(Vec<u16>, Vec<u16>)> {
     }
     cmdline.push(0);
 
-    let mut exe: Vec<u16> = exe_os.encode_wide().collect();
-    exe.push(0);
-
-    Ok((exe, cmdline))
+    Ok(cmdline)
 }
 
-fn search_path(cmd: &CommandBuilder, exe: &OsStr) -> anyhow::Result<OsString> {
-    let cwd = match resolve_current_directory(cmd)? {
-        Some(wide) => std::path::PathBuf::from(OsString::from_wide(&wide[..wide.len() - 1])),
-        None => env::current_dir()?,
-    };
+fn search_path(
+    cwd: &Path,
+    path: Option<&OsStr>,
+    extensions: Option<&OsStr>,
+    exe: &OsStr,
+) -> anyhow::Result<OsString> {
     let host_extensions = env::var_os("PATHEXT");
-    let extensions = cmd
-        .get_env("PATHEXT")
+    let extensions = extensions
         .or(host_extensions.as_deref())
         .unwrap_or(OsStr::new(".EXE"));
     let extensions = env::split_paths(extensions)
@@ -397,7 +493,7 @@ fn search_path(cmd: &CommandBuilder, exe: &OsStr) -> anyhow::Result<OsString> {
         });
     }
     let host_path = env::var_os("PATH");
-    if let Some(path) = cmd.get_env("PATH").or(host_path.as_deref()) {
+    if let Some(path) = path.or(host_path.as_deref()) {
         for path in env::split_paths(path) {
             if let Some(candidate) = probe(std::path::absolute(cwd.join(path).join(exe))?) {
                 return Ok(candidate);

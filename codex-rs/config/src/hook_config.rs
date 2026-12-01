@@ -17,6 +17,8 @@ pub struct HooksFile {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(from = "HooksTomlWire")]
+#[schemars(deny_unknown_fields)]
 pub struct HooksToml {
     #[serde(flatten)]
     pub events: HookEventsToml,
@@ -35,6 +37,7 @@ pub enum HookRunScope {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct HookStateToml {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
@@ -49,30 +52,77 @@ pub struct HookStateToml {
     pub once_per: Option<HookRunScope>,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct HookEventsToml {
-    #[serde(rename = "PreToolUse", default)]
-    pub pre_tool_use: Vec<MatcherGroup>,
-    #[serde(rename = "PermissionRequest", default)]
-    pub permission_request: Vec<MatcherGroup>,
-    #[serde(rename = "PostToolUse", default)]
-    pub post_tool_use: Vec<MatcherGroup>,
-    #[serde(rename = "PreCompact", default)]
-    pub pre_compact: Vec<MatcherGroup>,
-    #[serde(rename = "PostCompact", default)]
-    pub post_compact: Vec<MatcherGroup>,
-    #[serde(rename = "SessionStart", default)]
-    pub session_start: Vec<MatcherGroup>,
-    #[serde(rename = "UserPromptSubmit", default)]
-    pub user_prompt_submit: Vec<MatcherGroup>,
-    #[serde(rename = "SubagentStart", default)]
-    pub subagent_start: Vec<MatcherGroup>,
-    #[serde(rename = "SubagentStop", default)]
-    pub subagent_stop: Vec<MatcherGroup>,
-    #[serde(rename = "Stop", default)]
-    pub stop: Vec<MatcherGroup>,
-    #[serde(rename = "Interrupt", default)]
-    pub interrupt: Vec<MatcherGroup>,
+// Keep the common event keys in one place while giving the flattened TOML
+// layouts their own wire types. Serde does not support deny_unknown_fields
+// with flattened input fields.
+macro_rules! hook_event_config_types {
+    ($($field:ident => $event:literal),+ $(,)?) => {
+        #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+        #[serde(deny_unknown_fields)]
+        pub struct HookEventsToml {
+            $(
+                #[serde(rename = $event, default)]
+                pub $field: Vec<MatcherGroup>,
+            )+
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct HooksTomlWire {
+            $(
+                #[serde(rename = $event, default)]
+                $field: Vec<MatcherGroup>,
+            )+
+            #[serde(default)]
+            state: BTreeMap<String, HookStateToml>,
+        }
+
+        impl From<HooksTomlWire> for HooksToml {
+            fn from(wire: HooksTomlWire) -> Self {
+                Self {
+                    events: HookEventsToml { $($field: wire.$field,)+ },
+                    state: wire.state,
+                }
+            }
+        }
+
+        // Requirements have a separate, forward-compatible top-level wire
+        // format. Recognized handlers and matcher groups still use the same
+        // typed fields as local hooks.
+        #[derive(Deserialize)]
+        struct ManagedHooksRequirementsTomlWire {
+            managed_dir: Option<PathBuf>,
+            windows_managed_dir: Option<PathBuf>,
+            $(
+                #[serde(rename = $event, default)]
+                $field: Vec<MatcherGroup>,
+            )+
+        }
+
+        impl From<ManagedHooksRequirementsTomlWire> for ManagedHooksRequirementsToml {
+            fn from(wire: ManagedHooksRequirementsTomlWire) -> Self {
+                Self {
+                    managed_dir: wire.managed_dir,
+                    windows_managed_dir: wire.windows_managed_dir,
+                    hooks: HookEventsToml { $($field: wire.$field,)+ },
+                }
+            }
+        }
+    };
+}
+
+hook_event_config_types! {
+    pre_tool_use => "PreToolUse",
+    permission_request => "PermissionRequest",
+    post_tool_use => "PostToolUse",
+    pre_compact => "PreCompact",
+    post_compact => "PostCompact",
+    session_start => "SessionStart",
+    user_prompt_submit => "UserPromptSubmit",
+    subagent_start => "SubagentStart",
+    subagent_stop => "SubagentStop",
+    stop => "Stop",
+    interrupt => "Interrupt",
 }
 
 impl HookEventsToml {
@@ -154,6 +204,7 @@ impl HookEventsToml {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct MatcherGroup {
     #[serde(default)]
     pub matcher: Option<String>,
@@ -162,12 +213,13 @@ pub struct MatcherGroup {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "type")]
+#[serde(tag = "type", deny_unknown_fields)]
 pub enum HookHandlerConfig {
     #[serde(rename = "command")]
     Command {
         command: String,
         #[serde(default, rename = "commandWindows", alias = "command_windows")]
+        #[schemars(flatten, with = "WindowsCommandAliasesSchema")]
         command_windows: Option<String>,
         #[serde(default, rename = "timeout")]
         timeout_sec: Option<u64>,
@@ -193,7 +245,19 @@ pub enum HookHandlerConfig {
     Agent {},
 }
 
+// Schemars does not infer serde aliases. Keep both supported spellings
+// visible in the closed command-handler schema.
+#[derive(JsonSchema)]
+#[schemars(deny_unknown_fields)]
+struct WindowsCommandAliasesSchema {
+    #[schemars(default, rename = "commandWindows")]
+    _command_windows: Option<String>,
+    #[schemars(default, rename = "command_windows")]
+    _command_windows_alias: Option<String>,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "ManagedHooksRequirementsTomlWire")]
 pub struct ManagedHooksRequirementsToml {
     pub managed_dir: Option<PathBuf>,
     pub windows_managed_dir: Option<PathBuf>,

@@ -12,8 +12,10 @@ use crate::marketplace::list_marketplaces_with_home;
 use crate::marketplace::load_marketplace_with_declared_names;
 use crate::marketplace_policy::configured_plugins_from_stack;
 use crate::npm_source::materialize_npm_plugin_source;
+use crate::npm_source::npm_remote_plugin_integrity;
 use crate::remote::REMOTE_GLOBAL_MARKETPLACE_NAME;
 use crate::remote::RemoteInstalledPlugin;
+use crate::remote::RemoteInstalledPluginSeedEntry;
 use crate::store::PluginStore;
 use crate::store::plugin_version_for_source;
 use crate::store::plugin_version_for_source_with_fallback_manifest;
@@ -49,6 +51,8 @@ use serde_json::Value as JsonValue;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs;
+use std::io;
+use std::io::Read;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -69,11 +73,17 @@ pub struct PluginHookLoadOutcome {
     pub hook_load_warnings: Vec<String>,
 }
 
-enum PluginLoadScope<'a> {
-    AllCapabilities {
+pub(crate) struct LoadedPlugins {
+    pub(crate) plugins: Vec<LoadedPlugin<McpServerConfig>>,
+    pub(crate) retryable_failure: bool,
+}
+
+enum PluginLoadScope {
+    WithSkills {
+        all_capabilities: bool,
         restriction_product: Option<Product>,
-        skill_config_rules: &'a SkillConfigRules,
-        plugin_skill_snapshots: Option<&'a PluginSkillSnapshots>,
+        skill_config_rules: SkillConfigRules,
+        plugin_skill_snapshots: Option<PluginSkillSnapshots>,
     },
     HooksOnly,
 }
@@ -81,7 +91,7 @@ enum PluginLoadScope<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NonCuratedCacheRefreshMode {
     IfVersionChanged,
-    ForceReinstall,
+    IfContentsChanged,
 }
 
 #[derive(Debug)]
@@ -129,22 +139,44 @@ pub(crate) async fn load_plugins_from_layer_stack(
     plugin_skill_snapshots: Option<&PluginSkillSnapshots>,
     restriction_product: Option<Product>,
     remote_global_catalog_active: bool,
-) -> Result<Vec<LoadedPlugin<McpServerConfig>>, String> {
-    let skill_config_rules = skill_config_rules_from_stack(config_layer_stack);
-    let mut plugins = load_plugins_from_layer_stack_with_scope(
+) -> Result<LoadedPlugins, String> {
+    load_plugins_from_layer_stack_with_scope(
         config_layer_stack,
         extra_plugins,
         store,
         remote_global_catalog_active,
-        PluginLoadScope::AllCapabilities {
+        PluginLoadScope::WithSkills {
+            all_capabilities: true,
             restriction_product,
-            skill_config_rules: &skill_config_rules,
-            plugin_skill_snapshots,
+            skill_config_rules: skill_config_rules_from_stack(config_layer_stack),
+            plugin_skill_snapshots: plugin_skill_snapshots.cloned(),
         },
     )
-    .await?;
-    withhold_skills_without_required_apps(config_layer_stack, &mut plugins);
-    Ok(plugins)
+    .await
+}
+
+/// Apply the same skill and required-app rules without reading hooks or MCP.
+pub(crate) async fn load_plugin_skill_roots_from_layer_stack(
+    config_layer_stack: &ConfigLayerStack,
+    extra_plugins: HashMap<String, PluginConfig>,
+    store: &PluginStore,
+    plugin_skill_snapshots: Option<&PluginSkillSnapshots>,
+    restriction_product: Option<Product>,
+    remote_global_catalog_active: bool,
+) -> Result<LoadedPlugins, String> {
+    load_plugins_from_layer_stack_with_scope(
+        config_layer_stack,
+        extra_plugins,
+        store,
+        remote_global_catalog_active,
+        PluginLoadScope::WithSkills {
+            all_capabilities: false,
+            restriction_product,
+            skill_config_rules: skill_config_rules_from_stack(config_layer_stack),
+            plugin_skill_snapshots: plugin_skill_snapshots.cloned(),
+        },
+    )
+    .await
 }
 
 /// A plugin's skills drive the app it declares `required`. When config
@@ -175,15 +207,15 @@ async fn load_plugins_from_layer_stack_with_scope(
     extra_plugins: HashMap<String, PluginConfig>,
     store: &PluginStore,
     remote_global_catalog_active: bool,
-    scope: PluginLoadScope<'_>,
-) -> Result<Vec<LoadedPlugin<McpServerConfig>>, String> {
+    scope: PluginLoadScope,
+) -> Result<LoadedPlugins, String> {
     let marketplace_config = config_layer_stack.effective_config();
-    let config_layer_stack = config_layer_stack.clone();
+    let stack_for_config = config_layer_stack.clone();
     let store_for_config = store.clone();
     let configured_plugins = tokio::task::spawn_blocking(move || {
         let configured_plugins = merge_configured_plugins_with_remote_installed(
             configured_plugins_from_stack(
-                &config_layer_stack,
+                &stack_for_config,
                 store_for_config.codex_home().as_path(),
             ),
             extra_plugins,
@@ -203,17 +235,59 @@ async fn load_plugins_from_layer_stack_with_scope(
     .await
     .map_err(|err| format!("failed to resolve configured plugins: {err}"))?;
 
-    let mut plugins = Vec::with_capacity(configured_plugins.len());
-    for (configured_name, plugin) in configured_plugins {
-        let expected_source = PluginId::parse(&configured_name).ok()
-            .filter(|id| !is_openai_curated_marketplace_name(id.marketplace_name())).and_then(|id|
-            marketplace_config.get("marketplaces").and_then(|marketplaces| marketplaces.get(id.marketplace_name()))
-                .map(|marketplace| crate::installed_marketplaces::configured_marketplace_source_identity(id.marketplace_name(), marketplace)));
-        let loaded_plugin = load_plugin(configured_name.clone(), &plugin, store, &scope, expected_source).await;
-        plugins.push(loaded_plugin);
+    const MAX_CONCURRENT_PLUGIN_LOADS: usize = 4;
+    let scope = Arc::new(scope);
+    let plugin_count = configured_plugins.len();
+    let mut configured = configured_plugins.into_iter().enumerate();
+    let mut in_flight = tokio::task::JoinSet::new();
+    let mut completed = Vec::with_capacity(plugin_count);
+    let mut retryable_failure = false;
+    loop {
+        while in_flight.len() < MAX_CONCURRENT_PLUGIN_LOADS {
+            let Some((index, (configured_name, plugin))) = configured.next() else {
+                break;
+            };
+            let expected_source = PluginId::parse(&configured_name)
+                .ok()
+                .filter(|id| !is_openai_curated_marketplace_name(id.marketplace_name()))
+                .and_then(|id| {
+                    let marketplace = marketplace_config
+                        .get("marketplaces")?
+                        .get(id.marketplace_name())?;
+                    Some(crate::installed_marketplaces::configured_marketplace_source_identity(
+                        id.marketplace_name(),
+                        marketplace,
+                    ))
+                });
+            let store = store.clone();
+            let scope = Arc::clone(&scope);
+            in_flight.spawn(async move {
+                let (plugin, retryable_failure) =
+                    load_plugin(configured_name, &plugin, &store, &scope, expected_source).await;
+                (index, plugin, retryable_failure)
+            });
+        }
+        let Some(result) = in_flight.join_next().await else {
+            break;
+        };
+        let (index, plugin, retry) =
+            result.map_err(|err| format!("failed to load configured plugin: {err}"))?;
+        completed.push((index, plugin));
+        retryable_failure |= retry;
     }
-
-    Ok(plugins)
+    // Consumers keep the first active plugin for duplicates. Do not expose completion order.
+    completed.sort_unstable_by_key(|(index, _)| *index);
+    let mut plugins = completed
+        .into_iter()
+        .map(|(_, plugin)| plugin)
+        .collect::<Vec<_>>();
+    if matches!(&*scope, PluginLoadScope::WithSkills { .. }) {
+        withhold_skills_without_required_apps(config_layer_stack, &mut plugins);
+    }
+    Ok(LoadedPlugins {
+        plugins,
+        retryable_failure,
+    })
 }
 
 /// Load hooks from enabled plugins without loading their skills, MCP servers, or apps.
@@ -232,7 +306,7 @@ pub async fn load_plugin_hooks_from_layer_stack(
     )
     .await;
     let plugins = match plugins {
-        Ok(plugins) => plugins,
+        Ok(loaded) => loaded.plugins,
         Err(warning) => {
             return PluginHookLoadOutcome {
                 hook_sources: Vec::new(),
@@ -325,22 +399,55 @@ pub fn remote_installed_plugins_to_config(
     plugins: &[RemoteInstalledPlugin],
     store: &PluginStore,
 ) -> HashMap<String, PluginConfig> {
+    remote_installed_entries_to_config(
+        plugins.iter().map(|plugin| {
+            (
+                plugin.name.as_str(),
+                plugin.marketplace_name.as_str(),
+                plugin.id.as_str(),
+                plugin.enabled,
+            )
+        }),
+        store,
+    )
+}
+
+/// Projects a persisted remote installed seed exactly as an observed set.
+pub(crate) fn remote_installed_plugin_seed_to_config(
+    plugins: &[RemoteInstalledPluginSeedEntry],
+    store: &PluginStore,
+) -> HashMap<String, PluginConfig> {
+    remote_installed_entries_to_config(
+        plugins.iter().map(|plugin| {
+            (
+                plugin.name.as_str(),
+                plugin.marketplace_name.as_str(),
+                plugin.id.as_str(),
+                plugin.enabled,
+            )
+        }),
+        store,
+    )
+}
+
+fn remote_installed_entries_to_config<'a>(
+    plugins: impl Iterator<Item = (&'a str, &'a str, &'a str, bool)>,
+    store: &PluginStore,
+) -> HashMap<String, PluginConfig> {
     plugins
-        .iter()
-        .filter_map(|plugin| {
-            let plugin_id =
-                match PluginId::new(plugin.name.clone(), plugin.marketplace_name.clone()) {
-                    Ok(plugin_id) => plugin_id,
-                    Err(err) => {
-                        warn!(
-                            plugin = %plugin.name,
-                            remote_id = %plugin.id,
-                            error = %err,
-                            "ignoring invalid remote installed plugin name"
-                        );
-                        return None;
-                    }
-                };
+        .filter_map(|(name, marketplace_name, remote_id, enabled)| {
+            let plugin_id = match PluginId::new(name.to_string(), marketplace_name.to_string()) {
+                Ok(plugin_id) => plugin_id,
+                Err(err) => {
+                    warn!(
+                        plugin = %name,
+                        remote_id = %remote_id,
+                        error = %err,
+                        "ignoring invalid remote installed plugin name"
+                    );
+                    return None;
+                }
+            };
             // TODO(remote plugins): download or update missing local bundles during remote
             // installed reconciliation. Until then, only publish remote installed state for
             // bundles already present in the local plugin cache.
@@ -348,7 +455,7 @@ pub fn remote_installed_plugins_to_config(
             Some((
                 plugin_id.as_key(),
                 PluginConfig {
-                    enabled: plugin.enabled,
+                    enabled,
                     mcp_servers: HashMap::new(),
                 },
             ))
@@ -438,10 +545,14 @@ pub fn refresh_curated_plugin_cache(
             continue;
         };
 
-        if store.active_plugin_version(plugin_id).as_deref() == Some(cache_plugin_version.as_str())
+        let installed = store.read_plugin(plugin_id).map_err(|err| err.to_string())?;
+        if let Some(root) = installed.root.as_ref()
+            && (root == &store.plugin_root(plugin_id, &cache_plugin_version)
+                || installed_tree_matches(source_path.as_path(), root.as_path(), None))
         {
             continue;
         }
+        drop(installed);
 
         store
             .install_with_version(source_path, plugin_id.clone(), cache_plugin_version.clone())
@@ -487,7 +598,7 @@ pub fn curated_plugin_cache_version(plugin_version: &str) -> String {
     plugin_version.to_string()
 }
 
-pub(crate) fn refresh_non_curated_plugin_cache_force_reinstall_detailed(
+pub(crate) fn refresh_non_curated_plugin_cache_if_contents_changed_detailed(
     codex_home: &Path,
     additional_roots: &[AbsolutePathBuf],
     configured_plugin_keys: &[String],
@@ -496,7 +607,7 @@ pub(crate) fn refresh_non_curated_plugin_cache_force_reinstall_detailed(
         codex_home,
         additional_roots,
         configured_plugin_keys,
-        NonCuratedCacheRefreshMode::ForceReinstall,
+        NonCuratedCacheRefreshMode::IfContentsChanged,
     )
 }
 
@@ -640,24 +751,71 @@ fn refresh_non_curated_plugin_cache_with_discovery(
             continue;
         };
         let refresh_result = (|| -> Result<bool, String> {
-            // Re-read the selected declaration under its publication owner's lease.
-            // Discovery/config admission alone cannot authorize later name-only bytes.
-            let _marketplace_lease = crate::installed_marketplaces::try_lock_marketplace_operation(codex_home, plugin_id.marketplace_name())
-                .map_err(|err| format!("marketplace operation is busy or unavailable: {err}"))?;
-            let current = crate::marketplace::load_marketplace(&marketplace_path).map_err(|err| err.to_string())?;
-            let current_plugin = current.plugins.iter().find(|plugin| plugin.name == plugin_id.plugin_name())
-                .ok_or_else(|| format!("marketplace plugin `{plugin_key}` changed during refresh; retry"))?;
-            if current.name != plugin_id.marketplace_name()
-                || current.source_identity != source_identity || current_plugin.source != source
-                || current_plugin.manifest_fallback.as_ref()
-                    .and_then(|fallback| fallback.contents_if_has_metadata()) != manifest_fallback_contents.as_deref()
-            {
-                return Err(format!("marketplace source for `{plugin_key}` changed during refresh; retry"));
+            let validate = || {
+                lease_current_marketplace_plugin(
+                    codex_home,
+                    &plugin_id,
+                    &marketplace_path,
+                    &source,
+                    &source_identity,
+                    manifest_fallback_contents.as_deref(),
+                )
+            };
+            let mut lease = Some(validate()?);
+            // Use proof attached to the committed installation, not the configured
+            // selector or the plugin.json version. Unbound legacy installs use the
+            // same materialize-and-compare path as before.
+            let recorded_revision = if source.is_install_materialized() {
+                let installed = store.read_plugin(&plugin_id).map_err(|err| err.to_string())?;
+                if installed.root.is_some() && installed.matches_marketplace_source(&source_identity) {
+                    installed.plugin_source_revision().map(str::to_string)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            // Local directories and local Git URLs may be inside the live
+            // checkout. Network Git/npm staging needs no live checkout.
+            let lease_for_materialization =
+                source_needs_marketplace_lease_during_materialization(&source);
+            if !lease_for_materialization {
+                drop(lease.take());
             }
-            let materialized =
-                materialize_marketplace_plugin_source(codex_home, &source).map_err(|err| {
-                    format!("failed to materialize plugin source for {plugin_key}: {err}")
-                })?;
+            if let Some(recorded_revision) = recorded_revision
+                && let Some(revision) =
+                    observe_marketplace_plugin_source_revision(codex_home, &source)
+                && let Some(identity) =
+                    revision.identity(&source, manifest_fallback_contents.as_deref())
+                && identity == recorded_revision
+            {
+                // The catalog and installed publication may have changed during
+                // the probe. Confirm both again before skipping installation.
+                if lease.is_none() {
+                    lease = Some(validate()?);
+                }
+                let installed = store.read_plugin(&plugin_id).map_err(|err| err.to_string())?;
+                if installed.root.is_some()
+                    && installed.matches_marketplace_source(&source_identity)
+                    && installed.plugin_source_revision() == Some(identity.as_str())
+                {
+                    return Ok(false);
+                }
+                if !lease_for_materialization {
+                    drop(lease.take());
+                }
+            }
+            let materialized = materialize_marketplace_plugin_source(codex_home, &source)
+                .map_err(|err| format!("failed to materialize plugin source for {plugin_key}: {err}"))?;
+            let has_verified_remote_revision = materialized.source_revision.is_some();
+            let plugin_source_revision = materialized.plugin_source_revision_identity(
+                &source,
+                manifest_fallback_contents.as_deref(),
+            );
+            let _marketplace_lease = match lease {
+                Some(lease) => lease,
+                None => validate()?,
+            };
             let source_path = materialized.path;
             let plugin_version = match manifest_fallback_contents.as_deref() {
                 Some(manifest_contents) => plugin_version_for_source_with_fallback_manifest(
@@ -668,14 +826,49 @@ fn refresh_non_curated_plugin_cache_with_discovery(
             }
             .map_err(|err| format!("failed to read plugin version for {plugin_key}: {err}"))?;
 
-            if mode == NonCuratedCacheRefreshMode::IfVersionChanged {
-                let current = store.read_plugin(&plugin_id).map_err(|err| err.to_string())?;
-                if current.marketplace_source.as_ref() == Some(&source_identity)
-                    && current.root.as_ref() == Some(&store.plugin_root(&plugin_id, &plugin_version))
-                {
+            let current = store.read_plugin(&plugin_id).map_err(|err| err.to_string())?;
+            if current.matches_marketplace_source(&source_identity)
+                && let Some(root) = current.root.as_ref()
+            {
+                let observed_same_revision = plugin_source_revision
+                    .as_deref()
+                    .is_some_and(|revision| current.plugin_source_revision() == Some(revision));
+                let unchanged = observed_same_revision
+                    || match mode {
+                        // Local paths and unproven remote selectors retain their
+                        // existing manifest-version refresh semantics.
+                        NonCuratedCacheRefreshMode::IfVersionChanged
+                            if !has_verified_remote_revision =>
+                        {
+                            root == &store.plugin_root(&plugin_id, &plugin_version)
+                        }
+                        _ => installed_tree_matches(
+                            source_path.as_path(),
+                            root.as_path(),
+                            manifest_fallback_contents.as_deref(),
+                        ),
+                    };
+                if unchanged {
+                    let observed = if !observed_same_revision {
+                        current.installation_id.clone()
+                    } else {
+                        None
+                    };
+                    // Preserve the active root and capability identity while
+                    // backfilling older or source-equivalent publications.
+                    drop(current);
+                    if let (Some(expected), Some(revision)) =
+                        (observed.as_deref(), plugin_source_revision.as_deref())
+                        && let Err(err) = store.record_plugin_source_revision_if_current(
+                            &plugin_id, expected, revision,
+                        )
+                    {
+                        tracing::debug!(plugin = plugin_key, error = %err, "could not record unchanged plugin source revision");
+                    }
                     return Ok(false);
                 }
             }
+            drop(current);
 
             let mut pending = match manifest_fallback_contents.as_deref() {
                 Some(manifest_contents) => store.begin_install_with_version_and_fallback_manifest(
@@ -688,6 +881,11 @@ fn refresh_non_curated_plugin_cache_with_discovery(
             }
             .map_err(|err| format!("failed to refresh plugin cache for {plugin_key}: {err}"))?;
             pending.bind_marketplace_source(&source_identity).map_err(|err| err.to_string())?;
+            if let Some(identity) = plugin_source_revision.as_deref() {
+                pending
+                    .bind_marketplace_plugin_source_revision(identity)
+                    .map_err(|err| err.to_string())?;
+            }
             pending.commit().map_err(|err| format!("failed to commit plugin cache for {plugin_key}: {err}"))?;
             Ok(true)
         })();
@@ -704,6 +902,211 @@ fn refresh_non_curated_plugin_cache_with_discovery(
         cache_refreshed,
         errors: refresh_errors,
     })
+}
+
+fn source_needs_marketplace_lease_during_materialization(source: &MarketplacePluginSource) -> bool {
+    match source {
+        MarketplacePluginSource::Local { .. } => true,
+        MarketplacePluginSource::Git { url, .. } => {
+            url.starts_with("file://") || Path::new(url).has_root()
+        }
+        MarketplacePluginSource::Npm { .. } => false,
+    }
+}
+
+fn lease_current_marketplace_plugin(
+    codex_home: &Path,
+    plugin_id: &PluginId,
+    marketplace_path: &AbsolutePathBuf,
+    source: &MarketplacePluginSource,
+    source_identity: &str,
+    fallback_manifest: Option<&str>,
+) -> Result<fs::File, String> {
+    // The selected declaration must still belong to the admitted marketplace
+    // and carry the same materialization and fallback inputs.
+    let lease = crate::installed_marketplaces::try_lock_marketplace_operation(
+        codex_home,
+        plugin_id.marketplace_name(),
+    )
+    .map_err(|err| format!("marketplace operation is busy or unavailable: {err}"))?;
+    let current = crate::marketplace::load_marketplace_for_plugin(
+        marketplace_path,
+        plugin_id.plugin_name(),
+    )
+    .map_err(|err| err.to_string())?;
+    let plugin_key = plugin_id.as_key();
+    let current_plugin = current
+        .plugins
+        .iter()
+        .find(|plugin| plugin.name == plugin_id.plugin_name())
+        .ok_or_else(|| format!("marketplace plugin `{plugin_key}` changed during refresh; retry"))?;
+    if current.name != plugin_id.marketplace_name()
+        || current.source_identity != source_identity
+        || &current_plugin.source != source
+        || current_plugin
+            .manifest_fallback
+            .as_ref()
+            .and_then(|fallback| fallback.contents_if_has_metadata())
+            != fallback_manifest
+    {
+        return Err(format!("marketplace source for `{plugin_key}` changed during refresh; retry"));
+    }
+    Ok(lease)
+}
+
+/// An unchanged checkout should keep its existing versioned root, including
+/// roots installed before refreshes used content comparison. Compare against
+/// Store's copy inputs; its generated fallback file is the one extra output.
+fn installed_tree_matches(source: &Path, installed: &Path, fallback: Option<&str>) -> bool {
+    let fallback = fallback.filter(|_| find_plugin_manifest_path(source).is_none());
+    let mut budget = PluginTreeComparisonBudget {
+        entries: 100_000,
+        bytes: 4 * 1024 * 1024 * 1024,
+    };
+    match compare_plugin_tree(source, installed, fallback, 0, &mut budget) {
+        Ok(equal) => equal,
+        // If we cannot establish equality, let the normal install transaction
+        // validate the candidate. Never suppress a repair based on a partial read.
+        Err(err) => {
+            tracing::debug!(error = %err, "failed to compare installed marketplace plugin tree");
+            false
+        }
+    }
+}
+
+struct PluginTreeComparisonBudget {
+    entries: usize,
+    bytes: u64,
+}
+
+fn compare_plugin_tree(
+    source: &Path,
+    installed: &Path,
+    fallback: Option<&str>,
+    depth: usize,
+    budget: &mut PluginTreeComparisonBudget,
+) -> io::Result<bool> {
+    if depth > 128 {
+        return Ok(false);
+    }
+    let mut remaining = HashSet::new();
+    for entry in fs::read_dir(installed)? {
+        if budget.entries == 0 {
+            return Ok(false);
+        }
+        budget.entries -= 1;
+        remaining.insert(entry?.file_name());
+    }
+
+    let has_fallback_dir = depth == 0 && fallback.is_some();
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !remaining.remove(&name) {
+            return Ok(false);
+        }
+        let installed_entry = installed.join(&name);
+        let installed_metadata = fs::symlink_metadata(&installed_entry)?;
+        let source_type = entry.file_type()?;
+        if has_fallback_dir && name == ".codex-plugin" && !source_type.is_dir() {
+            return Ok(false);
+        }
+        let matches = if source_type.is_dir() && installed_metadata.is_dir() {
+            // Only the top-level .codex-plugin directory may gain a file.
+            let nested_fallback = if has_fallback_dir && name == ".codex-plugin" {
+                fallback
+            } else {
+                None
+            };
+            compare_plugin_tree(
+                &entry.path(),
+                &installed_entry,
+                nested_fallback,
+                depth + 1,
+                budget,
+            )?
+        } else if source_type.is_file() && installed_metadata.is_file() {
+            let metadata = entry.metadata()?;
+            let file_size = metadata.len();
+            if file_size != installed_metadata.len()
+                || file_size > budget.bytes
+                || !copied_file_permissions_match(&metadata, &installed_metadata)
+            {
+                return Ok(false);
+            }
+            budget.bytes -= file_size;
+            plugin_files_match(&entry.path(), &installed_entry, file_size)?
+        } else {
+            false
+        };
+        if !matches {
+            return Ok(false);
+        }
+    }
+
+    if let Some(contents) = fallback {
+        if depth == 0 && remaining.remove(std::ffi::OsStr::new(".codex-plugin")) {
+            let dir = installed.join(".codex-plugin");
+            if !fs::symlink_metadata(&dir)?.is_dir() {
+                return Ok(false);
+            }
+            let mut entries = fs::read_dir(&dir)?;
+            if entries.next().transpose()?.is_none_or(|entry| entry.file_name() != "plugin.json")
+                || entries.next().transpose()?.is_some()
+                || !fallback_manifest_matches(&dir.join("plugin.json"), contents)?
+            {
+                return Ok(false);
+            }
+        } else if depth == 1
+            && (!remaining.remove(std::ffi::OsStr::new("plugin.json"))
+                || !fallback_manifest_matches(&installed.join("plugin.json"), contents)?)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(remaining.is_empty())
+}
+
+fn copied_file_permissions_match(source: &fs::Metadata, installed: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (source.permissions().mode() & 0o7777) == (installed.permissions().mode() & 0o7777)
+    }
+    #[cfg(not(unix))]
+    {
+        source.permissions().readonly() == installed.permissions().readonly()
+    }
+}
+
+fn plugin_files_match(source: &Path, installed: &Path, size: u64) -> io::Result<bool> {
+    let mut left = fs::File::open(source)?;
+    let mut right = fs::File::open(installed)?;
+    let mut left_bytes = [0; 8 * 1024];
+    let mut right_bytes = [0; 8 * 1024];
+    let mut remaining = size;
+    while remaining != 0 {
+        let chunk = remaining.min(left_bytes.len() as u64) as usize;
+        left.read_exact(&mut left_bytes[..chunk])?;
+        right.read_exact(&mut right_bytes[..chunk])?;
+        if left_bytes[..chunk] != right_bytes[..chunk] {
+            return Ok(false);
+        }
+        remaining -= chunk as u64;
+    }
+    Ok(left.read(&mut left_bytes[..1])? == 0 && right.read(&mut right_bytes[..1])? == 0)
+}
+
+fn fallback_manifest_matches(installed: &Path, contents: &str) -> io::Result<bool> {
+    let metadata = fs::symlink_metadata(installed)?;
+    if !metadata.is_file() || metadata.len() != contents.len() as u64 {
+        return Ok(false);
+    }
+    let mut bytes = Vec::with_capacity(contents.len());
+    fs::File::open(installed)?
+        .take(contents.len() as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes == contents.as_bytes())
 }
 
 fn configured_plugins_from_user_config_value(
@@ -801,9 +1204,9 @@ async fn load_plugin(
     config_name: String,
     plugin: &PluginConfig,
     store: &PluginStore,
-    scope: &PluginLoadScope<'_>,
+    scope: &PluginLoadScope,
     expected_source: Option<Result<String, String>>,
-) -> LoadedPlugin<McpServerConfig> {
+) -> (LoadedPlugin<McpServerConfig>, bool) {
     let plugin_id = PluginId::parse(&config_name);
     let installation = if let Ok(plugin_id) = &plugin_id {
         let plugin_id = plugin_id.clone();
@@ -843,7 +1246,7 @@ async fn load_plugin(
     };
 
     if !plugin.enabled {
-        return loaded_plugin;
+        return (loaded_plugin, false);
     }
 
     // Keep this shared lease through manifest, MCP, hook and skill parsing.
@@ -852,19 +1255,19 @@ async fn load_plugin(
         Ok(installation) => installation,
         Err(err) => {
             loaded_plugin.error = Some(err);
-            return loaded_plugin;
+            return (loaded_plugin, false);
         }
     };
     if let Some(expected_source) = expected_source {
         match expected_source {
-            Ok(expected) if installation.marketplace_source.as_ref() == Some(&expected) => {}
+            Ok(expected) if installation.matches_marketplace_source(&expected) => {}
             Ok(_) => {
                 loaded_plugin.error = Some("installed plugin belongs to a different or unverified marketplace source; reinstall it from the configured marketplace".to_string());
-                return loaded_plugin;
+                return (loaded_plugin, false);
             }
             Err(err) => {
                 loaded_plugin.error = Some(err);
-                return loaded_plugin;
+                return (loaded_plugin, false);
             }
         }
     }
@@ -873,17 +1276,21 @@ async fn load_plugin(
         Ok(plugin_id) => {
             let Some(plugin_root) = active_plugin_root else {
                 loaded_plugin.error = Some("plugin is not installed".to_string());
-                return loaded_plugin;
+                return (loaded_plugin, false);
             };
             (plugin_id, plugin_root)
         }
         Err(err) => {
             loaded_plugin.error = Some(err.to_string());
-            return loaded_plugin;
+            return (loaded_plugin, false);
         }
     };
 
-    if let PluginLoadScope::AllCapabilities { plugin_skill_snapshots: Some(snapshots), .. } = scope {
+    if let PluginLoadScope::WithSkills {
+        plugin_skill_snapshots: Some(snapshots),
+        ..
+    } = scope
+    {
         let store = store.clone();
         let id = loaded_plugin_id.clone();
         let root = plugin_root.clone();
@@ -896,7 +1303,7 @@ async fn load_plugin(
     }
 
     let root_for_manifest = plugin_root.clone();
-    let load_skill_roots = matches!(scope, PluginLoadScope::AllCapabilities { .. });
+    let load_skill_roots = matches!(scope, PluginLoadScope::WithSkills { .. });
     let manifest = tokio::task::spawn_blocking(move || {
         if !root_for_manifest.as_path().is_dir() {
             return Err("path does not exist or is not a directory".to_string());
@@ -916,69 +1323,92 @@ async fn load_plugin(
         Ok(manifest) => manifest,
         Err(err) => {
             loaded_plugin.error = Some(err);
-            return loaded_plugin;
+            return (loaded_plugin, true);
         }
     };
 
     let manifest_paths = &manifest.paths;
     loaded_plugin.plugin_namespace = Some(manifest.name.clone());
-    match scope {
-        PluginLoadScope::AllCapabilities {
+    let read_full = matches!(
+        scope,
+        PluginLoadScope::WithSkills {
+            all_capabilities: true,
+            ..
+        }
+    );
+    let read_hooks = read_full || matches!(scope, PluginLoadScope::HooksOnly);
+    let hooks = async {
+        if !read_hooks {
+            return Ok(PluginHookDiscovery::default());
+        }
+        let plugin_root = plugin_root.clone();
+        let plugin_id = loaded_plugin_id.clone();
+        let plugin_data_root = store.plugin_data_root(&plugin_id);
+        let manifest_paths = manifest_paths.clone();
+        tokio::task::spawn_blocking(move || {
+            discover_plugin_hooks(&plugin_root, &plugin_id, &plugin_data_root, &manifest_paths)
+        })
+        .await
+    };
+    let mut retryable_failure = false;
+    let hooks = match scope {
+        PluginLoadScope::WithSkills {
             restriction_product,
             skill_config_rules,
             plugin_skill_snapshots,
+            ..
         } => {
             loaded_plugin.manifest_name = Some(manifest.display_name().to_string());
             loaded_plugin.manifest_description = manifest.description.clone();
             loaded_plugin.skill_roots = skill_roots;
-            let (inventory, mcp_servers, apps) = tokio::join!(
+            let mcp = async {
+                if !read_full {
+                    return PluginMcpDiscovery::default();
+                }
+                discover_plugin_mcp_servers_from_manifest(
+                    plugin_root.as_path(),
+                    manifest_paths,
+                    Some(&plugin.mcp_servers),
+                )
+                .await
+            };
+            let (inventory, mcp_servers, apps, hooks) = tokio::join!(
                 load_plugin_skill_inventory_from_roots(
                     &plugin_root,
                     &loaded_plugin_id,
                     &manifest,
                     loaded_plugin.skill_roots.clone(),
                     *restriction_product,
-                    *plugin_skill_snapshots,
+                    plugin_skill_snapshots.as_ref(),
                 ),
-                discover_plugin_mcp_servers_from_manifest(
-                    plugin_root.as_path(),
-                    manifest_paths,
-                    Some(&plugin.mcp_servers),
-                ),
+                mcp,
                 discover_plugin_apps_from_manifest(plugin_root.as_path(), manifest_paths),
+                hooks,
             );
             let resolved_skills = inventory.resolve(skill_config_rules);
             loaded_plugin.has_enabled_skills = resolved_skills.has_enabled_skills();
             loaded_plugin.disabled_skill_paths = resolved_skills.disabled_skill_paths;
             loaded_plugin.mcp_servers = mcp_servers.mcp_servers;
             loaded_plugin.apps = apps.apps;
+            retryable_failure |= mcp_servers.retryable_failure || apps.retryable_failure;
             loaded_plugin.load_warnings.extend(mcp_servers.warnings);
             loaded_plugin.load_warnings.extend(apps.warnings);
             loaded_plugin.tool_exposure = manifest.tool_exposure.clone();
+            hooks
         }
-        PluginLoadScope::HooksOnly => {}
-    }
-    let plugin_data_root = store.plugin_data_root(&loaded_plugin_id);
-    let manifest_paths = manifest.paths;
-    match tokio::task::spawn_blocking(move || {
-        load_plugin_hooks(
-            &plugin_root,
-            &loaded_plugin_id,
-            &plugin_data_root,
-            &manifest_paths,
-        )
-    })
-    .await
-    {
-        Ok((hook_sources, hook_load_warnings)) => {
-            loaded_plugin.hook_sources = hook_sources;
-            loaded_plugin.hook_load_warnings = hook_load_warnings;
+        PluginLoadScope::HooksOnly => hooks.await,
+    };
+    match hooks {
+        Ok(hooks) => {
+            loaded_plugin.hook_sources = hooks.sources;
+            loaded_plugin.hook_load_warnings = hooks.warnings;
+            retryable_failure |= hooks.retryable_failure;
         }
         Err(err) => {
             loaded_plugin.error = Some(format!("failed to read plugin hooks: {err}"));
         }
     }
-    loaded_plugin
+    (loaded_plugin, retryable_failure)
 }
 
 fn apply_plugin_mcp_server_policy(config: &mut McpServerConfig, policy: &PluginMcpServerConfig) {
@@ -1157,38 +1587,45 @@ fn default_skill_roots(plugin_root: &AbsolutePathBuf) -> Vec<AbsolutePathBuf> {
 fn plugin_mcp_config_paths(
     plugin_root: &Path,
     manifest_paths: &PluginManifestPaths,
-) -> Vec<AbsolutePathBuf> {
+) -> std::io::Result<Vec<AbsolutePathBuf>> {
     if let Some(PluginManifestMcpServers::Path(path)) = &manifest_paths.mcp_servers {
-        return vec![path.clone()];
+        return Ok(vec![path.clone()]);
     }
-    default_mcp_config_paths(plugin_root)
+    default_config_path(plugin_root, DEFAULT_MCP_CONFIG_FILE)
 }
 
-fn default_mcp_config_paths(plugin_root: &Path) -> Vec<AbsolutePathBuf> {
-    let mut paths = Vec::new();
-    let default_path = plugin_root.join(DEFAULT_MCP_CONFIG_FILE);
-    if default_path.is_file()
-        && let Ok(default_path) = AbsolutePathBuf::try_from(default_path)
-    {
-        paths.push(default_path);
+fn default_config_path(plugin_root: &Path, name: &str) -> std::io::Result<Vec<AbsolutePathBuf>> {
+    let path = plugin_root.join(name);
+    match fs::metadata(&path) {
+        Ok(metadata) if metadata.is_file() => {
+            Ok(AbsolutePathBuf::try_from(path).ok().into_iter().collect())
+        }
+        Ok(_) => Ok(Vec::new()),
+        Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
+            Ok(Vec::new())
+        }
+        Err(err) => Err(err),
     }
-    paths.sort_unstable_by(|left, right| left.as_path().cmp(right.as_path()));
-    paths.dedup_by(|left, right| left.as_path() == right.as_path());
-    paths
 }
 
 pub async fn load_plugin_apps(plugin_root: &Path) -> Vec<AppDeclaration> {
     let root = plugin_root.to_path_buf();
     let paths = tokio::task::spawn_blocking(move || match load_plugin_manifest(&root) {
         Some(manifest) => plugin_app_config_paths(&root, &manifest.paths),
-        None => default_app_config_paths(&root),
+        None => default_config_path(&root, DEFAULT_APP_CONFIG_FILE),
     })
-    .await
-    .unwrap_or_else(|err| {
-        warn!(error = %err, "failed to inspect plugin app manifest");
-        Vec::new()
-    });
-    load_apps_from_paths(plugin_root, paths).await.apps
+    .await;
+    match paths {
+        Ok(Ok(paths)) => load_apps_from_paths(plugin_root, paths).await.apps,
+        Ok(Err(err)) => {
+            warn!(error = %err, "failed to inspect plugin app paths");
+            Vec::new()
+        }
+        Err(err) => {
+            warn!(error = %err, "failed to inspect plugin app manifest");
+            Vec::new()
+        }
+    }
 }
 
 pub(crate) async fn load_plugin_apps_from_manifest(
@@ -1206,16 +1643,19 @@ async fn discover_plugin_apps_from_manifest(
 ) -> PluginAppDiscovery {
     let root = plugin_root.to_path_buf();
     let manifest_paths = manifest_paths.clone();
-    let paths = match tokio::task::spawn_blocking(move || {
-        plugin_app_config_paths(&root, &manifest_paths)
+    let paths = tokio::task::spawn_blocking(move || {
+        plugin_app_config_paths(&root, &manifest_paths).map_err(|err| err.to_string())
     })
     .await
-    {
+    .map_err(|err| err.to_string())
+    .and_then(|result| result);
+    let paths = match paths {
         Ok(paths) => paths,
         Err(err) => {
             warn!(error = %err, "failed to inspect plugin app paths");
             return PluginAppDiscovery {
                 warnings: vec!["failed to inspect plugin app config paths".to_string()],
+                retryable_failure: true,
                 ..Default::default()
             };
         }
@@ -1236,24 +1676,18 @@ pub fn plugin_app_declarations_from_value(value: &JsonValue) -> Vec<AppDeclarati
 fn plugin_app_config_paths(
     plugin_root: &Path,
     manifest_paths: &PluginManifestPaths,
-) -> Vec<AbsolutePathBuf> {
+) -> std::io::Result<Vec<AbsolutePathBuf>> {
     if let Some(path) = &manifest_paths.apps {
-        return vec![path.clone()];
+        return Ok(vec![path.clone()]);
     }
-    default_app_config_paths(plugin_root)
+    default_config_path(plugin_root, DEFAULT_APP_CONFIG_FILE)
 }
 
-fn default_app_config_paths(plugin_root: &Path) -> Vec<AbsolutePathBuf> {
-    let mut paths = Vec::new();
-    let default_path = plugin_root.join(DEFAULT_APP_CONFIG_FILE);
-    if default_path.is_file()
-        && let Ok(default_path) = AbsolutePathBuf::try_from(default_path)
-    {
-        paths.push(default_path);
-    }
-    paths.sort_unstable_by(|left, right| left.as_path().cmp(right.as_path()));
-    paths.dedup_by(|left, right| left.as_path() == right.as_path());
-    paths
+#[derive(Default)]
+struct PluginHookDiscovery {
+    sources: Vec<PluginHookSource>,
+    warnings: Vec<String>,
+    retryable_failure: bool,
 }
 
 // Discover plugin-bundled hooks from manifest `hooks` entries when present
@@ -1265,19 +1699,21 @@ pub fn load_plugin_hooks(
     plugin_data_root: &AbsolutePathBuf,
     manifest_paths: &PluginManifestPaths,
 ) -> (Vec<PluginHookSource>, Vec<String>) {
-    let mut sources = Vec::new();
-    let mut warnings = Vec::new();
+    let discovery = discover_plugin_hooks(plugin_root, plugin_id, plugin_data_root, manifest_paths);
+    (discovery.sources, discovery.warnings)
+}
+
+fn discover_plugin_hooks(
+    plugin_root: &AbsolutePathBuf,
+    plugin_id: &PluginId,
+    plugin_data_root: &AbsolutePathBuf,
+    manifest_paths: &PluginManifestPaths,
+) -> PluginHookDiscovery {
+    let mut discovery = PluginHookDiscovery::default();
     match &manifest_paths.hooks {
         Some(PluginManifestHooks::Paths(paths)) => {
             for path in paths {
-                append_plugin_hook_file(
-                    plugin_root,
-                    plugin_id,
-                    plugin_data_root,
-                    path,
-                    &mut sources,
-                    &mut warnings,
-                );
+                append_plugin_hook_file(plugin_root, plugin_id, plugin_data_root, path, &mut discovery);
             }
         }
         Some(PluginManifestHooks::Inline(hooks_files)) => {
@@ -1288,7 +1724,7 @@ pub fn load_plugin_hooks(
                 if hooks_file.hooks.is_empty() {
                     continue;
                 }
-                sources.push(PluginHookSource {
+                discovery.sources.push(PluginHookSource {
                     plugin_id: plugin_id.clone(),
                     plugin_root: plugin_root.clone(),
                     plugin_data_root: plugin_data_root.clone(),
@@ -1298,21 +1734,23 @@ pub fn load_plugin_hooks(
                 });
             }
         }
-        None => {
-            let default_path = plugin_root.join(DEFAULT_HOOKS_CONFIG_FILE);
-            if default_path.as_path().is_file() {
-                append_plugin_hook_file(
-                    plugin_root,
-                    plugin_id,
-                    plugin_data_root,
-                    &default_path,
-                    &mut sources,
-                    &mut warnings,
-                );
+        None => match default_config_path(plugin_root.as_path(), DEFAULT_HOOKS_CONFIG_FILE) {
+            Ok(paths) => {
+                for path in paths {
+                    append_plugin_hook_file(plugin_root, plugin_id, plugin_data_root, &path, &mut discovery);
+                }
             }
-        }
+            Err(err) => {
+                let path = plugin_root.join(DEFAULT_HOOKS_CONFIG_FILE);
+                discovery.warnings.push(format!(
+                    "failed to inspect plugin hooks config {}: {err}",
+                    path.display()
+                ));
+                discovery.retryable_failure = true;
+            }
+        },
     }
-    (sources, warnings)
+    discovery
 }
 
 // Append one resolved plugin hook file, keeping source metadata for runtime
@@ -1322,23 +1760,23 @@ fn append_plugin_hook_file(
     plugin_id: &PluginId,
     plugin_data_root: &AbsolutePathBuf,
     path: &AbsolutePathBuf,
-    sources: &mut Vec<PluginHookSource>,
-    warnings: &mut Vec<String>,
+    discovery: &mut PluginHookDiscovery,
 ) {
     let contents = match fs::read_to_string(path.as_path()) {
         Ok(contents) => contents,
         Err(err) => {
-            warnings.push(format!(
+            discovery.warnings.push(format!(
                 "failed to read plugin hooks config {}: {err}",
                 path.display()
             ));
+            discovery.retryable_failure = true;
             return;
         }
     };
     let parsed = match serde_json::from_str::<HooksFile>(&contents) {
         Ok(parsed) => parsed,
         Err(err) => {
-            warnings.push(format!(
+            discovery.warnings.push(format!(
                 "failed to parse plugin hooks config {}: {err}",
                 path.display()
             ));
@@ -1356,7 +1794,7 @@ fn append_plugin_hook_file(
         .to_string_lossy()
         .replace('\\', "/");
 
-    sources.push(PluginHookSource {
+    discovery.sources.push(PluginHookSource {
         plugin_id: plugin_id.clone(),
         plugin_root: plugin_root.clone(),
         plugin_data_root: plugin_data_root.clone(),
@@ -1380,6 +1818,7 @@ async fn load_apps_from_paths(
                     app_config_path.display(),
                     err.kind()
                 ));
+                discovery.retryable_failure = true;
                 continue;
             }
         };
@@ -1423,6 +1862,7 @@ async fn load_apps_from_paths(
 struct PluginAppDiscovery {
     apps: Vec<AppDeclaration>,
     warnings: Vec<String>,
+    retryable_failure: bool,
 }
 
 pub async fn plugin_capability_summary_from_root(
@@ -1430,11 +1870,10 @@ pub async fn plugin_capability_summary_from_root(
     plugin_root: &AbsolutePathBuf,
 ) -> Option<PluginCapabilitySummary> {
     let root = plugin_root.clone();
-    let (manifest, has_skills, app_paths) = tokio::task::spawn_blocking(move || {
+    let (manifest, has_skills) = tokio::task::spawn_blocking(move || {
         let manifest = load_plugin_manifest(root.as_path())?;
         let has_skills = !plugin_skill_roots(&root, &manifest.paths).is_empty();
-        let app_paths = plugin_app_config_paths(root.as_path(), &manifest.paths);
-        Some((manifest, has_skills, app_paths))
+        Some((manifest, has_skills))
     })
     .await
     .unwrap_or_else(|err| {
@@ -1442,19 +1881,18 @@ pub async fn plugin_capability_summary_from_root(
         None
     })?;
 
-    let manifest_paths = &manifest.paths;
-    let mut mcp_server_names = load_plugin_mcp_servers_from_manifest(
-        plugin_root.as_path(),
-        manifest_paths,
-        /*plugin_policy*/ None,
-    )
-    .await
-    .into_keys()
-    .collect::<Vec<_>>();
+    let (mcp_servers, app_declarations) = tokio::join!(
+        load_plugin_mcp_servers_from_manifest(
+            plugin_root.as_path(),
+            &manifest.paths,
+            /*plugin_policy*/ None,
+        ),
+        load_plugin_apps_from_manifest(plugin_root.as_path(), &manifest.paths),
+    );
+    let mut mcp_server_names = mcp_servers.into_keys().collect::<Vec<_>>();
     mcp_server_names.sort_unstable();
     mcp_server_names.dedup();
 
-    let app_declarations = load_apps_from_paths(plugin_root.as_path(), app_paths).await.apps;
     let app_connector_ids = app_connector_ids_from_declarations(&app_declarations);
 
     Some(PluginCapabilitySummary {
@@ -1471,22 +1909,6 @@ pub async fn load_plugin_mcp_servers(
     plugin_root: &Path,
     auth_mode: Option<AuthMode>,
 ) -> HashMap<String, McpServerConfig> {
-    let mut mcp_servers = load_declared_plugin_mcp_servers(plugin_root).await;
-    if !apps_route_available(auth_mode) || mcp_servers.is_empty() {
-        return mcp_servers;
-    }
-
-    let mut app_declarations = load_plugin_apps(plugin_root).await;
-    apply_app_mcp_routing_policy(
-        &mut app_declarations,
-        &mut mcp_servers,
-        auth_mode,
-        /*plugin_active*/ true,
-    );
-    mcp_servers
-}
-
-async fn load_declared_plugin_mcp_servers(plugin_root: &Path) -> HashMap<String, McpServerConfig> {
     let root = plugin_root.to_path_buf();
     let Some(manifest) = tokio::task::spawn_blocking(move || load_plugin_manifest(&root))
         .await
@@ -1498,8 +1920,21 @@ async fn load_declared_plugin_mcp_servers(plugin_root: &Path) -> HashMap<String,
         return HashMap::new();
     };
 
-    load_plugin_mcp_servers_from_manifest(plugin_root, &manifest.paths, /*plugin_policy*/ None)
-        .await
+    let mut mcp_servers =
+        load_plugin_mcp_servers_from_manifest(plugin_root, &manifest.paths, /*plugin_policy*/ None)
+            .await;
+    if !apps_route_available(auth_mode) || mcp_servers.is_empty() {
+        return mcp_servers;
+    }
+
+    let mut app_declarations = load_plugin_apps_from_manifest(plugin_root, &manifest.paths).await;
+    apply_app_mcp_routing_policy(
+        &mut app_declarations,
+        &mut mcp_servers,
+        auth_mode,
+        /*plugin_active*/ true,
+    );
+    mcp_servers
 }
 
 pub(crate) async fn load_plugin_mcp_servers_from_manifest(
@@ -1540,10 +1975,13 @@ async fn discover_plugin_mcp_servers_from_manifest(
             let root = plugin_root.to_path_buf();
             let manifest_paths = manifest_paths.clone();
             let paths = tokio::task::spawn_blocking(move || {
-                plugin_mcp_config_paths(&root, &manifest_paths)
+                plugin_mcp_config_paths(&root, &manifest_paths).map_err(|err| err.to_string())
             })
             .await
+            .map_err(|err| err.to_string())
+            .and_then(|result| result)
             .unwrap_or_else(|err| {
+                discovery.retryable_failure = true;
                 warn!(error = %err, "failed to inspect plugin MCP paths");
                 discovery
                     .warnings
@@ -1552,6 +1990,7 @@ async fn discover_plugin_mcp_servers_from_manifest(
             });
             for mcp_config_path in paths {
                 let plugin_mcp = load_mcp_servers_from_file(plugin_root, &mcp_config_path).await;
+                discovery.retryable_failure |= plugin_mcp.retryable_failure;
                 discovery.warnings.extend(plugin_mcp.warnings);
                 for (name, mut config) in plugin_mcp.mcp_servers {
                     if let Some(policy) = plugin_policy.and_then(|policy| policy.get(&name)) {
@@ -1586,6 +2025,7 @@ async fn load_mcp_servers_from_file(
                     mcp_config_path.display(),
                     err.kind()
                 )],
+                retryable_failure: true,
                 ..Default::default()
             };
         }
@@ -1626,6 +2066,7 @@ async fn load_mcp_servers_from_file(
     PluginMcpDiscovery {
         mcp_servers: parsed.servers.into_iter().collect(),
         warnings,
+        ..Default::default()
     }
 }
 
@@ -1662,6 +2103,7 @@ fn load_mcp_servers_from_manifest_object(
     PluginMcpDiscovery {
         mcp_servers: parsed.servers.into_iter().collect(),
         warnings,
+        ..Default::default()
     }
 }
 
@@ -1669,12 +2111,89 @@ fn load_mcp_servers_from_manifest_object(
 struct PluginMcpDiscovery {
     mcp_servers: HashMap<String, McpServerConfig>,
     warnings: Vec<String>,
+    retryable_failure: bool,
 }
 
 #[derive(Debug)]
 pub struct MaterializedMarketplacePluginSource {
     pub path: AbsolutePathBuf,
+    source_revision: Option<MarketplacePluginSourceRevision>,
     _tempdir: Option<TempDir>,
+}
+
+impl MaterializedMarketplacePluginSource {
+    pub(crate) fn plugin_source_revision_identity(
+        &self,
+        source: &MarketplacePluginSource,
+        manifest_fallback: Option<&str>,
+    ) -> Option<String> {
+        self.source_revision.as_ref()?.identity(source, manifest_fallback)
+    }
+}
+
+#[derive(Debug)]
+enum MarketplacePluginSourceRevision {
+    Git(String),
+    Npm(String),
+}
+
+impl MarketplacePluginSourceRevision {
+    fn identity(&self, source: &MarketplacePluginSource, fallback: Option<&str>) -> Option<String> {
+        const MAX_IDENTITY_BYTES: usize = 16 * 1024;
+        if fallback.is_some_and(|contents| contents.len() > MAX_IDENTITY_BYTES) {
+            return None;
+        }
+        // Persist separate, versioned proof of the input artifact. Leave out
+        // declarations carrying potentially sensitive URI components; they can
+        // still materialize and install normally without an optimization key.
+        let identity = match (self, source) {
+            (
+                Self::Git(revision),
+                MarketplacePluginSource::Git { url, path, ref_name, sha },
+            ) if revision_identity_url_safe(url) => {
+                serde_json::to_string(&("git1", url, path, ref_name, sha, revision, fallback))
+            }
+            (
+                Self::Npm(integrity),
+                MarketplacePluginSource::Npm { package, version, registry },
+            ) if registry.as_deref().is_none_or(revision_identity_url_safe) => {
+                serde_json::to_string(&("npm1", package, version, registry, integrity, fallback))
+            }
+            _ => return None,
+        }
+        .ok()?;
+        (identity.len() <= MAX_IDENTITY_BYTES).then_some(identity)
+    }
+}
+
+fn revision_identity_url_safe(url: &str) -> bool {
+    url::Url::parse(url).map_or(true, |url| {
+        url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && (!matches!(url.scheme(), "http" | "https") || url.username().is_empty())
+    })
+}
+
+fn observe_marketplace_plugin_source_revision(
+    codex_home: &Path,
+    source: &MarketplacePluginSource,
+) -> Option<MarketplacePluginSourceRevision> {
+    match source {
+        MarketplacePluginSource::Git { url, ref_name, sha, .. } => {
+            let revision = if let Some(sha) = sha.as_deref() {
+                is_full_git_plugin_revision(sha).then(|| sha.to_ascii_lowercase())?
+            } else {
+                git_plugin_remote_revision(url, ref_name.as_deref())?
+            };
+            Some(MarketplacePluginSourceRevision::Git(revision))
+        }
+        MarketplacePluginSource::Npm { package, version, registry } => {
+            npm_remote_plugin_integrity(codex_home, package, version.as_deref(), registry.as_deref())
+                .map(MarketplacePluginSourceRevision::Npm)
+        }
+        MarketplacePluginSource::Local { .. } => None,
+    }
 }
 
 pub fn materialize_marketplace_plugin_source(
@@ -1684,6 +2203,7 @@ pub fn materialize_marketplace_plugin_source(
     match source {
         MarketplacePluginSource::Local { path } => Ok(MaterializedMarketplacePluginSource {
             path: path.clone(),
+            source_revision: None,
             _tempdir: None,
         }),
         MarketplacePluginSource::Git {
@@ -1708,24 +2228,28 @@ pub fn materialize_marketplace_plugin_source(
                         staging_root.display()
                     )
                 })?;
-            clone_git_plugin_source(
+            let checkout = clone_git_plugin_source(
                 url,
                 ref_name.as_deref(),
                 sha.as_deref(),
                 path.as_deref(),
                 tempdir.path(),
             )?;
-            let path = if let Some(path) = path {
-                AbsolutePathBuf::try_from(tempdir.path().join(path)).map_err(|err| {
-                    format!("failed to resolve materialized plugin source path: {err}")
-                })?
-            } else {
-                AbsolutePathBuf::try_from(tempdir.path().to_path_buf()).map_err(|err| {
-                    format!("failed to resolve materialized plugin source path: {err}")
-                })?
-            };
+            let source_revision = run_git_with_timeout(
+                &["rev-parse", "--verify", "HEAD"],
+                Some(checkout.as_path()),
+                std::time::Duration::from_secs(15),
+            )
+            .ok()
+            .and_then(|output| parse_git_plugin_revision(&output.stdout))
+            .map(MarketplacePluginSourceRevision::Git);
+            let path = path.as_deref().map_or(checkout.clone(), |path| checkout.join(path));
+            let path = AbsolutePathBuf::try_from(path).map_err(|err| {
+                format!("failed to resolve materialized plugin source path: {err}")
+            })?;
             Ok(MaterializedMarketplacePluginSource {
                 path,
+                source_revision,
                 _tempdir: Some(tempdir),
             })
         }
@@ -1734,7 +2258,7 @@ pub fn materialize_marketplace_plugin_source(
             version,
             registry,
         } => {
-            let (path, tempdir) = materialize_npm_plugin_source(
+            let (path, tempdir, integrity) = materialize_npm_plugin_source(
                 codex_home,
                 package,
                 version.as_deref(),
@@ -1742,10 +2266,63 @@ pub fn materialize_marketplace_plugin_source(
             )?;
             Ok(MaterializedMarketplacePluginSource {
                 path,
+                source_revision: Some(MarketplacePluginSourceRevision::Npm(integrity)),
                 _tempdir: Some(tempdir),
             })
         }
     }
+}
+
+fn git_plugin_remote_revision(url: &str, selector: Option<&str>) -> Option<String> {
+    let name = selector.unwrap_or("HEAD");
+    let candidates = if name == "HEAD"
+        || name.starts_with("refs/heads/")
+        || name.starts_with("refs/tags/")
+    {
+        vec![name.to_string()]
+    } else if !name.starts_with("refs/")
+        && !name.starts_with("origin/")
+        && !name.starts_with("remotes/")
+        && !matches!(name, "FETCH_HEAD" | "ORIG_HEAD" | "MERGE_HEAD" | "REBASE_HEAD" | "AUTO_MERGE")
+        && !(name.len() >= 4 && name.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        && name.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/')
+        })
+    {
+        vec![format!("refs/heads/{name}"), format!("refs/tags/{name}")]
+    } else {
+        // Relative revisions, object abbreviations and local tracking refs are
+        // interpreted by checkout, not by the server's advertised ref list.
+        return None;
+    };
+    let peeled_tags = candidates
+        .iter()
+        .filter(|candidate| candidate.starts_with("refs/tags/"))
+        .map(|candidate| format!("{candidate}^{{}}"))
+        .collect::<Vec<_>>();
+    let mut args = vec!["ls-remote", "--", url];
+    args.extend(candidates.iter().chain(peeled_tags.iter()).map(String::as_str));
+    let output = run_git_with_timeout(&args, None, std::time::Duration::from_secs(15)).ok()?;
+    let refs = std::str::from_utf8(&output.stdout)
+        .ok()?
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(revision, name)| (name, revision))
+        .collect::<HashMap<_, _>>();
+    let mut selected: Option<String> = None;
+    for candidate in candidates {
+        let peeled = format!("{candidate}^{{}}");
+        if let Some(revision) = refs.get(peeled.as_str()).or_else(|| refs.get(candidate.as_str())) {
+            let revision = parse_git_plugin_revision(revision.as_bytes())?;
+            // A short name can be a branch and a tag. Keep checkout as the
+            // authority rather than guessing when those commits differ.
+            if selected.as_ref().is_some_and(|selected| selected != &revision) {
+                return None;
+            }
+            selected = Some(revision);
+        }
+    }
+    selected
 }
 
 fn clone_git_plugin_source(
@@ -1753,61 +2330,122 @@ fn clone_git_plugin_source(
     ref_name: Option<&str>,
     sha: Option<&str>,
     sparse_checkout_path: Option<&str>,
-    destination: &Path,
-) -> Result<(), String> {
+    staging_root: &Path,
+) -> Result<std::path::PathBuf, String> {
     let target = sha.or(ref_name);
     if target.is_some_and(|target| target.starts_with('-')) {
         return Err("Git plugin selector must not start with '-'".to_string());
     }
-    if let Some(sparse_checkout_path) = sparse_checkout_path {
+    let pattern = sparse_checkout_path.map(|path| {
         // Normalize platform separators before escaping literal path components.
-        let sparse_checkout_path = Path::new(sparse_checkout_path)
+        let path = Path::new(path)
             .components()
             .map(|component| component.as_os_str().to_string_lossy())
             .collect::<Vec<_>>()
             .join("/");
         // Non-cone sparse checkout consumes gitignore patterns, not literal paths.
         let mut pattern = String::from("/");
-        for ch in sparse_checkout_path.chars() {
+        for ch in path.chars() {
             if matches!(ch, '\\' | '*' | '?' | '[' | ']' | '!' | '#' | ' ') {
                 pattern.push('\\');
             }
             pattern.push(ch);
         }
         pattern.push('/');
-        run_git(
-            &[
-                "clone",
-                "--filter=blob:none",
-                "--sparse",
-                "--no-checkout",
-                url,
-                destination.to_string_lossy().as_ref(),
-            ],
-            /*cwd*/ None,
-        )?;
-        run_git(
-            &["sparse-checkout", "set", "--no-cone", "--", &pattern],
-            Some(destination),
-        )?;
-    } else {
-        let destination = destination.to_string_lossy();
-        let mut args = vec!["clone"];
-        if target.is_some() {
-            args.push("--no-checkout");
+        pattern
+    });
+    // Preserve Git checkout's existing interpretation of arbitrary selectors.
+    // In particular, clone --branch could choose a branch where checkout of a
+    // full clone would have selected a tag with the same short name.
+    if target.is_none()
+        || target == Some("HEAD")
+        || sha.is_some_and(is_full_git_plugin_revision)
+    {
+        let shallow_checkout = staging_root.join("shallow");
+        // Older Git/server versions may not support targeted or shallow
+        // acquisition. Retry Git status failures in a fresh destination, but
+        // avoid repeating a runner timeout.
+        match checkout_git_plugin_source(url, target, pattern.as_deref(), &shallow_checkout, true) {
+            Ok(()) => return Ok(shallow_checkout),
+            Err(GitPluginCommandError::Runner(message)) => return Err(message),
+            Err(GitPluginCommandError::Exit(message)) => {
+                tracing::debug!(error = %message, "falling back to full Git plugin checkout");
+            }
         }
-        args.extend([url, destination.as_ref()]);
-        run_git(&args, /*cwd*/ None)?;
+    }
+    let full_checkout = staging_root.join("full");
+    checkout_git_plugin_source(url, target, pattern.as_deref(), &full_checkout, false)
+        .map_err(GitPluginCommandError::into_message)?;
+    Ok(full_checkout)
+}
+
+fn checkout_git_plugin_source(
+    url: &str,
+    target: Option<&str>,
+    sparse_pattern: Option<&str>,
+    destination: &Path,
+    shallow: bool,
+) -> Result<(), GitPluginCommandError> {
+    let mut args = vec!["clone"];
+    if sparse_pattern.is_some() {
+        args.extend(["--filter=blob:none", "--sparse"]);
+    }
+    if target.is_some() || sparse_pattern.is_some() {
+        args.push("--no-checkout");
+    }
+    let revision;
+    if shallow {
+        args.extend(["--depth=1", "--no-local"]);
+        if let Some(target) = target.filter(|target| is_full_git_plugin_revision(target)) {
+            revision = format!("--revision={target}");
+            args.push(&revision);
+        }
+    }
+    let destination_arg = destination.to_string_lossy();
+    args.extend(["--", url, destination_arg.as_ref()]);
+    run_git(&args, /*cwd*/ None)?;
+    if let Some(pattern) = sparse_pattern {
+        run_git(&["sparse-checkout", "set", "--no-cone", "--", pattern], Some(destination))?;
     }
     if let Some(target) = target {
         run_git(&["checkout", target, "--"], Some(destination))?;
-    } else if sparse_checkout_path.is_some() {
+    } else if sparse_pattern.is_some() {
         run_git(&["checkout"], Some(destination))?;
     }
     Ok(())
 }
 
-fn run_git(args: &[&str], cwd: Option<&Path>) -> Result<(), String> {
+fn parse_git_plugin_revision(output: &[u8]) -> Option<String> {
+    let value = std::str::from_utf8(output).ok()?.trim();
+    is_full_git_plugin_revision(value).then(|| value.to_ascii_lowercase())
+}
+
+fn is_full_git_plugin_revision(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+enum GitPluginCommandError {
+    Exit(String),
+    Runner(String),
+}
+
+impl GitPluginCommandError {
+    fn into_message(self) -> String {
+        match self {
+            GitPluginCommandError::Exit(message) | GitPluginCommandError::Runner(message) => message,
+        }
+    }
+}
+
+fn run_git(args: &[&str], cwd: Option<&Path>) -> Result<std::process::Output, GitPluginCommandError> {
+    run_git_with_timeout(args, cwd, std::time::Duration::from_secs(120))
+}
+
+fn run_git_with_timeout(
+    args: &[&str],
+    cwd: Option<&Path>,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, GitPluginCommandError> {
     let mut command = Command::new("git");
     for name in crate::startup_sync::REPOSITORY_LOCAL_GIT_ENVIRONMENT_VARIABLES {
         command.env_remove(name);
@@ -1818,20 +2456,57 @@ fn run_git(args: &[&str], cwd: Option<&Path>) -> Result<(), String> {
         command.current_dir(cwd);
     }
 
+    // Do not embed the URL or argument string in command errors.
+    let context = format!("git {}", args.first().copied().unwrap_or("plugin source"));
     let output = crate::startup_sync::run_git_command_with_timeout(
         &mut command,
-        &format!("git {}", args.join(" ")),
-        std::time::Duration::from_secs(120),
-    )?;
+        &context,
+        timeout,
+    )
+    .map_err(|err| GitPluginCommandError::Runner(plugin_source_runner_error(&context, &err)))?;
     if output.status.success() {
-        return Ok(());
+        return Ok(output);
     }
+    Err(GitPluginCommandError::Exit(plugin_source_exit_error(&context, &output)))
+}
 
-    Err(format!(
-        "git {} failed with status {}\nstdout:\n{}\nstderr:\n{}",
-        args.join(" "),
+pub(crate) fn plugin_source_exit_error(context: &str, output: &std::process::Output) -> String {
+    tracing::trace!(
+        target: "codex_core_plugins::source_diagnostics",
+        command = context,
+        status = %output.status,
+        stdout = %String::from_utf8_lossy(&output.stdout),
+        stderr = %String::from_utf8_lossy(&output.stderr),
+        "full marketplace plugin subprocess diagnostics",
+    );
+    format!(
+        "{context} failed with status {}\nstdout:\n{}\nstderr:\n{}",
         output.status,
-        String::from_utf8_lossy(&output.stdout).trim(),
-        String::from_utf8_lossy(&output.stderr).trim()
-    ))
+        plugin_source_diagnostic_excerpt(&output.stdout),
+        plugin_source_diagnostic_excerpt(&output.stderr),
+    )
+}
+
+pub(crate) fn plugin_source_runner_error(context: &str, err: &str) -> String {
+    tracing::trace!(
+        target: "codex_core_plugins::source_diagnostics",
+        command = context,
+        error = err,
+        "full marketplace plugin subprocess runner diagnostics",
+    );
+    plugin_source_diagnostic_excerpt(err.as_bytes())
+}
+
+fn plugin_source_diagnostic_excerpt(bytes: &[u8]) -> String {
+    const EXCERPT_BYTES: usize = 1024;
+    if bytes.len() <= EXCERPT_BYTES {
+        return String::from_utf8_lossy(bytes).trim().to_string();
+    }
+    let half = EXCERPT_BYTES / 2;
+    format!(
+        "{}\n… {} bytes omitted …\n{}",
+        String::from_utf8_lossy(&bytes[..half]).trim(),
+        bytes.len() - EXCERPT_BYTES,
+        String::from_utf8_lossy(&bytes[bytes.len() - half..]).trim(),
+    )
 }

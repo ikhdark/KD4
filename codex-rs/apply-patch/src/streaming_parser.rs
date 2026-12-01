@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 use crate::parser::ADD_FILE_MARKER;
@@ -11,16 +12,27 @@ use crate::parser::EXPECT_MARKER;
 use crate::parser::FileRevisionGuard;
 use crate::parser::GUARD_FILE_MARKER;
 use crate::parser::Hunk;
+use crate::parser::MAX_PATCH_INPUT_BYTES;
 use crate::parser::MOVE_TO_MARKER;
 use crate::parser::ParseError;
 use crate::parser::UPDATE_FILE_MARKER;
 use crate::parser::UpdateFileChunk;
+use crate::parser::patch_input_limit_error;
 use crate::SourceHashRef;
 
 use Hunk::*;
 use ParseError::*;
 
 const ENVIRONMENT_ID_MARKER: &str = "*** Environment ID:";
+
+fn diagnostic_excerpt(text: &str) -> Cow<'_, str> {
+    const MAX_EXCERPT_BYTES: usize = 256;
+    if text.len() <= MAX_EXCERPT_BYTES {
+        return Cow::Borrowed(text);
+    }
+    let end = text.floor_char_boundary(MAX_EXCERPT_BYTES);
+    Cow::Owned(format!("{}… ({} bytes total)", &text[..end], text.len()))
+}
 
 /// A finished patch's hunks, environment id and revision guards.
 pub(crate) type PatchParts = (Vec<Hunk>, Option<String>, Vec<FileRevisionGuard>);
@@ -30,6 +42,7 @@ pub struct StreamingPatchParser {
     line_buffer: String,
     state: StreamingParserState,
     line_number: usize,
+    input_bytes: usize,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -77,7 +90,10 @@ impl StreamingPatchParser {
                 && let StreamingParserMode::UpdateFile { hunk_line_number } = self.state.mode
             {
                 return Err(InvalidHunkError {
-                    message: format!("Update file hunk for path '{}' is empty", path.display()),
+                    message: format!(
+                        "Update file hunk for path '{}' is empty",
+                        diagnostic_excerpt(&path.to_string_lossy())
+                    ),
                     line_number: hunk_line_number,
                 });
             }
@@ -93,7 +109,8 @@ impl StreamingPatchParser {
                 }
                 return Err(InvalidHunkError {
                     message: format!(
-                        "Unexpected line found in update hunk: '{line}'. Every line should start with ' ' (context line), '+' (added line), or '-' (removed line)"
+                        "Unexpected line found in update hunk: '{}'. Every line should start with ' ' (context line), '+' (added line), or '-' (removed line)",
+                        diagnostic_excerpt(line)
                     ),
                     line_number: self.line_number,
                 });
@@ -168,7 +185,14 @@ impl StreamingPatchParser {
         Ok(false)
     }
 
+    /// Extend one patch, retaining its parsed hunks for borrowed access via
+    /// [Self::hunks]. The cumulative byte cap also bounds any unfinished line.
     pub fn push_delta_in_place(&mut self, delta: &str) -> Result<(), ParseError> {
+        // Reject the whole fragment before appending even part of it.
+        if delta.len() > MAX_PATCH_INPUT_BYTES - self.input_bytes {
+            return Err(patch_input_limit_error());
+        }
+        self.input_bytes += delta.len();
         for segment in delta.split_inclusive('\n') {
             if let Some(segment) = segment.strip_suffix('\n') {
                 self.line_buffer.push_str(segment);
@@ -187,6 +211,8 @@ impl StreamingPatchParser {
         Ok(())
     }
 
+    /// Returns an owned snapshot, cloning all hunks parsed so far. Prefer
+    /// [Self::push_delta_in_place] and [Self::hunks] when repeatedly feeding deltas.
     pub fn push_delta(&mut self, delta: &str) -> Result<Vec<Hunk>, ParseError> {
         self.push_delta_in_place(delta)?;
         Ok(self.hunks().to_vec())
@@ -215,6 +241,8 @@ impl StreamingPatchParser {
         Ok(())
     }
 
+    /// Returns an owned snapshot. Use [Self::finish_in_place] and
+    /// [Self::hunks] to inspect the result without cloning it.
     pub fn finish(&mut self) -> Result<Vec<Hunk>, ParseError> {
         self.finish_in_place()?;
         Ok(self.hunks().to_vec())
@@ -260,7 +288,8 @@ impl StreamingPatchParser {
                 }
                 Err(InvalidHunkError {
                     message: format!(
-                        "'{trimmed}' is not a valid hunk header. Valid hunk headers: '*** Add File: {{path}}', '*** Delete File: {{path}}', '*** Update File: {{path}}'"
+                        "'{}' is not a valid hunk header. Valid hunk headers: '*** Add File: {{path}}', '*** Delete File: {{path}}', '*** Update File: {{path}}'",
+                        diagnostic_excerpt(trimmed)
                     ),
                     line_number: self.line_number,
                 })
@@ -289,7 +318,8 @@ impl StreamingPatchParser {
                 }
                 Err(InvalidHunkError {
                     message: format!(
-                        "'{trimmed}' is not a valid hunk header. Valid hunk headers: '*** Add File: {{path}}', '*** Delete File: {{path}}', '*** Update File: {{path}}'"
+                        "'{}' is not a valid hunk header. Valid hunk headers: '*** Add File: {{path}}', '*** Delete File: {{path}}', '*** Update File: {{path}}'",
+                        diagnostic_excerpt(trimmed)
                     ),
                     line_number: self.line_number,
                 })
@@ -300,7 +330,8 @@ impl StreamingPatchParser {
                 }
                 Err(InvalidHunkError {
                     message: format!(
-                        "'{trimmed}' is not a valid hunk header. Valid hunk headers: '*** Add File: {{path}}', '*** Delete File: {{path}}', '*** Update File: {{path}}'"
+                        "'{}' is not a valid hunk header. Valid hunk headers: '*** Add File: {{path}}', '*** Delete File: {{path}}', '*** Update File: {{path}}'",
+                        diagnostic_excerpt(trimmed)
                     ),
                     line_number: self.line_number,
                 })
@@ -324,7 +355,8 @@ impl StreamingPatchParser {
                         {
                             return Err(InvalidHunkError {
                                 message: format!(
-                                    "Expected update hunk to start with a @@ context marker, got: '{line}'"
+                                    "Expected update hunk to start with a @@ context marker, got: '{}'",
+                                    diagnostic_excerpt(line)
                                 ),
                                 line_number: self.line_number,
                             });
@@ -347,7 +379,8 @@ impl StreamingPatchParser {
                     {
                         return Err(InvalidHunkError {
                             message: format!(
-                                "Unexpected line found in update hunk: '{line}'. Every line should start with ' ' (context line), '+' (added line), or '-' (removed line)"
+                                "Unexpected line found in update hunk: '{}'. Every line should start with ' ' (context line), '+' (added line), or '-' (removed line)",
+                                diagnostic_excerpt(line)
                             ),
                             line_number: self.line_number,
                         });
@@ -465,7 +498,8 @@ impl StreamingPatchParser {
                     }) {
                         return Err(InvalidHunkError {
                             message: format!(
-                                "Expected update hunk to start with a @@ context marker, got: '{line}'"
+                                "Expected update hunk to start with a @@ context marker, got: '{}'",
+                                diagnostic_excerpt(line)
                             ),
                             line_number: self.line_number,
                         });
@@ -473,7 +507,8 @@ impl StreamingPatchParser {
                 }
                 Err(InvalidHunkError {
                     message: format!(
-                        "Unexpected line found in update hunk: '{line}'. Every line should start with ' ' (context line), '+' (added line), or '-' (removed line)"
+                        "Unexpected line found in update hunk: '{}'. Every line should start with ' ' (context line), '+' (added line), or '-' (removed line)",
+                        diagnostic_excerpt(line)
                     ),
                     line_number: self.line_number,
                 })

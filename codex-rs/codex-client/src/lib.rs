@@ -4,6 +4,7 @@ mod telemetry;
 pub use crate::retry::RetryOn;
 pub use crate::retry::RetryPolicy;
 pub use crate::retry::capped_backoff;
+pub use crate::retry::paced_retry_deadline;
 pub use crate::retry::run_with_retry;
 pub use crate::retry::run_with_retry_non_idempotent;
 pub use crate::retry::run_with_retry_observed;

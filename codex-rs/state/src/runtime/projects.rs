@@ -2,6 +2,7 @@
 //! Listing pagination precedes root hydration; cursor anchors preserve milliseconds and nulls.
 
 use std::collections::BTreeMap;
+use std::collections::HashSet;
 
 use sqlx::QueryBuilder;
 use sqlx::Row;
@@ -15,6 +16,9 @@ use crate::ProjectRoot;
 use crate::ProjectSortKey;
 use crate::ProjectsPage;
 use crate::SortDirection;
+
+// Keep even the widest batch (three binds per row) below SQLite's legacy 999-bind limit.
+const PROJECT_WRITE_BATCH_SIZE: usize = 256;
 
 const PROJECT_SELECT: &str = "SELECT projects.*,
     (SELECT MAX(recency_at_ms) FROM threads
@@ -127,16 +131,7 @@ impl StateRuntime {
         .execute(&mut *tx)
         .await?;
         replace_roots(&mut tx, &id, &roots).await?;
-        for thread_id in thread_ids {
-            let result = sqlx::query("UPDATE threads SET project_id = ? WHERE id = ?")
-                .bind(&id)
-                .bind(thread_id)
-                .execute(&mut *tx)
-                .await?;
-            if result.rows_affected() != 1 {
-                anyhow::bail!("thread not found: {thread_id}");
-            }
-        }
+        assign_project_threads(&mut tx, &id, thread_ids).await?;
         sqlx::query(
             "INSERT INTO project_idempotency_keys (key, project_id, created_at_ms) VALUES (?, ?, ?)",
         )
@@ -215,7 +210,7 @@ impl StateRuntime {
         )))
     }
 
-    /// Move a project before another project, or append it when the anchor is absent.
+    /// Move a project before another project, or append it when no anchor is supplied.
     ///
     /// Returns None when the moved project does not exist and Some(false) for a no-op.
     pub async fn move_project(
@@ -224,14 +219,7 @@ impl StateRuntime {
         before_project_id: Option<&str>,
     ) -> anyhow::Result<Option<bool>> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let stored_positions = sqlx::query_as::<_, (String, i64)>(
-            "SELECT id, position FROM projects ORDER BY position ASC, id ASC",
-        )
-        .fetch_all(&mut *tx)
-        .await?;
-        let mut project_ids: Vec<_> = stored_positions.iter().map(|(id, _)| id.clone()).collect();
-        let stored_positions: BTreeMap<_, _> = stored_positions.into_iter().collect();
-        let Some(current_index) = project_ids.iter().position(|id| id == project_id) else {
+        let Some(position) = project_position(&mut tx, project_id).await? else {
             tx.rollback().await?;
             return Ok(None);
         };
@@ -239,30 +227,64 @@ impl StateRuntime {
             tx.rollback().await?;
             anyhow::bail!("project {project_id} cannot be moved before itself");
         }
-        let original_project_ids = project_ids.clone();
-        project_ids.remove(current_index);
-        let next_index = if let Some(before_project_id) = before_project_id {
-            project_ids
-                .iter()
-                .position(|id| id == before_project_id)
-                .ok_or_else(|| anyhow::anyhow!("before project not found: {before_project_id}"))?
+        let current = (position, project_id);
+        let destination: (i64, String) = if let Some(before_id) = before_project_id {
+            let before_position = project_position(&mut tx, before_id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("before project not found: {before_id}"))?;
+            if current > (before_position, before_id) {
+                (before_position, before_id.to_string())
+            } else {
+                // Moving forward takes the anchor's predecessor's slot, not the anchor's slot.
+                sqlx::query_as(
+                    "SELECT position, id FROM projects WHERE (position, id) < (?, ?) \
+                     ORDER BY position DESC, id DESC LIMIT 1",
+                )
+                .bind(before_position)
+                .bind(before_id)
+                .fetch_one(&mut *tx)
+                .await?
+            }
         } else {
-            project_ids.len()
+            sqlx::query_as("SELECT position, id FROM projects ORDER BY position DESC, id DESC LIMIT 1")
+                .fetch_one(&mut *tx)
+                .await?
         };
-        project_ids.insert(next_index, project_id.to_string());
-        if project_ids == original_project_ids {
+        let (destination_position, destination_id) = destination;
+        if destination_id == project_id {
             tx.rollback().await?;
             return Ok(Some(false));
         }
-        for (position, id) in project_ids.iter().enumerate() {
-            if stored_positions.get(id) == Some(&(position as i64)) {
-                continue;
-            }
-            sqlx::query("UPDATE projects SET position = ? WHERE id = ?")
-                .bind(position as i64)
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
+
+        // Rotate the existing slots in the affected interval. Deletions can leave gaps;
+        // a move must not invalidate position anchors by compacting unrelated projects.
+        let slots = sqlx::query_as::<_, (i64, String)>(
+            "SELECT position, id FROM projects WHERE position BETWEEN ? AND ? \
+             ORDER BY position ASC, id ASC",
+        )
+        .bind(position.min(destination_position))
+        .bind(position.max(destination_position))
+        .fetch_all(&mut *tx)
+        .await?;
+        let new_positions = rotated_project_positions(&slots, project_id, &destination_id)?;
+        if new_positions
+            .windows(2)
+            .any(|pair| (pair[0].1, pair[0].0) >= (pair[1].1, pair[1].0))
+        {
+            // The schema permits tied slots, though project writes do not create
+            // them. If ties make the rotation ambiguous, make room for the new
+            // order without compacting unrelated gaps.
+            let all_slots = sqlx::query_as::<_, (i64, String)>(
+                "SELECT position, id FROM projects ORDER BY position ASC, id ASC",
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+            let mut new_positions =
+                rotated_project_positions(&all_slots, project_id, &destination_id)?;
+            separate_conflicting_positions(&mut new_positions);
+            write_project_positions(&mut tx, &new_positions).await?;
+        } else {
+            write_project_positions(&mut tx, &new_positions).await?;
         }
         sqlx::query("UPDATE projects SET updated_at_ms = ? WHERE id = ?")
             .bind(chrono::Utc::now().timestamp_millis())
@@ -311,6 +333,118 @@ impl StateRuntime {
     }
 }
 
+async fn project_position(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    id: &str,
+) -> anyhow::Result<Option<i64>> {
+    Ok(sqlx::query_scalar("SELECT position FROM projects WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?)
+}
+
+fn rotated_project_positions<'a>(
+    slots: &'a [(i64, String)],
+    project_id: &str,
+    destination_id: &str,
+) -> anyhow::Result<Vec<(&'a str, i64)>> {
+    let mut ids: Vec<_> = slots.iter().map(|(_, id)| id.as_str()).collect();
+    let current_index = ids
+        .iter()
+        .position(|id| *id == project_id)
+        .ok_or_else(|| anyhow::anyhow!("moved project missing from position range"))?;
+    let next_index = ids
+        .iter()
+        .position(|id| *id == destination_id)
+        .ok_or_else(|| anyhow::anyhow!("destination project missing from position range"))?;
+    let id = ids.remove(current_index);
+    ids.insert(next_index, id);
+    Ok(ids
+        .into_iter()
+        .zip(slots.iter().map(|(position, _)| *position))
+        .collect())
+}
+
+fn separate_conflicting_positions(positions: &mut [(&str, i64)]) {
+    // Equal positions are valid only when IDs ascend. Reserve enough space for
+    // the remaining strict gaps so that a tie at i64::MAX cannot overflow.
+    let mut gaps = positions
+        .windows(2)
+        .filter(|pair| pair[0].0 > pair[1].0)
+        .count() as i64;
+    let mut previous = None;
+    for (id, position) in positions {
+        let minimum = match previous {
+            Some((previous_id, previous_position)) if previous_id > *id => {
+                gaps -= 1;
+                previous_position + 1
+            }
+            Some((_, previous_position)) => previous_position,
+            None => i64::MIN,
+        };
+        *position = (*position).clamp(minimum, i64::MAX - gaps);
+        previous = Some((*id, *position));
+    }
+}
+
+async fn write_project_positions(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    positions: &[(&str, i64)],
+) -> anyhow::Result<()> {
+    for chunk in positions.chunks(PROJECT_WRITE_BATCH_SIZE) {
+        let mut query = QueryBuilder::new("WITH moved(id, position) AS (");
+        query.push_values(chunk.iter().copied(), |mut row, (id, position)| {
+            row.push_bind(id).push_bind(position);
+        });
+        query
+            .push(
+                ") UPDATE projects SET position = moved.position FROM moved \
+                 WHERE projects.id = moved.id AND projects.position <> moved.position",
+            )
+            .build()
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn assign_project_threads(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    project_id: &str,
+    thread_ids: &[String],
+) -> anyhow::Result<()> {
+    for chunk in thread_ids.chunks(PROJECT_WRITE_BATCH_SIZE) {
+        let mut query = QueryBuilder::new("UPDATE threads SET project_id = ");
+        query.push_bind(project_id).push(" WHERE id IN (");
+        push_project_thread_ids(&mut query, chunk);
+        let result = query.build().execute(&mut **tx).await?;
+        if result.rows_affected() != chunk.len() as u64 {
+            // Direct state callers may repeat IDs. Distinguish repeats from
+            // missing IDs, and keep reporting the first missing input in order.
+            let mut query = QueryBuilder::new("SELECT id FROM threads WHERE id IN (");
+            push_project_thread_ids(&mut query, chunk);
+            let existing: HashSet<_> = query
+                .build_query_scalar::<String>()
+                .fetch_all(&mut **tx)
+                .await?
+                .into_iter()
+                .collect();
+            if let Some(thread_id) = chunk.iter().find(|id| !existing.contains(*id)) {
+                anyhow::bail!("thread not found: {thread_id}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn push_project_thread_ids(query: &mut QueryBuilder<Sqlite>, ids: &[String]) {
+    let mut binds = query.separated(", ");
+    for id in ids {
+        binds.push_bind(id);
+    }
+    binds.push_unseparated(")");
+}
+
 async fn project_from_row_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     row: &sqlx::sqlite::SqliteRow,
@@ -356,13 +490,16 @@ async fn replace_roots(
         .bind(project_id)
         .execute(&mut **tx)
         .await?;
-    for (position, root) in roots.iter().enumerate() {
-        sqlx::query("INSERT INTO project_roots (project_id, position, path) VALUES (?, ?, ?)")
-            .bind(project_id)
-            .bind(position as i64)
-            .bind(&root.path)
-            .execute(&mut **tx)
-            .await?;
+    let mut position = 0i64;
+    for chunk in roots.chunks(PROJECT_WRITE_BATCH_SIZE) {
+        let mut query = QueryBuilder::new("INSERT INTO project_roots (project_id, position, path) ");
+        query.push_values(chunk, |mut row, root| {
+            row.push_bind(project_id)
+                .push_bind(position)
+                .push_bind(&root.path);
+            position += 1;
+        });
+        query.build().execute(&mut **tx).await?;
     }
     Ok(())
 }
@@ -385,8 +522,16 @@ fn project_list_query(
         SortDirection::Asc => ">",
         SortDirection::Desc => "<",
     };
+    // Recency is referenced by the cursor predicate, null ordering and value
+    // ordering. Fence it against SQLite flattening to compute it once per
+    // project; position sorting can still use the indexed, non-materialized path.
+    let materialized = if sort_key == ProjectSortKey::RecencyAt {
+        "MATERIALIZED "
+    } else {
+        ""
+    };
     let mut query = QueryBuilder::new(format!(
-        "WITH project_activity AS ({PROJECT_SELECT}), page AS (SELECT * FROM project_activity p"
+        "WITH project_activity AS {materialized}({PROJECT_SELECT}), page AS (SELECT * FROM project_activity p"
     ));
     if let Some(cursor) = cursor {
         let (value, id) = parse_project_cursor(cursor, sort_key, sort_direction)?;

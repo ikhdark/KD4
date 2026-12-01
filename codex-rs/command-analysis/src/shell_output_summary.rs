@@ -3,6 +3,7 @@ use crate::validation::classify_validation_script;
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
 use std::fmt::Write as _;
+use std::hash::BuildHasher;
 
 const DEFAULT_SUMMARY_AFTER_BYTES: usize = 48 * 1024;
 const DEFAULT_SUMMARY_AFTER_LINES: usize = 600;
@@ -182,7 +183,8 @@ pub fn summarize_shell_output_with_source(
             // Unknown successful scripts often print source signatures or
             // inventory fields containing these words. Require a diagnostic
             // label, not an incidental occurrence inside source evidence.
-            let line = line.trim_start();
+            let visible = diagnostic_text(line);
+            let line = visible.trim_start();
             [
                 "error:", "error[", "warning:", "warning[", "fatal:", "npm err!",
             ]
@@ -464,6 +466,11 @@ pub fn summarize_shell_output_with_source(
     (summary.text.len() < output.len()).then_some(summary)
 }
 
+struct CompilerSourceLine<'a> {
+    text: &'a str,
+    recovery_range: Option<(usize, usize)>,
+    compacted_fingerprint: Option<u64>,
+}
 
 fn structured_compiler_summary_with_streams(
     output: &str,
@@ -495,13 +502,13 @@ fn structured_compiler_summary_with_streams(
     // line against the aggregate once, preserving its existing first-match
     // semantics and whole-artifact fallback when no match is established.
     let source_lines = std::cell::RefCell::new(std::collections::BTreeMap::<
-        usize, (&str, Option<(usize, usize)>)
+        usize, CompilerSourceLine<'_>
     >::new());
     let recovery_selector = |source_line: usize| {
         let mut lines = source_lines.borrow_mut();
-        let range = lines.get_mut(&source_line).map(|(line, range)| {
-            *range.get_or_insert_with(|| output.find(*line)
-                .map(|start| (start, start + line.len())).unwrap_or((0, output.len())))
+        let range = lines.get_mut(&source_line).map(|line| {
+            *line.recovery_range.get_or_insert_with(|| output.find(line.text)
+                .map(|start| (start, start + line.text.len())).unwrap_or((0, output.len())))
         }).unwrap_or((0, output.len()));
         serde_json::json!({"kind":"bytes", "start":range.0, "end":range.1})
     };
@@ -564,6 +571,7 @@ fn structured_compiler_summary_with_streams(
             })
             .map(|(index, _)| index)
     };
+    let diagnostic_hasher = std::hash::RandomState::new();
     let mut text_lines = Vec::new();
     let mut text_bytes = 0usize;
     let mut total = 0usize;
@@ -643,13 +651,7 @@ fn structured_compiler_summary_with_streams(
         total += 1;
         // Keep locations, source excerpts, children and fix suggestions exact.
         // Only redundant rendered prose and the general error-code manual go.
-        diagnostic.as_object_mut()?.remove("rendered");
-        if let Some(code) = diagnostic
-            .get_mut("code")
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            code.remove("explanation");
-        }
+        strip_compiler_diagnostic_redundancy(diagnostic)?;
         let mut item = serde_json::json!({"source_line": index + 1});
         item["diagnostic"] = std::mem::take(diagnostic);
         if let Some(package_id) = package_id {
@@ -658,11 +660,36 @@ fn structured_compiler_summary_with_streams(
         if let Some(target) = target {
             item["target"] = target;
         }
-        source_lines.borrow_mut().insert(index + 1, (line, None));
-        // Factor only identical retained bodies: spans, children and fixes
-        // participate in equality, while each Cargo owner keeps its provenance.
+        let mut fingerprint = None;
+        source_lines.borrow_mut().insert(
+            index + 1,
+            CompilerSourceLine {
+                text: line,
+                recovery_range: None,
+                compacted_fingerprint: None,
+            },
+        );
+        // Factor only identical normalized bodies. A compacted group uses a
+        // fingerprint to find candidates, then checks the original body so a
+        // hash collision or hidden differing span/child never merges evidence.
         if let Some(group) = diagnostics.iter_mut().find(|group| {
-            group["details_omitted"] != true && group["diagnostic"] == item["diagnostic"]
+            let candidate = &item["diagnostic"];
+            if group["details_omitted"] != true {
+                return group["diagnostic"] == *candidate;
+            }
+            let Some(source_line) = group["source_line"].as_u64() else {
+                return false;
+            };
+            let fingerprint =
+                *fingerprint.get_or_insert_with(|| diagnostic_hasher.hash_one(candidate));
+            source_lines
+                .borrow()
+                .get(&(source_line as usize))
+                .is_some_and(|original| {
+                    original.compacted_fingerprint == Some(fingerprint)
+                        && (original.text == line
+                            || compiler_source_body_matches(original.text, candidate))
+                })
         }) {
             let occurrence = |item: &serde_json::Value| serde_json::json!({
                 "source_line": item["source_line"],
@@ -689,10 +716,16 @@ fn structured_compiler_summary_with_streams(
             forget_source(&item);
             continue;
         }
-        if item.to_string().len() > SUMMARY_MAX_BYTES / 2
-            && compact_compiler_diagnostic(&mut item["diagnostic"])
-        {
-            item["details_omitted"] = true.into();
+        if item.to_string().len() > SUMMARY_MAX_BYTES / 2 {
+            let fingerprint =
+                fingerprint.unwrap_or_else(|| diagnostic_hasher.hash_one(&item["diagnostic"]));
+            if compact_compiler_diagnostic(&mut item["diagnostic"]) {
+                item["details_omitted"] = true.into();
+                source_lines
+                    .borrow_mut()
+                    .get_mut(&(index + 1))?
+                    .compacted_fingerprint = Some(fingerprint);
+            }
         }
         diagnostics.push(item);
         if diagnostics.len() > MAX_DIAGNOSTIC_GROUPS {
@@ -729,7 +762,15 @@ fn structured_compiler_summary_with_streams(
             && token_limit.is_none_or(|limit| !codex_utils_string::approx_token_count_exceeds(&summary, limit)))
             .then_some(summary);
     }
+    let max_bytes = token_limit.map_or(SUMMARY_MAX_BYTES, |limit| {
+        SUMMARY_MAX_BYTES.min(codex_utils_string::approx_bytes_for_tokens(limit))
+    });
     loop {
+        let diagnostics_complete = omitted == 0
+            && diagnostics.iter().all(|item| {
+                item["details_omitted"] != true
+                    && item["unlisted_occurrences"].as_u64().unwrap_or(0) == 0
+            });
         let mut envelope = serde_json::json!({
             "format": "compiler_diagnostics",
             "exit_code": exit_code,
@@ -742,7 +783,7 @@ fn structured_compiler_summary_with_streams(
             "error_count": errors,
             "warning_count": warnings,
             "omitted_diagnostics": omitted,
-            "diagnostics_complete": omitted == 0 && diagnostics.iter().all(|item| item["details_omitted"] != true && item["unlisted_occurrences"].as_u64().unwrap_or(0) == 0),
+            "diagnostics_complete": diagnostics_complete,
             "text_lines": text_lines,
             "diagnostic_stream": diagnostic_stream,
             "stderr": stderr_preview,
@@ -761,11 +802,7 @@ fn structured_compiler_summary_with_streams(
         serde_json::to_writer(&mut summary_bytes, &envelope).ok()?;
         let mut summary = String::from_utf8(summary_bytes).ok()?;
         diagnostics = std::mem::take(envelope["diagnostics"].as_array_mut()?);
-        if summary.len() <= SUMMARY_MAX_BYTES
-            && token_limit.is_none_or(|limit| {
-                !codex_utils_string::approx_token_count_exceeds(&summary, limit)
-            })
-        {
+        if summary.len() <= max_bytes {
             // Spend spare space only: selectors never evict an actionable
             // diagnostic, enlarge the budget, or replace whole-log recovery.
             while !omitted_groups.is_empty() {
@@ -773,11 +810,7 @@ fn structured_compiler_summary_with_streams(
                     "unlisted_omitted_diagnostic_groups":omitted_group_count - omitted_groups.len()})
                 .to_string();
                 let candidate = format!("{},{}", &summary[..summary.len() - 1], &extra[1..]);
-                if candidate.len() <= SUMMARY_MAX_BYTES
-                    && token_limit.is_none_or(|limit| {
-                        !codex_utils_string::approx_token_count_exceeds(&candidate, limit)
-                    })
-                {
+                if candidate.len() <= max_bytes {
                     summary = candidate;
                     break;
                 }
@@ -792,21 +825,20 @@ fn structured_compiler_summary_with_streams(
                 .map(|text| summarize_oversized_line(text, (preview.len() / 2).min(1_024)));
             continue;
         }
-        let index = lowest_priority_index(&diagnostics)?;
-        // Optional provenance detail yields before any distinct diagnostic.
-        // Counts and whole-log recovery still describe every original record.
-        if let Some(group) = diagnostics.iter_mut().rev().find(|group| {
-            group["occurrences"].as_array().is_some_and(|items| items.len() > 1)
-        }) {
-            let occurrences = group["occurrences"].as_array_mut()?;
-            occurrences.pop();
-            let retained = occurrences.len() as u64;
-            group["unlisted_occurrences"] = (group["occurrence_count"].as_u64()? - retained).into();
-            group["occurrence_recovery_selector"] = serde_json::json!({
-                "kind":"bytes", "start":0, "end":output.len(),
-            });
+        // Optional provenance detail yields before any distinct diagnostic,
+        // in the same last-group/last-occurrence order. Fit this entire phase
+        // from exact JSON fragment sizes before serializing the envelope again.
+        // The first removal also turns `diagnostics_complete` from true
+        // to false (+1 JSON byte) if no details have been omitted yet.
+        if fit_compiler_occurrences(
+            &mut diagnostics,
+            summary.len() + usize::from(diagnostics_complete),
+            max_bytes,
+            output.len(),
+        )? {
             continue;
         }
+        let index = lowest_priority_index(&diagnostics)?;
         let item = &mut diagnostics[index];
         // Warnings/notes yield before actionable error detail. Once only errors
         // remain, shed bulky excerpts before evicting their locations and fixes.
@@ -825,6 +857,74 @@ fn structured_compiler_summary_with_streams(
         omitted += removed["occurrence_count"].as_u64().unwrap_or(1) as usize;
         omitted_group_count += 1;
     }
+}
+
+fn strip_compiler_diagnostic_redundancy(diagnostic: &mut serde_json::Value) -> Option<()> {
+    diagnostic.as_object_mut()?.remove("rendered");
+    if let Some(code) = diagnostic
+        .get_mut("code")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        code.remove("explanation");
+    }
+    Some(())
+}
+
+fn compiler_source_body_matches(line: &str, candidate: &serde_json::Value) -> bool {
+    let Ok(mut record) = serde_json::from_str::<serde_json::Value>(line) else {
+        return false;
+    };
+    let diagnostic = if record["reason"] == "compiler-message" {
+        &mut record["message"]
+    } else {
+        &mut record
+    };
+    strip_compiler_diagnostic_redundancy(diagnostic).is_some() && *diagnostic == *candidate
+}
+
+/// Price only changing fields. The lead occurrence stays listed; every removed
+/// array member therefore saves exactly its serialized length plus one comma.
+fn fit_compiler_occurrences(
+    diagnostics: &mut [serde_json::Value],
+    mut serialized_bytes: usize,
+    max_bytes: usize,
+    output_bytes: usize,
+) -> Option<bool> {
+    let mut changed = false;
+    let decimal_bytes = |count: u64| count.checked_ilog10().unwrap_or(0) as usize + 1;
+    for group in diagnostics.iter_mut().rev() {
+        if !group["occurrences"]
+            .as_array()
+            .is_some_and(|items| items.len() > 1)
+        {
+            continue;
+        }
+        changed = true;
+        if group.get("occurrence_recovery_selector").is_none() {
+            let selector = serde_json::json!({"kind":"bytes", "start":0, "end":output_bytes});
+            serialized_bytes +=
+                ",\"occurrence_recovery_selector\":".len() + selector.to_string().len();
+            group["occurrence_recovery_selector"] = selector;
+        }
+        let count = group["occurrence_count"].as_u64()?;
+        let mut unlisted = group["unlisted_occurrences"].as_u64()?;
+        let occurrences = group["occurrences"].as_array_mut()?;
+        while occurrences.len() > 1 {
+            let removed = occurrences.pop()?;
+            serialized_bytes -= removed.to_string().len() + 1;
+            let next_unlisted = count - occurrences.len() as u64;
+            serialized_bytes += decimal_bytes(next_unlisted) - decimal_bytes(unlisted);
+            unlisted = next_unlisted;
+            if serialized_bytes <= max_bytes {
+                break;
+            }
+        }
+        group["unlisted_occurrences"] = unlisted.into();
+        if serialized_bytes <= max_bytes {
+            break;
+        }
+    }
+    Some(changed)
 }
 
 /// Drop source excerpts (not span coordinates, labels, or fixes) and bound long
@@ -1032,16 +1132,24 @@ fn rg_file_summary(
         clippy::expect_used,
         reason = "the regex is a fixed source literal, not runtime input"
     )]
-    static HIT: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
-        regex_lite::Regex::new(r"^(.+?):[0-9]+:").expect("rg path and line prefix")
+    static HIT_DELIMITER: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r":[0-9]+:").expect("rg path and line delimiter")
     });
     let mut files = std::collections::BTreeMap::<&str, usize>::new();
     let mut hits = 0usize;
     let mut other_lines = 0usize;
     // Count every visible hit, never just the excerpt selected below.
     for line in output.lines() {
-        if let Some(hit) = HIT.captures(line) {
-            let path = hit.get(1)?.as_str();
+        let path_start = line.chars().next().map_or(0, char::len_utf8);
+        if let Some(delimiter) = HIT_DELIMITER.find(&line[path_start..]) {
+            let end = path_start + delimiter.end();
+            // Either candidate can be the real boundary: both filenames and
+            // matched content can contain this delimiter. The final colon can
+            // also start an overlapping second candidate, as in `:12:3:`.
+            if HIT_DELIMITER.is_match(&line[end - 1..]) {
+                return None;
+            }
+            let path = &line[..path_start + delimiter.start()];
             if let Some(count) = files.get_mut(path) {
                 *count += 1;
             } else {
@@ -1287,11 +1395,12 @@ struct LineClassification {
 }
 
 pub fn is_critical_output_line(line: &str) -> bool {
-    critical_line(line, diagnostic_line_start(line))
+    let visible = diagnostic_text(line);
+    critical_line(&visible, visible.trim_start())
 }
 
 fn critical_line(line: &str, trimmed: &str) -> bool {
-    trimmed.starts_with("Traceback (most recent call last):")
+    starts_with_ascii_case(trimmed, "Traceback (most recent call last):")
             || is_python_exception_line(trimmed)
             || starts_with_diagnostic_label_ascii_case(trimmed, "error")
             || starts_with_diagnostic_label_ascii_case(trimmed, "failed")
@@ -1327,7 +1436,9 @@ fn critical_line(line: &str, trimmed: &str) -> bool {
 }
 
 fn classify_line(line: &str) -> LineClassification {
-    let trimmed = diagnostic_line_start(line);
+    let visible = diagnostic_text(line);
+    let line = visible.as_ref();
+    let trimmed = line.trim_start();
     LineClassification {
         critical: critical_line(line, trimmed),
         advisory: contains_word_ascii_case(line, "warning")
@@ -1392,19 +1503,34 @@ fn compiler_location_error(line: &str) -> bool {
     })
 }
 
-fn diagnostic_line_start(line: &str) -> &str {
-    let mut text = line.trim_start();
-    while let Some(rest) = text.strip_prefix("\x1b[") {
-        let Some(end) = rest
+/// Strip SGR styling, not source text or other terminal controls. Classification
+/// and block identity use this view; display/recovery still use the original.
+fn diagnostic_text(line: &str) -> std::borrow::Cow<'_, str> {
+    let mut remaining = line;
+    let mut pending = line;
+    let mut visible = None::<String>;
+    while let Some((_, parameters)) = remaining.split_once("\x1b[") {
+        if let Some(end) = parameters
             .bytes()
             .position(|byte| !(byte.is_ascii_digit() || matches!(byte, b';' | b':')))
-            .filter(|&end| rest.as_bytes()[end] == b'm')
-        else {
-            break;
-        };
-        text = rest[end + 1..].trim_start();
+            .filter(|&end| parameters.as_bytes()[end] == b'm')
+        {
+            let prefix_len = pending.len() - parameters.len() - 2;
+            visible
+                .get_or_insert_with(String::new)
+                .push_str(&pending[..prefix_len]);
+            pending = &parameters[end + 1..];
+            remaining = pending;
+        } else {
+            remaining = parameters;
+        }
     }
-    text
+    if let Some(mut visible) = visible {
+        visible.push_str(pending);
+        std::borrow::Cow::Owned(visible)
+    } else {
+        std::borrow::Cow::Borrowed(line)
+    }
 }
 
 fn is_python_exception_line(line: &str) -> bool {
@@ -1510,8 +1636,13 @@ struct LineSelection {
     collapsed_progress_lines: usize,
 }
 
+const MAX_PROGRESS_KEY_BYTES: usize = 4 * 1024;
+
 fn progress_line_key(line: &str) -> Option<String> {
-    if !(contains_word_ascii_case(line, "elapsed") || contains_word_ascii_case(line, "progress"))
+    // Long lines still take ordinary summary/recovery paths; never scan or
+    // allocate them again just to construct an optional progress identity.
+    if line.len() > MAX_PROGRESS_KEY_BYTES
+        || !(contains_word_ascii_case(line, "elapsed") || contains_word_ascii_case(line, "progress"))
         || !line.bytes().any(|byte| byte.is_ascii_digit())
     {
         return None;
@@ -1537,17 +1668,17 @@ fn progress_line_key(line: &str) -> Option<String> {
         ))
         .expect("valid progress counters")
     });
-    COUNTERS.is_match(line).then(|| {
-        // Elapsed-only records may be independent measurements. Keep distinct
-        // values in the existing bounded directory; only explicit progress
-        // counters authorize replacing previous numeric samples with the latest.
-        if !contains_word_ascii_case(line, "progress") {
-            return line.to_string();
-        }
-        COUNTERS
-            .replace_all(line, "${elapsed}${progress}<counter>${unit}${total}")
-            .into_owned()
-    })
+    if !COUNTERS.is_match(line) {
+        return None;
+    }
+    // Elapsed-only records may be independent measurements. Keep distinct
+    // values in the existing bounded directory; only explicit progress
+    // counters authorize replacing previous numeric samples with the latest.
+    if !contains_word_ascii_case(line, "progress") {
+        return Some(line.to_string());
+    }
+    let key = COUNTERS.replace_all(line, "${elapsed}${progress}<counter>${unit}${total}");
+    (key.len() <= MAX_PROGRESS_KEY_BYTES).then(|| key.into_owned())
 }
 
 fn select_lines(output: &str, line_count: usize, failed: bool, validation: bool) -> LineSelection {
@@ -1567,34 +1698,49 @@ fn select_lines(output: &str, line_count: usize, failed: bool, validation: bool)
     let mut groups_overflowed = false;
     let mut lines = output.lines().enumerate().peekable();
     while let Some((index, line)) = lines.next() {
-        if !classify_line(line).critical {
+        let visible = diagnostic_text(line);
+        let headline = visible.trim_start();
+        if !critical_line(&visible, headline) {
             continue;
         }
         // Headlines are not block identities. Keep the complete bounded
         // assertion/owner context; unknown or oversized blocks stay distinct.
-        let recognized = ["error:", "error[", "thread '", "FAILED ", "--- FAIL:", "Traceback (most recent call last):"]
-            .iter()
-            .any(|prefix| line.trim_start().starts_with(prefix));
-        let mut bounded = recognized && line.len() <= 4096;
-        let mut block = if bounded {
-            line.to_string()
-        } else {
-            String::new()
-        };
+        let recognized = [
+            "error:",
+            "error[",
+            "thread '",
+            "failed ",
+            "--- fail:",
+            "traceback (most recent call last):",
+        ]
+        .into_iter()
+        .find(|prefix| starts_with_ascii_case(headline, prefix));
+        let mut raw_bytes = line.len();
+        let mut bounded = recognized.is_some() && raw_bytes <= 4096;
+        let mut block = String::new();
+        if let Some(prefix) = recognized.filter(|_| bounded) {
+            let offset = visible.len() - headline.len();
+            block = visible.into_owned();
+            // Only the label is case-normalized; case in assertion bodies,
+            // span paths, error codes and messages remains identity-bearing.
+            block[offset..offset + prefix.len()].make_ascii_lowercase();
+        }
         let mut block_end = index + 1;
         for (offset, (next_index, next)) in lines.clone().enumerate() {
             if !bounded {
                 break;
             }
-            if next.is_empty() || classify_line(next).critical {
+            let visible = diagnostic_text(next);
+            if visible.is_empty() || critical_line(&visible, visible.trim_start()) {
                 break;
             }
-            if offset >= 64 || block.len() + next.len() + 1 > 4096 {
+            raw_bytes += next.len() + 1;
+            if offset >= 64 || raw_bytes > 4096 {
                 bounded = false;
                 break;
             }
             block.push('\n');
-            block.push_str(next);
+            block.push_str(&visible);
             block_end = next_index + 1;
         }
         let identity = bounded.then_some(block);

@@ -1,10 +1,26 @@
 use super::*;
 
+const COVERAGE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const BACKFILL_SHUTDOWN_GRACE: Duration = Duration::from_millis(75);
+const BACKFILL_SHUTDOWN_BUDGET: Duration = Duration::from_millis(100);
+
 /// This runtime's side of the backfill lease.
-#[derive(Default)]
 pub(super) struct BackfillWorker {
     stop: std::sync::atomic::AtomicBool,
     claim: std::sync::Mutex<Option<crate::BackfillClaim>>,
+    coverage_changed: tokio::sync::watch::Sender<u64>,
+    unchecked_until: tokio::sync::Mutex<Option<(u64, tokio::time::Instant)>>,
+}
+
+impl Default for BackfillWorker {
+    fn default() -> Self {
+        Self {
+            stop: Default::default(),
+            claim: Default::default(),
+            coverage_changed: tokio::sync::watch::channel(0).0,
+            unchecked_until: Default::default(),
+        }
+    }
 }
 
 impl BackfillWorker {
@@ -19,6 +35,12 @@ impl BackfillWorker {
         if held.as_ref().is_some_and(|held| held.token == claim.token) {
             *held = None;
         }
+    }
+
+    fn notify_coverage_changed(&self) {
+        self.coverage_changed.send_modify(|generation| {
+            *generation = generation.wrapping_add(1);
+        });
     }
 }
 
@@ -62,28 +84,37 @@ impl StateRuntime {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Hands this runtime's claim back before exit, so the next process resumes from the
-    /// checkpoint instead of waiting out the lease. In-flight scans observe this stop;
-    /// a pass saves contiguous progress if it settles before the fallback claim release.
-    /// Holds up exit only while a pass is running.
+    /// Gives the worker a short grace period to save contiguous progress, then attempts
+    /// to hand the claim back. If SQLite is still busy at the deadline, lease expiry
+    /// lets the next owner resume from the last durable checkpoint.
     pub async fn stop_backfill_worker(&self) {
         self.backfill_worker
             .stop
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
+        let started = tokio::time::Instant::now();
+        let grace = started + BACKFILL_SHUTDOWN_GRACE;
         while self.backfill_worker.held_claim().is_some() {
             let now = tokio::time::Instant::now();
-            if now >= deadline {
+            if now >= grace {
                 break;
             }
-            let next_poll = deadline.min(now + std::time::Duration::from_millis(5));
+            let next_poll = grace.min(now + Duration::from_millis(5));
             tokio::time::sleep_until(next_poll).await;
         }
         let held = self.backfill_worker.held_claim().clone();
-        if let Some(claim) = held
-            && let Err(error) = self.release_backfill_claim(&claim).await
-        {
-            tracing::warn!(%error, "failed to hand back the rollout index claim at exit");
+        if let Some(claim) = held {
+            match tokio::time::timeout_at(
+                started + BACKFILL_SHUTDOWN_BUDGET,
+                self.release_backfill_claim(&claim),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "failed to hand back the rollout index claim at exit");
+                }
+                Err(_) => tracing::warn!("timed out handing back the rollout index claim at exit"),
+            }
         }
     }
 
@@ -92,23 +123,53 @@ impl StateRuntime {
     /// call this first. Returns false when coverage is still uncertified at the bound.
     pub async fn await_thread_index(&self) -> bool {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut changes = self.backfill_worker.coverage_changed.subscribe();
         while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout_at(deadline, self.get_backfill_state()).await {
-                Ok(Ok(state)) if state.coverage_certified() => {
-                    return tokio::time::Instant::now() < deadline;
-                }
-                Ok(Ok(_)) => {}
+            let generation = *changes.borrow_and_update();
+            let poll_at = match tokio::time::timeout_at(
+                deadline,
+                self.poll_thread_index_coverage(generation),
+            )
+            .await
+            {
+                Ok(Ok(None)) => return tokio::time::Instant::now() < deadline,
+                Ok(Ok(Some(poll_at))) => poll_at,
                 Ok(Err(error)) => {
                     tracing::warn!(%error, "failed to read thread index coverage");
                     return false;
                 }
                 Err(_) => return false,
+            };
+            // Local completion wakes every waiter; the shared poll detects a
+            // commit by a different runtime or process.
+            tokio::select! {
+                _ = changes.changed() => {}
+                _ = tokio::time::sleep_until(deadline.min(poll_at)) => {}
             }
-            let next_poll =
-                deadline.min(tokio::time::Instant::now() + std::time::Duration::from_millis(250));
-            tokio::time::sleep_until(next_poll).await;
         }
         false
+    }
+
+    /// `None` means certified by a fresh read, not by a potentially stale cache.
+    /// Share only the next retry time after a negative observation.
+    async fn poll_thread_index_coverage(
+        &self,
+        generation: u64,
+    ) -> anyhow::Result<Option<tokio::time::Instant>> {
+        let mut retry = self.backfill_worker.unchecked_until.lock().await;
+        if let Some((noted_generation, poll_at)) = *retry
+            && noted_generation == generation
+            && poll_at > tokio::time::Instant::now()
+        {
+            return Ok(Some(poll_at));
+        }
+        if self.get_backfill_state().await?.coverage_certified() {
+            *retry = None;
+            return Ok(None);
+        }
+        let poll_at = tokio::time::Instant::now() + COVERAGE_POLL_INTERVAL;
+        *retry = Some((generation, poll_at));
+        Ok(Some(poll_at))
     }
 
     pub async fn claim_backfill(&self, lease_seconds: i64) -> anyhow::Result<Option<crate::BackfillClaim>> {
@@ -173,6 +234,20 @@ RETURNING last_watermark
         Ok(())
     }
 
+    /// Renew the current claim without asserting any new coverage. The token
+    /// fence prevents a delayed heartbeat from reviving a released claim.
+    pub async fn renew_backfill_claim(&self, claim: &crate::BackfillClaim) -> anyhow::Result<()> {
+        let result = sqlx::query(
+            "UPDATE backfill_state SET updated_at = MAX(updated_at, ?) WHERE id = 1 AND status = 'running' AND claim_token = ?",
+        )
+        .bind(Utc::now().timestamp())
+        .bind(&claim.token)
+        .execute(self.pool.as_ref())
+        .await?;
+        anyhow::ensure!(result.rows_affected() == 1, "backfill claim ownership was lost");
+        Ok(())
+    }
+
     pub async fn checkpoint_backfill_claim(&self, claim: &crate::BackfillClaim, watermark: &str) -> anyhow::Result<()> {
         let result = sqlx::query("UPDATE backfill_state SET last_watermark = ?, updated_at = ? WHERE id = 1 AND status = 'running' AND claim_token = ?")
             .bind(watermark).bind(Utc::now().timestamp()).bind(&claim.token).execute(self.pool.as_ref()).await?;
@@ -203,6 +278,7 @@ RETURNING last_watermark
             .bind(watermark).bind(now).bind(now).bind(&claim.token).execute(self.pool.as_ref()).await?;
         self.backfill_worker.forget_claim(claim);
         anyhow::ensure!(result.rows_affected() == 1, "backfill claim ownership was lost");
+        self.backfill_worker.notify_coverage_changed();
         Ok(())
     }
 

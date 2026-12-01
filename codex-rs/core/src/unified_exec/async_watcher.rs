@@ -15,6 +15,8 @@ use super::UnifiedExecError;
 pub(super) use super::head_tail_buffer::omitted_output_marker;
 use super::head_tail_buffer::split_valid_utf8_prefix_with_max;
 use super::process::ProcessOutputChunk;
+use super::process::ProcessOutputEvent;
+use super::process::ProcessOutputGap;
 use super::process::UnifiedExecProcess;
 use super::process_manager::BackgroundTerminalAppend;
 use crate::exec::EXEC_OUTPUT_DELTA_CAP_NOTICE;
@@ -208,7 +210,7 @@ pub(crate) fn start_streaming_output(
                             }
                         };
 
-                        process_chunk(
+                        process_output_event(
                             &mut pending,
                             &transcript,
                             &call_id,
@@ -382,6 +384,7 @@ pub(super) fn spawn_exit_watcher(
     tty: bool,
     classified_search: bool,
     validation_started_at: Option<Instant>,
+    native_validation_targets: Option<Vec<crate::validation_task::NativeValidationTarget>>,
     mut append: BackgroundTerminalAppend,
 ) {
     let exit_token = process.cancellation_token();
@@ -394,7 +397,6 @@ pub(super) fn spawn_exit_watcher(
                 codex_protocol::protocol::NextSampleBlockReason::WaitingForProcessCleanup,
             )
             .await;
-        let exit_wait_started_at_ms = turn_ref.turn_timing_state.monotonic_offset_ms();
         wait_for_sticky_lifecycle_signal(&exit_token).await;
         // An observation-channel failure wakes cleanup but is not exit evidence.
         let (session_ref, memo_already_published) = if !process.has_exited()
@@ -434,12 +436,6 @@ pub(super) fn spawn_exit_watcher(
             timing.mark_exec_process_exited();
             timing.record_timer_wait(ToolLifecycleTimerWait {
                 wait_kind: "process_exit".to_string(),
-                effective_timeout_ms: Some(
-                    turn_ref
-                        .turn_timing_state
-                        .monotonic_offset_ms()
-                        .saturating_sub(exit_wait_started_at_ms),
-                ),
                 wake_reason: ToolLifecycleWakeReason::Completed,
                 ..Default::default()
             });
@@ -566,6 +562,9 @@ pub(super) fn spawn_exit_watcher(
                 .observe_repository_revision(&turn_ref.sub_id, observed_mutation_revision)
                 .await;
         }
+        if terminal_result.is_ok() && process.confirmed_validation_interruption().await {
+            crate::validation_task::policy_attempt_interrupted(&session_ref, &turn_ref, &call_id).await;
+        }
         if terminal_result.is_err() {
             // Fatal completion cannot return an output acknowledgement to the
             // caller. Release this exact exited owner before publishing failure.
@@ -576,6 +575,26 @@ pub(super) fn spawn_exit_watcher(
                 .await;
         }
         if !memo_already_published {
+            // Only the exact launch watcher sees native exit, drain and the
+            // accepted terminal publication. An observer cannot construct
+            // validation proof from its own call or turn.
+            if terminal_result.is_ok() && tracked && process.native_validation_passed()
+                && let Some(targets) = native_validation_targets
+                && let Some(environment) = process.environment.get()
+            {
+                let output = process.snapshot_tool_output(tty).await;
+                // End publication already waited for artifact readiness.
+                let mut artifact = process.try_raw_output_artifact();
+                if output.streams_are_exact
+                    && let Some(proof) = crate::validation_task::retain_compilation_success(
+                        &session_ref, &turn_ref, &call_id, environment, &cwd, &output,
+                        &mut artifact, Some(process.incarnation()), duration, Some(targets),
+                        || process.native_validation_passed(),
+                    ).await
+                {
+                    process.retain_native_validation_proof(proof);
+                }
+            }
             let previous_completion = terminal_completion.send_replace(Some(terminal_result));
             debug_assert!(
                 previous_completion.is_none(),
@@ -606,14 +625,9 @@ pub(super) fn spawn_exit_watcher(
                 .unwrap_or_else(|| u64::try_from(
                     exit_observed_at.saturating_duration_since(started_at).as_millis()
                 ).unwrap_or(u64::MAX)),
-            exit_to_emission_attempt_ms = lifecycle
-                .as_ref()
-                .and_then(|snapshot| snapshot.exec_exit_to_delivery_ms)
-                .unwrap_or_else(|| u64::try_from(
-                    delivered_at
-                        .saturating_duration_since(exit_observed_at)
-                        .as_millis()
-                ).unwrap_or(u64::MAX)),
+            exit_to_emission_attempt_ms = u64::try_from(
+                delivered_at.saturating_duration_since(exit_observed_at).as_millis()
+            ).unwrap_or(u64::MAX),
             "background exec lifecycle finalized"
         );
     });
@@ -621,7 +635,7 @@ pub(super) fn spawn_exit_watcher(
 
 #[allow(clippy::too_many_arguments)]
 async fn drain_queued_output(
-    receiver: &mut tokio::sync::broadcast::Receiver<ProcessOutputChunk>,
+    receiver: &mut tokio::sync::broadcast::Receiver<ProcessOutputEvent>,
     pending: &mut PendingOutput,
     transcript: &Arc<Mutex<HeadTailBuffer>>,
     call_id: &str,
@@ -634,7 +648,7 @@ async fn drain_queued_output(
     loop {
         match receiver.try_recv() {
             Ok(chunk) => {
-                process_chunk(
+                process_output_event(
                     pending,
                     transcript,
                     call_id,
@@ -674,14 +688,17 @@ async fn handle_lagged_output(
 ) {
     // A lag creates a gap in the byte stream, so an incomplete code point cannot be completed by
     // a later received chunk.
-    flush_pending(
-        pending,
-        call_id,
-        session_ref,
-        turn_ref,
-        emitted_deltas,
-    )
-    .await;
+    for stream in [ExecOutputStream::Stdout, ExecOutputStream::Stderr] {
+        flush_gap_tail(
+            pending,
+            call_id,
+            session_ref,
+            turn_ref,
+            emitted_deltas,
+            stream,
+        )
+        .await;
+    }
     {
         let mut guard = transcript.lock().await;
         guard.record_lagged_chunks(skipped);
@@ -697,6 +714,90 @@ async fn handle_lagged_output(
     .await;
 }
 
+async fn process_output_event(
+    pending: &mut PendingOutput,
+    transcript: &Arc<Mutex<HeadTailBuffer>>,
+    call_id: &str,
+    session_ref: &Arc<Session>,
+    turn_ref: &Arc<TurnContext>,
+    emitted_deltas: &OutputDeltaLimiter,
+    event: ProcessOutputEvent,
+) {
+    match event {
+        ProcessOutputEvent::Chunk(chunk) => {
+            process_chunk(
+                pending,
+                transcript,
+                call_id,
+                session_ref,
+                turn_ref,
+                emitted_deltas,
+                chunk,
+            )
+            .await;
+        }
+        ProcessOutputEvent::Gap(ProcessOutputGap::Evicted(skipped)) => {
+            handle_lagged_output(
+                skipped,
+                pending,
+                transcript,
+                call_id,
+                session_ref,
+                turn_ref,
+                emitted_deltas,
+            )
+            .await;
+        }
+        ProcessOutputEvent::Gap(ProcessOutputGap::Capture(stream)) => {
+            // A producer capture loss affects only its tagged stream. Another
+            // pipe may still complete a scalar split over its own chunks.
+            let transcript_seam = pending.last_transcript_stream.as_ref() == Some(&stream);
+            flush_gap_tail(
+                pending,
+                call_id,
+                session_ref,
+                turn_ref,
+                emitted_deltas,
+                stream,
+            )
+            .await;
+            let mut guard = transcript.lock().await;
+            if transcript_seam {
+                guard.record_output_seam();
+            }
+            guard.record_incomplete_capture();
+        }
+    }
+}
+
+async fn flush_gap_tail(
+    pending: &mut PendingOutput,
+    call_id: &str,
+    session_ref: &Arc<Session>,
+    turn_ref: &Arc<TurnContext>,
+    emitted_deltas: &OutputDeltaLimiter,
+    stream: ExecOutputStream,
+) {
+    let tail = match &stream {
+        ExecOutputStream::Stdout => &mut pending.stdout,
+        ExecOutputStream::Stderr => &mut pending.stderr,
+    };
+    if !tail.is_empty() {
+        // Only an incomplete scalar is retained. Publish its lossy form so
+        // downstream streaming decoders cannot carry it across the same gap.
+        let bytes = std::mem::take(tail);
+        emit_output_delta(
+            call_id,
+            session_ref,
+            turn_ref,
+            emitted_deltas,
+            stream,
+            String::from_utf8_lossy(&bytes).as_bytes(),
+        )
+        .await;
+    }
+}
+
 async fn process_chunk(
     pending: &mut PendingOutput,
     transcript: &Arc<Mutex<HeadTailBuffer>>,
@@ -708,6 +809,9 @@ async fn process_chunk(
 ) {
     transcript.lock().await.push_chunk(&chunk.bytes);
     let stream = chunk.stream;
+    if !chunk.bytes.is_empty() {
+        pending.last_transcript_stream = Some(stream.clone());
+    }
     let pending = match &stream {
         ExecOutputStream::Stdout => &mut pending.stdout,
         ExecOutputStream::Stderr => &mut pending.stderr,
@@ -824,6 +928,7 @@ async fn emit_output_delta(
 struct PendingOutput {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
+    last_transcript_stream: Option<ExecOutputStream>,
 }
 
 /// Emit an ExecCommandEnd event for a unified exec session. When `process` is
@@ -897,21 +1002,15 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
             .as_ref()
             .is_some_and(|output| output.aggregated_output_is_exact),
         streams_are_exact,
-        decoding_lossy: snapshot.as_ref().is_some_and(|output| {
-            [&output.aggregated_output, &output.stdout, &output.stderr]
-                .iter()
-                .any(|bytes| std::str::from_utf8(bytes).is_err())
-        }),
+        decoding_lossy: false,
         display_reduced: false,
         search_no_match,
         failure_cause,
+        // Preserve a readable partial command-log locator too. Recovery
+        // still reports incomplete capture; the id is not a completeness claim.
         raw_output_artifact_id: raw_output_artifact
-            .and_then(|artifact| match artifact {
-                crate::tools::command_output_artifact::RawOutputArtifact::Stored { id, .. } => {
-                    Some(id.to_string())
-                }
-                _ => None,
-            }),
+            .and_then(|artifact| artifact.model_projection().0)
+            .map(|id| id.to_string()),
     };
     if let (Some(process_id), Some(parent), Some(process)) = (
         process_id.as_deref().and_then(|id| id.parse::<u32>().ok()),
@@ -944,11 +1043,14 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
         }
     }
     let (aggregated_output, stdout, stderr) = if let Some(output) = snapshot {
-        (
-            String::from_utf8_lossy(&output.aggregated_output).into_owned(),
-            String::from_utf8_lossy(&output.stdout).into_owned(),
-            String::from_utf8_lossy(&output.stderr).into_owned(),
-        )
+        let display = output.display_output();
+        let raw = [&output.aggregated_output, &output.stdout, &output.stderr];
+        metadata.decoding_lossy = display.iter().zip(raw).any(|(bytes, raw)| {
+            bytes.as_ref() != raw.as_slice() || std::str::from_utf8(bytes).is_err()
+        });
+        let [aggregated, stdout, stderr] =
+            display.map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+        (aggregated, stdout, stderr)
     } else {
         let output = resolve_aggregated_output(&transcript, fallback_output).await;
         (output.clone(), output, String::new())
@@ -1017,12 +1119,13 @@ pub(super) async fn resolve_aggregated_output(
     let omitted_bytes = guard.omitted_bytes();
     let retained = guard.to_bytes_with_loss_notice(&[]);
     let lagged_chunks = guard.lagged_chunks();
+    let layout = guard.stream_layout();
     drop(guard);
 
     let aggregated_output = if retained.is_empty() {
         fallback
     } else {
-        String::from_utf8_lossy(&retained).into_owned()
+        String::from_utf8_lossy(&layout.display_bytes(&retained)).into_owned()
     };
     append_output_loss_markers(aggregated_output, omitted_bytes, lagged_chunks)
 }

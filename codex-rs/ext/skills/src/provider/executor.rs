@@ -90,6 +90,7 @@ impl SkillProvider for ExecutorSkillProvider {
                     Some(sandbox),
                 )
                 .await;
+                catalog.discovery_incomplete |= outcome.discovery_incomplete;
                 catalog.warnings.extend(outcome.warnings);
                 catalog.extend_entries(outcome.skills.iter().map(|skill| {
                     catalog_entry_from_skill(

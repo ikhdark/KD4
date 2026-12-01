@@ -46,6 +46,9 @@ pub(super) struct MailboxStorage {
     owner: Weak<SessionStorageOwnership>,
     unmaterialized_rollout: Option<LiveThread>,
     parent_sync_pending: bool,
+    // IDs whose receiver-history durability barrier passed. Carry removals
+    // across failed writes without giving the envelopes live delivery again.
+    reclamation_debt: HashSet<ResponseItemId>,
     pub(super) snapshot: MailboxSnapshot,
 }
 
@@ -69,6 +72,7 @@ impl MailboxStorage {
             // The installed name may have survived a process exit after an
             // unconfirmed parent sync. Fence the first duplicate ACK, too.
             parent_sync_pending: !snapshot.generation.is_nil(),
+            reclamation_debt: HashSet::new(),
             snapshot,
         })
     }
@@ -77,18 +81,43 @@ impl MailboxStorage {
         self.snapshot.generation == other.snapshot.generation
     }
 
-    /// The client can supply a resume history override. Read the local
-    /// receiver's actual rollout under its live storage owner instead.
+    pub(super) fn defer_reclamation(&mut self, id: &ResponseItemId) {
+        if self.snapshot.pending.iter().any(|mail| mail.id.as_ref() == Some(id)) {
+            self.reclamation_debt.insert(id.clone());
+        }
+    }
+
+    pub(super) fn has_reclamation_debt(&self) -> bool {
+        !self.reclamation_debt.is_empty()
+    }
+
+    pub(super) fn reclamation_is_deferred(&self, id: &ResponseItemId) -> bool {
+        self.reclamation_debt.contains(id)
+    }
+
+    pub(super) fn snapshot_for_update(&self) -> MailboxSnapshot {
+        let mut next = self.snapshot.clone();
+        if self.has_reclamation_debt() {
+            next.pending.retain(|mail| {
+                !mail.id.as_ref().is_some_and(|id| self.reclamation_debt.contains(id))
+            });
+        }
+        next
+    }
+
+    /// Read the actual receiver rollout, not client-supplied resume history.
+    /// Reclamation additionally matches the sender and recipient of each staged envelope.
     pub(super) async fn recorded_ids(
         &self,
         rollout_path: &Path,
-    ) -> io::Result<HashSet<ResponseItemId>> {
+    ) -> io::Result<(HashSet<ResponseItemId>, HashSet<ResponseItemId>)> {
         let pending: HashMap<_, _> = self.snapshot.pending.iter()
             .filter_map(|mail| mail.id.as_ref().map(|id| (id, mail)))
             .collect();
         let mut recorded = HashSet::new();
-        if pending.is_empty() {
-            return Ok(recorded);
+        let mut consumed = HashSet::new();
+        if pending.is_empty() && self.snapshot.generation.is_nil() {
+            return Ok((recorded, consumed));
         }
         let (thread_id, _) = codex_rollout::RolloutRecorder::for_each_rollout_item(rollout_path, |item| {
             let (id, author, recipient) = match &item {
@@ -100,6 +129,7 @@ impl MailboxStorage {
                 }) => (id, author.as_str(), recipient.as_str()),
                 _ => return,
             };
+            consumed.insert(id.clone());
             if pending.get(id).is_some_and(|mail| {
                 mail.author.as_str() == author && mail.recipient.as_str() == recipient
             }) {
@@ -109,7 +139,7 @@ impl MailboxStorage {
         if thread_id != Some(self.id) {
             return Err(io::Error::other("durable mailbox receiver rollout identity changed"));
         }
-        Ok(recorded)
+        Ok((recorded, consumed))
     }
 
     pub(super) async fn confirm_current(&mut self) -> io::Result<()> {
@@ -170,6 +200,7 @@ impl MailboxStorage {
             Ok((next, parent_sync))
         }).await.map_err(io::Error::other)??;
         self.snapshot = next;
+        self.reclamation_debt.clear();
         self.parent_sync_pending = parent_sync.is_err();
         Ok(match parent_sync {
             Ok(()) => MailboxSaveOutcome::Durable,

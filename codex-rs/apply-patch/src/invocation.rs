@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
@@ -16,8 +17,10 @@ use crate::ApplyPatchFileUpdate;
 use crate::IoError;
 use crate::MaybeApplyPatchVerified;
 use crate::parser::Hunk;
+use crate::parser::MAX_PATCH_INPUT_BYTES;
 use crate::parser::ParseError;
 use crate::parser::parse_patch;
+use crate::parser::parse_patch_parts;
 use codex_utils_path_uri::PathConvention;
 use codex_utils_path_uri::PathUri;
 use std::str::Utf8Error;
@@ -50,35 +53,43 @@ fn classify_shell_name(shell: &str, convention: PathConvention) -> Option<String
     Some(stem.to_ascii_lowercase())
 }
 
-fn is_patch_shell(shell: &str, flag: &str, convention: PathConvention) -> bool {
-    classify_shell_name(shell, convention).is_some_and(|name| match name.as_str() {
-        "bash" | "zsh" | "sh" => matches!(flag, "-lc" | "-c"),
-        "pwsh" | "powershell" => flag.eq_ignore_ascii_case("-command"),
-        "cmd" => flag.eq_ignore_ascii_case("/c"),
-        _ => false,
-    })
+#[derive(Clone, Copy)]
+enum PatchShell {
+    Posix,
+    PowerShell,
+    Cmd,
 }
 
-fn can_skip_flag(shell: &str, flag: &str, convention: PathConvention) -> bool {
-    classify_shell_name(shell, convention).is_some_and(|name| {
-        matches!(name.as_str(), "pwsh" | "powershell") && flag.eq_ignore_ascii_case("-noprofile")
-    })
-}
-
-fn parse_shell_script<'a>(argv: &'a [String], cwd: &PathUri) -> Option<&'a str> {
-    let convention = cwd.infer_path_convention()?;
-    match argv {
-        [shell, flag, script] => {
-            is_patch_shell(shell, flag, convention).then_some(script.as_str())
-        }
-        [shell, skip_flag, flag, script] => {
-            if !can_skip_flag(shell, skip_flag, convention) {
-                return None;
-            }
-            is_patch_shell(shell, flag, convention).then_some(script.as_str())
-        }
-        _ => None,
+fn parse_shell_script<'a>(argv: &'a [String], cwd: &PathUri) -> Option<(PatchShell, &'a str)> {
+    let [shell, flags @ .., command_flag, script] = argv else {
+        return None;
+    };
+    // A maximum-sized patch still needs room for the shell wrapper and cd path.
+    // Oversized ordinary shell programs fall through to their normal execution
+    // path without allocating a Bash tree for interception.
+    const MAX_SHELL_PATCH_BYTES: usize = MAX_PATCH_INPUT_BYTES + 64 * 1024;
+    if script.len() > MAX_SHELL_PATCH_BYTES {
+        return None;
     }
+    let convention = cwd.infer_path_convention()?;
+    let shell = match classify_shell_name(shell, convention)?.as_str() {
+        "bash" | "zsh" | "sh" if flags.is_empty() && matches!(command_flag.as_str(), "-lc" | "-c") => {
+            PatchShell::Posix
+        }
+        "pwsh" | "powershell"
+            if command_flag.eq_ignore_ascii_case("-command")
+                && flags.iter().all(|flag| {
+                    ["-NoProfile", "-NonInteractive", "-NoLogo"]
+                        .iter()
+                        .any(|known| flag.eq_ignore_ascii_case(known))
+                }) =>
+        {
+            PatchShell::PowerShell
+        }
+        "cmd" if flags.is_empty() && command_flag.eq_ignore_ascii_case("/c") => PatchShell::Cmd,
+        _ => return None,
+    };
+    Some((shell, script))
 }
 
 /// `cwd` supplies the path convention used to interpret the shell executable in `argv`.
@@ -91,8 +102,8 @@ fn maybe_parse_apply_patch(argv: &[String], cwd: &PathUri) -> MaybeApplyPatch {
         },
         // Shell heredoc form: (optional `cd <path> &&`) apply_patch <<'EOF' ...
         _ => match parse_shell_script(argv, cwd) {
-            Some(script) => match extract_apply_patch_from_bash(script) {
-                Ok((body, workdir)) => match parse_patch(&body) {
+            Some((shell, script)) => match extract_apply_patch_from_bash(shell, script) {
+                Ok((body, workdir)) => match parse_patch(body.as_ref()) {
                     Ok(mut source) => {
                         source.workdir = workdir;
                         MaybeApplyPatch::Body(source)
@@ -120,14 +131,22 @@ pub fn apply_patch_command_cwd(argv: &[String], cwd: &PathUri) -> Option<PathUri
 /// paths are relative to that directory, so callers can claim the patch's own
 /// endpoints rather than the whole workspace before verification.
 pub fn apply_patch_command_scope(argv: &[String], cwd: &PathUri) -> Option<(PathUri, Vec<Hunk>)> {
-    let MaybeApplyPatch::Body(args) = maybe_parse_apply_patch(argv, cwd) else {
-        return None;
-    };
-    let patch_cwd = match args.workdir {
-        Some(dir) => cwd.join(&dir).ok()?,
-        None => cwd.clone(),
-    };
-    Some((patch_cwd, args.hunks))
+    match argv {
+        [cmd, body] if APPLY_PATCH_COMMANDS.contains(&cmd.as_str()) => {
+            let (_, (hunks, _, _)) = parse_patch_parts(body).ok()?;
+            Some((cwd.clone(), hunks))
+        }
+        _ => {
+            let (shell, script) = parse_shell_script(argv, cwd)?;
+            let (body, workdir) = extract_apply_patch_from_bash(shell, script).ok()?;
+            let (_, (hunks, _, _)) = parse_patch_parts(body.as_ref()).ok()?;
+            let patch_cwd = match workdir {
+                Some(dir) => cwd.join(&dir).ok()?,
+                None => cwd.clone(),
+            };
+            Some((patch_cwd, hunks))
+        }
+    }
 }
 
 /// `cwd` must identify an absolute environment-native path so relative patch paths can be
@@ -165,14 +184,15 @@ async fn maybe_parse_apply_patch_verified_inner(
     // Detect a raw patch body passed directly as the command or as the body of a shell
     // script. In these cases, report an explicit error rather than applying the patch.
     if let [body] = argv
+        && body.len() <= MAX_PATCH_INPUT_BYTES
         && body.contains(crate::parser::BEGIN_PATCH_MARKER)
-        && parse_patch(body).is_ok()
+        && parse_patch_parts(body).is_ok()
     {
         return MaybeApplyPatchVerified::CorrectnessError(ApplyPatchError::ImplicitInvocation);
     }
-    if let Some(script) = parse_shell_script(argv, cwd) {
+    if let Some((_, script)) = parse_shell_script(argv, cwd) {
         if script.contains(crate::parser::BEGIN_PATCH_MARKER) {
-            if parse_patch(script).is_ok() {
+            if parse_patch_parts(script).is_ok() {
                 return MaybeApplyPatchVerified::CorrectnessError(
                     ApplyPatchError::ImplicitInvocation,
                 );
@@ -258,31 +278,42 @@ async fn try_verify_apply_patch_args(
     let mut updates = HashMap::new();
     // Repeated updates of one file propose one change under the first hunk's
     // path, from the source it read to the last hunk's result.
+    let roots = crate::update_roots(&previous_updates);
+    let mut has_successor = vec![false; previous_updates.len()];
+    for previous in previous_updates.into_iter().flatten() {
+        has_successor[previous] = true;
+    }
     let mut first_updates = HashMap::new();
-    for (index, (hunk, prepared)) in hunks.into_iter().zip(prepared).enumerate() {
+    for (index, (hunk, candidate)) in hunks.iter().zip(&prepared).enumerate() {
         let mut path = hunk.resolve_path(&effective_cwd)?;
-        let change = match (hunk, prepared) {
-            (Hunk::AddFile { contents, .. }, _) => ApplyPatchFileChange::Add { content: contents },
+        let change = match (hunk, candidate) {
+            (Hunk::AddFile { contents, .. }, _) => ApplyPatchFileChange::Add { content: contents.clone() },
             (Hunk::DeleteFile { .. }, Some(prepared)) => ApplyPatchFileChange::Delete {
-                content: prepared.original_contents,
+                content: prepared.original_contents.clone(),
             },
-            (Hunk::UpdateFile { move_path, .. }, Some(mut prepared)) => {
-                let first = crate::first_update(&previous_updates, index);
-                if first != index {
-                    if let Some((first_path, source)) = first_updates.get(&first) {
-                        path = PathUri::clone(first_path);
-                        prepared.original_contents = String::clone(source);
+            (Hunk::UpdateFile { move_path, .. }, Some(prepared)) => {
+                let first = roots[index];
+                // Preflight validated every intermediate result. Keep its
+                // snapshot for application, but clone only the final preview.
+                if has_successor[index] {
+                    if first == index {
+                        first_updates.insert(index, (path, &prepared.original_contents));
                     }
-                } else if previous_updates.contains(&Some(index)) {
-                    first_updates.insert(index, (path.clone(), prepared.original_contents.clone()));
+                    continue;
                 }
-                // Preflight validated every intermediate result. Only the last
-                // result is observable, so do not render discarded previews.
+                let mut prepared = prepared.clone();
+                if first != index
+                    && let Some((first_path, source)) = first_updates.remove(&first)
+                {
+                    path = first_path;
+                    prepared.original_contents = source.clone();
+                }
                 updates.insert(
                     path,
                     (
                         prepared,
                         move_path
+                            .as_ref()
                             .map(|path| effective_cwd.join(&path.to_string_lossy()))
                             .transpose()?,
                     ),
@@ -316,6 +347,10 @@ async fn try_verify_apply_patch_args(
     Ok(ApplyPatchAction {
         changes,
         destination_preimages,
+        prepared,
+        prepared_hunks: hunks,
+        prepared_guards: revision_guards,
+        prepared_request_sha256: crate::prepared_request_sha256(&patch, &effective_cwd),
         patch,
         cwd: effective_cwd,
     })
@@ -330,9 +365,22 @@ pub(crate) async fn validate_mutation_endpoints(
     fs: &dyn ExecutorFileSystem,
     sandbox: Option<&codex_exec_server::FileSystemSandboxContext>,
 ) -> Result<Vec<Option<usize>>, ApplyPatchError> {
+    resolve_mutation_endpoints(hunks, cwd, fs, sandbox, &|| false).await
+        .map(|(previous_updates, _)| previous_updates)
+}
+
+pub(crate) async fn resolve_mutation_endpoints(
+    hunks: &[Hunk],
+    cwd: &PathUri,
+    fs: &dyn ExecutorFileSystem,
+    sandbox: Option<&codex_exec_server::FileSystemSandboxContext>,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<(Vec<Option<usize>>, HashMap<PathUri, String>), ApplyPatchError> {
+    let mut resolved: HashMap<PathUri, String> = HashMap::new();
     let mut mutation_endpoints = HashMap::new();
     let mut previous_updates = vec![None; hunks.len()];
     for (hunk_index, hunk) in hunks.iter().enumerate() {
+        crate::check_patch_cancelled(is_cancelled)?;
         if hunk.has_exact_anchor()
             && (!fs.uses_host_native_paths()
                 || matches!(hunk, Hunk::UpdateFile { move_path: Some(_), .. }))
@@ -362,7 +410,15 @@ pub(crate) async fn validate_mutation_endpoints(
                 || chunk.change_context.as_deref()
                 .is_some_and(|context| context.starts_with(crate::counted_replace::PREFIX))));
         for path in std::iter::once(source_path).chain(move_path) {
-            let identity = mutation_endpoint_identity(fs, &path, sandbox).await?;
+            crate::check_patch_cancelled(is_cancelled)?;
+            let identity = match resolved.get(&path) {
+                Some(identity) => identity.clone(),
+                None => {
+                    let identity = mutation_endpoint_identity(fs, &path, sandbox).await?;
+                    resolved.insert(path.clone(), identity.clone());
+                    identity
+                }
+            };
             if let Some((previous_path, previous_hunk, previous_in_place, previous_snapshot_guarded)) =
                 mutation_endpoints.insert(identity, (path.clone(), hunk_index + 1, in_place, snapshot_guarded))
             {
@@ -388,7 +444,7 @@ pub(crate) async fn validate_mutation_endpoints(
         }
     }
 
-    Ok(previous_updates)
+    Ok((previous_updates, resolved))
 }
 
 /// Resolve existing endpoints through links and resolve the closest existing
@@ -517,6 +573,97 @@ async fn resolve_endpoint_identity(
     Ok(resolved.to_string())
 }
 
+#[derive(Clone, Copy)]
+enum CdQuote {
+    Unquoted,
+    Single,
+    Double,
+}
+
+fn decode_cd_path(shell: PatchShell, quote: CdQuote, path: &str) -> Option<String> {
+    let result = if matches!(quote, CdQuote::Single) {
+        path.to_owned()
+    } else if !matches!(shell, PatchShell::Posix) {
+        // The non-POSIX compatibility wrappers use native paths: a Windows
+        // backslash is not a POSIX escape. Decline expressions instead.
+        let is_expression = match shell {
+            PatchShell::PowerShell => path.contains(['$', '`']),
+            PatchShell::Cmd => path.contains(['%', '^', '!']),
+            PatchShell::Posix => false,
+        };
+        if is_expression
+            || (matches!(quote, CdQuote::Unquoted) && path.contains([' ', '\t', '\r', '\n']))
+        {
+            return None;
+        }
+        path.to_owned()
+    } else {
+        let mut decoded = String::with_capacity(path.len());
+        let mut chars = path.chars();
+        let unquoted = matches!(quote, CdQuote::Unquoted);
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => {
+                    let next = chars.next()?;
+                    if next == '\n' {
+                        continue;
+                    }
+                    if !unquoted && !matches!(next, '\\' | '"' | '$' | '`') {
+                        decoded.push('\\');
+                    }
+                    decoded.push(next);
+                }
+                '$' | '`' => return None,
+                '~' if unquoted && decoded.is_empty() => return None,
+                '*' | '?' | '[' | '{' | ' ' | '\t' | '\r' | '\n' | '\'' | '"' if unquoted => {
+                    return None;
+                }
+                _ => decoded.push(ch),
+            }
+        }
+        decoded
+    };
+    // Neither a home-directory request nor a directory-stack/option argument
+    // is a literal path that can safely be resolved without running the shell.
+    (!result.is_empty() && !result.starts_with('-') && !result.contains('\0')).then_some(result)
+}
+
+fn heredoc_delimiter(delimiter: &str) -> Option<(&str, bool)> {
+    // Restrict forms to complete, simple tokens whose quote removal agrees
+    // with Tree-sitter's approximate Bash heredoc delimiter scanner.
+    for quote in ['\'', '"'] {
+        if let Some(inner) = delimiter
+            .strip_prefix(quote)
+            .and_then(|inner| inner.strip_suffix(quote))
+        {
+            return (!inner.is_empty() && !inner.contains([quote, '\\', '\r', '\n', '\0']))
+                .then_some((inner, true));
+        }
+    }
+    let (word, escaped) = delimiter
+        .strip_prefix('\\')
+        .map_or((delimiter, false), |word| (word, true));
+    if word.is_empty()
+        || !word
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+    {
+        return None;
+    }
+    Some((word, escaped))
+}
+
+fn heredoc_body_is_literal(body: &str) -> bool {
+    // Unquoted Bash heredocs perform parameter/command/arithmetic expansion
+    // and remove certain backslashes, including line continuations.
+    !body.contains(['$', '`'])
+        && !body
+            .as_bytes()
+            .windows(2)
+            .any(|pair| pair[0] == b'\\' && matches!(pair[1], b'\\' | b'\n'))
+        && !body.ends_with('\\')
+}
+
 /// Models sometimes emit a POSIX heredoc for PowerShell or cmd.exe too. The
 /// strict whole-script Bash forms below are accepted for each supported wrapper.
 ///
@@ -532,6 +679,7 @@ async fn resolve_endpoint_identity(
 ///   heredoc‑redirected statement is the only top‑level statement.
 /// - The connector between `cd` and `apply_patch` must be `&&` (not `|` or `||`).
 /// - Exactly one literal path argument is allowed for `cd`, optionally quoted.
+/// - Unquoted heredocs are accepted only when their body needs no expansion.
 /// - The apply command is validated in‑query via `#any-of?` to allow `apply_patch`
 ///   or `applypatch`.
 /// - Preceding or trailing commands (e.g., `echo ...;` or `... && echo done`) do not match.
@@ -540,11 +688,12 @@ async fn resolve_endpoint_identity(
 /// `(heredoc_body, None)` for the direct form. Errors are returned if the script
 /// cannot be parsed or does not match the allowed patterns.
 fn extract_apply_patch_from_bash(
+    shell: PatchShell,
     src: &str,
-) -> std::result::Result<(String, Option<String>), ExtractHeredocError> {
+) -> std::result::Result<(Cow<'_, str>, Option<String>), ExtractHeredocError> {
     // Both accepted AST forms contain a literal command name. Reject ordinary
     // shell scripts before allocating a parser, including patch-scope probes.
-    if !APPLY_PATCH_COMMANDS.iter().any(|name| src.contains(name)) {
+    if !src.contains("<<") || !APPLY_PATCH_COMMANDS.iter().any(|name| src.contains(name)) {
         return Err(ExtractHeredocError::CommandDidNotStartWithApplyPatch);
     }
     // This function uses a Tree-sitter query to recognize one of two
@@ -581,9 +730,10 @@ fn extract_apply_patch_from_bash(
                             name: (command_name (word) @apply_name) .)
                     (#any-of? @apply_name "apply_patch" "applypatch")
                     redirect: (heredoc_redirect
-                                . (heredoc_start)
+                                ["<<" "<<-"] @heredoc_operator
+                                . (heredoc_start) @heredoc_start
                                 . (heredoc_body) @heredoc
-                                . (heredoc_end)
+                                . (heredoc_end) @heredoc_end
                                 .))
                 .)
 
@@ -594,8 +744,8 @@ fn extract_apply_patch_from_bash(
                             . (command
                                 name: (command_name (word) @cd_name) .
                                 argument: [
-                                  (word) @cd_path
-                                  (string . (string_content) @cd_path .)
+                                  (word) @cd_word
+                                  (string . (string_content) .) @cd_double_string
                                   (raw_string) @cd_raw_string
                                 ] .)
                             "&&"
@@ -605,9 +755,10 @@ fn extract_apply_patch_from_bash(
                     (#eq? @cd_name "cd")
                     (#any-of? @apply_name "apply_patch" "applypatch")
                     redirect: (heredoc_redirect
-                                . (heredoc_start)
+                                ["<<" "<<-"] @heredoc_operator
+                                . (heredoc_start) @heredoc_start
                                 . (heredoc_body) @heredoc
-                                . (heredoc_end)
+                                . (heredoc_end) @heredoc_end
                                 .))
                 .)
             "#,
@@ -633,45 +784,77 @@ fn extract_apply_patch_from_bash(
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(&APPLY_PATCH_QUERY, root, bytes);
     while let Some(m) = matches.next() {
-        let mut heredoc_text: Option<String> = None;
-        let mut cd_path: Option<String> = None;
+        let mut heredoc = None;
+        let mut delimiter = None;
+        let mut end_byte = None;
+        let mut strip_tabs = false;
+        let mut cd_path = None;
 
         for capture in m.captures() {
             let name = APPLY_PATCH_QUERY.capture_names()[capture.index as usize];
+            let captured = || {
+                capture
+                    .node
+                    .utf8_text(bytes)
+                    .map_err(ExtractHeredocError::HeredocNotUtf8)
+            };
             match name {
-                "heredoc" => {
-                    let text = capture
-                        .node
-                        .utf8_text(bytes)
-                        .map_err(ExtractHeredocError::HeredocNotUtf8)?
-                        .trim_end_matches('\n')
-                        .to_string();
-                    heredoc_text = Some(text);
-                }
-                "cd_path" => {
-                    let text = capture
-                        .node
-                        .utf8_text(bytes)
-                        .map_err(ExtractHeredocError::HeredocNotUtf8)?
-                        .to_string();
-                    cd_path = Some(text);
-                }
-                "cd_raw_string" => {
-                    let raw = capture
-                        .node
-                        .utf8_text(bytes)
-                        .map_err(ExtractHeredocError::HeredocNotUtf8)?;
-                    let trimmed = raw
-                        .strip_prefix('\'')
-                        .and_then(|s| s.strip_suffix('\''))
-                        .unwrap_or(raw);
-                    cd_path = Some(trimmed.to_string());
+                "heredoc" => heredoc = Some(captured()?),
+                "heredoc_start" => delimiter = Some(captured()?),
+                "heredoc_end" => end_byte = Some(capture.node.start_byte()),
+                "heredoc_operator" => strip_tabs = captured()? == "<<-",
+                "cd_word" | "cd_double_string" | "cd_raw_string" => {
+                    let text = captured()?;
+                    let (quote, path) = match name {
+                        "cd_word" => (CdQuote::Unquoted, Some(text)),
+                        "cd_double_string" => (
+                            CdQuote::Double,
+                            text.strip_prefix('"').and_then(|s| s.strip_suffix('"')),
+                        ),
+                        _ => (
+                            CdQuote::Single,
+                            text.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')),
+                        ),
+                    };
+                    let Some(path) = path.and_then(|path| decode_cd_path(shell, quote, path)) else {
+                        return Err(ExtractHeredocError::CommandDidNotStartWithApplyPatch);
+                    };
+                    cd_path = Some(path);
                 }
                 _ => {}
             }
         }
 
-        if let Some(heredoc) = heredoc_text {
+        if let (Some(heredoc), Some(end_byte)) = (heredoc, end_byte) {
+            let Some((delimiter, quoted)) = delimiter.and_then(heredoc_delimiter) else {
+                continue;
+            };
+            // The Bash scanner can report a delimiter prefix or consume
+            // indentation beyond tabs. Require an exact shell delimiter line.
+            let line_start = src[..end_byte].rfind('\n').map_or(0, |index| index + 1);
+            let mut closing = src[line_start..].split('\n').next().unwrap_or_default();
+            if !matches!(shell, PatchShell::Posix) {
+                closing = closing.strip_suffix('\r').unwrap_or(closing);
+            }
+            if strip_tabs {
+                closing = closing.trim_start_matches('\t');
+            }
+            if closing != delimiter || (!quoted && !heredoc_body_is_literal(heredoc)) {
+                continue;
+            }
+            let heredoc = heredoc.trim_end_matches('\n');
+            let heredoc = if strip_tabs
+                && heredoc.len() <= MAX_PATCH_INPUT_BYTES
+                && heredoc.split('\n').any(|line| line.starts_with('\t'))
+            {
+                let mut normalized = String::with_capacity(heredoc.len());
+                for line in heredoc.split_inclusive('\n') {
+                    normalized.push_str(line.trim_start_matches('\t'));
+                }
+                Cow::Owned(normalized)
+            } else {
+                Cow::Borrowed(heredoc)
+            };
             return Ok((heredoc, cd_path));
         }
     }

@@ -102,7 +102,7 @@
           "type": "object"
         },
         "grantRoot": {
-          "description": "When set, the agent is asking the user to allow writes under this root for the remainder of the session (unclear if this is honored today).",
+          "description": "Legacy hint retained for compatibility. Approving a patch does not grant directory-wide write access under this root.",
           "type": [
             "string",
             "null"
@@ -3228,10 +3228,11 @@
           ]
         },
         "availableDecisions": {
-          "description": "Ordered list of decisions the client may present for this prompt.",
+          "description": "Ordered list of decisions the client may present for this prompt. If supplied, it must contain at least one decision. Omission or null retains legacy defaults; an empty list must never imply approval.",
           "items": {
             "$ref": "#/definitions/CommandExecutionApprovalDecision"
           },
+          "minItems": 1,
           "type": [
             "array",
             "null"
@@ -3543,7 +3544,7 @@
           "type": "string"
         },
         {
-          "description": "User approved the file changes and future changes to the same files should run without prompting.",
+          "description": "User approved these file changes and allows reuse for the same files in the same session and approval scope. This does not grant access to a directory.",
           "enum": [
             "acceptForSession"
           ],
@@ -3569,7 +3570,7 @@
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
         "grantRoot": {
-          "description": "[UNSTABLE] When set, the agent is asking the user to allow writes under this root for the remainder of the session (unclear if this is honored today).",
+          "description": "Legacy root hint. Current patch approvals do not grant directory-wide writes; `acceptForSession` applies only to the approved files.",
           "type": [
             "string",
             "null"
@@ -3619,6 +3620,17 @@
       "title": "FileChangeRequestApprovalResponse",
       "type": "object"
     },
+    "FuzzyFileSearchIncompletenessReason": {
+      "enum": [
+        "walkLimit",
+        "traversalError",
+        "ignoreFileError",
+        "unsupportedPath",
+        "cancelled",
+        "skippedEmptyQuery"
+      ],
+      "type": "string"
+    },
     "FuzzyFileSearchMatchType": {
       "enum": [
         "file",
@@ -3659,6 +3671,16 @@
             "$ref": "#/definitions/FuzzyFileSearchResult"
           },
           "type": "array"
+        },
+        "incompletenessReasons": {
+          "description": "Known reasons for an incomplete terminal result. If walkComplete is false and reasons are absent, the cause is unknown.",
+          "items": {
+            "$ref": "#/definitions/FuzzyFileSearchIncompletenessReason"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         },
         "scannedFileCount": {
           "default": 0,
@@ -3735,6 +3757,13 @@
         "query": {
           "type": "string"
         },
+        "queryId": {
+          "description": "Echoes the queryId of the originating update, when supplied.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "results": {
           "anyOf": [
             {
@@ -3806,6 +3835,13 @@
         "query": {
           "type": "string"
         },
+        "queryId": {
+          "description": "Optional client-chosen ID, unique per update within this session. Use it to correlate progress and completion even when query text repeats.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "sessionId": {
           "type": "string"
         }
@@ -3824,6 +3860,7 @@
     },
     "FuzzyFileSearchSessionUpdatedNotification": {
       "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "Best-effort progress for the current query. Counts can change without a new progress notification if the files and completeness have not changed. Use `fuzzyFileSearch/sessionCompleted` for termination and final results.",
       "properties": {
         "files": {
           "items": {
@@ -3833,6 +3870,13 @@
         },
         "query": {
           "type": "string"
+        },
+        "queryId": {
+          "description": "Echoes the queryId of the originating update, when supplied.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "scannedFileCount": {
           "default": 0,
@@ -3922,7 +3966,7 @@
           "type": "boolean"
         },
         "stdioReattach": {
-          "description": "Opt into a replacement connection when the server retires this stdio connection because its output backlog cannot be admitted. The server then writes one `transport/stdioConnectionRetired` notification and serves a new connection on the same pipes, which must `initialize` again. Without it the retired connection only closes. Ignored on other transports.",
+          "description": "Opt into a replacement connection when the server retires this stdio connection because its output backlog cannot be admitted. The server then writes one `transport/stdioConnectionRetired` control frame (see `StdioConnectionRetiredNotification`). Parse it before application notifications, discard any interrupted line, and `initialize` again on the same pipes. Without opt-in the connection only closes. Ignored on other transports.",
           "type": "boolean"
         }
       },
@@ -4254,16 +4298,10 @@
           ]
         },
         "description": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "title": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "type": {
           "$ref": "#/definitions/McpElicitationBooleanType"
@@ -4319,10 +4357,7 @@
           ]
         },
         "description": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "enum": {
           "items": {
@@ -4340,10 +4375,7 @@
           ]
         },
         "title": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "type": {
           "$ref": "#/definitions/McpElicitationStringType"
@@ -4375,28 +4407,16 @@
           ]
         },
         "description": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "maximum": {
-          "type": [
-            "number",
-            "null"
-          ]
+          "type": "number"
         },
         "minimum": {
-          "type": [
-            "number",
-            "null"
-          ]
+          "type": "number"
         },
         "title": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "type": {
           "$ref": "#/definitions/McpElicitationNumberType"
@@ -4441,10 +4461,10 @@
       "description": "Typed form schema for MCP `elicitation/create` requests.\n\nThis matches the `requestedSchema` shape from the MCP 2025-11-25 `ElicitRequestFormParams` schema.",
       "properties": {
         "$schema": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
         },
         "properties": {
           "additionalProperties": {
@@ -4456,10 +4476,11 @@
           "items": {
             "type": "string"
           },
-          "type": [
-            "array",
-            "null"
-          ]
+          "type": "array",
+          "uniqueItems": true
+        },
+        "title": {
+          "type": "string"
         },
         "type": {
           "$ref": "#/definitions/McpElicitationObjectType"
@@ -4500,42 +4521,23 @@
           ]
         },
         "description": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "format": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/McpElicitationStringFormat"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "$ref": "#/definitions/McpElicitationStringFormat"
         },
         "maxLength": {
           "format": "uint32",
           "minimum": 0.0,
-          "type": [
-            "integer",
-            "null"
-          ]
+          "type": "integer"
         },
         "minLength": {
           "format": "uint32",
           "minimum": 0.0,
-          "type": [
-            "integer",
-            "null"
-          ]
+          "type": "integer"
         },
         "title": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "type": {
           "$ref": "#/definitions/McpElicitationStringType"
@@ -4561,6 +4563,7 @@
               "items": {
                 "$ref": "#/definitions/McpElicitationConstOption"
               },
+              "minItems": 1,
               "type": "array"
             }
           },
@@ -4577,6 +4580,7 @@
               "items": {
                 "$ref": "#/definitions/McpElicitationConstOption"
               },
+              "minItems": 1,
               "type": "array"
             }
           },
@@ -4601,10 +4605,7 @@
           ]
         },
         "description": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "items": {
           "$ref": "#/definitions/McpElicitationTitledEnumItems"
@@ -4612,24 +4613,15 @@
         "maxItems": {
           "format": "uint64",
           "minimum": 0.0,
-          "type": [
-            "integer",
-            "null"
-          ]
+          "type": "integer"
         },
         "minItems": {
           "format": "uint64",
           "minimum": 0.0,
-          "type": [
-            "integer",
-            "null"
-          ]
+          "type": "integer"
         },
         "title": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "type": {
           "$ref": "#/definitions/McpElicitationArrayType"
@@ -4651,22 +4643,17 @@
           ]
         },
         "description": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "oneOf": {
           "items": {
             "$ref": "#/definitions/McpElicitationConstOption"
           },
+          "minItems": 1,
           "type": "array"
         },
         "title": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "type": {
           "$ref": "#/definitions/McpElicitationStringType"
@@ -4710,10 +4697,7 @@
           ]
         },
         "description": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "items": {
           "$ref": "#/definitions/McpElicitationUntitledEnumItems"
@@ -4721,24 +4705,15 @@
         "maxItems": {
           "format": "uint64",
           "minimum": 0.0,
-          "type": [
-            "integer",
-            "null"
-          ]
+          "type": "integer"
         },
         "minItems": {
           "format": "uint64",
           "minimum": 0.0,
-          "type": [
-            "integer",
-            "null"
-          ]
+          "type": "integer"
         },
         "title": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "type": {
           "$ref": "#/definitions/McpElicitationArrayType"
@@ -4760,10 +4735,7 @@
           ]
         },
         "description": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "enum": {
           "items": {
@@ -4772,10 +4744,7 @@
           "type": "array"
         },
         "title": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "type": {
           "$ref": "#/definitions/McpElicitationStringType"
@@ -6815,6 +6784,47 @@
       ],
       "type": "object"
     },
+    "StdioConnectionRetiredNotification": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "Stdio transport control frame, sent only after a negotiated connection is retired. Parse it separately from application notifications and initialize again on the same pipes.",
+      "oneOf": [
+        {
+          "properties": {
+            "method": {
+              "enum": [
+                "transport/stdioConnectionRetired"
+              ],
+              "title": "Transport/stdioConnectionRetiredStdioConnectionRetiredNotificationMethod",
+              "type": "string"
+            },
+            "params": {
+              "properties": {
+                "reason": {
+                  "$ref": "#/definitions/StdioConnectionRetiredReason"
+                }
+              },
+              "required": [
+                "reason"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "title": "Transport/stdioConnectionRetiredStdioConnectionRetiredNotification",
+          "type": "object"
+        }
+      ],
+      "title": "StdioConnectionRetiredNotification"
+    },
+    "StdioConnectionRetiredReason": {
+      "enum": [
+        "outputBacklog"
+      ],
+      "type": "string"
+    },
     "ToolRequestUserInputAnswer": {
       "description": "Captures a user's answer to a request_user_input question.",
       "properties": {
@@ -6877,6 +6887,7 @@
           "type": "string"
         },
         "questions": {
+          "description": "Question IDs must be unique within this request: each ID has one entry in the response's `answers` map.",
           "items": {
             "$ref": "#/definitions/ToolRequestUserInputQuestion"
           },
@@ -8226,6 +8237,7 @@
             "items": {
               "type": "string"
             },
+            "maxItems": 100,
             "type": "array"
           },
           "includeTools": {
@@ -9122,6 +9134,174 @@
       },
       "CommandExecParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
+        "allOf": [
+          {
+            "if": {
+              "anyOf": [
+                {
+                  "properties": {
+                    "tty": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "tty"
+                  ],
+                  "title": "Ttyv2::CommandExecParams"
+                },
+                {
+                  "properties": {
+                    "streamStdin": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "streamStdin"
+                  ],
+                  "title": "StreamStdinv2::CommandExecParams"
+                },
+                {
+                  "properties": {
+                    "streamStdoutStderr": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "streamStdoutStderr"
+                  ],
+                  "title": "StreamStdoutStderrv2::CommandExecParams"
+                },
+                {
+                  "properties": {
+                    "disableTimeout": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "disableTimeout"
+                  ],
+                  "title": "DisableTimeoutv2::CommandExecParams"
+                }
+              ]
+            },
+            "then": {
+              "properties": {
+                "processId": {
+                  "not": {
+                    "type": "null"
+                  }
+                }
+              },
+              "required": [
+                "processId"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "disableTimeout": {
+                  "const": true
+                }
+              },
+              "required": [
+                "disableTimeout"
+              ]
+            },
+            "then": {
+              "not": {
+                "properties": {
+                  "timeoutMs": {
+                    "not": {
+                      "type": "null"
+                    }
+                  }
+                },
+                "required": [
+                  "timeoutMs"
+                ]
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "disableOutputCap": {
+                  "const": true
+                }
+              },
+              "required": [
+                "disableOutputCap"
+              ]
+            },
+            "then": {
+              "not": {
+                "properties": {
+                  "outputBytesCap": {
+                    "not": {
+                      "type": "null"
+                    }
+                  }
+                },
+                "required": [
+                  "outputBytesCap"
+                ]
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "size": {
+                  "not": {
+                    "type": "null"
+                  }
+                }
+              },
+              "required": [
+                "size"
+              ]
+            },
+            "then": {
+              "properties": {
+                "tty": {
+                  "const": true
+                }
+              },
+              "required": [
+                "tty"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "permissionProfile": {
+                  "not": {
+                    "type": "null"
+                  }
+                }
+              },
+              "required": [
+                "permissionProfile"
+              ]
+            },
+            "then": {
+              "not": {
+                "properties": {
+                  "sandboxPolicy": {
+                    "not": {
+                      "type": "null"
+                    }
+                  }
+                },
+                "required": [
+                  "sandboxPolicy"
+                ]
+              }
+            }
+          }
+        ],
         "description": "Run a standalone command (argv vector) in the server sandbox without creating a thread or turn.\n\nThe final `command/exec` response is deferred until the process exits and is sent only after all `command/exec/outputDelta` notifications for that connection have been emitted.",
         "properties": {
           "command": {
@@ -9129,6 +9309,7 @@
             "items": {
               "type": "string"
             },
+            "minItems": 1,
             "type": "array"
           },
           "cwd": {
@@ -9143,7 +9324,7 @@
             "type": "boolean"
           },
           "disableTimeout": {
-            "description": "Disable the timeout entirely for this request.\n\nCannot be combined with `timeoutMs`.",
+            "description": "Disable the timeout entirely for this request.\n\nRequires a client-supplied `processId` so the command can be terminated. Cannot be combined with `timeoutMs`.",
             "type": "boolean"
           },
           "env": {
@@ -9176,7 +9357,7 @@
             ]
           },
           "processId": {
-            "description": "Optional client-supplied, connection-scoped process id.\n\nRequired for `tty`, `streamStdin`, `streamStdoutStderr`, and follow-up `command/exec/write`, `command/exec/resize`, and `command/exec/terminate` calls. When omitted, buffered execution gets an internal id that is not exposed to the client.",
+            "description": "Optional client-supplied, connection-scoped process id.\n\nRequired for `tty`, `streamStdin`, `streamStdoutStderr`, `disableTimeout`, and follow-up `command/exec/write`, `command/exec/resize`, and `command/exec/terminate` calls. When omitted, buffered execution gets an internal id that is not exposed to the client.",
             "type": [
               "string",
               "null"
@@ -9348,7 +9529,7 @@
         "description": "Write stdin bytes to a running `command/exec` session, close stdin, or both.",
         "properties": {
           "closeStdin": {
-            "description": "Close input after queued bytes. Unix PTYs drain accepted input and return an error because terminal input cannot be half-closed reliably. No terminal-control bytes are synthesized; use pipe stdin for EOF.",
+            "description": "Close pipe stdin after queued bytes. PTYs reject requests with this flag before accepting any bytes from the same request, even when `deltaBase64` is set. No terminal-control bytes are synthesized.",
             "type": "boolean"
           },
           "deltaBase64": {
@@ -10781,7 +10962,18 @@
               "description": {
                 "type": "string"
               },
-              "inputSchema": true,
+              "inputSchema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "const": true
+                  }
+                ],
+                "description": "JSON Schema object describing the function's arguments. The legacy `true` spelling is accepted and normalized like an empty object."
+              },
               "name": {
                 "type": "string"
               },
@@ -10814,7 +11006,18 @@
               "description": {
                 "type": "string"
               },
-              "inputSchema": true,
+              "inputSchema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "const": true
+                  }
+                ],
+                "description": "JSON Schema object describing the function's arguments. The legacy `true` spelling is accepted and normalized like an empty object."
+              },
               "name": {
                 "type": "string"
               },
@@ -13051,6 +13254,7 @@
       "ImageGenerationUsage": {
         "properties": {
           "inputTokens": {
+            "description": "Total image-model input tokens, not an uncached count. The cached/uncached split is unknown.",
             "format": "uint64",
             "minimum": 0.0,
             "type": [
@@ -13131,6 +13335,51 @@
         },
         "type": "object"
       },
+      "InjectedAdditionalTools": {
+        "oneOf": [
+          {
+            "properties": {
+              "id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "role": {
+                "type": "string"
+              },
+              "tools": {
+                "items": true,
+                "type": "array"
+              },
+              "type": {
+                "enum": [
+                  "additional_tools"
+                ],
+                "title": "AdditionalToolsInjectedAdditionalToolsType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "role",
+              "tools",
+              "type"
+            ],
+            "title": "AdditionalToolsInjectedAdditionalTools",
+            "type": "object"
+          }
+        ]
+      },
+      "InjectedResponseItem": {
+        "anyOf": [
+          {
+            "$ref": "#/definitions/v2/ResponseItem"
+          },
+          {
+            "$ref": "#/definitions/v2/InjectedAdditionalTools"
+          }
+        ]
+      },
       "InputModality": {
         "description": "Canonical user-input modality tags advertised by a model.",
         "oneOf": [
@@ -13200,7 +13449,26 @@
             "type": "integer"
           },
           "item": {
-            "$ref": "#/definitions/v2/ThreadItem"
+            "allOf": [
+              {
+                "$ref": "#/definitions/v2/ThreadItem"
+              }
+            ],
+            "description": "MCP calls in this event have reached a terminal status.",
+            "not": {
+              "properties": {
+                "status": {
+                  "const": "inProgress"
+                },
+                "type": {
+                  "const": "mcpToolCall"
+                }
+              },
+              "required": [
+                "status",
+                "type"
+              ]
+            }
           },
           "threadId": {
             "type": "string"
@@ -14172,15 +14440,27 @@
       },
       "McpServerStatus": {
         "properties": {
+          "authError": {
+            "description": "Nonfatal auth check failure; the status could not be determined.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "authStatus": {
-            "$ref": "#/definitions/v2/McpAuthStatus"
+            "allOf": [
+              {
+                "$ref": "#/definitions/v2/McpAuthStatus"
+              }
+            ],
+            "description": "When `authError` is present, this value is a compatibility fallback, not a confirmed status."
           },
           "name": {
             "type": "string"
           },
           "resourceErrors": {
             "default": [],
-            "description": "Resource discovery errors for this server. Nonempty means its resource inventory is incomplete.",
+            "description": "Resource discovery or conversion errors. Nonempty means this server's resource inventory is incomplete.",
             "items": {
               "type": "string"
             },
@@ -14206,6 +14486,16 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "toolErrors": {
+            "description": "Local conversion errors for this server's tool inventory, if any.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
             ]
           },
           "tools": {
@@ -19120,12 +19410,34 @@
       },
       "SkillsConfigWriteParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Supply exactly one non-null selector. The unused selector may be omitted or null.\nA name is trimmed and must not be blank.",
+        "else": {
+          "properties": {
+            "name": {
+              "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
+          ]
+        },
+        "if": {
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ]
+        },
         "properties": {
           "enabled": {
             "type": "boolean"
           },
           "name": {
-            "description": "Name-based selector.",
+            "description": "Name-based selector. Must not be blank after trimming; omit or set to null when selecting by path.",
             "type": [
               "string",
               "null"
@@ -19140,12 +19452,19 @@
                 "type": "null"
               }
             ],
-            "description": "Path-based selector."
+            "description": "Path-based selector. Omit or set to null when selecting by name."
           }
         },
         "required": [
           "enabled"
         ],
+        "then": {
+          "properties": {
+            "name": {
+              "type": "null"
+            }
+          }
+        },
         "title": "SkillsConfigWriteParams",
         "type": "object"
       },
@@ -19581,6 +19900,15 @@
               }
             ],
             "description": "Optional Git metadata captured when the thread was created."
+          },
+          "historyMode": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/v2/ThreadHistoryMode"
+              }
+            ],
+            "default": "legacy",
+            "description": "Persisted thread history contract selected when this thread was created. Older servers may omit this field; the compatibility default is `legacy`."
           },
           "id": {
             "description": "Identifier for this thread. Codex-generated thread IDs are UUIDv7.",
@@ -20253,7 +20581,7 @@
             "type": "boolean"
           },
           "threadId": {
-            "description": "Thread on which a connection-owned out-of-band elicitation lease should be acquired.",
+            "description": "Thread on which a connection-owned out-of-band elicitation lease should be acquired. A new request acquires a distinct lease. If the result cannot be recovered, close the logical connection to release its leases before trying again.",
             "type": "string"
           }
         },
@@ -20293,8 +20621,11 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
           "items": {
-            "description": "Raw Responses API items to append to the thread's model-visible history.",
-            "items": true,
+            "description": "Supported Responses API items to append to the thread's model-visible history. Submitting the same items in a new request appends them again. Do not retry blindly when the first request may have committed.",
+            "items": {
+              "$ref": "#/definitions/v2/InjectedResponseItem"
+            },
+            "minItems": 1,
             "type": "array"
           },
           "threadId": {
@@ -21062,6 +21393,7 @@
                 "description": "Separate image-model receipt; never add these tokens to text inference."
               },
               "result": {
+                "description": "Inline image data as base64, including when the consumer cannot open the saved path.",
                 "type": [
                   "string",
                   "null"
@@ -21081,7 +21413,8 @@
                   {
                     "type": "null"
                   }
-                ]
+                ],
+                "description": "Path on the Codex host, which remote consumers may not be able to open."
               },
               "status": {
                 "type": "string"
@@ -22226,6 +22559,18 @@
           "cwd": {
             "$ref": "#/definitions/v2/AbsolutePathBuf"
           },
+          "initialTurnsPage": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/TurnsPage"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "`thread/turns/list` page returned when requested by `initialTurnsPage`."
+          },
           "instructionSources": {
             "default": [],
             "description": "Environment-native paths to instruction source files currently loaded for this thread.",
@@ -22296,7 +22641,7 @@
           "numTurns": {
             "description": "The number of turns to drop from the end of the thread. Must be >= 1.\n\nThis only modifies the thread's history and does not revert local file changes that have been made by the agent. Clients are responsible for reverting these changes.",
             "format": "uint32",
-            "minimum": 0.0,
+            "minimum": 1.0,
             "type": "integer"
           },
           "threadId": {
@@ -23625,7 +23970,22 @@
             ]
           },
           "turn": {
-            "$ref": "#/definitions/v2/Turn"
+            "allOf": [
+              {
+                "$ref": "#/definitions/v2/Turn"
+              }
+            ],
+            "description": "A terminal snapshot, never a turn with status `inProgress`.",
+            "not": {
+              "properties": {
+                "status": {
+                  "const": "inProgress"
+                }
+              },
+              "required": [
+                "status"
+              ]
+            }
           }
         },
         "required": [
@@ -24148,7 +24508,12 @@
             ]
           },
           "outputSchema": {
-            "description": "Optional JSON Schema used to constrain the final assistant message for this turn."
+            "additionalProperties": true,
+            "description": "Optional JSON Schema object used to constrain the final assistant message for this turn. Omit it or set it to null to leave the answer unconstrained.",
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "permissionProfile": {
             "anyOf": [
@@ -24521,6 +24886,14 @@
             "type": "integer"
           },
           "measurementEvidence": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/TurnTimingMeasurementEvidenceSchema"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "description": "Versioned identity-backed output/context evidence and explicit request classifications. Absence is legacy unknown, never a measured zero."
           },
           "milestones": {
@@ -24574,6 +24947,14 @@
             "description": "Provider usage observed on generations with no recorded progress kinds and unchanged relevant state. A changed next action alone is not progress under this predicate; useful inference or diagnosis may still occur. Final-answer publication is excluded. This observational diagnostic is neither measured avoidable savings nor authority to stop a turn."
           },
           "performanceObservations": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/TurnTimingPerformanceObservationsSchema"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "description": "Same-clock native transport/connection observations and current-process resource accounting. Missing endpoints remain unknown. Explicit runner cohort labels do not independently certify matched workloads."
           },
           "preFirstModelOutput": {
@@ -24590,6 +24971,14 @@
             "type": "boolean"
           },
           "recoveryTelemetry": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/TurnTimingRecoveryTelemetrySchema"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "description": "Versioned physical-attempt capture and referenced recovery attribution."
           },
           "schemaVersion": {
@@ -25695,6 +26084,84 @@
         ],
         "type": "object"
       },
+      "TurnTimingEvidenceIdentitySchema": {
+        "properties": {
+          "session": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "turn": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "turn"
+        ],
+        "type": "object"
+      },
+      "TurnTimingEvidenceInventorySchema_for_Map_of_AnyValue": {
+        "properties": {
+          "actualCount": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "complete": {
+            "type": "boolean"
+          },
+          "rows": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "actualCount",
+          "complete",
+          "rows"
+        ],
+        "type": "object"
+      },
+      "TurnTimingEvidenceInventorySchema_for_TurnTimingEvidenceRequestSchema": {
+        "properties": {
+          "actualCount": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "complete": {
+            "type": "boolean"
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/definitions/v2/TurnTimingEvidenceRequestSchema"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "actualCount",
+          "complete",
+          "rows"
+        ],
+        "type": "object"
+      },
+      "TurnTimingEvidenceRequestSchema": {
+        "properties": {
+          "samplingRequestId": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "samplingRequestId"
+        ],
+        "type": "object"
+      },
       "TurnTimingExclusive": {
         "properties": {
           "finalizationNs": {
@@ -26045,6 +26512,36 @@
         ],
         "type": "object"
       },
+      "TurnTimingLegacyArchiveEvidenceSchema": {
+        "properties": {
+          "schemaVersion": {
+            "type": "null"
+          },
+          "toolTimingOverflow": {
+            "additionalProperties": true,
+            "type": "object"
+          }
+        },
+        "required": [
+          "toolTimingOverflow"
+        ],
+        "type": "object"
+      },
+      "TurnTimingLegacyProcessWaitEvidenceSchema": {
+        "properties": {
+          "processWaitAttribution": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "schemaVersion": {
+            "type": "null"
+          }
+        },
+        "required": [
+          "processWaitAttribution"
+        ],
+        "type": "object"
+      },
       "TurnTimingLocal": {
         "properties": {
           "compactionUnionNs": {
@@ -26112,6 +26609,77 @@
           "routerBuildUnionNs",
           "serializationUnionNs",
           "startupPrewarmWaitUnionNs"
+        ],
+        "type": "object"
+      },
+      "TurnTimingMeasurementEvidenceSchema": {
+        "anyOf": [
+          {
+            "$ref": "#/definitions/v2/TurnTimingMeasurementEvidenceV1Schema"
+          },
+          {
+            "$ref": "#/definitions/v2/TurnTimingLegacyArchiveEvidenceSchema"
+          },
+          {
+            "$ref": "#/definitions/v2/TurnTimingLegacyProcessWaitEvidenceSchema"
+          }
+        ]
+      },
+      "TurnTimingMeasurementEvidenceV1Schema": {
+        "properties": {
+          "causalIdentity": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/TurnTimingEvidenceIdentitySchema"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "outputs": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/TurnTimingEvidenceInventorySchema_for_Map_of_AnyValue"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "processWaitAttribution": {
+            "additionalProperties": true,
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "requests": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/TurnTimingEvidenceInventorySchema_for_TurnTimingEvidenceRequestSchema"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "schemaVersion": {
+            "format": "uint16",
+            "maximum": 1.0,
+            "minimum": 1.0,
+            "type": "integer"
+          },
+          "toolTimingOverflow": {
+            "additionalProperties": true,
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "schemaVersion"
         ],
         "type": "object"
       },
@@ -26464,9 +27032,11 @@
             "type": "integer"
           },
           "nextStructuredActionChanged": {
-            "default": false,
-            "description": "False only after the next completed continuation is observed choosing the same complete ordered tool actions (names and arguments). True also covers an unknown or unobserved next action; this is not a completion test.",
-            "type": "boolean"
+            "description": "False only after the next completed continuation is observed choosing the same complete ordered tool actions (names and arguments). True may cover an unknown or unobserved next action; absence is also unknown. This is not a completion test.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "outputTokens": {
             "default": 0,
@@ -26594,7 +27164,21 @@
                 "type": "null"
               }
             ],
-            "description": "Provider-reported usage for this physical attempt. Missing usage stays null, including failed attempts for which the provider reported none."
+            "description": "Compatibility view of one receipt, never a logical-request total. For attributed usage, this is the last retained attempt in dispatch order with a receipt and duplicates its entry in `tokenUsageByAttempt`."
+          },
+          "tokenUsageByAttempt": {
+            "additionalProperties": {
+              "$ref": "#/definitions/v2/TurnTimingProviderTokenUsage"
+            },
+            "description": "Provider-reported receipts keyed by retained physical attempt ID. A missing key is unknown, not zero. Sum this map only with appropriate receipt and attempt-retention coverage; never add the compatibility receipt below.",
+            "type": "object"
+          },
+          "tokenUsagePhysicalAttemptId": {
+            "description": "Owner of the compatibility `tokenUsage` receipt when observed. Absent for legacy or unattributed usage.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "toolActiveUnionNs": {
             "default": 0,
@@ -26617,6 +27201,88 @@
         },
         "required": [
           "isContinuation"
+        ],
+        "type": "object"
+      },
+      "TurnTimingPerformanceCaptureSchema": {
+        "properties": {
+          "complete": {
+            "type": "boolean"
+          },
+          "droppedConnections": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "droppedTransportPhases": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "resourceSampleAvailable": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "complete",
+          "droppedConnections",
+          "droppedTransportPhases",
+          "resourceSampleAvailable"
+        ],
+        "type": "object"
+      },
+      "TurnTimingPerformanceObservationsSchema": {
+        "properties": {
+          "capture": {
+            "$ref": "#/definitions/v2/TurnTimingPerformanceCaptureSchema"
+          },
+          "clockDomainId": {
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "connections": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "observedThroughMs": {
+            "format": "double",
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "resources": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "schemaVersion": {
+            "format": "uint16",
+            "maximum": 1.0,
+            "minimum": 1.0,
+            "type": "integer"
+          },
+          "transportPhases": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "capture",
+          "connections",
+          "observedThroughMs",
+          "resources",
+          "schemaVersion",
+          "transportPhases"
         ],
         "type": "object"
       },
@@ -26756,6 +27422,120 @@
           "reasoningTokens",
           "totalTokens",
           "visibleOutputTokens"
+        ],
+        "type": "object"
+      },
+      "TurnTimingRecoveryAttemptSchema": {
+        "properties": {
+          "attempt_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "cached_tokens": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "input_tokens": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "output_tokens": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reasoning_tokens": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "request_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "start_time": {
+            "format": "double",
+            "minimum": 0.0,
+            "type": "number"
+          }
+        },
+        "required": [
+          "attempt_id",
+          "request_id",
+          "start_time"
+        ],
+        "type": "object"
+      },
+      "TurnTimingRecoveryTelemetrySchema": {
+        "properties": {
+          "actual_request_count": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "attempts": {
+            "items": {
+              "$ref": "#/definitions/v2/TurnTimingRecoveryAttemptSchema"
+            },
+            "type": "array"
+          },
+          "clock_id": {
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "counter_saturated": {
+            "type": "boolean"
+          },
+          "events": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "events_complete": {
+            "type": "boolean"
+          },
+          "schema_version": {
+            "format": "uint16",
+            "maximum": 1.0,
+            "minimum": 1.0,
+            "type": "integer"
+          },
+          "scope_complete": {
+            "type": "boolean"
+          },
+          "scope_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "actual_request_count",
+          "attempts",
+          "counter_saturated",
+          "events",
+          "events_complete",
+          "schema_version",
+          "scope_complete",
+          "scope_id"
         ],
         "type": "object"
       },

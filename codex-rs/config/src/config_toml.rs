@@ -1,5 +1,6 @@
 //! Schema-heavy configuration TOML types used by Codex.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::Path;
@@ -75,8 +76,6 @@ pub fn canonicalize_chatgpt_base_url(value: &str) -> String {
     };
 
     let path = url.path().trim_end_matches('/');
-    let is_backend_client_chatgpt_host =
-        matches!(url.host_str(), Some("chatgpt.com" | "chat.openai.com"));
     let is_known_chatgpt_alias = url.scheme() == "https"
         && url.username().is_empty()
         && url.password().is_none()
@@ -98,18 +97,6 @@ pub fn canonicalize_chatgpt_base_url(value: &str) -> String {
     let mut canonical = url.to_string();
     if url.path() == "/" && url.query().is_none() && url.fragment().is_none() {
         canonical.pop();
-    }
-    if !is_backend_client_chatgpt_host
-        && url.username().is_empty()
-        && url.password().is_none()
-        && (canonical.starts_with("https://chatgpt.com")
-            || canonical.starts_with("https://chat.openai.com"))
-    {
-        // backend-client is an exact upstream mirror and currently recognizes the official
-        // ChatGPT origins with a case-sensitive string prefix. Preserve a custom host's URL
-        // semantics while ensuring a suffix such as `.example` cannot be mistaken for an
-        // official origin and rewritten to `/backend-api` inside that protected crate.
-        canonical.replace_range("https://".len().."https://".len() + 1, "C");
     }
     canonical
 }
@@ -239,10 +226,12 @@ pub struct ConfigToml {
     /// Provider to use from the model_providers map.
     pub model_provider: Option<String>,
 
-    /// Size of the context window for the model, in tokens.
+    /// Positive size of the context window for the model, in tokens.
+    #[schemars(range(min = 1))]
     pub model_context_window: Option<i64>,
 
-    /// Token usage threshold triggering auto-compaction of conversation history.
+    /// Positive token usage threshold triggering auto-compaction of conversation history.
+    #[schemars(range(min = 1))]
     pub model_auto_compact_token_limit: Option<i64>,
 
     /// Controls whether the auto-compaction limit applies to the full context or
@@ -299,6 +288,7 @@ pub struct ConfigToml {
     /// Whether to inject the `<permissions instructions>` developer block.
     pub include_permissions_instructions: Option<bool>,
 
+    /// Accepts legacy input only. Has no runtime effect and is omitted from config locks.
     #[serde(skip_serializing)]
     #[schemars(skip)]
     pub include_apps_instructions: Option<bool>,
@@ -348,14 +338,14 @@ pub struct ConfigToml {
     pub mcp_oauth_credentials_store: Option<OAuthCredentialsStoreMode>,
 
     /// Optional fixed port for the local HTTP callback server used during MCP OAuth login.
-    /// When unset, Codex will bind to an ephemeral port chosen by the OS.
+    /// When unset, use the port from a plain HTTP loopback callback URL, or an OS-chosen ephemeral port.
     /// Plugin-install OAuth logins that share a fixed port run one at a time.
     pub mcp_oauth_callback_port: Option<u16>,
 
     /// Optional redirect URI to use during MCP OAuth login.
     /// When set, this URI is used in the OAuth authorization request instead
-    /// of the local listener address. The local callback listener still binds
-    /// to 127.0.0.1 (using `mcp_oauth_callback_port` when provided).
+    /// of the local listener address. For forwarding, use `mcp_oauth_callback_port`
+    /// to set the local listener port independently of the advertised URI.
     pub mcp_oauth_callback_url: Option<String>,
 
     /// User-defined provider entries that extend the built-in list. Built-in
@@ -379,10 +369,12 @@ pub struct ConfigToml {
     /// Compatibility field. Full .5 (`full.5`) is the only policy; legacy settings are read as Full .5.
     pub validation_mode: Option<ValidationMode>,
 
+    /// Accepts legacy input only. The runtime policy is always enabled and is not stored in config locks.
     #[serde(skip_serializing)]
     #[schemars(skip)]
     pub completed_tool_history_projection: Option<bool>,
 
+    /// Accepts legacy input only. The runtime policy is always enabled and is not stored in config locks.
     #[serde(skip_serializing)]
     #[schemars(skip)]
     pub pressure_reasoning_retirement: Option<bool>,
@@ -400,8 +392,7 @@ pub struct ConfigToml {
     /// absolute), otherwise `$CODEX_HOME`.
     pub sqlite_home: Option<AbsolutePathBuf>,
 
-    /// Directory where Codex writes log files. Setting this value explicitly
-    /// also enables the TUI text log in this directory.
+    /// Directory where Codex writes log files.
     /// Defaults to `$CODEX_HOME/log`.
     pub log_dir: Option<AbsolutePathBuf>,
 
@@ -431,8 +422,9 @@ pub struct ConfigToml {
     /// Optional verbosity control for GPT-5 models (Responses API `text.verbosity`).
     pub model_verbosity: Option<Verbosity>,
 
-    /// Optional path to a JSON model catalog (applied on startup only).
-    /// Per-thread `config` overrides are accepted but do not reapply this (no-ops).
+    /// Optional path to a JSON model catalog. Threads that reuse the startup
+    /// provider's model manager also reuse its catalog; a differing override is
+    /// reported and not applied. A new provider manager uses the thread's catalog.
     pub model_catalog_json: Option<AbsolutePathBuf>,
 
     /// Optionally specify a personality for the model
@@ -517,12 +509,13 @@ pub struct ConfigToml {
     /// or placeholder replacement will occur for fast keypress bursts.
     pub disable_paste_burst: Option<bool>,
 
-    /// When `false`, disables analytics across Codex product surfaces in this machine.
-    /// Defaults to `true`.
+    /// Built-in analytics settings. Set `enabled = false` under `[analytics]` to
+    /// disable built-in analytics (enabled by default). Explicitly configured OTLP
+    /// metrics exporters are controlled separately.
     pub analytics: Option<AnalyticsConfigToml>,
 
-    /// When `false`, disables feedback collection across Codex product surfaces.
-    /// Defaults to `true`.
+    /// Feedback collection settings. Set `enabled = false` under `[feedback]` to
+    /// disable feedback collection (enabled by default).
     pub feedback: Option<FeedbackConfigToml>,
 
     /// Settings for app-specific controls.
@@ -658,8 +651,9 @@ where
 #[schemars(deny_unknown_fields)]
 pub struct AgentsToml {
     /// Maximum concurrent non-root agent threads for the legacy runtime.
-    /// When unset, the runtime default applies. Cannot be set when multi-agent V2 is enabled;
-    /// configure `features.multi_agent_v2.max_concurrent_threads_per_session` instead.
+    /// When unset, the runtime default applies. In V2, this legacy cap is only
+    /// used with the default V2 slot count. Use
+    /// `features.multi_agent_v2.max_concurrent_threads_per_session` for a custom V2 cap.
     #[schemars(range(min = 1))]
     pub max_threads: Option<usize>,
     /// Legacy nesting-depth setting; root sessions start at depth 0.
@@ -686,11 +680,16 @@ pub struct AgentsToml {
     pub roles: BTreeMap<String, AgentRoleToml>,
 }
 
+pub const DEFAULT_AGENT_ROLE_NAME: &str = "default";
+pub const DEFAULT_AGENT_ROLE_DESCRIPTION: &str = "Default agent.";
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AgentRoleToml {
-    /// Human-facing role documentation used in spawn tool guidance.
-    /// Required unless supplied by the referenced agent role file.
+    /// Human-facing role documentation.
+    /// A new custom role must supply a non-blank description inline or in its
+    /// referenced role file. Overrides may inherit it from a lower-precedence
+    /// declaration or from the built-in default role.
     pub description: Option<String>,
 
     /// Path to a role-specific config layer.
@@ -743,11 +742,15 @@ impl ConfigToml {
         resolved_cwd: &Path,
         repo_root: Option<&Path>,
     ) -> Option<ProjectConfig> {
-        let mut lookup_keys = normalized_project_lookup_keys(resolved_cwd);
-        if let Some(repo_root) = repo_root {
-            lookup_keys.extend(normalized_project_lookup_keys(repo_root));
-        }
-        self.get_active_project_for_lookup_keys(&lookup_keys)
+        let projects = self.active_project_lookup()?;
+        let lookup = |path: &Path| {
+            normalized_project_lookup_keys(path)
+                .iter()
+                .find_map(|key| projects.get(key))
+        };
+        lookup(resolved_cwd)
+            .or_else(|| repo_root.and_then(lookup))
+            .map(|(_, project)| project.clone())
     }
 
     /// Resolves an active project from path keys already normalized by config loading.
@@ -755,10 +758,18 @@ impl ConfigToml {
         &self,
         lookup_keys: &[String],
     ) -> Option<ProjectConfig> {
-        let projects = ProjectLookup::new(self.projects.clone()?);
+        let projects = self.active_project_lookup()?;
         lookup_keys
             .iter()
             .find_map(|lookup_key| projects.get(lookup_key).map(|(_, project)| project.clone()))
+    }
+
+    fn active_project_lookup(&self) -> Option<ProjectLookup<'_, ProjectConfig>> {
+        let projects = self
+            .projects
+            .as_ref()
+            .filter(|projects| !projects.is_empty())?;
+        Some(ProjectLookup::borrowed(projects))
     }
 }
 
@@ -788,15 +799,24 @@ pub(crate) fn normalize_project_lookup_key(key: &str) -> String {
         .into_owned()
 }
 
-pub(crate) struct ProjectLookup<T> {
-    exact: HashMap<String, T>,
+pub(crate) struct ProjectLookup<'a, T: Clone> {
+    exact: Cow<'a, HashMap<String, T>>,
     normalized: OnceLock<BTreeMap<String, String>>,
 }
 
-impl<T> ProjectLookup<T> {
+impl<T: Clone> ProjectLookup<'static, T> {
     pub(crate) fn new(exact: HashMap<String, T>) -> Self {
         Self {
-            exact,
+            exact: Cow::Owned(exact),
+            normalized: OnceLock::new(),
+        }
+    }
+}
+
+impl<'a, T: Clone> ProjectLookup<'a, T> {
+    fn borrowed(exact: &'a HashMap<String, T>) -> Self {
+        Self {
+            exact: Cow::Borrowed(exact),
             normalized: OnceLock::new(),
         }
     }

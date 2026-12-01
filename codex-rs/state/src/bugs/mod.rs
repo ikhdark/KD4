@@ -149,8 +149,10 @@ impl BugStore {
     }
 
     pub async fn claim_by_id(&self, id: i64) -> anyhow::Result<Option<BugClaim>> {
-        let now = chrono::Utc::now().timestamp();
         let token = uuid::Uuid::new_v4().to_string();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let now = chrono::Utc::now().timestamp();
+        Self::expire_exhausted_claims(&mut tx, now).await?;
         let row = sqlx::query(
             "UPDATE bugs \
              SET attempt_count = attempt_count + 1, claim_token = ?, claim_timestamp = ?, updated_at = ? \
@@ -164,16 +166,18 @@ impl BugStore {
         .bind(id)
         .bind(MAX_ATTEMPTS)
         .bind(now - STALE_CLAIM_SECONDS)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
-        self.register_attempt(row).await
+        Self::finish_claim(tx, row).await
     }
 
     /// Claim the oldest eligible report other than the excluded submission.
     /// Reports created after that submission are also eligible.
     pub async fn claim_next_older(&self, excluded_id: i64) -> anyhow::Result<Option<BugClaim>> {
-        let now = chrono::Utc::now().timestamp();
         let token = uuid::Uuid::new_v4().to_string();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let now = chrono::Utc::now().timestamp();
+        Self::expire_exhausted_claims(&mut tx, now).await?;
         let row = sqlx::query(
             "UPDATE bugs \
              SET attempt_count = attempt_count + 1, claim_token = ?, claim_timestamp = ?, updated_at = ? \
@@ -193,9 +197,9 @@ impl BugStore {
         .bind(now - STALE_CLAIM_SECONDS)
         .bind(MAX_ATTEMPTS)
         .bind(now - STALE_CLAIM_SECONDS)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
-        self.register_attempt(row).await
+        Self::finish_claim(tx, row).await
     }
 
     pub async fn enrich_git_context(
@@ -209,26 +213,47 @@ impl BugStore {
         Ok(())
     }
 
-    async fn register_attempt(
-        &self,
+    async fn expire_exhausted_claims(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        now: i64,
+    ) -> anyhow::Result<()> {
+        // An active final attempt can still classify. Once its lease expires,
+        // make it terminal without guessing whether provider dispatch occurred.
+        sqlx::query(
+            "UPDATE bugs SET status = 'exhausted', claim_token = NULL, claim_timestamp = NULL, \
+             updated_at = ? WHERE status = 'pending' AND attempt_count = ? \
+               AND (claim_token IS NULL OR claim_timestamp < ?)",
+        )
+        .bind(now)
+        .bind(MAX_ATTEMPTS)
+        .bind(now - STALE_CLAIM_SECONDS)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn finish_claim(
+        mut tx: sqlx::Transaction<'_, sqlx::Sqlite>,
         row: Option<sqlx::sqlite::SqliteRow>,
     ) -> anyhow::Result<Option<BugClaim>> {
-        let Some(row) = row else { return Ok(None) };
-        let claim = row_to_claim(row);
-        // Persist identity before any provider work. If this fails, keep the
-        // lease: no request has started and an immediate retry is not safe.
-        sqlx::query(
-            "INSERT INTO bug_classifier_attempts \
-             (attempt_id, bug_id, ordinal, thread_id, created_at) VALUES (?, ?, ?, ?, ?)",
-        )
-        .bind(&claim.attempt_id)
-        .bind(claim.id)
-        .bind(claim.attempt_count)
-        .bind(&claim.thread_id)
-        .bind(chrono::Utc::now().timestamp())
-        .execute(&self.pool)
-        .await?;
-        Ok(Some(claim))
+        let claim = row.map(row_to_claim);
+        if let Some(claim) = &claim {
+            // Do not hand a lease to a dispatcher until its attempt identity is
+            // durable. Failure before commit rolls back both the lease and ordinal.
+            sqlx::query(
+                "INSERT INTO bug_classifier_attempts \
+                 (attempt_id, bug_id, ordinal, thread_id, created_at) VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(&claim.attempt_id)
+            .bind(claim.id)
+            .bind(claim.attempt_count)
+            .bind(&claim.thread_id)
+            .bind(chrono::Utc::now().timestamp())
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(claim)
     }
 
     /// A late lease may settle only its own immutable receipt, never a newer
@@ -238,17 +263,33 @@ impl BugStore {
         claim: &BugClaim,
         receipt: &BugAttemptReceipt,
     ) -> anyhow::Result<bool> {
+        let receipt_json = serde_json::to_string(receipt)?;
         let result = sqlx::query(
             "UPDATE bug_classifier_attempts SET receipt_json = ? \
              WHERE attempt_id = ? AND bug_id = ? AND ordinal = ? AND receipt_json IS NULL",
         )
-        .bind(serde_json::to_string(receipt)?)
+        .bind(&receipt_json)
         .bind(&claim.attempt_id)
         .bind(claim.id)
         .bind(claim.attempt_count)
         .execute(&self.pool)
         .await?;
-        Ok(result.rows_affected() == 1)
+        if result.rows_affected() == 1 {
+            return Ok(true);
+        }
+        // Recover an already-committed receipt even if its acknowledgement
+        // failed. A conflicting receipt must never authorize a writer.
+        let identical: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM bug_classifier_attempts \
+             WHERE attempt_id = ? AND bug_id = ? AND ordinal = ? AND receipt_json = ?)",
+        )
+        .bind(&claim.attempt_id)
+        .bind(claim.id)
+        .bind(claim.attempt_count)
+        .bind(&receipt_json)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(identical)
     }
 
     pub async fn commit_classification(
@@ -298,9 +339,11 @@ impl BugStore {
         let now = chrono::Utc::now().timestamp();
         let result = sqlx::query(
             "UPDATE bugs SET claim_token = NULL, claim_timestamp = NULL, \
+             status = CASE WHEN attempt_count >= ? THEN 'exhausted' ELSE status END, \
              failure_category = ?, updated_at = ? \
              WHERE id = ? AND status = 'pending' AND claim_token = ?",
         )
+        .bind(MAX_ATTEMPTS)
         .bind(category.as_str())
         .bind(now)
         .bind(id)

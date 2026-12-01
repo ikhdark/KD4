@@ -16,6 +16,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
+use std::sync::OnceLock;
 use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
@@ -29,10 +30,12 @@ use crate::codex_apps::normalize_codex_apps_callable_namespace;
 use crate::codex_apps::normalize_codex_apps_tool_title;
 use crate::codex_apps_cache::CodexAppsToolsCacheContext;
 use crate::codex_apps_cache::CodexAppsToolsFetchSource;
-use crate::codex_apps_cache::load_startup_cached_codex_apps_server_info;
+use crate::connection_manager::DeferredCatalogRegistration;
+use crate::connection_manager::LiveDeferredCatalog;
 use crate::elicitation::ElicitationRequestManager;
 use crate::mcp::CODEX_APPS_MCP_SERVER_NAME;
 use crate::mcp::ToolPluginProvenance;
+use crate::mcp::auth::McpStatusAuthCheck;
 use crate::runtime::McpRuntimeContext;
 use crate::runtime::emit_duration;
 use crate::server::EffectiveMcpServer;
@@ -61,6 +64,7 @@ use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::McpStartupStatus;
 use codex_protocol::protocol::McpStartupUpdateEvent;
 use codex_protocol::protocol::McpToolCallProgressEvent;
+use codex_protocol::protocol::new_mcp_startup_attempt_id;
 use codex_rmcp_client::ExecutorStdioServerLauncher;
 use codex_rmcp_client::LocalStdioServerLauncher;
 use codex_rmcp_client::RmcpClient;
@@ -84,6 +88,7 @@ use rmcp::model::PaginatedRequestParams;
 use rmcp::model::ProgressNotificationParam;
 use rmcp::model::ProtocolVersion;
 use rmcp::model::Tool as RmcpTool;
+use tokio::sync::oneshot;
 use tokio::time::Instant as TokioInstant;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
@@ -100,12 +105,49 @@ pub const OPENAI_FORM_CAPABILITY: &str = "openai/form";
 pub(crate) const MCP_TOOLS_LIST_DURATION_METRIC: &str = "codex.mcp.tools.list.duration_ms";
 pub(crate) const MCP_TOOLS_FETCH_UNCACHED_DURATION_METRIC: &str =
     "codex.mcp.tools.fetch_uncached.duration_ms";
+const MCP_TOOLS_FETCH_UNCACHED_ATTEMPT_DURATION_METRIC: &str =
+    "codex.mcp.tools.fetch_uncached.attempt.duration_ms";
+
+/// An unfinished observer was dropped. Record that separately from terminal
+/// errors; neither should disappear from latency accounting.
+pub(crate) struct McpDuration<const N: usize> {
+    metric: &'static str,
+    start: Instant,
+    tags: [(&'static str, &'static str); N],
+    outcome: &'static str,
+}
+
+impl<const N: usize> McpDuration<N> {
+    pub(crate) fn new(metric: &'static str, tags: [(&'static str, &'static str); N]) -> Self {
+        Self {
+            metric,
+            start: Instant::now(),
+            tags,
+            outcome: "cancelled",
+        }
+    }
+
+    pub(crate) fn finish<T, E>(mut self, result: &Result<T, E>) {
+        self.outcome = if result.is_ok() { "success" } else { "error" };
+    }
+}
+
+impl<const N: usize> Drop for McpDuration<N> {
+    fn drop(&mut self) {
+        let mut tags = self.tags.to_vec();
+        tags.push(("outcome", self.outcome));
+        emit_duration(self.metric, self.start.elapsed(), &tags);
+    }
+}
+
 pub(crate) const CODEX_APPS_REFRESH_DURATION_METRIC: &str = "codex.apps.refresh.duration_ms";
 pub(crate) const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub(crate) const CODEX_APPS_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const CODEX_APPS_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(30);
+const MCP_RECONNECT_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+const MCP_RECONNECT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_MCP_TOOL_LIST_PAGES: usize = 100;
 const MAX_MCP_TOOL_LIST_ITEMS: usize = 10_000;
 
@@ -131,7 +173,7 @@ fn make_progress_sender(tx_event: Sender<Event>) -> SendProgress {
                 Some(total) => format!("MCP tool progress: {}/{total}", params.progress),
                 None => format!("MCP tool progress: {}", params.progress),
             });
-            if let Err(err) = crate::event_queue::send_event(
+            crate::event_queue::offer_optional_event(
                 &tx_event,
                 Event {
                     id: turn_id,
@@ -142,11 +184,7 @@ fn make_progress_sender(tx_event: Sender<Event>) -> SendProgress {
                         total: params.total,
                     }),
                 },
-            )
-            .await
-            {
-                warn!("failed to forward MCP tool progress event: {err}");
-            }
+            );
         }
         .boxed()
     })
@@ -157,17 +195,24 @@ pub(crate) struct ManagedClient {
     pub(crate) client: Arc<RmcpClient>,
     pub(crate) catalog: Arc<ArcSwap<NegotiatedCatalog>>,
     tool_catalog_refresh: Sender<()>,
+    live_deferred_catalog: Option<Arc<LiveDeferredCatalog>>,
+    catalog_refresh_cancel: CancellationToken,
     pub(crate) catalog_refresh_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) tool_filter: ToolFilter,
     pub(crate) tool_timeout: Duration,
     pub(crate) codex_apps_tools_cache_context: Option<CodexAppsToolsCacheContext>,
 }
 
-#[derive(Clone, PartialEq)]
+type ContractValidator = Result<Arc<jsonschema::Validator>, ()>;
+type ContractValidators = HashMap<String, OnceLock<ContractValidator>>;
+
+#[derive(Clone)]
 pub(crate) struct NegotiatedCatalog {
     pub(crate) generation: u64,
-    pub(crate) server_info: McpServerInfo,
+    pub(crate) server_info: Arc<McpServerInfo>,
     pub(crate) tools: Vec<ToolInfo>,
+    input_validators: Arc<ContractValidators>,
+    output_validators: Arc<ContractValidators>,
     pub(crate) server_instructions: Option<String>,
     pub(crate) server_supports_sandbox_state_meta_capability: bool,
     pub(crate) server_supports_resources_capability: bool,
@@ -175,53 +220,101 @@ pub(crate) struct NegotiatedCatalog {
 }
 
 impl NegotiatedCatalog {
-    fn matches_snapshot(&self, next: &Self) -> bool {
-        self.generation == next.generation
-            && self.server_info == next.server_info
-            && self.server_instructions == next.server_instructions
-            && self.server_supports_sandbox_state_meta_capability
-                == next.server_supports_sandbox_state_meta_capability
-            && self.server_supports_resources_capability
-                == next.server_supports_resources_capability
-            && self.server_supports_tools_capability == next.server_supports_tools_capability
-            && equivalent_tool_list(&self.tools, &next.tools)
+    pub(crate) fn replace_tools(&mut self, tools: Vec<ToolInfo>) {
+        self.input_validators = Arc::new(validator_slots(&tools, /*input*/ true));
+        self.output_validators = Arc::new(validator_slots(&tools, /*input*/ false));
+        self.tools = tools;
+    }
+
+    fn with_replaced_tools(&self, tools: Vec<ToolInfo>) -> Self {
+        // The unpublished replacement needs the negotiated metadata, not a
+        // clone of the retired tool list or its validators.
+        Self {
+            generation: self.generation,
+            server_info: Arc::clone(&self.server_info),
+            input_validators: Arc::new(validator_slots(&tools, /*input*/ true)),
+            output_validators: Arc::new(validator_slots(&tools, /*input*/ false)),
+            tools,
+            server_instructions: self.server_instructions.clone(),
+            server_supports_sandbox_state_meta_capability: self
+                .server_supports_sandbox_state_meta_capability,
+            server_supports_resources_capability: self.server_supports_resources_capability,
+            server_supports_tools_capability: self.server_supports_tools_capability,
+        }
+    }
+
+    pub(crate) async fn input_validator(
+        &self,
+        name: &str,
+        schema: &Arc<JsonObject>,
+    ) -> Result<Arc<jsonschema::Validator>> {
+        Self::contract_validator(&self.input_validators, name, schema, /*input*/ true).await
+    }
+
+    pub(crate) async fn output_validator(
+        &self,
+        name: &str,
+        schema: Option<&Arc<JsonObject>>,
+    ) -> Result<Option<Arc<jsonschema::Validator>>> {
+        let Some(schema) = schema else { return Ok(None) };
+        Self::contract_validator(&self.output_validators, name, schema, /*input*/ false)
+            .await
+            .map(Some)
+    }
+
+    async fn contract_validator(
+        slots: &Arc<ContractValidators>,
+        name: &str,
+        schema: &Arc<JsonObject>,
+        input: bool,
+    ) -> Result<Arc<jsonschema::Validator>> {
+        let validator = if let Some(validator) = slots[name].get() {
+            validator.clone()
+        } else {
+            let slots = Arc::clone(slots);
+            let name = name.to_owned();
+            let schema = Arc::clone(schema);
+            // Compile only on first use; unused schemas do not tax discovery.
+            // OnceLock also deduplicates simultaneous calls for this snapshot.
+            tokio::task::spawn_blocking(move || {
+                slots[&name]
+                    .get_or_init(|| {
+                        let mut schema = schema.as_ref().clone();
+                        // Match the model route's compatibility for null properties.
+                        if input && schema.get("properties").is_some_and(serde_json::Value::is_null) {
+                            schema.insert("properties".into(), serde_json::json!({}));
+                        }
+                        jsonschema::options()
+                            .with_retriever(NoExternalSchemaRetrieval)
+                            .build(&serde_json::Value::Object(schema))
+                            .map(Arc::new)
+                            .map_err(|_| ())
+                    })
+                    .clone()
+            })
+            .await?
+        };
+        validator.map_err(|()| anyhow!("invalid or unsupported MCP tool schema"))
     }
 }
 
 impl ManagedClient {
+    fn retire_catalog_refresh(&self) {
+        self.catalog_refresh_cancel.cancel();
+        self.tool_catalog_refresh.close();
+    }
+
     pub(crate) fn current_catalog(&self) -> Option<Arc<NegotiatedCatalog>> {
-        if !self.client.managed_auth_scope_is_current() {
+        if self.catalog_refresh_cancel.is_cancelled() || !self.client.managed_auth_scope_is_current() {
             return None;
         }
         let catalog = self.catalog.load_full();
         (catalog.generation == self.client.session_generation()).then_some(catalog)
     }
 
-    pub(crate) fn tool_output_contract(&self, name: &str) -> Result<(u64, Option<Arc<JsonObject>>)> {
-        // A shared Apps snapshot can be seeded from a different connection.
-        let catalog = self
-            .current_catalog()
-            .ok_or_else(|| anyhow!("MCP tool catalog is not current; no call was sent"))?;
-        let schema = catalog
-            .tools
-            .iter()
-            .find(|tool| tool.tool.name == name)
-            .and_then(|tool| tool.tool.output_schema.clone());
-        Ok((catalog.generation, schema))
-    }
-
     pub(crate) fn listed_tools(&self) -> Vec<ToolInfo> {
-        let Some(catalog) = self.current_catalog() else {
-            return Vec::new();
-        };
-        if let Some(tools) = self
-            .codex_apps_tools_cache_context
-            .as_ref()
-            .and_then(CodexAppsToolsCacheContext::current_tools)
-        {
-            return filter_tools(tools, &self.tool_filter);
-        }
-        catalog.tools.clone()
+        self.current_catalog()
+            .map_or_else(Vec::new, |catalog| catalog.tools.clone())
     }
 
     pub(crate) fn commit_tools(
@@ -241,13 +334,32 @@ impl ManagedClient {
             return Err(anyhow!("MCP session changed during tool discovery"));
         }
         if !equivalent_tool_list(&previous.tools, &tools) {
-            let mut next = previous.as_ref().clone();
-            next.tools = tools;
-            self.catalog.store(Arc::new(next));
+            self.catalog.store(Arc::new(previous.with_replaced_tools(tools)));
             revision.fetch_add(1, Ordering::AcqRel);
         }
         Ok(())
     }
+}
+
+// Tool schemas are server-controlled. Local references are supported, but
+// compiling a contract cannot fetch external content.
+pub(crate) struct NoExternalSchemaRetrieval;
+
+impl jsonschema::Retrieve for NoExternalSchemaRetrieval {
+    fn retrieve(
+        &self,
+        _uri: &jsonschema::Uri<String>,
+    ) -> std::result::Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        Err("external MCP output schema references are not supported".into())
+    }
+}
+
+fn validator_slots(tools: &[ToolInfo], input: bool) -> ContractValidators {
+    tools
+        .iter()
+        .filter(|tool| input || tool.tool.output_schema.is_some())
+        .map(|tool| (tool.tool.name.to_string(), OnceLock::new()))
+        .collect()
 }
 
 fn negotiated_catalog(
@@ -265,8 +377,10 @@ fn negotiated_catalog(
             .is_some_and(|exp| exp.contains_key(MCP_SANDBOX_STATE_META_CAPABILITY)),
         server_supports_resources_capability: result.capabilities.resources.is_some(),
         server_supports_tools_capability: discover_tools && result.capabilities.tools.is_some(),
-        server_info: mcp_server_info_from_implementation(result.server_info),
+        server_info: Arc::new(mcp_server_info_from_implementation(result.server_info)),
         server_instructions: result.instructions,
+        input_validators: Arc::new(validator_slots(&tools, /*input*/ true)),
+        output_validators: Arc::new(validator_slots(&tools, /*input*/ false)),
         tools,
     }
 }
@@ -277,6 +391,7 @@ pub(crate) type ManagedClientFuture =
 #[derive(Default)]
 struct CodexAppsStartupReconnectState {
     current_client: Option<ManagedClient>,
+    retiring_client: Option<Arc<RmcpClient>>,
     pending_client: Option<ManagedClientFuture>,
     initial_catalog_retired: bool,
     consecutive_failures: u32,
@@ -297,6 +412,7 @@ pub(crate) struct CodexAppsStartupReconnect {
     tool_catalog_revision: Arc<AtomicU64>,
     connection_generation: Arc<AtomicU64>,
     state: StdMutex<CodexAppsStartupReconnectState>,
+    cancel_token: CancellationToken,
     startup_status_context: Option<CodexAppsStartupStatusContext>,
 }
 
@@ -307,6 +423,7 @@ impl CodexAppsStartupReconnect {
         tool_filter: ToolFilter,
         tool_catalog_revision: Arc<AtomicU64>,
         connection_generation: Arc<AtomicU64>,
+        cancel_token: CancellationToken,
     ) -> Self {
         Self {
             factory,
@@ -315,6 +432,7 @@ impl CodexAppsStartupReconnect {
             tool_catalog_revision,
             connection_generation,
             state: StdMutex::new(CodexAppsStartupReconnectState::default()),
+            cancel_token,
             startup_status_context: None,
         }
     }
@@ -341,64 +459,61 @@ impl CodexAppsStartupReconnect {
             .clone()
     }
 
-    fn reconnect_in_background(self: &Arc<Self>, failed_client: Option<Arc<RmcpClient>>) {
-        let pending_client = {
+    fn schedule_reconnect(
+        self: &Arc<Self>,
+        failed_client: Option<ManagedClient>,
+        wait_for_backoff: bool,
+    ) -> Option<ManagedClientFuture> {
+        let (pending, complete, retry_not_before, retired_client) = {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.pending_client.is_some()
-                || state
-                    .retry_not_before
-                    .is_some_and(|retry_not_before| TokioInstant::now() < retry_not_before)
-            {
-                return;
+            if self.cancel_token.is_cancelled() {
+                return None;
             }
-            let lost_active_catalog = if let Some(current) = state.current_client.as_ref() {
+            if let Some(pending) = &state.pending_client {
+                return Some(pending.clone());
+            }
+            let retry_not_before = state
+                .retry_not_before
+                .filter(|deadline| TokioInstant::now() < *deadline);
+            if retry_not_before.is_some() && !wait_for_backoff {
+                return None;
+            }
+
+            let retired = if let Some(current) = state.current_client.as_ref() {
                 if !failed_client
                     .as_ref()
-                    .is_some_and(|failed| Arc::ptr_eq(failed, &current.client))
+                    .is_some_and(|failed| Arc::ptr_eq(&failed.client, &current.client))
                 {
-                    return;
+                    return None;
                 }
-                state.current_client = None;
-                true
-            } else if failed_client.is_some() && !state.initial_catalog_retired {
-                // The shared startup future can still return this retired
-                // client on later retries, including after a replacement dies.
-                state.initial_catalog_retired = true;
-                true
+                state.current_client.take()
+            } else if !state.initial_catalog_retired {
+                // The original Shared future may keep this client alive even
+                // after replacement. Retire it at most once.
+                state.initial_catalog_retired = failed_client.is_some();
+                failed_client
             } else {
-                false
+                None
             };
-            let startup = (self.factory)();
-            let pending_client = async move {
-                if let Some(failed_client) = failed_client {
-                    // Cleanup belongs to the shared future too: callers joining
-                    // recovery must not start a replacement before it completes.
-                    if !matches!(
-                        tokio::time::timeout(DEFAULT_STARTUP_TIMEOUT, failed_client.shutdown()).await,
-                        Ok(Ok(()))
-                    ) {
-                        let _ = tokio::time::timeout(
-                            DEFAULT_STARTUP_TIMEOUT,
-                            failed_client.force_shutdown(),
-                        )
-                        .await;
-                    }
-                }
-                startup.await
+            if let Some(retired) = retired {
+                retired.retire_catalog_refresh();
+                state.retiring_client = Some(retired.client);
+                // A lost live catalog invalidates once; retries of an already
+                // unavailable server do not toggle its exposed status.
+                self.tool_catalog_revision.fetch_add(1, Ordering::AcqRel);
+            }
+
+            let (complete, observation) = oneshot::channel();
+            let pending = async move {
+                observation.await.map_err(|error| StartupOutcomeError::from(anyhow!(error)))?
             }
             .boxed()
             .shared();
-            state.pending_client = Some(pending_client.clone());
-            // Only bump the catalog revision when an active client was lost.
-            // Retrying a server that already has no active client does not
-            // change the exposed tools; a successful reconnect bumps below.
-            if lost_active_catalog {
-                self.tool_catalog_revision.fetch_add(1, Ordering::AcqRel);
-            }
-            pending_client
+            state.pending_client = Some(pending.clone());
+            (pending, complete, retry_not_before, state.retiring_client.clone())
         };
 
         let reconnect = Arc::clone(self);
@@ -408,15 +523,53 @@ impl CodexAppsStartupReconnect {
                 .as_ref()
                 .and_then(CodexAppsToolsCacheContext::current_tools)
                 .map(|tools| filter_tools(tools, &reconnect.tool_filter));
-            let result = pending_client.await;
-            let startup_status_context = reconnect.startup_status_context.clone();
+            let result = async {
+                if let Some(client) = retired_client {
+                    // No observer of the shared result can cancel active cleanup.
+                    retire_rmcp_client(&client).await?;
+                    reconnect
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .retiring_client = None;
+                }
+                if let Some(deadline) = retry_not_before {
+                    tokio::time::sleep_until(deadline)
+                        .or_cancel(&reconnect.cancel_token)
+                        .await
+                        .map_err(|CancelErr::Cancelled| StartupOutcomeError::Cancelled)?;
+                }
+                if reconnect.cancel_token.is_cancelled() {
+                    return Err(StartupOutcomeError::Cancelled);
+                }
+                let client = (reconnect.factory)().await?;
+                if client.current_catalog().is_none() {
+                    client.retire_catalog_refresh();
+                    if let Err(error) = retire_rmcp_client(&client.client).await {
+                        reconnect
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .retiring_client = Some(client.client);
+                        return Err(error);
+                    }
+                    if reconnect.cancel_token.is_cancelled() {
+                        return Err(StartupOutcomeError::Cancelled);
+                    }
+                    return Err(StartupOutcomeError::from(anyhow!(
+                        "MCP session changed before reconnect could publish readiness"
+                    )));
+                }
+                Ok(client)
+            }
+            .await;
             let failure = {
                 let mut state = reconnect
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 state.pending_client = None;
-                match result {
+                match &result {
                     Ok(client) => {
                         state.current_client = Some(client.clone());
                         state.initial_catalog_retired = true;
@@ -431,14 +584,19 @@ impl CodexAppsStartupReconnect {
                         state.retry_not_before = None;
                         None
                     }
+                    Err(StartupOutcomeError::Cancelled) => None,
                     Err(error) => {
                         state.consecutive_failures = state.consecutive_failures.saturating_add(1);
                         let retry_after = codex_apps_reconnect_backoff(state.consecutive_failures);
                         state.retry_not_before = Some(TokioInstant::now() + retry_after);
-                        Some((error, retry_after))
+                        Some((error.clone(), retry_after))
                     }
                 }
             };
+            let ready = result.is_ok();
+            // Publish to waiters only after the recovered client and its
+            // revision are visible to every other operation.
+            let _ = complete.send(result);
 
             if let Some((error, retry_after)) = failure {
                 warn!(
@@ -446,15 +604,20 @@ impl CodexAppsStartupReconnect {
                     retry_after_ms = retry_after.as_millis(),
                     "MCP startup reconnect failed; will retry after backoff"
                 );
-                return;
             }
-            if let Some(context) = startup_status_context {
+            if ready
+                && !reconnect.cancel_token.is_cancelled()
+                && let Some(context) = reconnect.startup_status_context.clone()
+            {
                 let _ = crate::event_queue::send_event(
                     &context.tx_event,
                     Event {
                         id: context.submit_id,
                         msg: EventMsg::McpStartupUpdate(McpStartupUpdateEvent {
                             server: context.server_name,
+                            // Recovery does not revise the original startup's terminal status.
+                            startup_attempt_id: Some(new_mcp_startup_attempt_id()),
+                            refresh_id: None,
                             status: McpStartupStatus::Ready,
                         }),
                     },
@@ -462,6 +625,7 @@ impl CodexAppsStartupReconnect {
                 .await;
             }
         });
+        Some(pending)
     }
 
     pub(crate) fn pending_client(&self) -> Option<ManagedClientFuture> {
@@ -480,8 +644,11 @@ fn codex_apps_reconnect_backoff(consecutive_failures: u32) -> Duration {
         .min(CODEX_APPS_RECONNECT_MAX_BACKOFF)
 }
 
+type ConstructorState = Arc<tokio::sync::Mutex<Option<Arc<RmcpClient>>>>;
+
 #[derive(Clone)]
 struct ManagedClientStartup {
+    constructor_state: ConstructorState,
     server_name: String,
     codex_home: PathBuf,
     server: EffectiveMcpServer,
@@ -497,21 +664,27 @@ struct ManagedClientStartup {
     tool_catalog_revision: Arc<AtomicU64>,
     connection_generation: Arc<AtomicU64>,
     cancel_token: CancellationToken,
+    deferred_registration: Option<Arc<DeferredCatalogRegistration>>,
     startup_complete: Arc<AtomicBool>,
     discover_tools: bool,
 }
 
 impl ManagedClientStartup {
-    fn start(&self) -> ManagedClientFuture {
-        self.start_inner(/*advance_cached_catalog_transition*/ true)
+    fn start(&self, status_auth_check: Option<McpStatusAuthCheck>) -> ManagedClientFuture {
+        self.start_inner(/*advance_cached_catalog_transition*/ true, status_auth_check)
     }
 
     fn start_for_reconnect(&self) -> ManagedClientFuture {
-        self.start_inner(/*advance_cached_catalog_transition*/ false)
+        self.start_inner(/*advance_cached_catalog_transition*/ false, None)
     }
 
-    fn start_inner(&self, advance_cached_catalog_transition: bool) -> ManagedClientFuture {
+    fn start_inner(
+        &self,
+        advance_cached_catalog_transition: bool,
+        status_auth_check: Option<McpStatusAuthCheck>,
+    ) -> ManagedClientFuture {
         let Self {
+            constructor_state,
             server_name,
             codex_home,
             server,
@@ -527,6 +700,7 @@ impl ManagedClientStartup {
             tool_catalog_revision,
             connection_generation,
             cancel_token,
+            deferred_registration,
             startup_complete,
             discover_tools,
         } = self.clone();
@@ -544,10 +718,23 @@ impl ManagedClientStartup {
                     .map(|tools| filter_tools(tools, &tool_filter))
             })
             .flatten();
+        let refresh_trigger = if advance_cached_catalog_transition { "initial" } else { "reconnect" };
         let cancel_token_for_fut = cancel_token;
         async move {
-            let refresh_start = is_codex_apps_mcp_server.then(Instant::now);
+            let mut refresh_duration = None;
             let outcome = match async {
+                // Preserve the status request's credential observation before
+                // startup can refresh or remove credentials for this server.
+                if let Some(check) = status_auth_check {
+                    check.await;
+                }
+                // The connection/catalog timer does not own credential probes.
+                refresh_duration = is_codex_apps_mcp_server.then(|| {
+                    McpDuration::new(
+                        CODEX_APPS_REFRESH_DURATION_METRIC,
+                        [("path", "legacy"), ("trigger", refresh_trigger)],
+                    )
+                });
                 if let Err(error) = validate_mcp_server_name(&server_name) {
                     return Err(StartupOutcomeError::InvalidConfiguration {
                         error: error.to_string(),
@@ -560,8 +747,10 @@ impl ManagedClientStartup {
                     .unwrap_or(DEFAULT_STARTUP_TIMEOUT);
                 let constructor_server_name = server_name.clone();
                 let constructor_server = server.clone();
-                let (client, startup_deadline) =
-                    construct_with_startup_budget(startup_timeout, async move {
+                let (client, startup_deadline, adopt) = construct_with_startup_budget(
+                    startup_timeout,
+                    constructor_state,
+                    move |startup_deadline| async move {
                         make_rmcp_client(
                             &constructor_server_name,
                             codex_home,
@@ -570,12 +759,13 @@ impl ManagedClientStartup {
                             keyring_backend_kind,
                             runtime_context,
                             runtime_auth_provider,
+                            startup_deadline,
                         )
                         .await
-                    })
-                    .await?;
-                let client = Arc::new(client);
-                start_server_task(
+                    },
+                )
+                .await?;
+                let client = start_server_task(
                     server_name,
                     client,
                     StartServerTaskParams {
@@ -595,9 +785,14 @@ impl ManagedClientStartup {
                         tool_catalog_revision: Arc::clone(&tool_catalog_revision),
                         connection_generation,
                         discover_tools,
+                        refresh_trigger,
+                        catalog_refresh_cancel: cancel_token_for_fut.child_token(),
+                        deferred_registration,
                     },
                 )
-                .await
+                .await?;
+                let _ = adopt.send(());
+                Ok(client)
             }
             .or_cancel(&cancel_token_for_fut)
             .await
@@ -605,14 +800,10 @@ impl ManagedClientStartup {
                 Ok(result) => result,
                 Err(CancelErr::Cancelled) => Err(StartupOutcomeError::Cancelled),
             };
-            if outcome.is_ok()
-                && let Some(refresh_start) = refresh_start
+            if let Some(duration) = refresh_duration
+                && !matches!(&outcome, Err(StartupOutcomeError::Cancelled))
             {
-                emit_duration(
-                    CODEX_APPS_REFRESH_DURATION_METRIC,
-                    refresh_start.elapsed(),
-                    &[("path", "legacy"), ("trigger", "initial")],
-                );
+                duration.finish(&outcome);
             }
 
             if let (Ok(client), Some(previously_exposed_tools)) =
@@ -625,6 +816,11 @@ impl ManagedClientStartup {
                 );
             }
 
+            if let Ok(client) = &outcome
+                && let Some(catalog) = &client.live_deferred_catalog
+            {
+                catalog.register();
+            }
             startup_complete.store(true, Ordering::Release);
             outcome
         }
@@ -639,27 +835,28 @@ pub(crate) struct AsyncManagedClient {
     pub(crate) approval_incarnation: u64,
     pub(crate) client: ManagedClientFuture,
     pub(crate) is_codex_apps_mcp_server: bool,
-    pub(crate) cached_server_info: Option<McpServerInfo>,
     pub(crate) codex_apps_tools_cache_context: Option<CodexAppsToolsCacheContext>,
     pub(crate) tool_filter: ToolFilter,
     managed_auth: Option<SharedAuthProvider>,
     catalog_invalidated: Arc<AtomicBool>,
+    deferred_registration: Option<Arc<DeferredCatalogRegistration>>,
     pub(crate) startup_complete: Arc<AtomicBool>,
     pub(crate) connection_generation: Arc<AtomicU64>,
     pub(crate) startup_reconnect: Arc<CodexAppsStartupReconnect>,
+    operation_recovery_timeout: Duration,
     pub(crate) tool_plugin_provenance: Arc<ToolPluginProvenance>,
     pub(crate) cancel_token: CancellationToken,
     pub(crate) manager_owners: Arc<AtomicUsize>,
     pub(crate) manager_lease: Arc<std::sync::Mutex<Option<bool>>>,
     /// Catalog of an identical server already started in this process. A
     /// deferred client advertises it and starts only for an actual operation.
-    pub(crate) deferred_catalog: Option<Arc<crate::connection_manager::DeferredCatalog>>,
+    pub(crate) deferred_catalog: Option<Arc<NegotiatedCatalog>>,
 }
 
 impl AsyncManagedClient {
     pub(crate) fn with_deferred_catalog(
         mut self,
-        catalog: Arc<crate::connection_manager::DeferredCatalog>,
+        catalog: Arc<NegotiatedCatalog>,
     ) -> Self {
         self.deferred_catalog = Some(catalog);
         self
@@ -681,7 +878,7 @@ impl AsyncManagedClient {
     // single call site instead of introducing a one-off params wrapper.
     #[instrument(level = "trace", skip_all, fields(server_name = %server_name))]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn new(
+    pub(crate) fn new(
         server_name: String,
         codex_home: PathBuf,
         startup_submit_id: String,
@@ -699,6 +896,8 @@ impl AsyncManagedClient {
         supports_openai_form_elicitation: bool,
         tool_catalog_revision: Arc<AtomicU64>,
         discover_tools: bool,
+        status_auth_check: Option<McpStatusAuthCheck>,
+        deferred_registration: Option<Arc<DeferredCatalogRegistration>>,
     ) -> Self {
         let is_codex_apps_mcp_server = server_name == CODEX_APPS_MCP_SERVER_NAME;
         let reconnect_server_name = server_name.clone();
@@ -707,26 +906,18 @@ impl AsyncManagedClient {
             .configured_config()
             .map(ToolFilter::from_config)
             .unwrap_or_default();
+        let operation_recovery_timeout = server
+            .configured_config()
+            .and_then(|config| config.tool_timeout_sec)
+            .unwrap_or(DEFAULT_TOOL_TIMEOUT);
         let managed_auth = runtime_auth_provider.clone();
-        let cached_server_info = if is_codex_apps_mcp_server {
-            if let Some(context) = codex_apps_tools_cache_context.clone() {
-                tokio::task::spawn_blocking(move || {
-                    load_startup_cached_codex_apps_server_info(&context)
-                })
-                .await
-                .unwrap_or_else(|error| {
-                    tracing::warn!(%error, "Codex Apps startup server-info cache worker failed");
-                    None
-                })
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        if let Some(cache) = codex_apps_tools_cache_context.as_ref() {
+            cache.start_loading_server_info();
+        }
         let startup_complete = Arc::new(AtomicBool::new(false));
         let connection_generation = Arc::new(AtomicU64::new(0));
         let startup = Arc::new(ManagedClientStartup {
+            constructor_state: Arc::default(),
             server_name,
             codex_home,
             server,
@@ -742,10 +933,11 @@ impl AsyncManagedClient {
             tool_catalog_revision: Arc::clone(&tool_catalog_revision),
             connection_generation: Arc::clone(&connection_generation),
             cancel_token: cancel_token.clone(),
+            deferred_registration: deferred_registration.clone(),
             startup_complete: Arc::clone(&startup_complete),
             discover_tools,
         });
-        let client = startup.start();
+        let client = startup.start(status_auth_check);
         let startup_reconnect = {
             let startup = Arc::clone(&startup);
             Arc::new(
@@ -755,6 +947,7 @@ impl AsyncManagedClient {
                     tool_filter.clone(),
                     tool_catalog_revision,
                     Arc::clone(&connection_generation),
+                    cancel_token.clone(),
                 )
                 .with_startup_status_context(
                     startup_submit_id,
@@ -777,14 +970,15 @@ impl AsyncManagedClient {
             client,
             approval_incarnation: Self::next_approval_incarnation(),
             is_codex_apps_mcp_server,
-            cached_server_info,
             codex_apps_tools_cache_context,
             tool_filter,
             startup_complete,
             managed_auth,
             catalog_invalidated: Arc::new(AtomicBool::new(false)),
+            deferred_registration,
             connection_generation,
             startup_reconnect,
+            operation_recovery_timeout,
             tool_plugin_provenance,
             cancel_token,
             manager_owners: Arc::new(AtomicUsize::new(1)),
@@ -820,6 +1014,18 @@ impl AsyncManagedClient {
         }
     }
 
+    pub(crate) async fn initial_startup_result(&self) -> Result<(), StartupOutcomeError> {
+        // Reconnects report their own readiness; do not substitute a recovered
+        // client for the initial attempt when emitting its terminal state.
+        let initial = self.client.clone().await;
+        if let Some(current) = self.startup_reconnect.current_client() {
+            self.refresh_catalog_if_invalidated(&current);
+        } else if let Ok(client) = &initial {
+            self.refresh_catalog_if_invalidated(client);
+        }
+        initial.map(|_| ())
+    }
+
     pub(crate) async fn client(&self) -> Result<ManagedClient, StartupOutcomeError> {
         let client = if let Some(client) = self
             .startup_reconnect
@@ -834,6 +1040,9 @@ impl AsyncManagedClient {
     }
 
     pub(crate) fn invalidate_tool_catalog(&self) {
+        if let Some(registration) = &self.deferred_registration {
+            registration.invalidate();
+        }
         self.catalog_invalidated.store(true, Ordering::Release);
         let client = self
             .startup_reconnect
@@ -859,45 +1068,70 @@ impl AsyncManagedClient {
     }
 
     pub(crate) async fn reconnect_failed_startup(&self) {
+        let _ = self.request_reconnect(/*wait_for_backoff*/ false).await;
+    }
+
+    async fn request_reconnect(&self, wait_for_backoff: bool) -> Option<ManagedClientFuture> {
         let startup_reconnect = &self.startup_reconnect;
         if !self.startup_complete.load(Ordering::Acquire)
             || self.cancel_token.is_cancelled()
             || !self.managed_auth_scope_is_current()
         {
-            return;
+            return None;
         }
-        match self.client().await {
+        if let Some(pending) = startup_reconnect.pending_client() {
+            return Some(pending);
+        }
+        let failed_client = match self.client().await {
             Ok(client)
-                if !client.client.is_healthy().await
+                if (client.catalog_refresh_cancel.is_cancelled()
+                    || !client.client.is_healthy().await)
                     && !client.client.session_recovery_in_progress() =>
             {
-                startup_reconnect.reconnect_in_background(Some(client.client));
+                Some(client)
             }
-            Err(StartupOutcomeError::Failed { .. }) => {
-                startup_reconnect.reconnect_in_background(None);
-            }
-            _ => {}
-        }
+            Err(StartupOutcomeError::Failed { .. }) => None,
+            _ => return startup_reconnect.pending_client(),
+        };
+        startup_reconnect.schedule_reconnect(failed_client, wait_for_backoff)
     }
 
-    /// Calls to an advertised cached capability join the shared recovery, while
-    /// catalog inspection remains nonblocking through `client` and cached tools.
+    /// Calls to an advertised capability join the one shared pre-dispatch
+    /// recovery, including any remaining cooldown. Catalog inspection never
+    /// awaits it, and caller cancellation does not cancel the recovery owner.
     pub(crate) async fn client_for_operation(&self) -> Result<ManagedClient, StartupOutcomeError> {
-        if !self.managed_auth_scope_is_current() {
-            return Err(StartupOutcomeError::Failed {
-                error: "MCP authentication scope changed; rebuild the runtime".to_string(),
-                is_authentication_required: true,
-                is_timeout: false,
-            });
+        let require_auth_scope = || {
+            if self.managed_auth_scope_is_current() {
+                Ok(())
+            } else {
+                Err(StartupOutcomeError::Failed {
+                    error: "MCP authentication scope changed; rebuild the runtime".to_string(),
+                    is_authentication_required: true,
+                    is_timeout: false,
+                })
+            }
+        };
+        require_auth_scope()?;
+        if self.cancel_token.is_cancelled() {
+            return Err(StartupOutcomeError::Cancelled);
         }
-        self.reconnect_failed_startup().await;
-        if let Some(pending_client) = self
-            .startup_reconnect
-            .pending_client()
-        {
-            return pending_client.await;
-        }
-        self.client().await
+        let wait = if let Some(pending) = self.request_reconnect(/*wait_for_backoff*/ true).await {
+            tokio::time::timeout(self.operation_recovery_timeout, pending)
+                .or_cancel(&self.cancel_token)
+                .await
+                .map_err(|CancelErr::Cancelled| StartupOutcomeError::Cancelled)?
+                .map_err(|_| StartupOutcomeError::Failed {
+                    error: "MCP recovery timed out before dispatch".to_string(),
+                    is_authentication_required: false,
+                    is_timeout: true,
+                })?
+        } else {
+            self.client().await
+        };
+        require_auth_scope()?;
+        let client = wait?;
+        self.refresh_catalog_if_invalidated(&client);
+        Ok(client)
     }
 
     pub(crate) async fn shutdown(&self) -> Result<()> {
@@ -929,6 +1163,12 @@ impl AsyncManagedClient {
         }
     }
 
+    pub(crate) fn cached_server_info(&self) -> Option<McpServerInfo> {
+        self.codex_apps_tools_cache_context
+            .as_ref()
+            .and_then(CodexAppsToolsCacheContext::cached_server_info)
+    }
+
     pub(crate) fn has_cached_tools(&self) -> bool {
         self.codex_apps_tools_cache_context
             .as_ref()
@@ -936,11 +1176,16 @@ impl AsyncManagedClient {
             || self.deferred_catalog.is_some()
     }
 
-    fn cached_tools(&self) -> Option<Vec<ToolInfo>> {
+    fn cached_tools(&self, include_deferred: bool) -> Option<Vec<ToolInfo>> {
         self.codex_apps_tools_cache_context
             .as_ref()
             .and_then(CodexAppsToolsCacheContext::current_tools)
-            .or_else(|| self.deferred_catalog.as_ref().map(|catalog| catalog.tools.clone()))
+            .or_else(|| {
+                self.deferred_catalog
+                    .as_ref()
+                    .filter(|_| include_deferred)
+                    .map(|catalog| catalog.tools.clone())
+            })
             .map(|tools| filter_tools(tools, &self.tool_filter))
     }
 
@@ -956,74 +1201,53 @@ impl AsyncManagedClient {
                     Some(client.listed_tools())
                 }
                 Ok(_) => None,
-                Err(_) => self.cached_tools(),
+                Err(_) => self.cached_tools(/*include_deferred*/ true),
             }
-        } else if let Some(startup_tools) = self.cached_tools() {
+        } else if let Some(startup_tools) = self.cached_tools(/*include_deferred*/ true) {
             Some(startup_tools)
         } else {
             match self.client().await {
                 Ok(client) => Some(client.listed_tools()),
-                Err(_) => self.cached_tools(),
+                Err(_) => self.cached_tools(/*include_deferred*/ true),
             }
         }?;
-        Some(if self.is_codex_apps_mcp_server {
-            prepare_codex_apps_tools_for_model(tools, &self.tool_plugin_provenance)
-        } else {
-            prepare_regular_mcp_tools_for_model(tools, &self.tool_plugin_provenance)
-        })
+        Some(self.prepare_tools_for_model(tools))
     }
 
     pub(crate) async fn tool_info(&self, tool_name: &str) -> Option<ToolInfo> {
         if !self.managed_auth_scope_is_current() {
             return None;
         }
-        let catalog = if self.startup_complete.load(Ordering::Acquire) || !self.has_cached_tools() {
+        let tools = if self.startup_complete.load(Ordering::Acquire) || !self.has_cached_tools() {
             match self.client().await {
-                Ok(client) => {
-                    if !client.client.is_healthy().await {
-                        return None;
-                    }
-                    Some(client.current_catalog()?)
+                Ok(client) if client.client.is_healthy().await => {
+                    let catalog = client.current_catalog()?;
+                    let tool = catalog.tools.iter().find(|tool| tool.tool.name == tool_name)?;
+                    return Some(self.prepare_tool_for_model(tool.clone()));
                 }
-                Err(_) => None,
+                Ok(_) => return None,
+                // A failed deferred startup is no longer authoritative for
+                // direct lookup. Managed Apps can still use its scoped cache.
+                Err(_) => self.cached_tools(/*include_deferred*/ false),
             }
         } else {
-            None
-        };
-        let tool = if let Some(snapshot) = self
-            .codex_apps_tools_cache_context
-            .as_ref()
-            .and_then(CodexAppsToolsCacheContext::current_snapshot)
-        {
-            snapshot
-                .tools()
-                .iter()
-                .find(|tool| tool.tool.name == tool_name)
-                .cloned()
-        } else if let Some(catalog) = catalog {
-            catalog
-                .tools
-                .iter()
-                .find(|tool| tool.tool.name == tool_name)
-                .cloned()
-        } else {
-            // A deferred server that has not started describes its call from the
-            // identical server's catalog; the call itself starts the server.
-            self.deferred_catalog
-                .as_ref()
-                .filter(|_| !self.startup_complete.load(Ordering::Acquire))?
-                .tools
-                .iter()
-                .find(|tool| tool.tool.name == tool_name)
-                .cloned()
+            self.cached_tools(/*include_deferred*/ true)
         }?;
-        let tools = filter_tools(vec![tool], &self.tool_filter);
-        let tools = if self.is_codex_apps_mcp_server {
+        let tool = tools.into_iter().find(|tool| tool.tool.name == tool_name)?;
+        Some(self.prepare_tool_for_model(tool))
+    }
+
+    pub(crate) fn prepare_tool_for_model(&self, tool: ToolInfo) -> ToolInfo {
+        let mut tools = self.prepare_tools_for_model(vec![tool]);
+        tools.pop().expect("preparation preserves tool count")
+    }
+
+    fn prepare_tools_for_model(&self, tools: Vec<ToolInfo>) -> Vec<ToolInfo> {
+        if self.is_codex_apps_mcp_server {
             prepare_codex_apps_tools_for_model(tools, &self.tool_plugin_provenance)
         } else {
             prepare_regular_mcp_tools_for_model(tools, &self.tool_plugin_provenance)
-        };
-        tools.into_iter().next()
+        }
     }
 
     pub(crate) fn managed_auth_scope_is_current(&self) -> bool {
@@ -1102,57 +1326,99 @@ pub(crate) async fn list_tools_for_client_uncached(
     timeout: Duration,
     server_instructions: Option<&str>,
 ) -> Result<Vec<ToolInfo>> {
+    let mut remaining = timeout;
+    list_tools_for_session_uncached(
+        server_name,
+        is_codex_apps_mcp_server,
+        codex_apps_refresh_trigger,
+        client,
+        timeout,
+        &mut remaining,
+        server_instructions,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn list_tools_for_session_uncached(
+    server_name: &str,
+    is_codex_apps_mcp_server: bool,
+    refresh_trigger: &'static str,
+    client: &Arc<RmcpClient>,
+    budget: Duration,
+    remaining: &mut Duration,
+    server_instructions: Option<&str>,
+    expected_generation: Option<u64>,
+) -> Result<Vec<ToolInfo>> {
     let fetch_start = Instant::now();
-    let tools = collect_tool_list_pages(server_name, timeout, |params, remaining| {
-        let client = Arc::clone(client);
-        async move {
+    let attempt = McpDuration::new(
+        MCP_TOOLS_FETCH_UNCACHED_ATTEMPT_DURATION_METRIC,
+        [("trigger", refresh_trigger)],
+    );
+    let result = collect_tool_list_pages(
+        server_name,
+        budget,
+        remaining,
+        || expected_generation.is_none_or(|expected| client.session_generation() == expected),
+        |params, remaining| async move {
             client
                 .list_tools_with_connector_ids_with_timing(params, Some(remaining))
                 .await
+        },
+    )
+    .await
+    .map(|tools| {
+        tools
+            .into_iter()
+            .map(|tool| {
+                tool_info_from_listed_tool(
+                    server_name,
+                    is_codex_apps_mcp_server,
+                    server_instructions,
+                    tool,
+                )
+            })
+            .collect()
+    });
+    attempt.finish(&result);
+    if result.is_ok() {
+        if is_codex_apps_mcp_server {
+            emit_duration(
+                MCP_TOOLS_FETCH_UNCACHED_DURATION_METRIC,
+                fetch_start.elapsed(),
+                &[("trigger", refresh_trigger)],
+            );
+        } else {
+            emit_duration(
+                MCP_TOOLS_FETCH_UNCACHED_DURATION_METRIC,
+                fetch_start.elapsed(),
+                &[],
+            );
         }
-    })
-    .await?
-    .into_iter()
-    .map(|tool| {
-        tool_info_from_listed_tool(
-            server_name,
-            is_codex_apps_mcp_server,
-            server_instructions,
-            tool,
-        )
-    })
-    .collect();
-    if is_codex_apps_mcp_server {
-        emit_duration(
-            MCP_TOOLS_FETCH_UNCACHED_DURATION_METRIC,
-            fetch_start.elapsed(),
-            &[("trigger", codex_apps_refresh_trigger)],
-        );
-    } else {
-        emit_duration(
-            MCP_TOOLS_FETCH_UNCACHED_DURATION_METRIC,
-            fetch_start.elapsed(),
-            &[],
-        );
     }
-    Ok(tools)
+    result
 }
 
 async fn collect_tool_list_pages<F, Fut>(
     server_name: &str,
-    mut remaining: Duration,
+    budget: Duration,
+    remaining: &mut Duration,
+    session_is_current: impl Fn() -> bool,
     mut fetch_page: F,
 ) -> Result<Vec<ToolWithConnectorId>>
 where
     F: FnMut(Option<PaginatedRequestParams>, Duration) -> Fut,
     Fut: Future<Output = Result<(codex_rmcp_client::ListToolsWithConnectorIdResult, Duration)>>,
 {
-    let budget = remaining;
     let mut collected = Vec::new();
     let mut cursor: Option<String> = None;
     let mut seen_cursors = HashSet::new();
 
     for page in 1..=MAX_MCP_TOOL_LIST_PAGES {
+        if !session_is_current() {
+            return Err(anyhow!("MCP session changed during tool discovery"));
+        }
         if remaining.is_zero() {
             return Err(ToolDiscoveryTimeout {
                 server_name: server_name.to_string(),
@@ -1166,8 +1432,17 @@ where
         // One configured budget covers the entire catalog, including retries
         // and session recovery. The client reports active time, excluding user
         // elicitation waits just as individual operation timeouts do.
-        let (response, active_time) = fetch_page(params, remaining).await?;
-        remaining = remaining.saturating_sub(active_time);
+        let page_start = Instant::now();
+        let result = fetch_page(params, *remaining).await;
+        // A failed request does not report active time; conservatively charge
+        // the elapsed time if a new generation permits a retry.
+        *remaining = remaining.saturating_sub(
+            result.as_ref().map_or_else(|_| page_start.elapsed(), |(_, active_time)| *active_time),
+        );
+        let (response, _) = result?;
+        if !session_is_current() {
+            return Err(anyhow!("MCP session changed during tool discovery"));
+        }
         let processing_start = Instant::now();
         if collected.len().saturating_add(response.tools.len()) > MAX_MCP_TOOL_LIST_ITEMS {
             return Err(anyhow!(
@@ -1190,7 +1465,7 @@ where
             }
             None => return Ok(collected),
         }
-        remaining = remaining.saturating_sub(processing_start.elapsed());
+        *remaining = remaining.saturating_sub(processing_start.elapsed());
     }
 
     Err(anyhow!(
@@ -1202,7 +1477,7 @@ where
 async fn discover_tools_if_supported<F, Fut>(
     supports_tools: bool,
     cache_context: Option<&CodexAppsToolsCacheContext>,
-    server_info: &McpServerInfo,
+    server_info: &Arc<McpServerInfo>,
     session_is_current: impl FnOnce() -> bool + Send + 'static,
     fetch: F,
 ) -> Result<Vec<ToolInfo>>
@@ -1438,22 +1713,49 @@ fn spawn_tool_catalog_refresh_worker(
     tool_catalog_revision: Arc<AtomicU64>,
     connection_generation: Arc<AtomicU64>,
     catalog_refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    catalog_refresh_cancel: CancellationToken,
     notifications: Receiver<()>,
+    live_deferred_catalog: Option<Weak<LiveDeferredCatalog>>,
 ) {
     tokio::spawn(async move {
         run_tool_catalog_refresh_worker(&server_name, notifications, || async {
             let client = client.upgrade()?;
-            let list_start = Instant::now();
+            let list_duration = is_codex_apps_mcp_server.then(|| {
+                McpDuration::new(
+                    MCP_TOOLS_LIST_DURATION_METRIC,
+                    [("cache", "miss"), ("trigger", "notification")],
+                )
+            });
             let refresh: Result<()> = async {
                 let _catalog_refresh = catalog_refresh_lock.lock().await;
+                let deferred_refresh = live_deferred_catalog
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .map(|source| {
+                        let revision = source.registration.revision();
+                        (source, revision)
+                    });
                 let (generation, peer) = client.negotiated_session().await?;
-                let mut next = negotiated_catalog(generation, peer, discover_tools, Vec::new());
+                let previous = catalog.load_full();
+                let generation_changed = previous.generation != generation;
+                // Initialize metadata belongs to the peer generation, not to
+                // tools/list. Don't reconvert its presentation icons on notifications.
+                let replacement = generation_changed
+                    .then(|| negotiated_catalog(generation, peer, discover_tools, Vec::new()));
+                let negotiated = replacement.as_ref().unwrap_or(previous.as_ref());
                 let fetch_ticket = codex_apps_tools_cache_context.as_ref()
                     .map(|cache| cache.begin_fetch(CodexAppsToolsFetchSource::HardRefresh));
-                let refreshed = if next.server_supports_tools_capability {
-                    list_tools_for_client_uncached(
-                        &server_name, is_codex_apps_mcp_server, "notification",
-                        &client, tool_timeout, next.server_instructions.as_deref(),
+                let refreshed = if negotiated.server_supports_tools_capability {
+                    let mut remaining = tool_timeout;
+                    list_tools_for_session_uncached(
+                        &server_name,
+                        is_codex_apps_mcp_server,
+                        "notification",
+                        &client,
+                        tool_timeout,
+                        &mut remaining,
+                        negotiated.server_instructions.as_deref(),
+                        Some(generation),
                     ).await?
                 } else {
                     Vec::new()
@@ -1468,35 +1770,52 @@ fn spawn_tool_catalog_refresh_worker(
                 let publication_client = Arc::clone(&client);
                 let refreshed = match (codex_apps_tools_cache_context.as_ref(), fetch_ticket) {
                     (Some(cache), Some(ticket)) => cache
-                        .publish_if_newest_accepted(ticket, &next.server_info, refreshed, move || {
-                            publication_client.session_generation() == generation
-                                && publication_client.managed_auth_scope_is_current()
-                        }).await,
+                        .publish_if_newest_accepted(
+                            ticket,
+                            &negotiated.server_info,
+                            refreshed,
+                            move || {
+                                publication_client.session_generation() == generation
+                                    && publication_client.managed_auth_scope_is_current()
+                            },
+                        )
+                        .await,
                     (None, None) => refreshed,
                     _ => unreachable!("Codex Apps fetch ticket requires cache context"),
                 };
                 if client.session_generation() != generation || !client.managed_auth_scope_is_current() {
                     return Err(anyhow!("MCP session changed during catalog publication"));
                 }
-                next.tools = filter_tools(refreshed, &tool_filter);
-                let next = Arc::new(next);
-                // Refresh the negotiated snapshot every time, but only invalidate
-                // aggregate discovery for a different catalog or transport generation.
-                // Compare against the snapshot actually replaced by this publication.
-                let previous = catalog.swap(Arc::clone(&next));
-                if !previous.matches_snapshot(&next) {
+                let refreshed = filter_tools(refreshed, &tool_filter);
+                // Retain compiled output validators and the revision on
+                // equivalent notifications for this generation.
+                if generation_changed || !equivalent_tool_list(&previous.tools, &refreshed) {
+                    let next = match replacement {
+                        Some(mut next) => {
+                            next.replace_tools(refreshed);
+                            next
+                        }
+                        None => previous.with_replaced_tools(refreshed),
+                    };
+                    catalog.store(Arc::new(next));
                     tool_catalog_revision.fetch_add(1, Ordering::AcqRel);
                 }
-                if previous.generation != generation {
+                if generation_changed {
                     connection_generation.fetch_add(1, Ordering::AcqRel);
+                }
+                if let Some((source, revision)) = deferred_refresh {
+                    source.refreshed_revision.store(revision, Ordering::Release);
                 }
                 Ok(())
             }.await;
-            if is_codex_apps_mcp_server {
-                emit_duration(MCP_TOOLS_LIST_DURATION_METRIC, list_start.elapsed(), &[("cache", "miss")]);
+            if let Some(duration) = list_duration {
+                duration.finish(&refresh);
             }
             Some(refresh)
-        }).await;
+        })
+        .or_cancel(&catalog_refresh_cancel)
+        .await
+        .ok();
     });
 }
 
@@ -1573,32 +1892,90 @@ fn equivalent_tool_list(previous: &[ToolInfo], next: &[ToolInfo]) -> bool {
     previous == next
 }
 
-/// Construction may already own blocking credential I/O or a remote process
-/// launch. Bound its observer without cancelling that admitted owner: a late
-/// result is dropped (and its transport cleaned up), never initialized.
-async fn construct_with_startup_budget<T, F>(
+/// Bounds who observes construction without aborting a process launch or
+/// credential read already admitted by the owner. The permit is shared with
+/// reconnect attempts, and a late/unadopted client must be retired before the
+/// next constructor is admitted.
+async fn construct_with_startup_budget<C, F>(
     budget: Duration,
-    constructor: F,
-) -> Result<(T, TokioInstant), StartupOutcomeError>
+    constructor_state: ConstructorState,
+    constructor: C,
+) -> Result<(Arc<RmcpClient>, TokioInstant, oneshot::Sender<()>), StartupOutcomeError>
 where
-    T: Send + 'static,
-    F: Future<Output = Result<T, StartupOutcomeError>> + Send + 'static,
+    C: FnOnce(TokioInstant) -> F + Send + 'static,
+    F: Future<Output = Result<RmcpClient, StartupOutcomeError>> + Send + 'static,
 {
     let deadline = TokioInstant::now() + budget;
-    let owner = tokio::spawn(constructor);
-    let result = tokio::time::timeout_at(deadline, owner).await;
     let timed_out = || StartupOutcomeError::Failed {
         error: format!("MCP client construction exceeded startup timeout of {budget:?}"),
         is_authentication_required: false,
         is_timeout: true,
     };
+    let mut permit = tokio::time::timeout_at(deadline, constructor_state.lock_owned())
+        .await
+        .map_err(|_| timed_out())?;
+    if TokioInstant::now() >= deadline {
+        return Err(timed_out());
+    }
+    let (offer, observation) = oneshot::channel();
+    let (adopt, adoption) = oneshot::channel();
+    tokio::spawn(async move {
+        if let Some(retired) = permit.as_ref() {
+            if let Err(error) = retire_rmcp_client(retired).await {
+                let _ = offer.send(Err(error));
+                return;
+            }
+            drop(permit.take());
+        }
+        if TokioInstant::now() >= deadline || offer.is_closed() {
+            return;
+        }
+        match constructor(deadline).await {
+            Ok(client) => {
+                let client = Arc::new(client);
+                if offer.send(Ok(Arc::clone(&client))).is_ok() && adoption.await.is_ok() {
+                    return;
+                }
+                if let Err(error) = retire_rmcp_client(&client).await {
+                    warn!(%error, "MCP client construction owner could not confirm retirement");
+                    *permit = Some(client);
+                }
+            }
+            Err(error) => {
+                let _ = offer.send(Err(error));
+            }
+        }
+    });
+    let result = tokio::time::timeout_at(deadline, observation).await;
     if TokioInstant::now() >= deadline {
         return Err(timed_out());
     }
     let client = result
         .map_err(|_| timed_out())?
         .map_err(|error| StartupOutcomeError::from(anyhow!(error)))??;
-    Ok((client, deadline))
+    Ok((client, deadline, adopt))
+}
+
+/// Retire one client under a shared deadline; a failed force is not permission
+/// to launch a duplicate stdio process. Re-check through shutdown, which owns
+/// the transport state transition and reports unconfirmed root termination.
+async fn retire_rmcp_client(client: &RmcpClient) -> Result<(), StartupOutcomeError> {
+    let start = TokioInstant::now();
+    let graceful = tokio::time::timeout_at(start + MCP_RECONNECT_SHUTDOWN_GRACE, client.shutdown());
+    if matches!(graceful.await, Ok(Ok(()))) {
+        return Ok(());
+    }
+    tokio::time::timeout_at(start + MCP_RECONNECT_SHUTDOWN_TIMEOUT, async {
+        client.force_shutdown().await;
+        client.shutdown().await
+    })
+    .await
+    .map_err(|_| StartupOutcomeError::Failed {
+        error: "MCP client retirement timed out without confirmed termination".to_string(),
+        is_authentication_required: false,
+        is_timeout: true,
+    })?
+    .map_err(StartupOutcomeError::from)
 }
 
 #[instrument(level = "trace", skip_all, fields(server_name = %server_name))]
@@ -1621,7 +1998,13 @@ async fn start_server_task(
         tool_catalog_revision,
         connection_generation,
         discover_tools,
+        refresh_trigger,
+        catalog_refresh_cancel,
+        deferred_registration,
     } = params;
+    let deferred_revision = deferred_registration
+        .as_ref()
+        .map_or(0, |registration| registration.revision());
     let params = mcp_initialize_request_params(
         client_elicitation_capability,
         supports_openai_form_elicitation,
@@ -1634,15 +2017,22 @@ async fn start_server_task(
     let weak_client = Arc::downgrade(&client);
     let changed_generation = Arc::clone(&connection_generation);
     let resource_generation = Arc::clone(&connection_generation);
+    let resource_refresh_cancel = catalog_refresh_cancel.clone();
     let send_resource_changed: SendResourceChanged = Box::new(move || {
         // The resource cache key is scoped to this server's connection generation.
         // An update or list change must invalidate both cached content and discovery.
-        resource_generation.fetch_add(1, Ordering::AcqRel);
+        if !resource_refresh_cancel.is_cancelled() {
+            resource_generation.fetch_add(1, Ordering::AcqRel);
+        }
         async {}.boxed()
     });
     let changed_revision = Arc::clone(&tool_catalog_revision);
-    let observed_session = Arc::new(AtomicU64::new(1));
+    let observed_session = AtomicU64::new(1);
+    let tool_refresh_cancel = catalog_refresh_cancel.clone();
     let send_tool_list_changed: SendToolListChanged = Box::new(move || {
+        if tool_refresh_cancel.is_cancelled() {
+            return async {}.boxed();
+        }
         let tool_list_changed_tx = tool_list_changed_tx.clone();
         if let Some(client) = weak_client.upgrade() {
             let generation = client.session_generation();
@@ -1657,7 +2047,7 @@ async fn start_server_task(
         .boxed()
     });
 
-    let initialize_result = client
+    client
         .initialize_with_notifications_until(
             params,
             startup_deadline,
@@ -1670,66 +2060,100 @@ async fn start_server_task(
         .await
         .map_err(StartupOutcomeError::from)?;
 
-    let server_supports_sandbox_state_meta_capability = initialize_result
-        .capabilities
-        .experimental
-        .as_ref()
-        .and_then(|exp| exp.get(MCP_SANDBOX_STATE_META_CAPABILITY))
-        .is_some();
-    let server_supports_resources_capability = initialize_result.capabilities.resources.is_some();
-    let server_supports_tools_capability =
-        discover_tools && initialize_result.capabilities.tools.is_some();
-    let server_info = mcp_server_info_from_implementation(initialize_result.server_info);
-    let server_instructions = initialize_result.instructions;
-    // The initialize result belongs to the first transport generation even
-    // if listing subsequently triggers transport recovery.
-    let generation = 1;
-    let publication_client = Arc::clone(&client);
-    let tools = discover_tools_if_supported(
-        server_supports_tools_capability,
-        codex_apps_tools_cache_context.as_ref(),
-        &server_info,
-        move || {
-            publication_client.session_generation() == generation
-                && publication_client.managed_auth_scope_is_current()
-        },
-        || async {
-            let list_start = Instant::now();
-            let tools = list_tools_for_client_uncached(
-                &server_name,
-                is_codex_apps_mcp_server,
-                /*codex_apps_refresh_trigger*/ "initial",
-                &client,
-                tool_timeout,
-                server_instructions.as_deref(),
-            )
-            .await?;
-            if is_codex_apps_mcp_server {
-                emit_duration(
-                    MCP_TOOLS_LIST_DURATION_METRIC,
-                    list_start.elapsed(),
-                    &[("cache", "miss")],
-                );
+    // A tools/list request can recover the transport. Never attach its pages
+    // to the old handshake metadata, or publish Ready mid-reconciliation.
+    // Bound attempts and carry the one active discovery budget across them.
+    let mut remaining = tool_timeout;
+    let mut discoveries_left = 3;
+    let next = loop {
+        discoveries_left -= 1;
+        let (generation, peer) = client
+            .negotiated_session()
+            .await
+            .map_err(StartupOutcomeError::from)?;
+        let mut next = negotiated_catalog(generation, peer, discover_tools, Vec::new());
+        // Discovery below observes changes already queued. Retain a notification
+        // only if it arrives during the discovery of this generation.
+        let _ = tool_list_changed_rx.try_recv();
+        let publication_client = Arc::clone(&client);
+        let attempt_budget = &mut remaining;
+        let server_instructions = next.server_instructions.as_deref();
+        let (server, list_client) = (&server_name, &client);
+        let tools = discover_tools_if_supported(
+            next.server_supports_tools_capability,
+            codex_apps_tools_cache_context.as_ref(),
+            &next.server_info,
+            move || {
+                publication_client.session_generation() == generation
+                    && publication_client.managed_auth_scope_is_current()
+            },
+            move || async move {
+                let list_duration = is_codex_apps_mcp_server.then(|| {
+                    McpDuration::new(
+                        MCP_TOOLS_LIST_DURATION_METRIC,
+                        [("cache", "miss"), ("trigger", refresh_trigger)],
+                    )
+                });
+                let result = list_tools_for_session_uncached(
+                    server,
+                    is_codex_apps_mcp_server,
+                    refresh_trigger,
+                    list_client,
+                    tool_timeout,
+                    attempt_budget,
+                    server_instructions,
+                    Some(generation),
+                )
+                .await;
+                if let Some(duration) = list_duration {
+                    duration.finish(&result);
+                }
+                result
+            },
+        )
+        .await;
+
+        if !client.managed_auth_scope_is_current() {
+            return Err(StartupOutcomeError::Failed {
+                error: "MCP authentication scope changed during startup".to_string(),
+                is_authentication_required: true,
+                is_timeout: false,
+            });
+        }
+        if client.session_generation() != generation {
+            if discoveries_left > 0 && !remaining.is_zero() {
+                continue;
             }
-            Ok(tools)
-        },
-    )
-    .await
-    .map_err(StartupOutcomeError::from)?;
-    let tools = filter_tools(tools, &tool_filter);
-    if !server_supports_tools_capability {
+            if remaining.is_zero() {
+                return Err(StartupOutcomeError::from(anyhow!(ToolDiscoveryTimeout {
+                    server_name,
+                    budget: tool_timeout,
+                })));
+            }
+            return Err(StartupOutcomeError::from(anyhow!(
+                "MCP session did not stabilize during startup tool discovery"
+            )));
+        }
+        next.replace_tools(filter_tools(
+            tools.map_err(StartupOutcomeError::from)?,
+            &tool_filter,
+        ));
+        break next;
+    };
+    if !next.server_supports_tools_capability {
         tool_catalog_revision.fetch_add(1, Ordering::AcqRel);
     }
-    let catalog = Arc::new(ArcSwap::from_pointee(NegotiatedCatalog {
-        generation,
-        tools,
-        server_info,
-        server_instructions,
-        server_supports_sandbox_state_meta_capability,
-        server_supports_resources_capability,
-        server_supports_tools_capability,
-    }));
+    let catalog = Arc::new(ArcSwap::from_pointee(next));
 
+    let live_deferred_catalog = deferred_registration.map(|registration| {
+        Arc::new(LiveDeferredCatalog {
+            registration,
+            cancel_token: catalog_refresh_cancel.clone(),
+            client: Arc::downgrade(&client),
+            catalog: Arc::clone(&catalog),
+            refreshed_revision: AtomicU64::new(deferred_revision),
+        })
+    });
     let catalog_refresh_lock = Arc::new(tokio::sync::Mutex::new(()));
     {
         spawn_tool_catalog_refresh_worker(
@@ -1744,7 +2168,9 @@ async fn start_server_task(
             tool_catalog_revision,
             Arc::clone(&connection_generation),
             Arc::clone(&catalog_refresh_lock),
+            catalog_refresh_cancel.clone(),
             tool_list_changed_rx,
+            live_deferred_catalog.as_ref().map(Arc::downgrade),
         );
     }
 
@@ -1752,6 +2178,8 @@ async fn start_server_task(
         client: Arc::clone(&client),
         catalog,
         tool_catalog_refresh,
+        live_deferred_catalog,
+        catalog_refresh_cancel,
         catalog_refresh_lock,
         tool_timeout,
         tool_filter,
@@ -1812,9 +2240,13 @@ struct StartServerTaskParams {
     tool_catalog_revision: Arc<AtomicU64>,
     connection_generation: Arc<AtomicU64>,
     discover_tools: bool,
+    refresh_trigger: &'static str,
+    catalog_refresh_cancel: CancellationToken,
+    deferred_registration: Option<Arc<DeferredCatalogRegistration>>,
 }
 
 #[instrument(level = "trace", skip_all, fields(server_name = %server_name))]
+#[allow(clippy::too_many_arguments)]
 async fn make_rmcp_client(
     server_name: &str,
     codex_home: PathBuf,
@@ -1823,6 +2255,7 @@ async fn make_rmcp_client(
     keyring_backend_kind: AuthKeyringBackendKind,
     runtime_context: McpRuntimeContext,
     runtime_auth_provider: Option<SharedAuthProvider>,
+    startup_deadline: TokioInstant,
 ) -> Result<RmcpClient, StartupOutcomeError> {
     let config = server.config().clone();
     let resolved_environment = runtime_context
@@ -1865,9 +2298,17 @@ async fn make_rmcp_client(
             };
 
             let cwd = cwd.map(codex_utils_path_uri::LegacyAppPathString::into_string);
-            RmcpClient::new_stdio_client(command_os, args_os, env_os, &env_vars, cwd, launcher)
-                .await
-                .map_err(|err| StartupOutcomeError::from(anyhow!(err)))
+            RmcpClient::new_stdio_client_with_startup_deadline(
+                command_os,
+                args_os,
+                env_os,
+                &env_vars,
+                cwd,
+                launcher,
+                Some(startup_deadline),
+            )
+            .await
+            .map_err(|err| StartupOutcomeError::from(anyhow!(err)))
         }
         McpServerTransportConfig::StreamableHttp {
             url,

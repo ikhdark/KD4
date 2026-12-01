@@ -73,28 +73,31 @@ impl ResponsesStreamMetadata {
     }
 
     pub(crate) fn initial_events(&self) -> Vec<ResponseEvent> {
-        self.initial_events_with_rate_limits(true)
+        self.initial_events_with_handshake_metadata(true)
     }
 
-    pub(crate) fn initial_events_without_rate_limits(&self) -> Vec<ResponseEvent> {
-        self.initial_events_with_rate_limits(false)
+    pub(crate) fn reused_websocket_initial_events(&self) -> Vec<ResponseEvent> {
+        self.initial_events_with_handshake_metadata(false)
     }
 
-    fn initial_events_with_rate_limits(&self, include_rate_limits: bool) -> Vec<ResponseEvent> {
+    fn initial_events_with_handshake_metadata(
+        &self,
+        include_handshake_metadata: bool,
+    ) -> Vec<ResponseEvent> {
         let mut events = Vec::new();
         if let Some(model) = self.server_model.clone() {
             events.push(ResponseEvent::ServerModel(model));
         }
-        if include_rate_limits {
+        if include_handshake_metadata {
             events.extend(
                 self.rate_limit_snapshots
                     .iter()
                     .cloned()
                     .map(ResponseEvent::RateLimits),
             );
-        }
-        if let Some(etag) = self.models_etag.clone() {
-            events.push(ResponseEvent::ModelsEtag(etag));
+            if let Some(etag) = self.models_etag.clone() {
+                events.push(ResponseEvent::ModelsEtag(etag));
+            }
         }
         if self.reasoning_included {
             events.push(ResponseEvent::ServerReasoningIncluded(true));
@@ -142,11 +145,92 @@ pub(crate) struct ResponsesEventInterpreter {
     turn_state: Option<Arc<OnceLock<String>>>,
     events: Vec<ResponseEvent>,
     lifecycle: response_lifecycle::ResponseLifecycle,
-    compaction_progress: bool,
-    token_receipts_complete: bool,
-    text_token_receipts_complete: bool,
+    model_progress: bool,
+    scoped_progress: ScopedTokenProgress,
+    token_observation: TokenObservation,
+}
+
+// Scoped receipts carry per-packet counts, not cumulative totals. Only a
+// contiguous prefix for one evidence reference proves increasing output.
+#[derive(Default)]
+struct ScopedTokenProgress {
+    evidence_ref: Option<String>,
+    next_sequence: u64,
+    total: u64,
+}
+
+impl ScopedTokenProgress {
+    fn record(&mut self, packet: &Value) -> bool {
+        const MAX_OUTPUT_TOKENS: u64 = 262_144;
+
+        let Some(evidence_ref) = packet
+            .get("evidence_ref")
+            .and_then(Value::as_str)
+            .filter(|reference| !reference.trim().is_empty() && reference.len() <= 256)
+        else {
+            return false;
+        };
+        let Some(count) = packet
+            .get("token_count")
+            .and_then(Value::as_u64)
+            .filter(|count| (1..=MAX_OUTPUT_TOKENS - self.total).contains(count))
+        else {
+            return false;
+        };
+        if packet.get("version").and_then(Value::as_u64) != Some(1)
+            || packet.get("sequence").and_then(Value::as_u64) != Some(self.next_sequence)
+            || !matches!(packet.get("scope").and_then(Value::as_str), Some("text" | "reasoning" | "tool"))
+            || self.evidence_ref.as_deref().is_some_and(|reference| reference != evidence_ref)
+        {
+            return false;
+        }
+        self.evidence_ref.get_or_insert_with(|| evidence_ref.to_owned());
+        self.next_sequence += 1;
+        self.total += count;
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TokenObservation {
+    complete: bool,
+    text_complete: bool,
     text_delta_bytes: u64,
     text_final_bytes: u64,
+}
+
+impl TokenObservation {
+    fn stage(&mut self, event: &ResponsesStreamEvent<'_>) -> Option<u64> {
+        let receipts = event.output_token_receipts();
+        if event.kind == "response.output_text.delta"
+            && let Some(delta) = event.delta.as_ref()
+            && !delta.is_empty()
+        {
+            self.text_complete &= receipts.is_some();
+            self.text_delta_bytes = self.text_delta_bytes.saturating_add(delta.len() as u64);
+        }
+        if event.kind == "response.output_item.done"
+            && let Some(item) = event.item.as_ref().filter(|item| item.get("type").and_then(Value::as_str) == Some("message"))
+            && let Some(content) = item.get("content").and_then(Value::as_array)
+        {
+            for part in content {
+                if part.get("type").and_then(Value::as_str) == Some("output_text")
+                    && let Some(text) = part.get("text").and_then(Value::as_str)
+                {
+                    self.text_final_bytes = self.text_final_bytes.saturating_add(text.len() as u64);
+                }
+            }
+        }
+        self.text_complete &= self.text_delta_bytes != u64::MAX && self.text_final_bytes != u64::MAX;
+        if event.kind.ends_with(".delta") && event.delta.as_ref().is_some_and(|s| !s.is_empty()) {
+            self.complete &= receipts.is_some();
+        }
+        if event.kind == "response.output_item.added" {
+            self.complete &= event.item.as_ref().and_then(|v| v.get("type"))
+                .and_then(Value::as_str) == Some("message");
+        }
+        receipts
+    }
 }
 
 impl ResponsesEventInterpreter {
@@ -170,39 +254,47 @@ impl ResponsesEventInterpreter {
             turn_state,
             events: Vec::new(),
             lifecycle: response_lifecycle::ResponseLifecycle::default(),
-            compaction_progress: false,
-            token_receipts_complete: true,
-            text_token_receipts_complete: true,
-            text_delta_bytes: 0,
-            text_final_bytes: 0,
+            model_progress: false,
+            scoped_progress: ScopedTokenProgress::default(),
+            token_observation: TokenObservation {
+                complete: true,
+                text_complete: true,
+                text_delta_bytes: 0,
+                text_final_bytes: 0,
+            },
         }
     }
 
-    pub(crate) fn take_compaction_progress(&mut self) -> bool {
-        std::mem::take(&mut self.compaction_progress)
+    pub(crate) fn take_model_progress(&mut self) -> bool {
+        std::mem::take(&mut self.model_progress)
     }
 
     pub(crate) fn process_payload(
         &mut self,
         payload: &str,
-        observe: impl FnOnce(crate::telemetry::ProviderObservation),
+        observe: Option<impl FnOnce(crate::telemetry::ProviderObservation)>,
     ) -> Result<std::vec::Drain<'_, ResponseEvent>, ResponsesEventError> {
-        self.process_payload_with_error_mapper(payload, || None, observe)
+        self.process_payload_with_error_mapper(payload, |_, _| None, observe.map(|observe| {
+            move |observation, _| observe(observation)
+        }))
     }
 
-    /// Let a transport interpret its error envelope without reparsing ordinary events.
-    /// Also try the mapper on deserialization failures: transport errors may use
-    /// fields that are incompatible with the Responses event schema.
+    pub(crate) fn admits_error_response_id(&self, id: &str) -> bool {
+        self.lifecycle.owns_terminal_observation(Some(id))
+    }
+
+    /// Interpret a transport error envelope before default classification. Detect
+    /// error frames even if their fields differ from the ordinary Responses schema.
     pub(crate) fn process_payload_with_error_mapper(
         &mut self,
         payload: &str,
-        map_error: impl FnOnce() -> Option<ApiError>,
-        observe: impl FnOnce(crate::telemetry::ProviderObservation),
+        map_error: impl FnOnce(&Value, &Self) -> Option<ApiError>,
+        observe: Option<impl FnOnce(crate::telemetry::ProviderObservation, bool)>,
     ) -> Result<std::vec::Drain<'_, ResponseEvent>, ResponsesEventError> {
         // Retain the allocation across frames, including when a previous frame
         // failed after interpreting metadata. Both transports drain in order.
         self.events.clear();
-        self.compaction_progress = false;
+        self.model_progress = false;
         // Ordinary frames take one JSON pass and never use flattened-field buffering.
         // A rate-limit frame may contain fields incompatible with the ordinary shape,
         // so only failed deserialization needs a discriminator-only fallback.
@@ -213,13 +305,6 @@ impl ResponsesEventInterpreter {
         }
 
         let event = serde_json::from_str::<ResponsesStreamEvent>(payload);
-        if match &event {
-            Ok(event) => event.kind == "error",
-            Err(_) => true,
-        } && let Some(error) = map_error()
-        {
-            return Err(ResponsesEventError::Api(error));
-        }
         let kind = match &event {
             Ok(event) => Some(event.kind.clone()),
             Err(_) => serde_json::from_str::<EventKindProbe<'_>>(payload)
@@ -228,6 +313,9 @@ impl ResponsesEventInterpreter {
         };
         if kind.as_deref() == Some("error") {
             let value: Value = serde_json::from_str(payload)?;
+            if let Some(error) = map_error(&value, self) {
+                return Err(ResponsesEventError::Api(error));
+            }
             let error = value.get("error").unwrap_or(&value);
             return Err(ResponsesEventError::Api(provider_error(
                 error,
@@ -308,63 +396,49 @@ impl ResponsesEventInterpreter {
         ) {
             self.events.push(ResponseEvent::SafetyBuffering(buffering));
         }
-        let completion_usage = if event.kind == "response.completed" {
+        let terminal_completion = event.kind == "response.completed";
+        let completion_usage = if terminal_completion {
             parse_usage(event.response.as_mut().and_then(|response| response.usage.take()))
         } else {
             None
         };
-        let rejected_completion_usage = if event.kind == "response.completed" {
-            event.response.as_ref().and_then(|response| {
-                let response_id = response.id.as_ref().and_then(Value::as_str);
-                if !self.lifecycle.owns_terminal_observation(response_id) {
-                    return None;
-                }
-                completion_usage.clone()
-                    .map(|usage| (response_id.map(str::to_owned), usage))
-            })
+        let owned_completion_id = event.response.as_ref()
+            .and_then(|response| response.id.as_ref())
+            .and_then(Value::as_str)
+            .filter(|id| terminal_completion && self.lifecycle.owns_terminal_observation(Some(id)));
+        let rejected_completion_usage = owned_completion_id.and_then(|id| {
+            completion_usage.clone().map(|usage| (Some(id.to_owned()), usage))
+        });
+        let rejected_completion_diagnostics_owned = owned_completion_id.is_some_and(|id| {
+            !id.is_empty() && event.response_id.as_deref().is_none_or(|outer| outer == id)
+        });
+        let scoped_progress_owner = event
+            .token_receipt
+            .and_then(|_| self.lifecycle.scoped_progress_owner(&event));
+        let scoped_token_receipt = if observe.is_some() || scoped_progress_owner.is_some() {
+            event.decode_scoped_token_receipt()
         } else {
             None
         };
-        let token_receipts = event.output_token_receipts();
-        let mut token_receipts_complete = self.token_receipts_complete;
-        let mut text_complete = self.text_token_receipts_complete;
-        let mut text_delta_bytes = self.text_delta_bytes;
-        if event.kind == "response.output_text.delta"
-            && let Some(delta) = event.delta.as_ref()
-            && !delta.is_empty()
-        {
-            text_complete &= token_receipts.is_some();
-            text_delta_bytes = text_delta_bytes.saturating_add(delta.len() as u64);
-        }
-        let mut text_final_bytes = self.text_final_bytes;
-        if event.kind == "response.output_item.done"
-            && let Some(item) = event.item.as_ref().filter(|item| item.get("type").and_then(Value::as_str) == Some("message"))
-            && let Some(content) = item.get("content").and_then(Value::as_array)
-        {
-            for part in content {
-                if part.get("type").and_then(Value::as_str) == Some("output_text")
-                    && let Some(text) = part.get("text").and_then(Value::as_str)
-                {
-                    text_final_bytes = text_final_bytes.saturating_add(text.len() as u64);
-                }
-            }
-        }
-        text_complete &= text_delta_bytes != u64::MAX && text_final_bytes != u64::MAX;
-        if event.kind.ends_with(".delta") && event.delta.as_ref().is_some_and(|s| !s.is_empty()) {
-            token_receipts_complete &= token_receipts.is_some();
-        }
-        if event.kind == "response.output_item.added" {
-            token_receipts_complete &= event.item.as_ref().and_then(|v| v.get("type"))
-                .and_then(Value::as_str) == Some("message");
-        }
-        let mut provider_observation = event.provider_observation(self.events.iter()
-            .any(|event| matches!(event, ResponseEvent::SafetyBuffering(_))), token_receipts);
-        if let Some(observation) = provider_observation.as_mut() {
+        let owned_scoped_progress = scoped_progress_owner.is_some_and(|id| {
+            scoped_token_receipt
+                .as_ref()
+                .and_then(|packet| packet.get("response_id"))
+                .and_then(Value::as_str)
+                == Some(id)
+        });
+        let mut token_observation = observe.is_some().then(|| self.token_observation);
+        let provider_observation = token_observation.as_mut().and_then(|tokens| {
+            let token_receipts = tokens.stage(&event);
+            let mut observation = event.provider_observation(
+                self.events.iter().any(|event| matches!(event, ResponseEvent::SafetyBuffering(_))),
+                token_receipts,
+            )?;
             observation.reported_output_tokens = completion_usage.as_ref().and_then(|usage| {
                 let coverage = usage.coverage.as_ref()?;
                 (coverage.output_tokens == 1 && coverage.reasoning_output_tokens == 1
                     && coverage.invalid_receipts == 0 && !coverage.saturated
-                    && (usage.reasoning_output_tokens == 0 || observation.scoped_token_receipt.is_some()))
+                    && (usage.reasoning_output_tokens == 0 || scoped_token_receipt.is_some()))
                     .then(|| u64::try_from(usage.output_tokens).ok()).flatten()
             });
             observation.reported_reasoning_tokens = completion_usage.as_ref().and_then(|usage| {
@@ -372,11 +446,22 @@ impl ResponsesEventInterpreter {
                 (coverage.reasoning_output_tokens == 1 && coverage.invalid_receipts == 0
                     && !coverage.saturated).then(|| u64::try_from(usage.reasoning_output_tokens).ok()).flatten()
             });
-            observation.token_receipts_complete = token_receipts_complete;
-            observation.text_token_receipts_complete = text_complete && text_delta_bytes == text_final_bytes;
-            observation.text_delta_bytes = text_delta_bytes;
-            observation.text_final_bytes = text_final_bytes;
-        }
+            observation.token_receipts_complete = tokens.complete;
+            observation.text_token_receipts_complete =
+                tokens.text_complete && tokens.text_delta_bytes == tokens.text_final_bytes;
+            observation.text_delta_bytes = tokens.text_delta_bytes;
+            observation.text_final_bytes = tokens.text_final_bytes;
+            Some(observation)
+        });
+        // Only the nested ID can establish request ownership. A top-level ID
+        // may label telemetry, but it cannot prove response creation.
+        let created_with_response_id = provider_observation.as_ref().is_some_and(|observation| {
+            observation.phase == "created"
+                && observation.response_id.as_deref().is_some_and(|id| {
+                    event.response.as_ref().and_then(|response| response.id.as_ref())
+                        .and_then(Value::as_str) == Some(id)
+                })
+        });
         let compaction_progress = self.lifecycle.owns_compaction_progress(&event);
         let interpreted = self
             .lifecycle
@@ -391,16 +476,34 @@ impl ResponsesEventInterpreter {
                 }
                 (error, _) => error,
             });
-        if interpreted.is_ok() || (terminal_failure && ownership_admitted) {
-            self.token_receipts_complete = token_receipts_complete;
-            self.text_token_receipts_complete = text_complete;
-            self.text_delta_bytes = text_delta_bytes;
-            // A legal replayed item/done returns None; never count its bytes twice.
-            if matches!(interpreted.as_ref(), Ok(Some(ResponseEvent::OutputItemDone(_)))) {
-                self.text_final_bytes = text_final_bytes;
+        let scoped_progress = interpreted.is_ok()
+            && owned_scoped_progress
+            && scoped_token_receipt.as_ref().is_some_and(|packet| self.scoped_progress.record(packet));
+        let admitted = interpreted.is_ok() || (terminal_failure && ownership_admitted);
+        let item_done_admitted =
+            matches!(interpreted.as_ref(), Ok(Some(ResponseEvent::OutputItemDone(_))));
+        if let (Some(observe), Some(mut observation)) = (observe, provider_observation) {
+            if admitted {
+                observation.scoped_token_receipt = scoped_token_receipt;
+                if observation.phase != "reasoning_finished" || item_done_admitted {
+                    observe(observation, created_with_response_id);
+                } else if observation.safety_buffering {
+                    // Keep orthogonal metadata without reporting the replayed item again.
+                    observation.phase = "safety_buffering";
+                    observe(observation, false);
+                }
+            } else if ownership_admitted && rejected_completion_diagnostics_owned {
+                observation.phase = "completed_rejected";
+                observe(observation, false);
             }
-            if let Some(observation) = provider_observation {
-                observe(observation);
+        }
+        if admitted {
+            if let Some(mut tokens) = token_observation {
+                // A legal replayed item/done returns None; never count its bytes twice.
+                if !item_done_admitted {
+                    tokens.text_final_bytes = self.token_observation.text_final_bytes;
+                }
+                self.token_observation = tokens;
             }
             if let Some(response_turn_state) = response_turn_state
                 && let Some(turn_state) = self.turn_state.as_deref()
@@ -415,7 +518,7 @@ impl ResponsesEventInterpreter {
             }
         }
         let interpreted = interpreted?;
-        self.compaction_progress = compaction_progress;
+        self.model_progress = compaction_progress || scoped_progress;
         if let Some(etag) = models_etag {
             self.events.push(ResponseEvent::ModelsEtag(etag));
         }
@@ -720,6 +823,7 @@ fn parse_usage(value: Option<Value>) -> Option<TokenUsage> {
             invalid_receipts: u64::from(invalid),
             saturated: false,
         }),
+        interval_coverage: None,
     })
 }
 
@@ -862,6 +966,18 @@ impl ResponsesStreamEvent<'_> {
         remaining.is_empty().then_some(tokens.len() as u64)
     }
 
+    fn decode_scoped_token_receipt(&self) -> Option<Value> {
+        self.token_receipt
+            .filter(|_| matches!(self.kind.as_ref(), "response.in_progress" | "response.completed"))
+            .map(|raw| {
+                if raw.get().len() <= 4096 {
+                    serde_json::from_str(raw.get()).unwrap_or(Value::Null)
+                } else {
+                    Value::Null
+                }
+            })
+    }
+
     fn provider_observation(&self, safety_buffering: bool, token_receipts: Option<u64>) -> Option<crate::telemetry::ProviderObservation> {
         // Default streams keep control-only callbacks. Token metadata opts into
         // one content-free receipt callback per admitted batch, before queues.
@@ -927,14 +1043,7 @@ impl ResponsesStreamEvent<'_> {
             output_token_receipts: token_receipts,
             token_receipts_complete: false,
             reported_output_tokens: None,
-            scoped_token_receipt: self.token_receipt.filter(|_| matches!(self.kind.as_ref(),
-                "response.in_progress" | "response.completed")).map(|raw| {
-                    if raw.get().len() <= 4096 {
-                        serde_json::from_str(raw.get()).unwrap_or(Value::Null)
-                    } else {
-                        Value::Null
-                    }
-                }),
+            scoped_token_receipt: None,
             reported_reasoning_tokens: None,
             text_token_receipts_complete: false,
             text_delta_bytes: 0,

@@ -115,9 +115,7 @@ impl TextDiagnosticsScanner {
             }
             self.start();
         }
-        for &byte in bytes {
-            self.byte(byte);
-        }
+        self.scan(bytes);
     }
 
     fn start(&mut self) {
@@ -138,16 +136,23 @@ impl TextDiagnosticsScanner {
         };
         self.started = true;
         self.bytes_seen = u64::from(self.bom_bytes);
-        for &byte in &bytes[usize::from(self.bom_bytes)..] {
+        self.scan(&bytes[usize::from(self.bom_bytes)..]);
+    }
+
+    fn scan(&mut self, bytes: &[u8]) {
+        if self.decoding_error.is_some() {
+            return;
+        }
+        for &byte in bytes {
             self.byte(byte);
+            if self.decoding_error.is_some() {
+                break;
+            }
         }
     }
 
     fn byte(&mut self, byte: u8) {
         self.bytes_seen += 1;
-        if self.decoding_error.is_some() {
-            return;
-        }
         if matches!(self.encoding, Encoding::Utf8) && self.unit_len == 0 && byte.is_ascii() {
             self.character(char::from(byte));
             return;

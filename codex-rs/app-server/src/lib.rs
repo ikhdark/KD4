@@ -56,6 +56,7 @@ use crate::transport::start_stdio_connection;
 use crate::transport::start_websocket_acceptor;
 use crate::transport::validate_websocket_listener;
 use codex_analytics::AppServerRpcTransport;
+use codex_app_server_protocol_types::ClientOutputObservation;
 use codex_app_server_protocol_types::ConfigWarningNotification;
 use codex_app_server_protocol_types::JSONRPCMessage;
 use codex_app_server_protocol_types::JSONRPCRequest;
@@ -579,11 +580,31 @@ pub async fn run_main(
     // processor/transport cleanup without a shutdown owner.
     let caller_cancelled = CancellationToken::new();
     let _cancel_on_drop = caller_cancelled.clone().drop_guard();
-    let normal_drain = tokio::spawn(run_main_owned(
-        arg0_paths, cli_config_overrides, loader_overrides, strict_config,
-        default_analytics_enabled, transport, session_source, auth,
-        runtime_options, caller_cancelled,
-    ))
+    let normal_drain = tokio::spawn(async move {
+        let mut otel = None;
+        let result = run_main_owned(
+            arg0_paths,
+            cli_config_overrides,
+            loader_overrides,
+            strict_config,
+            default_analytics_enabled,
+            transport,
+            session_source,
+            auth,
+            runtime_options,
+            caller_cancelled,
+            &mut otel,
+        )
+        .await;
+        // Finish telemetry even when startup or the supervised runtime fails.
+        if let Some(otel) = otel {
+            let report = otel.shutdown().await;
+            if !report.is_complete() {
+                warn!(target: "otel_shutdown", ?report, "OpenTelemetry shutdown incomplete");
+            }
+        }
+        result
+    })
     .await
     .map_err(|error| std::io::Error::other(format!("app-server supervisor failed: {error}")))??;
     if normal_drain {
@@ -606,6 +627,7 @@ async fn run_main_owned(
     auth: AppServerWebsocketAuthSettings,
     runtime_options: AppServerRuntimeOptions,
     caller_cancelled: CancellationToken,
+    otel: &mut Option<codex_otel::OtelProvider>,
 ) -> IoResult<bool> {
     let loader_overrides = loader_overrides_with_test_user_config_file(
         loader_overrides,
@@ -735,8 +757,13 @@ async fn run_main_owned(
     let remote_control_startup_mode = runtime_options.remote_control_startup_mode;
     let remote_control_explicitly_requested =
         remote_control_startup_mode == RemoteControlStartupMode::EnabledEphemeral;
+    // A local listener can keep the process available for configuration repair
+    // without admitting Remote. With no local transport, unresolved policy
+    // still cannot satisfy startup admission.
     if remote_control_explicitly_requested
-        && remote_control_policy != RemoteControlPolicy::Allowed
+        && (remote_control_policy == RemoteControlPolicy::DisabledByRequirements
+            || (remote_control_policy == RemoteControlPolicy::Unresolved
+                && matches!(&transport, AppServerTransport::Off)))
     {
         return Err(std::io::Error::new(
             ErrorKind::InvalidInput,
@@ -769,7 +796,7 @@ async fn run_main_owned(
     .map(Arc::new)
     .map_err(std::io::Error::other)?;
 
-    let otel = codex_core::otel_init::build_provider_async(
+    *otel = codex_core::otel_init::build_provider_async(
         &config,
         env!("CARGO_PKG_VERSION"),
         Some(OTEL_SERVICE_NAME),
@@ -949,6 +976,7 @@ async fn run_main_owned(
                     transport_event_tx.clone(),
                     &mut transport_accept_handles,
                     stdio_client_name_tx,
+                    transport_shutdown_token.clone(),
                 )
                 .await?,
             );
@@ -992,9 +1020,6 @@ async fn run_main_owned(
             std::future::pending(),
         )
         .await;
-        if let Some(otel) = otel.as_ref() {
-            otel.shutdown();
-        }
         result.map(|()| false)
     };
 
@@ -1184,10 +1209,10 @@ async fn run_main_owned(
         let auth_manager = Arc::clone(&auth_manager);
         let analytics_events_client =
             analytics_events_client_from_config(Arc::clone(&auth_manager), &config);
-        let outgoing_message_sender = Arc::new(OutgoingMessageSender::new(
-            outgoing_tx,
-            analytics_events_client.clone(),
-        ));
+        let outgoing_message_sender = Arc::new(
+            OutgoingMessageSender::new(outgoing_tx, analytics_events_client.clone())
+                .with_delivery_shutdown(force_shutdown_token.clone()),
+        );
         let initialize_notification_sender = outgoing_message_sender.clone();
         let outbound_control_tx = outbound_control_tx;
         let processor_args = MessageProcessorArgs {
@@ -1230,6 +1255,46 @@ async fn run_main_owned(
         let mut running_turn_count_rx = processor.subscribe_running_turn_count();
         let mut connections = HashMap::<ConnectionId, Arc<ConnectionState>>::new();
         let mut connection_cleanup_tasks = ConnectionCleanupTasks::new();
+        // Best-effort client observations must not block the shared RPC ingress
+        // or consume the admission budget of the runtime-async evidence lane.
+        let (client_output_tx, mut client_output_rx) =
+            mpsc::channel::<(u64, ConnectionId, ClientOutputObservation)>(256);
+        let mut client_output_loss_reported = false;
+        let client_output_shutdown = force_shutdown_token.clone();
+        let mut client_output_writer = tokio::spawn(async move {
+            loop {
+                let mut batch = Vec::with_capacity(32);
+                if client_output_rx.recv_many(&mut batch, 32).await == 0 {
+                    break;
+                }
+                let shutdown = client_output_shutdown.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    use codex_protocol::timing::observations;
+                    for (received_ns, connection_id, observation) in batch {
+                        if shutdown.is_cancelled() {
+                            break;
+                        }
+                        let _ = observations::record_at(
+                            received_ns,
+                            "client_output_acknowledged",
+                            &observation.thread_id,
+                            &observation.turn_id,
+                            &observation.output_id,
+                            serde_json::json!({
+                                "connection_id": connection_id.0,
+                                "source": "client_reported_not_server_verified",
+                                "observation": observation,
+                            }),
+                        );
+                    }
+                })
+                .await;
+                if let Err(error) = result {
+                    warn!(%error, "client output observation writer stopped");
+                    break;
+                }
+            }
+        });
         // Initialization watchdogs share `connection_cleanup_tasks`; release them
         // when the loop exits so shutdown cleanup does not wait out their timer.
         let init_watchdog_shutdown = CancellationToken::new();
@@ -1454,10 +1519,10 @@ async fn run_main_owned(
                                     break "last_connection_closed";
                                 }
                             }
-                            TransportEvent::RequestRejected { connection_id, request_id } => {
+                            TransportEvent::RequestRejected { connection_id, request_id, error } => {
                                 initialize_notification_sender.send_unregistered_error(
                                     ConnectionRequestId { connection_id, request_id },
-                                    overloaded_error(OverloadReason::TransportIngress, "Server overloaded; retry later."),
+                                    error,
                                 ).await;
                             }
                             TransportEvent::IncomingMessage { connection_id, message, _ingress_permit } => {
@@ -1506,9 +1571,27 @@ async fn run_main_owned(
                                             warn!("dropping notification from unknown connection: {connection_id:?}");
                                             continue;
                                         }
-                                        processor
-                                            .process_notification(connection_id, notification)
-                                            .await;
+                                        if notification.method == "diagnostics/clientOutput" {
+                                            if let Some(params) = notification.params
+                                                && let Ok(observation) =
+                                                    serde_json::from_value::<ClientOutputObservation>(params)
+                                                && observation.valid()
+                                                && let Ok(received_ns) = u64::try_from(
+                                                    codex_protocol::timing::process_monotonic_ns(),
+                                                )
+                                                && client_output_tx
+                                                    .try_send((received_ns, connection_id, observation))
+                                                    .is_err()
+                                                && !client_output_loss_reported
+                                            {
+                                                client_output_loss_reported = true;
+                                                warn!("client output observation queue unavailable; capture may be incomplete");
+                                            }
+                                        } else {
+                                            processor
+                                                .process_notification(connection_id, notification)
+                                                .await;
+                                        }
                                     }
                                     JSONRPCMessage::Error(err) => {
                                         if !connections.contains_key(&connection_id) {
@@ -1547,6 +1630,7 @@ async fn run_main_owned(
                 }
             };
 
+            drop(client_output_tx);
             init_watchdog_shutdown.cancel();
             let drain_output = shutdown_state.requested();
             let receive_cleanup_replies =
@@ -1661,6 +1745,9 @@ async fn run_main_owned(
                             // Let it retire writers after draining, under the shared deadline.
                             let _ = outbound_control_tx.send(OutboundControlEvent::DrainOutput).await;
                         }
+                        if let Err(error) = (&mut client_output_writer).await {
+                            warn!(%error, "client output observation task failed");
+                        }
                     },
                     async {
                         if graceful_signal_restart_enabled {
@@ -1676,6 +1763,7 @@ async fn run_main_owned(
                 connection_cleanup_tasks.abort();
                 transport_shutdown_token.cancel();
                 force_shutdown_token.cancel();
+                client_output_writer.abort();
             }
             info!(
                 exit_reason,
@@ -1740,10 +1828,6 @@ async fn run_main_owned(
         },
     )
     .await;
-
-    if let Some(otel) = otel {
-        otel.shutdown();
-    }
 
     task_result?;
     Ok(match normal_drain_rx.await.ok().flatten() {
@@ -1852,6 +1936,7 @@ async fn finish_runtime_task_groups(
                         },
                     ));
                 }
+                force_shutdown.cancel();
                 transport_shutdown.cancel();
                 for handle in &abort_handles {
                     handle.abort();

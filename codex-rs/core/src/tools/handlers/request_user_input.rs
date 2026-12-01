@@ -80,10 +80,16 @@ impl RequestUserInputHandler {
             let Some([first, second]) = question.options.as_deref_mut() else {
                 return Err(handoff_error("artifact handoff requires two displayed options"));
             };
-            if question.is_secret || first.label.is_empty() || second.label.is_empty()
-                || first.label == second.label
+            let first_label = first.label.trim();
+            let second_label = second.label.trim();
+            if question.is_secret
+                || first_label.is_empty()
+                || second_label.is_empty()
+                || first_label == second_label
             {
-                return Err(handoff_error("artifact handoff requires distinct non-secret choices"));
+                return Err(handoff_error(
+                    "artifact handoff requires distinct, nonblank, non-secret choices",
+                ));
             }
             let observed = observe_artifacts(&invocation, artifacts)
                 .await

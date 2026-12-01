@@ -1,3 +1,5 @@
+use codex_app_server_protocol::PLUGIN_STARTER_PROMPT_MAX_COUNT;
+use codex_app_server_protocol::PLUGIN_STARTER_PROMPT_MAX_LENGTH;
 use codex_config::HooksFile;
 use codex_plugin::find_plugin_manifest_path;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -9,8 +11,8 @@ use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-const MAX_DEFAULT_PROMPT_COUNT: usize = 3;
-const MAX_DEFAULT_PROMPT_LEN: usize = 128;
+const MAX_DEFAULT_PROMPT_COUNT: usize = PLUGIN_STARTER_PROMPT_MAX_COUNT as usize;
+const MAX_DEFAULT_PROMPT_LEN: usize = PLUGIN_STARTER_PROMPT_MAX_LENGTH as usize;
 
 pub type PluginManifest = codex_plugin::manifest::PluginManifest<AbsolutePathBuf>;
 pub type PluginManifestHooks = codex_plugin::manifest::PluginManifestHooks<AbsolutePathBuf>;
@@ -159,8 +161,16 @@ enum RawPluginManifestHooks {
 /// Loads a plugin manifest from the local host filesystem.
 pub fn load_plugin_manifest(plugin_root: &Path) -> Option<PluginManifest> {
     let manifest_path = find_plugin_manifest_path(plugin_root)?;
-    let contents = fs::read_to_string(&manifest_path).ok()?;
-    match parse_plugin_manifest(plugin_root, &manifest_path, &contents) {
+    load_plugin_manifest_at_path(plugin_root, &manifest_path)
+}
+
+/// Loads a manifest at a path already selected by manifest discovery.
+pub(crate) fn load_plugin_manifest_at_path(
+    plugin_root: &Path,
+    manifest_path: &Path,
+) -> Option<PluginManifest> {
+    let contents = fs::read_to_string(manifest_path).ok()?;
+    match parse_plugin_manifest(plugin_root, manifest_path, &contents) {
         Ok(manifest) => Some(manifest),
         Err(err) => {
             tracing::warn!(
@@ -177,11 +187,35 @@ pub(crate) fn parse_plugin_manifest(
     manifest_path: &Path,
     contents: &str,
 ) -> Result<PluginManifest, serde_json::Error> {
+    parse_host_plugin_manifest(plugin_root, manifest_path, |root, path| {
+        parse_plugin_manifest_uri(root, path, contents)
+    })
+}
+
+pub(crate) fn parse_plugin_manifest_value(
+    plugin_root: &Path,
+    manifest_path: &Path,
+    contents: &JsonValue,
+) -> Result<PluginManifest, serde_json::Error> {
+    parse_host_plugin_manifest(plugin_root, manifest_path, |root, path| {
+        Ok(resolve_plugin_manifest_uri(
+            root,
+            path,
+            RawPluginManifest::deserialize(contents)?,
+        ))
+    })
+}
+
+fn parse_host_plugin_manifest(
+    plugin_root: &Path,
+    manifest_path: &Path,
+    parse: impl FnOnce(&PathUri, &PathUri) -> Result<UriPluginManifest, serde_json::Error>,
+) -> Result<PluginManifest, serde_json::Error> {
     let plugin_root_uri =
         PathUri::from_host_native_path(plugin_root).map_err(serde_json::Error::io)?;
     let manifest_path_uri =
         PathUri::from_host_native_path(manifest_path).map_err(serde_json::Error::io)?;
-    parse_plugin_manifest_uri(&plugin_root_uri, &manifest_path_uri, contents)?
+    parse(&plugin_root_uri, &manifest_path_uri)?
         .try_map_resources(|path| path.to_abs_path().map_err(serde_json::Error::io))
 }
 
@@ -190,6 +224,18 @@ pub(crate) fn parse_plugin_manifest_uri(
     manifest_path: &PathUri,
     contents: &str,
 ) -> Result<UriPluginManifest, serde_json::Error> {
+    Ok(resolve_plugin_manifest_uri(
+        plugin_root,
+        manifest_path,
+        serde_json::from_str(contents)?,
+    ))
+}
+
+fn resolve_plugin_manifest_uri(
+    plugin_root: &PathUri,
+    manifest_path: &PathUri,
+    manifest: RawPluginManifest,
+) -> UriPluginManifest {
     let RawPluginManifest {
         name: raw_name,
         version,
@@ -201,7 +247,7 @@ pub(crate) fn parse_plugin_manifest_uri(
         hooks,
         interface,
         tool_exposure,
-    } = serde_json::from_str::<RawPluginManifest>(contents)?;
+    } = manifest;
     let name = plugin_root
         .basename()
         .filter(|_| raw_name.trim().is_empty())
@@ -286,7 +332,7 @@ pub(crate) fn parse_plugin_manifest_uri(
 
         has_fields.then_some(interface)
     });
-    Ok(codex_plugin::manifest::PluginManifest {
+    codex_plugin::manifest::PluginManifest {
         name,
         version,
         description,
@@ -299,7 +345,7 @@ pub(crate) fn parse_plugin_manifest_uri(
         },
         interface,
         tool_exposure: parse_tool_exposure(tool_exposure),
-    })
+    }
 }
 
 fn parse_tool_exposure(raw: RawToolExposure) -> Option<PluginToolExposure> {

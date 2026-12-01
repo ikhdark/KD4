@@ -1,6 +1,5 @@
 use super::MarketplaceAddError;
 use crate::marketplace::validate_marketplace_root;
-use codex_plugin::validate_plugin_segment;
 use codex_utils_absolute_path::is_windows_absolute_path;
 use std::path::Path;
 use std::path::PathBuf;
@@ -43,7 +42,7 @@ pub(crate) fn parse_marketplace_source(
     }
 
     let (base_source, parsed_ref) = split_source_ref(source);
-    let ref_name = explicit_ref.or(parsed_ref);
+    let ref_name = explicit_ref.as_deref().and_then(non_empty_ref).or(parsed_ref);
 
     if is_ssh_git_url(&base_source) || is_git_url(&base_source) {
         return Ok(MarketplaceSource::Git {
@@ -52,7 +51,7 @@ pub(crate) fn parse_marketplace_source(
         });
     }
 
-    if let Some(url) = normalize_github_shorthand_url(&base_source) {
+    if let Some(url) = normalize_github_shorthand_url(base_source.trim_end_matches('/')) {
         return Ok(MarketplaceSource::Git { url, ref_name });
     }
 
@@ -74,9 +73,9 @@ pub(crate) fn canonicalize_configured_git_source(
     }
 
     let (base_source, parsed_ref) = split_source_ref(source);
-    let ref_name = explicit_ref.or(parsed_ref);
+    let ref_name = explicit_ref.as_deref().and_then(non_empty_ref).or(parsed_ref);
     let url = if !looks_like_local_path(&base_source)
-        && let Some(url) = normalize_github_shorthand_url(&base_source)
+        && let Some(url) = normalize_github_shorthand_url(base_source.trim_end_matches('/'))
     {
         url
     } else {
@@ -102,11 +101,8 @@ pub(super) fn stage_marketplace_source(
 }
 
 pub(super) fn validate_marketplace_source_root(root: &Path) -> Result<String, MarketplaceAddError> {
-    let marketplace_name = validate_marketplace_root(root)
-        .map_err(|err| MarketplaceAddError::InvalidRequest(err.to_string()))?;
-    validate_plugin_segment(&marketplace_name, "marketplace name")
-        .map_err(MarketplaceAddError::InvalidRequest)?;
-    Ok(marketplace_name)
+    validate_marketplace_root(root)
+        .map_err(|err| MarketplaceAddError::InvalidRequest(err.to_string()))
 }
 
 fn split_source_ref(source: &str) -> (String, Option<String>) {
@@ -125,9 +121,27 @@ fn split_source_ref(source: &str) -> (String, Option<String>) {
     (source.to_string(), None)
 }
 
+// A blank explicit ref is absent and does not override an inline ref.
 fn non_empty_ref(ref_name: &str) -> Option<String> {
     let ref_name = ref_name.trim();
     (!ref_name.is_empty()).then(|| ref_name.to_string())
+}
+
+/// Canonicalize directory sets without changing the effective Git sparse mode.
+/// Plain, positive paths are order-independent even when Git is configured to
+/// use non-cone mode. Leave the entire list alone if it may contain patterns.
+pub(crate) fn canonicalize_git_sparse_paths(paths: &mut Vec<String>) {
+    if paths.iter().all(|path| {
+        !path.contains(['!', '#', '\\', '*', '?', '[', ']'])
+            && !path.chars().any(char::is_control)
+            && path.trim_end() == path
+            && path
+                .split('/')
+                .all(|part| !matches!(part, "" | "." | ".."))
+    }) {
+        paths.sort_unstable();
+        paths.dedup();
+    }
 }
 
 pub(crate) fn normalize_git_url(url: &str) -> String {

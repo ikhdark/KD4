@@ -1,12 +1,13 @@
 //! KDR discovery --workload catalog-change: bounded real connection-owner observations.
 //! The existing static catalog workload cannot emit changes or expire sessions.
 //! This inert loopback peer never performs external effects or model calls.
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use codex_config::{Constrained, McpServerConfig};
 use codex_exec_server::EnvironmentManager;
 use codex_mcp::{
     CodexAppsToolsCache, EffectiveMcpServer, ElicitationRequestRouter, McpConnectionManager,
-    McpRuntimeContext, ToolInfo, ToolPluginProvenance, codex_apps_tools_cache_key,
+    McpOutputContractError, McpRuntimeContext, ToolInfo, ToolPluginProvenance,
+    codex_apps_tools_cache_key,
 };
 use codex_protocol::{models::PermissionProfile, protocol::AskForApproval};
 use serde_json::{Value, json};
@@ -166,6 +167,14 @@ fn serve(mut stream: TcpStream, state: &State) -> Result<()> {
     input.read_exact(&mut body)?;
     let request: Value = serde_json::from_slice(&body)?;
     let method = request["method"].as_str().unwrap_or_default();
+    if method == "tools/list"
+        && state.version.compare_exchange(6, 7, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    {
+        // Expire the first transport during its initial discovery. The next
+        // handshake supplies the capabilities and schema for the new epoch.
+        state.epoch.store(2, Ordering::Release);
+        return response(&mut stream, "404 Not Found", "text/plain", "", "expired initial session");
+    }
     let expected = format!("epoch-{}", state.epoch.load(Ordering::Acquire));
     if method != "initialize" && session.as_deref().is_some_and(|value| value != expected) {
         return response(
@@ -186,6 +195,10 @@ fn serve(mut stream: TcpStream, state: &State) -> Result<()> {
             "serverInfo": {"name": "inert-catalog-peer", "version": version.to_string()}}),
         "tools/list" => {
             state.lists.fetch_add(1, Ordering::AcqRel);
+            if version == 7 {
+                return response(&mut stream, "200 OK", "application/json", "",
+                    &json!({"jsonrpc":"2.0","id":id,"result":{"tools":[file_argument_tool()]}}).to_string());
+            }
             let value_type = if version % 2 == 0 {
                 "integer"
             } else {
@@ -200,6 +213,13 @@ fn serve(mut stream: TcpStream, state: &State) -> Result<()> {
                 tools.push(json!({"name": "forbidden", "inputSchema": {"type": "object"}}));
             }
             if version >= 5 {
+                tools[0]["outputSchema"] = json!({
+                    "type": "object",
+                    "required": ["operation"],
+                    "properties": {
+                        "operation": {"type": "integer"}
+                    }
+                });
                 tools.push(json!({"name": "lookup_aux", "inputSchema": {"type": "object"}}));
                 if state.reverse_list.load(Ordering::Acquire) {
                     tools.reverse();
@@ -226,7 +246,17 @@ fn serve(mut stream: TcpStream, state: &State) -> Result<()> {
                     .expect("peer gate wait");
                 ensure!(*released, "bounded in-flight call was not released");
             }
-            json!({"content": [{"type": "text", "text": format!("owned-v{version}")}], "isError": false})
+            let mut result = json!({"content": [{"type": "text", "text": format!("owned-v{version}")}], "isError": false});
+            if version >= 5 {
+                let operation = state.calls.load(Ordering::Acquire);
+                result["content"][0]["text"] = json!(format!("operation-{operation}"));
+                result["structuredContent"] = if request["params"]["arguments"]["malformed"] == true {
+                    json!({"operation": operation.to_string()})
+                } else {
+                    json!({"operation": operation})
+                };
+            }
+            result
         }
         other => return Err(anyhow!("unexpected peer method {other}")),
     };
@@ -253,6 +283,73 @@ fn serve(mut stream: TcpStream, state: &State) -> Result<()> {
         &session_header,
         &reply.to_string(),
     )
+}
+
+fn file_argument_tool() -> Value {
+    json!({
+        "name": "lookup",
+        "_meta": {"openai/fileParams": ["referenced", "limited", "matching", "tuple", "root_file", "union", "nullable_items"]},
+        "inputSchema": {
+            "type": "object",
+            "$defs": {
+                "Files": {"anyOf": [
+                    {"type":"array","items":{"type":"object"}},
+                    {"type":"null"}
+                ]}
+            },
+            "allOf": [{
+                "properties": {
+                    "referenced": {"$ref":"#/$defs/Files"},
+                    "limited": {"allOf":[{"type":"array","items":{"type":"object"}},{"maxItems":2}]},
+                    "matching": {"type":"array","items":{"type":"object"},"contains":{"type":"object"}},
+                    "tuple": {"type":"array","prefixItems":[{"type":"object"}],"items":false},
+                    "root_file": {"type":"object"},
+                    "nullable_items": {"type":"array","items":{"type":["object","null"]}},
+                    "union": {"oneOf":[
+                        {"type":"object","properties":{"a":{"type":"string"}},"required":["a"]},
+                        {"type":"object","properties":{"b":{"type":"string"}},"required":["b"]}
+                    ]}
+                }
+            }]
+        }
+    })
+}
+
+async fn observe_startup_file_catalog() -> Result<Value> {
+    let mut peer = Peer::start()?;
+    peer.state.version.store(6, Ordering::Release);
+    let (manager, _home) = create_manager(&peer, "codex_apps").await?;
+    let start = Instant::now();
+    let required = manager.validate_required_servers().await.map_err(|e| e.to_string());
+    let ready = manager.wait_for_server_ready("codex_apps", Duration::ZERO).await;
+    let tools = manager.list_all_tools_snapshot().await;
+    let mut observation = json!({
+        "required_error": required.err(),
+        "ready": ready,
+        "successful_lists": peer.state.lists.load(Ordering::Acquire),
+        "startup_ms": start.elapsed().as_secs_f64() * 1000.0,
+    });
+    if let Some(tool) = tools.iter().find(|tool| tool.tool.name == "lookup") {
+        let model_schema = Value::Object(tool.tool.input_schema.as_ref().clone());
+        let validator = jsonschema::validator_for(&model_schema)?;
+        let union = &model_schema["allOf"][0]["properties"]["union"];
+        observation["file_arguments"] = json!({
+            "local_paths": validator.is_valid(&json!({"referenced":["a.txt"],"limited":["a.txt"],
+                "matching":["a.txt"],"tuple":["a.txt"],"root_file":"a.txt","union":"a.txt"})),
+            "nullable": validator.is_valid(&json!({"referenced":null})),
+            "nullable_items": validator.is_valid(&json!({"nullable_items":["a.txt",null]})),
+            "reject_wrong_scalar": !validator.is_valid(&json!({"referenced":"a.txt"})),
+            "reject_provider_object": !validator.is_valid(&json!({"root_file":{}})),
+            "preserve_array_limit": !validator.is_valid(&json!({"limited":["a","b","c"]})),
+            "preserve_closed_tuple": !validator.is_valid(&json!({"tuple":["a","b"]})),
+            "union_schema_bytes": serde_json::to_vec(union)?.len(),
+        });
+        observation["first_operation"] = json!(manager.call_tool("codex_apps", "lookup", None, None)
+            .await.map(|response| response.is_error != Some(true)).map_err(|e| e.to_string()));
+    }
+    manager.shutdown().await;
+    peer.finish()?;
+    Ok(observation)
 }
 
 fn version(tools: &[ToolInfo]) -> Option<u64> {
@@ -359,13 +456,12 @@ async fn observe_catalog_permutation(manager: &McpConnectionManager, state: &Sta
     }))
 }
 
-async fn observe() -> Result<Value> {
-    let mut peer = Peer::start()?;
+async fn create_manager(peer: &Peer, server_name: &str) -> Result<(Arc<McpConnectionManager>, tempfile::TempDir)> {
     let home = tempfile::tempdir()?;
     let config: McpServerConfig = serde_json::from_value(json!({"url": peer.url,
         "required": true, "startup_timeout_sec": 5, "tool_timeout_sec": 5,
         "disabled_tools": ["forbidden"]}))?;
-    let servers = HashMap::from([("catalog".to_owned(), EffectiveMcpServer::configured(config))]);
+    let servers = HashMap::from([(server_name.to_owned(), EffectiveMcpServer::configured(config))]);
     let (events, _receipts) = async_channel::unbounded();
     let manager = Arc::new(
         McpConnectionManager::new(
@@ -397,6 +493,12 @@ async fn observe() -> Result<Value> {
         )
         .await,
     );
+    Ok((manager, home))
+}
+
+async fn observe() -> Result<Value> {
+    let mut peer = Peer::start()?;
+    let (manager, _home) = create_manager(&peer, "catalog").await?;
     manager.wait_for_startup().await;
     manager.validate_required_servers().await?;
     let original = manager.list_all_tools_snapshot().await;
@@ -463,6 +565,42 @@ async fn observe() -> Result<Value> {
         "catalog_lists": peer.state.lists.load(Ordering::Acquire),
         "invalidation_ms": invalidation_ms, "notification_ms": notification_ms, "reconnect_ms": reconnect_ms});
     row["equivalent_catalog_permutation"] = observe_catalog_permutation(&manager, &peer.state).await?;
+    row["startup_file_catalog"] = observe_startup_file_catalog().await?;
+
+    // Keep these observations separate from the preceding catalog-only counts.
+    let calls_before = peer.state.calls.load(Ordering::Acquire);
+    let dispatched = std::sync::atomic::AtomicBool::new(false);
+    let stale = original.iter().find(|tool| tool.tool.name == "lookup").context("original lookup")?;
+    let stale_error = manager
+        .call_tool_with_contract_observing_dispatch(stale, None, None, &dispatched, &|| {})
+        .await.err().map(|error| error.to_string());
+    let absent_error = manager
+        .call_tool("catalog", "not-advertised", None, None)
+        .await.err().map(|error| error.to_string());
+    let predispatch_peer_calls = peer.state.calls.load(Ordering::Acquire) - calls_before;
+    let first = manager.call_tool("catalog", "lookup", None, None).await?;
+    let repeated = manager.call_tool("catalog", "lookup", None, None).await?;
+    let invalid = manager.call_tool("catalog", "lookup", Some(json!({"malformed": true})), None).await;
+    let (validation_error, unvalidated) = match invalid {
+        Err(error) => {
+            let message = error.to_string();
+            let evidence = error.downcast::<McpOutputContractError>().ok()
+                .map(McpOutputContractError::into_unvalidated_response);
+            (Some(message), evidence)
+        }
+        Ok(_) => (None, None),
+    };
+    row["dispatch_contract"] = json!({
+        "predispatch_peer_calls": predispatch_peer_calls,
+        "stale_dispatch_started": dispatched.load(Ordering::Acquire),
+        "stale_error": stale_error,
+        "absent_error": absent_error,
+        "first_validated": first.structured_content,
+        "repeated_validated": repeated.structured_content,
+        "validation_error": validation_error,
+        "unvalidated_response": unvalidated,
+        "peer_calls": peer.state.calls.load(Ordering::Acquire) - calls_before,
+    });
     manager.shutdown().await;
     peer.finish()?;
     Ok(row)

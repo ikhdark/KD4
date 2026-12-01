@@ -121,32 +121,72 @@ pub(crate) struct OncePerLimit {
     pub key: String,
 }
 
-/// Admits `once_per` handlers only until they have run in the current scope.
-///
-/// Every event applies it to its matched handlers. A handler without a
-/// configured scope is always admitted. Previews only check admission so they
-/// can report the handlers the following run will spawn; runs claim atomically.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum RunScope {
+    Turn(ThreadId, String),
+    Session(ThreadId),
+}
+
+type ScopedRuns = Mutex<HashMap<RunScope, HashSet<String>>>;
+
+/// Tracks whether this invocation can have effects, including launches whose
+/// result is no longer known to the caller.
+#[derive(Default)]
+pub(crate) struct HookExecution(std::sync::atomic::AtomicBool);
+
+impl HookExecution {
+    pub(crate) fn mark_effects_possible(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Owns an atomic claim through serialization, execution and cancellation.
+pub(crate) struct ClaimedHandler<'a> {
+    pub(crate) handler: &'a ConfiguredHandler,
+    pub(crate) execution: HookExecution,
+    claim: Option<(&'a ScopedRuns, RunScope, &'a str)>,
+}
+
+impl Drop for ClaimedHandler<'_> {
+    fn drop(&mut self) {
+        if *self.execution.0.get_mut() {
+            return;
+        }
+        if let Some((runs, scope, key)) = self.claim.take() {
+            let mut runs = runs.lock().unwrap_or_else(PoisonError::into_inner);
+            if let std::collections::hash_map::Entry::Occupied(mut entry) = runs.entry(scope) {
+                entry.get_mut().remove(key);
+                if entry.get().is_empty() {
+                    entry.remove_entry();
+                }
+            }
+        }
+    }
+}
+
+/// Preview only checks admission. Execution claims a handler under the same
+/// lock, so concurrent calls cannot both enter the same once-per scope.
 pub(crate) struct ScopedRunGate<'a> {
     once_per: &'a HashMap<String, OncePerLimit>,
-    scoped_runs: &'a Mutex<HashSet<String>>,
+    scoped_runs: &'a ScopedRuns,
     terminal_mcp_servers: Option<&'a HashSet<String>>,
-    session_id: String,
+    session_id: ThreadId,
     turn_id: String,
 }
 
 impl<'a> ScopedRunGate<'a> {
-    pub(crate) fn new(
+    fn new(
         once_per: &'a HashMap<String, OncePerLimit>,
-        scoped_runs: &'a Mutex<HashSet<String>>,
-        session_id: &str,
+        scoped_runs: &'a ScopedRuns,
+        session_id: ThreadId,
         turn_id: &str,
     ) -> Self {
         Self {
             once_per,
             scoped_runs,
             terminal_mcp_servers: None,
-            session_id: session_id.to_string(),
-            turn_id: turn_id.to_string(),
+            session_id,
+            turn_id: turn_id.to_owned(),
         }
     }
 
@@ -160,42 +200,47 @@ impl<'a> ScopedRunGate<'a> {
             .is_none_or(|servers| handler.applies_to_terminal_event(servers))
     }
 
-    fn scope_key(&self, handler: &ConfiguredHandler) -> Option<String> {
+    fn scope_key(&self, handler: &ConfiguredHandler) -> Option<(RunScope, &'a str)> {
         if self.once_per.is_empty() {
             return None;
         }
         let limit = self.once_per.get(&handler.run_id())?;
-        let (scope, scope_id) = match limit.scope {
-            HookRunScope::Turn => ("turn", self.turn_id.as_str()),
-            HookRunScope::Session => ("session", self.session_id.as_str()),
+        let scope = match limit.scope {
+            HookRunScope::Turn => RunScope::Turn(self.session_id, self.turn_id.clone()),
+            HookRunScope::Session => RunScope::Session(self.session_id),
         };
-        Some(format!("{}|{scope}:{scope_id}", limit.key))
+        Some((scope, &limit.key))
     }
 
     pub(crate) fn admits(&self, handler: &ConfiguredHandler) -> bool {
-        if !self.applies(handler) {
-            return false;
-        }
-        self.scope_key(handler).is_none_or(|key| {
-            !self
-                .scoped_runs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .contains(&key)
-        })
+        self.applies(handler)
+            && self.scope_key(handler).is_none_or(|(scope, key)| {
+                !self.scoped_runs
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&scope)
+                    .is_some_and(|keys| keys.contains(key))
+            })
     }
 
-    /// Admits and records a handler under one lock, so concurrent tool calls in
-    /// the same scope cannot both run it.
-    pub(crate) fn claim(&self, handler: &ConfiguredHandler) -> bool {
+    pub(crate) fn claim<'b>(&'b self, handler: &'b ConfiguredHandler) -> Option<ClaimedHandler<'b>> {
         if !self.applies(handler) {
-            return false;
+            return None;
         }
-        self.scope_key(handler).is_none_or(|key| {
-            self.scoped_runs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(key)
+        let claim = if let Some((scope, key)) = self.scope_key(handler) {
+            let mut runs = self.scoped_runs.lock().unwrap_or_else(PoisonError::into_inner);
+            let keys = runs.entry(scope.clone()).or_default();
+            if !keys.insert(key.to_owned()) {
+                return None;
+            }
+            Some((self.scoped_runs, scope, key))
+        } else {
+            None
+        };
+        Some(ClaimedHandler {
+            handler,
+            execution: HookExecution::default(),
+            claim,
         })
     }
 }
@@ -224,9 +269,9 @@ pub(crate) struct ClaudeHooksEngine {
     handlers: Vec<ConfiguredHandler>,
     warnings: Vec<String>,
     shell: CommandShell,
-    output_spiller: HookOutputSpiller,
+    output_spiller: Option<HookOutputSpiller>,
     once_per: HashMap<String, OncePerLimit>,
-    scoped_runs: Arc<Mutex<HashSet<String>>>,
+    scoped_runs: Arc<ScopedRuns>,
 }
 
 impl ClaudeHooksEngine {
@@ -243,9 +288,9 @@ impl ClaudeHooksEngine {
                 handlers: Vec::new(),
                 warnings: Vec::new(),
                 shell,
-                output_spiller: HookOutputSpiller::new(),
+                output_spiller: Some(HookOutputSpiller::new()),
                 once_per: HashMap::new(),
-                scoped_runs: Arc::new(Mutex::new(HashSet::new())),
+                scoped_runs: Arc::new(Mutex::new(HashMap::new())),
             };
         }
 
@@ -260,9 +305,9 @@ impl ClaudeHooksEngine {
             handlers: discovered.handlers,
             warnings: discovered.warnings,
             shell,
-            output_spiller: HookOutputSpiller::new(),
+            output_spiller: Some(HookOutputSpiller::new()),
             once_per: discovered.once_per,
-            scoped_runs: Arc::new(Mutex::new(HashSet::new())),
+            scoped_runs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -271,18 +316,24 @@ impl ClaudeHooksEngine {
         self
     }
 
+    pub(crate) fn use_host_managed_output(&mut self) {
+        self.output_spiller = None;
+    }
+
     /// Shares `once_per` run history with the engine this one replaces.
     pub(crate) fn inherit_scoped_runs(&mut self, previous: &Self) {
         self.scoped_runs = Arc::clone(&previous.scoped_runs);
     }
 
+    pub(crate) fn finish_turn(&self, session_id: ThreadId, turn_id: &str) {
+        self.scoped_runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&RunScope::Turn(session_id, turn_id.to_owned()));
+    }
+
     fn scoped_run_gate(&self, session_id: ThreadId, turn_id: &str) -> ScopedRunGate<'_> {
-        ScopedRunGate::new(
-            &self.once_per,
-            &self.scoped_runs,
-            &session_id.to_string(),
-            turn_id,
-        )
+        ScopedRunGate::new(&self.once_per, &self.scoped_runs, session_id, turn_id)
     }
 
     pub(crate) fn warnings(&self) -> &[String] {
@@ -374,11 +425,17 @@ impl ClaudeHooksEngine {
         outcome
     }
 
-    pub(crate) async fn run_pre_tool_use(&self, request: PreToolUseRequest) -> PreToolUseOutcome {
+    pub(crate) async fn run_pre_tool_use(
+        &self,
+        request: PreToolUseRequest,
+        tool_history: impl FnOnce() -> Vec<String>,
+    ) -> PreToolUseOutcome {
         let session_id = request.session_id;
         let gate = self.scoped_run_gate(session_id, &request.turn_id);
         let mut outcome =
-            crate::events::pre_tool_use::run(&self.handlers, &self.shell, request, &gate).await;
+            crate::events::pre_tool_use::run(&self.handlers, &self.shell, request, &gate, tool_history)
+                .await;
+        outcome.block_reason = self.maybe_spill_text(session_id, outcome.block_reason).await;
         outcome.additional_contexts = self
             .maybe_spill_texts(session_id, outcome.additional_contexts)
             .await;
@@ -389,8 +446,19 @@ impl ClaudeHooksEngine {
         &self,
         request: PermissionRequestRequest,
     ) -> PermissionRequestOutcome {
-        let gate = self.scoped_run_gate(request.session_id, &request.turn_id);
-        crate::events::permission_request::run(&self.handlers, &self.shell, request, &gate).await
+        let session_id = request.session_id;
+        let gate = self.scoped_run_gate(session_id, &request.turn_id);
+        let mut outcome =
+            crate::events::permission_request::run(&self.handlers, &self.shell, request, &gate).await;
+        if let Some(spiller) = &self.output_spiller
+            && let Some(crate::events::permission_request::PermissionRequestDecision::Deny { message }) =
+                &mut outcome.decision
+        {
+            *message = spiller
+                .maybe_spill_text(session_id, std::mem::take(message))
+                .await;
+        }
+        outcome
     }
 
     pub(crate) async fn run_planned_post_tool_use(
@@ -509,15 +577,16 @@ impl ClaudeHooksEngine {
     }
 
     async fn maybe_spill_texts(&self, session_id: ThreadId, texts: Vec<String>) -> Vec<String> {
-        self.output_spiller
-            .maybe_spill_texts(session_id, texts)
-            .await
+        match &self.output_spiller {
+            Some(spiller) => spiller.maybe_spill_texts(session_id, texts).await,
+            None => texts,
+        }
     }
 
     async fn maybe_spill_text(&self, session_id: ThreadId, text: Option<String>) -> Option<String> {
-        match text {
-            Some(text) => Some(self.output_spiller.maybe_spill_text(session_id, text).await),
-            None => None,
+        match (&self.output_spiller, text) {
+            (Some(spiller), Some(text)) => Some(spiller.maybe_spill_text(session_id, text).await),
+            (_, text) => text,
         }
     }
 
@@ -526,8 +595,9 @@ impl ClaudeHooksEngine {
         session_id: ThreadId,
         fragments: Vec<codex_protocol::items::HookPromptFragment>,
     ) -> Vec<codex_protocol::items::HookPromptFragment> {
-        self.output_spiller
-            .maybe_spill_prompt_fragments(session_id, fragments)
-            .await
+        match &self.output_spiller {
+            Some(spiller) => spiller.maybe_spill_prompt_fragments(session_id, fragments).await,
+            None => fragments,
+        }
     }
 }

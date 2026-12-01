@@ -212,6 +212,7 @@ impl ToolExecutor<ToolInvocation> for SaveTurnDiffHandler {
                 )
                 .await
                 .map_err(save_error)?;
+            let mut cleanup_required = None;
             match filesystem
                 .mutate_file_if_matches(&path, None, Some(diff.as_bytes().to_vec()), Some(&sandbox))
                 .await
@@ -220,6 +221,9 @@ impl ToolExecutor<ToolInvocation> for SaveTurnDiffHandler {
                 codex_exec_server::FileMutationOutcome::Committed
                 | codex_exec_server::FileMutationOutcome::CommittedRetained { .. }
                 | codex_exec_server::FileMutationOutcome::Unchanged => {}
+                codex_exec_server::FileMutationOutcome::CommittedCleanupRequired { retained_path, message } => {
+                    cleanup_required = Some(json!({"retained_path": retained_path.display().to_string(), "message": message}));
+                }
                 codex_exec_server::FileMutationOutcome::Conflict => {
                     return Err(FunctionCallError::RespondToModel(format!(
                         "refusing to replace existing diff artifact {native_path}; choose a new name"
@@ -245,6 +249,9 @@ impl ToolExecutor<ToolInvocation> for SaveTurnDiffHandler {
                 "current_source_verified": false,
                 "coherent_snapshot_verified": false,
             });
+            if let Some(cleanup_required) = cleanup_required {
+                result["cleanup_required"] = cleanup_required;
+            }
             if !unattributed.is_empty() {
                 // Another writer's change, or an undeclared effect of this turn's commands.
                 result["unattributed_changes"] = json!(format!(

@@ -126,7 +126,7 @@ impl CanonicalToolResult {
     pub fn json(value: JsonValue) -> Self {
         let mut bytes = Vec::new();
         let mut pointers = BTreeMap::new();
-        serialize_canonical_json(&value, "", &mut bytes, &mut pointers);
+        serialize_canonical_json(&value, String::new(), &mut bytes, &mut pointers);
         Self::from_bytes(CanonicalToolResultKind::Json, bytes, Some(value), pointers)
     }
 
@@ -176,7 +176,7 @@ pub struct ToolProjectionV1 {
 
 fn serialize_canonical_json(
     value: &JsonValue,
-    pointer: &str,
+    pointer: String,
     output: &mut Vec<u8>,
     pointers: &mut BTreeMap<String, CanonicalJsonPointer>,
 ) {
@@ -195,7 +195,7 @@ fn serialize_canonical_json(
                 }
                 let child = format!("{pointer}/{index}");
                 direct_children.push(child.clone());
-                serialize_canonical_json(value, &child, output, pointers);
+                serialize_canonical_json(value, child, output, pointers);
             }
             output.push(b']');
         }
@@ -212,14 +212,14 @@ fn serialize_canonical_json(
                 let escaped = codex_utils_string::json_pointer_segment(key);
                 let child = format!("{pointer}/{escaped}");
                 direct_children.push(child.clone());
-                serialize_canonical_json(value, &child, output, pointers);
+                serialize_canonical_json(value, child, output, pointers);
             }
             output.push(b'}');
         }
     }
     let end = output.len() as u64;
     pointers.insert(
-        pointer.to_string(),
+        pointer,
         CanonicalJsonPointer {
             range: CanonicalByteRange::new(start, end),
             exact_bytes: end.saturating_sub(start),
@@ -882,120 +882,208 @@ impl ToolOutputProjectionMetadata {
 /// and wrapper conversion. Payload arrays and text remain spillable unless the
 /// producer gives them one of these explicit semantic identities.
 pub fn essential_projection_fields(value: &JsonValue) -> JsonValue {
-    // Producer-owned metadata is merged separately. Generic key heuristics
-    // are only a bounded fallback, never authority to pin application state.
-    essential_projection_fields_bounded(value, 0, &mut 8192)
+    // Producer-owned metadata is merged separately. Bound both the bytes we
+    // retain and the nodes we inspect; discarded payload spends only work.
+    let mut budget = ControlProjectionBudget {
+        bytes: 8192,
+        work: 8192,
+    };
+    essential_projection_fields_bounded(value, 0, &mut budget)
 }
 
-fn small_control_value(value: &JsonValue, depth: usize, remaining: &mut usize) -> bool {
-    if depth > 4 || *remaining < 2 {
-        return false;
+const CONTROL_VALUE_MAX_BYTES: usize = 2048;
+// A single wide payload cannot monopolize traversal of its sibling envelopes.
+const CONTROL_PROJECTION_MAX_OBJECT_FIELDS: usize = 1024;
+
+struct ControlProjectionBudget {
+    bytes: usize,
+    work: usize,
+}
+
+impl ControlProjectionBudget {
+    fn visit(&mut self) -> bool {
+        if self.work == 0 || self.bytes < 2 {
+            return false;
+        }
+        self.work -= 1;
+        true
     }
-    *remaining -= 2;
+}
+
+fn charge_control_bytes(remaining: &mut usize, bytes: usize) -> Option<()> {
+    *remaining = remaining.checked_sub(bytes)?;
+    Some(())
+}
+
+fn control_json_string_bytes(text: &str, limit: usize) -> Option<usize> {
+    if text.len().saturating_add(2) > limit {
+        return None;
+    }
+    let mut bytes = text.len() + 2;
+    for byte in text.bytes() {
+        bytes += match byte {
+            b'"' | b'\\' | b'\x08' | b'\t' | b'\n' | b'\x0c' | b'\r' => 1,
+            0..=31 => 5,
+            _ => 0,
+        };
+        if bytes > limit {
+            return None;
+        }
+    }
+    Some(bytes)
+}
+
+fn charge_small_control_value(value: &JsonValue, depth: usize, remaining: &mut usize) -> Option<()> {
+    if depth > 4 {
+        return None;
+    }
     match value {
         JsonValue::String(text) => {
-            let bytes = text.len().saturating_mul(6);
-            if bytes > *remaining {
-                return false;
+            let bytes = control_json_string_bytes(text, *remaining)?;
+            charge_control_bytes(remaining, bytes)
+        }
+        JsonValue::Array(values) if values.len() <= 16 => {
+            charge_control_bytes(remaining, 2 + values.len().saturating_sub(1))?;
+            for value in values {
+                charge_small_control_value(value, depth + 1, remaining)?;
             }
-            *remaining -= bytes;
-            true
+            Some(())
         }
-        JsonValue::Array(values) => {
-            values.len() <= 16
-                && values
-                    .iter()
-                    .all(|value| small_control_value(value, depth + 1, remaining))
-        }
-        JsonValue::Object(fields) => {
-            fields.len() <= 16
-                && fields.iter().all(|(key, value)| {
-                    let bytes = key.len().saturating_mul(6).saturating_add(4);
-                    if bytes > *remaining {
-                        return false;
-                    }
-                    *remaining -= bytes;
-                    small_control_value(value, depth + 1, remaining)
-                })
-        }
-        _ => {
-            let bytes = value.to_string().len();
-            if bytes > *remaining {
-                return false;
+        JsonValue::Object(fields) if fields.len() <= 16 => {
+            charge_control_bytes(remaining, 2 + fields.len().saturating_sub(1))?;
+            for (key, value) in fields {
+                charge_control_bytes(remaining, 1)?;
+                let bytes = control_json_string_bytes(key, *remaining)?;
+                charge_control_bytes(remaining, bytes)?;
+                charge_small_control_value(value, depth + 1, remaining)?;
             }
-            *remaining -= bytes;
-            true
+            Some(())
         }
+        JsonValue::Array(_) | JsonValue::Object(_) => None,
+        JsonValue::Null | JsonValue::Bool(true) => charge_control_bytes(remaining, 4),
+        JsonValue::Bool(false) => charge_control_bytes(remaining, 5),
+        JsonValue::Number(number) => charge_control_bytes(remaining, number.as_str().len()),
+    }
+}
+
+fn insert_projected_control(
+    projected: &mut serde_json::Map<String, JsonValue>,
+    key: &str,
+    value: &JsonValue,
+    essential: bool,
+    depth: usize,
+    budget: &mut ControlProjectionBudget,
+) {
+    // Reserve a colon and a separator (even for the first retained field).
+    let Some(key_bytes) = control_json_string_bytes(key, budget.bytes.saturating_sub(2)) else {
+        return;
+    };
+    let available = budget.bytes - key_bytes - 2;
+    if essential {
+        let limit = CONTROL_VALUE_MAX_BYTES.min(available);
+        let mut remaining = limit;
+        if charge_small_control_value(value, 0, &mut remaining).is_some() {
+            budget.bytes = available - (limit - remaining);
+            projected.insert(key.to_owned(), value.clone());
+            return;
+        }
+    }
+    if !value.is_object() && !value.is_array() {
+        return;
+    }
+    let before = budget.bytes;
+    budget.bytes = available;
+    let nested = essential_projection_fields_bounded(value, depth + 1, budget);
+    if is_empty_projection(&nested) {
+        budget.bytes = before;
+    } else {
+        projected.insert(key.to_owned(), nested);
     }
 }
 
 fn essential_projection_fields_bounded(
     value: &JsonValue,
     depth: usize,
-    remaining: &mut usize,
+    budget: &mut ControlProjectionBudget,
 ) -> JsonValue {
-    if depth > 16 || *remaining < 2 {
+    if !budget.visit() || depth > 16 {
         return JsonValue::Null;
     }
-    *remaining -= 2;
     match value {
-        JsonValue::Object(object) => JsonValue::Object(
-            object
-                .iter()
-                // A lexically earlier payload must not consume the bounded
-                // scan before this object's small control fields. The MCP
-                // control envelope likewise precedes content and provider
-                // metadata. Keep the same depth/byte bounds; no payload is
-                // promoted merely because its traversal has higher priority.
-                .filter(|(key, _)| is_essential_key(key))
-                .chain(
-                    object
-                        .iter()
-                        .filter(|(key, _)| key.as_str() == "structuredContent"),
-                )
-                .chain(object.iter().filter(|(key, _)| {
-                    !is_essential_key(key) && key.as_str() != "structuredContent"
-                }))
-                .filter_map(|(key, value)| {
-                    let key_bytes = key.len().saturating_mul(6).saturating_add(4);
-                    if key_bytes > *remaining {
-                        return None;
+        JsonValue::Object(object) => {
+            let before = budget.bytes;
+            budget.bytes -= 2;
+            let mut projected = serde_json::Map::new();
+            // Known control keys beyond a wide object's scan window still get
+            // priority, independently of the position of unrelated payload.
+            let mut ordinary = Vec::new();
+            for (key, value) in object.iter().take(CONTROL_PROJECTION_MAX_OBJECT_FIELDS) {
+                if !budget.visit() {
+                    break;
+                }
+                if is_essential_key(key) {
+                    insert_projected_control(&mut projected, key, value, true, depth, budget);
+                } else if key != "structuredContent" && (value.is_object() || value.is_array()) {
+                    ordinary.push((key, value));
+                }
+            }
+            if object.len() > CONTROL_PROJECTION_MAX_OBJECT_FIELDS {
+                for &key in std::iter::once(&"id").chain(ESSENTIAL_CONTROL_KEYS) {
+                    if !budget.visit() {
+                        break;
                     }
-                    if is_essential_key(key) && small_control_value(value, 0, &mut 2048) {
-                        let bytes = value.to_string().len();
-                        if bytes <= 2048 && bytes + key_bytes <= *remaining {
-                            *remaining -= bytes + key_bytes;
-                            return Some((key.clone(), value.clone()));
-                        }
+                    if !projected.contains_key(key)
+                        && let Some(value) = object.get(key)
+                    {
+                        insert_projected_control(&mut projected, key, value, true, depth, budget);
                     }
-                    *remaining -= key_bytes;
-                    let nested = essential_projection_fields_bounded(value, depth + 1, remaining);
-                    (!is_empty_projection(&nested)).then(|| (key.clone(), nested))
-                })
-                .collect(),
-        ),
+                }
+            }
+            if let Some(structured) = object.get("structuredContent") {
+                insert_projected_control(
+                    &mut projected, "structuredContent", structured, false, depth, budget,
+                );
+            }
+            for (key, value) in ordinary {
+                if budget.bytes < 2 || budget.work == 0 {
+                    break;
+                }
+                insert_projected_control(&mut projected, key, value, false, depth, budget);
+            }
+            if projected.is_empty() {
+                budget.bytes = before;
+            }
+            JsonValue::Object(projected)
+        }
         JsonValue::Array(values) => {
-            // Null placeholders retain source indexes. If even placeholders
-            // cannot fit, leave the entire array in the canonical artifact.
-            let placeholders = values.len().saturating_mul(5);
-            if placeholders > *remaining {
+            // Null placeholders retain source indexes. Reserve their space
+            // before walking children and refund it when the array is omitted.
+            let before = budget.bytes;
+            let placeholders = values.len().saturating_mul(5).saturating_add(2);
+            if placeholders > budget.bytes {
                 return JsonValue::Null;
             }
-            *remaining -= placeholders;
-            let projected = values
-                .iter()
-                .map(|value| essential_projection_fields_bounded(value, depth + 1, remaining))
-                .map(|value| {
-                    if is_empty_projection(&value) {
-                        JsonValue::Null
-                    } else {
-                        value
+            budget.bytes -= placeholders;
+            let mut projected = Vec::new();
+            for (index, value) in values.iter().enumerate() {
+                if budget.bytes < 2 || budget.work == 0 {
+                    break;
+                }
+                if value.is_object() || value.is_array() {
+                    let nested = essential_projection_fields_bounded(value, depth + 1, budget);
+                    if !is_empty_projection(&nested) {
+                        projected.resize(index, JsonValue::Null);
+                        projected.push(nested);
                     }
-                })
-                .collect::<Vec<_>>();
-            if projected.iter().all(is_empty_projection) {
+                } else {
+                    budget.work -= 1;
+                }
+            }
+            if projected.is_empty() {
+                budget.bytes = before;
                 JsonValue::Null
             } else {
+                projected.resize(values.len(), JsonValue::Null);
                 JsonValue::Array(projected)
             }
         }
@@ -1026,78 +1114,79 @@ fn is_empty_projection(value: &JsonValue) -> bool {
         || matches!(value, JsonValue::Array(values) if values.is_empty())
 }
 
+const ESSENTIAL_CONTROL_KEYS: &[&str] = &[
+    "abort_reason",
+    "aborted",
+    "abortreason",
+    "action",
+    "agent_status",
+    "attempt_state",
+    "command_was_executed",
+    "complete",
+    "content_identity",
+    "coverage_status",
+    "cursor",
+    "effective_walk_options",
+    "error",
+    "failure_signature",
+    "gate",
+    "gates",
+    "index_status",
+    "lease_state",
+    "limits_clamped",
+    "matched_tests",
+    "next_action",
+    "next_cursor",
+    "next_cursors",
+    "next_required_action",
+    "nextcursor",
+    "nextcursors",
+    "nextrequiredaction",
+    "not_exercised",
+    "omitted_count",
+    "omitted_error_count",
+    "omitted_item_counts",
+    "omitted_result_count",
+    "omittedcount",
+    "omittederrorcount",
+    "omittedresultcount",
+    "outcome",
+    "pending_gates",
+    "previous_cursor",
+    "previous_status",
+    "previouscursor",
+    "process_status",
+    "raw_output_artifact_retention_limit_hit",
+    "raw_output_artifact_retention_limit_reason",
+    "remaining_count",
+    "remaining_match_count",
+    "remaining_result_count",
+    "remainingcount",
+    "remainingmatchcount",
+    "remainingresultcount",
+    "retention_limit_hit",
+    "retention_limit_reason",
+    "retentionlimithit",
+    "retentionlimitreason",
+    "selected_test_count",
+    "search_complete",
+    "state",
+    "state_revision",
+    "status",
+    "truncated",
+    "truncated_count",
+    "truncatedcount",
+    "unchanged",
+    "unresolved_gates",
+];
+
 fn is_essential_key(key: &str) -> bool {
     key == "id"
         || key.ends_with("_id")
         || key.ends_with("Id")
-        || [
-            "abort_reason",
-            "aborted",
-            "abortreason",
-            "action",
-            "agent_status",
-            "attempt_state",
-            "command_was_executed",
-            "complete",
-            "content_identity",
-            "coverage_status",
-            "cursor",
-            "effective_walk_options",
-            "error",
-            "failure_signature",
-            "gate",
-            "gates",
-            "index_status",
-            "lease_state",
-            "limits_clamped",
-            "matched_tests",
-            "next_action",
-            "next_cursor",
-            "next_cursors",
-            "next_required_action",
-            "nextcursor",
-            "nextcursors",
-            "nextrequiredaction",
-            "not_exercised",
-            "omitted_count",
-            "omitted_error_count",
-            "omitted_item_counts",
-            "omitted_result_count",
-            "omittedcount",
-            "omittederrorcount",
-            "omittedresultcount",
-            "outcome",
-            "pending_gates",
-            "previous_cursor",
-            "previous_status",
-            "previouscursor",
-            "process_status",
-            "raw_output_artifact_retention_limit_hit",
-            "raw_output_artifact_retention_limit_reason",
-            "remaining_count",
-            "remaining_match_count",
-            "remaining_result_count",
-            "remainingcount",
-            "remainingmatchcount",
-            "remainingresultcount",
-            "retention_limit_hit",
-            "retention_limit_reason",
-            "retentionlimithit",
-            "retentionlimitreason",
-            "selected_test_count",
-            "search_complete",
-            "sha256",
-            "state",
-            "state_revision",
-            "status",
-            "truncated",
-            "truncated_count",
-            "truncatedcount",
-            "unchanged",
-            "unresolved_gates",
-        ]
-        .iter()
-        .any(|candidate| key.eq_ignore_ascii_case(candidate))
+        || ESSENTIAL_CONTROL_KEYS
+            .iter()
+            .any(|candidate| key.eq_ignore_ascii_case(candidate))
 }
 
 impl ToolOutput for JsonToolOutput {
@@ -1116,7 +1205,11 @@ impl ToolOutput for JsonToolOutput {
     }
 
     fn log_preview(&self) -> String {
-        telemetry_preview(self.serialized())
+        if let Some(serialized) = self.serialized.get() {
+            return telemetry_preview(serialized);
+        }
+        telemetry_preview_json(self.model_value.as_ref().unwrap_or(&self.value))
+            .unwrap_or_else(|error| error.to_string())
     }
 
     fn success_for_logging(&self) -> bool {
@@ -1211,6 +1304,51 @@ impl ToolOutput for JsonToolOutput {
     }
 }
 
+impl ToolOutputProjectionMetadata {
+    /// Build metadata from the immutable native MCP result and its raw JSON.
+    pub fn from_mcp_json(result: &codex_protocol::mcp::CallToolResult, value: &JsonValue) -> Self {
+        let serialized = value.to_string();
+        let mut fragments = Vec::new();
+        if result.is_error == Some(true) {
+            fragments.push(ToolOutputProjectionFragment::new(
+                ToolOutputProjectionFragmentKind::ErrorOrDiagnostic,
+                "MCP tool result reported is_error=true",
+            ));
+        }
+        fragments.push(ToolOutputProjectionFragment::new(
+            ToolOutputProjectionFragmentKind::ContextualSpillableText,
+            serialized.clone(),
+        ));
+        Self {
+            outcome: if result.success() {
+                ToolOutputOutcome::Success
+            } else {
+                ToolOutputOutcome::Failure
+            },
+            diagnostic_class: if result.is_error == Some(true) {
+                ToolOutputDiagnosticClass::HighSignal
+            } else {
+                ToolOutputDiagnosticClass::Normal
+            },
+            fragments,
+            spillable_text: vec![serialized],
+            essential_inline: {
+                let mut essential = serde_json::json!({
+                    "is_error": result.is_error,
+                    "content_items": result.content.len(),
+                    "has_structured_content": result.structured_content.is_some(),
+                    "has_meta": result.meta.is_some(),
+                });
+                merge_projection_values(&mut essential, essential_projection_fields(value));
+                essential
+            },
+            requested_limit: None,
+            predetermined_ranges: Vec::new(),
+            predetermined_json_pointers: Vec::new(),
+        }
+    }
+}
+
 impl ToolOutput for codex_protocol::mcp::CallToolResult {
     fn log_preview(&self) -> String {
         if self.structured_content.as_ref().is_none_or(JsonValue::is_null)
@@ -1238,45 +1376,7 @@ impl ToolOutput for codex_protocol::mcp::CallToolResult {
 
     fn projection_metadata(&self) -> Option<ToolOutputProjectionMetadata> {
         let value = serde_json::to_value(self).ok()?;
-        let serialized = value.to_string();
-        let mut fragments = Vec::new();
-        if self.is_error == Some(true) {
-            fragments.push(ToolOutputProjectionFragment::new(
-                ToolOutputProjectionFragmentKind::ErrorOrDiagnostic,
-                "MCP tool result reported is_error=true",
-            ));
-        }
-        fragments.push(ToolOutputProjectionFragment::new(
-            ToolOutputProjectionFragmentKind::ContextualSpillableText,
-            serialized.clone(),
-        ));
-        Some(ToolOutputProjectionMetadata {
-            outcome: if self.success() {
-                ToolOutputOutcome::Success
-            } else {
-                ToolOutputOutcome::Failure
-            },
-            diagnostic_class: if self.is_error == Some(true) {
-                ToolOutputDiagnosticClass::HighSignal
-            } else {
-                ToolOutputDiagnosticClass::Normal
-            },
-            fragments,
-            spillable_text: vec![serialized],
-            essential_inline: {
-                let mut essential = serde_json::json!({
-                "is_error": self.is_error,
-                "content_items": self.content.len(),
-                "has_structured_content": self.structured_content.is_some(),
-                "has_meta": self.meta.is_some(),
-                });
-                merge_projection_values(&mut essential, essential_projection_fields(&value));
-                essential
-            },
-            requested_limit: None,
-            predetermined_ranges: Vec::new(),
-            predetermined_json_pointers: Vec::new(),
-        })
+        Some(ToolOutputProjectionMetadata::from_mcp_json(self, &value))
     }
 
     fn canonical_result(&self, _payload: &ToolPayload) -> Option<CanonicalToolResult> {
@@ -1302,7 +1402,7 @@ impl ToolOutput for codex_protocol::mcp::CallToolResult {
 fn response_input_to_code_mode_result(response: ResponseInputItem) -> JsonValue {
     match response {
         ResponseInputItem::Message { content, .. } => content_items_to_code_mode_result(
-            &content
+            content
                 .into_iter()
                 .map(|item| match item {
                     codex_protocol::models::ContentItem::InputText { text }
@@ -1310,7 +1410,7 @@ fn response_input_to_code_mode_result(response: ResponseInputItem) -> JsonValue 
                     | codex_protocol::models::ContentItem::Refusal { refusal: text } => {
                         FunctionCallOutputContentItem::InputText { text }
                     }
-                    codex_protocol::models::ContentItem::InputImage { image_url, detail } => {
+                    codex_protocol::models::ContentItem::InputImage { image_url, detail, .. } => {
                         FunctionCallOutputContentItem::InputImage {
                             image_url,
                             detail: detail.or(Some(DEFAULT_IMAGE_DETAIL)),
@@ -1323,7 +1423,7 @@ fn response_input_to_code_mode_result(response: ResponseInputItem) -> JsonValue 
         | ResponseInputItem::CustomToolCallOutput { output, .. } => match output.body {
             FunctionCallOutputBody::Text(text) => JsonValue::String(text),
             FunctionCallOutputBody::ContentItems(items) => {
-                content_items_to_code_mode_result(&items)
+                content_items_to_code_mode_result(items)
             }
         },
         ResponseInputItem::ToolSearchOutput {
@@ -1345,20 +1445,47 @@ fn response_input_to_code_mode_result(response: ResponseInputItem) -> JsonValue 
     }
 }
 
-fn content_items_to_code_mode_result(items: &[FunctionCallOutputContentItem]) -> JsonValue {
+fn content_items_to_code_mode_result(items: Vec<FunctionCallOutputContentItem>) -> JsonValue {
+    if items.iter().any(|item| {
+        matches!(item, FunctionCallOutputContentItem::InputImage { image_url, .. }
+            if !image_url.trim().is_empty())
+    }) {
+        // Keep media typed and ordered for the JS caller. The caller chooses
+        // whether to emit the image; converting to text here loses that choice.
+        let content = items
+            .into_iter()
+            .filter_map(|item| {
+                let mut fields = serde_json::Map::new();
+                match item {
+                    FunctionCallOutputContentItem::InputText { text } if !text.trim().is_empty() => {
+                        fields.insert("type".into(), JsonValue::String("input_text".into()));
+                        fields.insert("text".into(), JsonValue::String(text));
+                    }
+                    FunctionCallOutputContentItem::InputImage { image_url, detail }
+                        if !image_url.trim().is_empty() =>
+                    {
+                        fields.insert("type".into(), JsonValue::String("input_image".into()));
+                        fields.insert("image_url".into(), JsonValue::String(image_url));
+                        if let Some(detail) = detail {
+                            fields.insert("detail".into(), serde_json::json!(detail));
+                        }
+                    }
+                    _ => return None, // Includes opaque encrypted content.
+                }
+                Some(JsonValue::Object(fields))
+            })
+            .collect();
+        let mut result = serde_json::Map::new();
+        result.insert("content".into(), JsonValue::Array(content));
+        return JsonValue::Object(result);
+    }
+
     let mut output = String::new();
     for text in items.iter().filter_map(|item| match item {
         FunctionCallOutputContentItem::InputText { text } if !text.trim().is_empty() => {
             Some(text.as_str())
         }
-        FunctionCallOutputContentItem::InputImage { image_url, .. }
-            if !image_url.trim().is_empty() =>
-        {
-            Some(image_url.as_str())
-        }
-        FunctionCallOutputContentItem::InputText { .. }
-        | FunctionCallOutputContentItem::InputImage { .. }
-        | FunctionCallOutputContentItem::EncryptedContent { .. } => None,
+        _ => None,
     }) {
         if !output.is_empty() {
             output.push('\n');

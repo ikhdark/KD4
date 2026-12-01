@@ -41,10 +41,10 @@ const TASK_CONCURRENCY_UTILIZATION_METRIC: &str =
     "codex.multi_agent.task.concurrency_utilization.basis_points";
 const TASK_ACCEPTANCE_CLOSURE_METRIC: &str =
     "codex.multi_agent.task.acceptance_closure.basis_points";
-const TASK_DUPLICATE_WORK_METRIC: &str = "codex.multi_agent.task.duplicate_work";
+const TASK_READ_SCOPE_OVERLAP_METRIC: &str = "codex.multi_agent.task.read_scope_overlap";
 const TASK_CONFLICT_METRIC: &str = "codex.multi_agent.task.conflict";
 const TASK_DRIFT_METRIC: &str = "codex.multi_agent.task.drift";
-const TASK_REVIEWER_FINDING_METRIC: &str = "codex.multi_agent.task.reviewer_finding";
+const TASK_REVIEW_GATE_METRIC: &str = "codex.multi_agent.task.review_gate";
 const TASK_CORRECTION_METRIC: &str = "codex.multi_agent.task.correction";
 const TASK_WAIVER_METRIC: &str = "codex.multi_agent.task.waiver";
 const TASK_VIOLATION_METRIC: &str = "codex.multi_agent.task.violation";
@@ -55,7 +55,6 @@ const ROLE_TAG: &str = "role";
 const CAPABILITY_TAG: &str = "capability";
 const OUTCOME_TAG: &str = "outcome";
 const PHASE_TAG: &str = "phase";
-const DISPOSITION_TAG: &str = "disposition";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum RoleLabel {
@@ -231,13 +230,6 @@ pub(crate) struct UsageTotals {
 }
 
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct FindingTotals {
-    pub confirmed: u32,
-    pub rejected: Option<u32>,
-    pub unresolved: u32,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FinalOutcome {
     Completed,
@@ -283,10 +275,10 @@ pub(crate) struct TaskMetricInput {
     pub acceptance_total: u32,
     pub acceptance_first_pass_closed: Option<u32>,
     pub acceptance_final_closed: u32,
-    pub duplicate_work: Option<u32>,
+    pub read_scope_overlap: Option<u32>,
     pub conflicts: u32,
     pub drift: u32,
-    pub reviewer_findings: FindingTotals,
+    pub review_gate_status: Option<GateStatus>,
     pub corrections: u32,
     pub waivers: u32,
     pub violations: u32,
@@ -303,10 +295,10 @@ pub(crate) struct TaskMetrics {
     pub concurrency_utilization_basis_points: u16,
     pub first_pass_acceptance_basis_points: Option<u16>,
     pub final_acceptance_basis_points: u16,
-    pub duplicate_work: Option<u32>,
+    pub read_scope_overlap: Option<u32>,
     pub conflicts: u32,
     pub drift: u32,
-    pub reviewer_findings: FindingTotals,
+    pub review_gate_status: Option<GateStatus>,
     pub corrections: u32,
     pub waivers: u32,
     pub violations: u32,
@@ -318,10 +310,10 @@ pub(crate) struct TaskMetricTerminalInput {
     pub acceptance_total: u32,
     pub acceptance_first_pass_closed: Option<u32>,
     pub acceptance_final_closed: u32,
-    pub duplicate_work: Option<u32>,
+    pub read_scope_overlap: Option<u32>,
     pub conflicts: u32,
     pub drift: u32,
-    pub reviewer_findings: FindingTotals,
+    pub review_gate_status: Option<GateStatus>,
     pub corrections: u32,
     pub waivers: u32,
     pub violations: u32,
@@ -392,10 +384,10 @@ impl TaskMetrics {
                 u128::from(input.acceptance_final_closed),
                 u128::from(input.acceptance_total),
             ),
-            duplicate_work: input.duplicate_work,
+            read_scope_overlap: input.read_scope_overlap,
             conflicts: input.conflicts,
             drift: input.drift,
-            reviewer_findings: input.reviewer_findings,
+            review_gate_status: input.review_gate_status,
             corrections: input.corrections,
             waivers: input.waivers,
             violations: input.violations,
@@ -405,26 +397,55 @@ impl TaskMetrics {
 
     /// Emit a terminal metric set. This is private so callers must pass through the recorder's
     /// emit-once terminal transition.
-    fn emit(&self, session_telemetry: &SessionTelemetry) {
+    fn emit(&self, session_telemetry: &SessionTelemetry, usage_history_partial: bool) {
         let outcome = self.final_outcome.as_str();
         let outcome_tags = [(OUTCOME_TAG, outcome)];
-        session_telemetry.record_duration(TASK_DURATION_METRIC, self.duration, &outcome_tags);
+        // Keep the original series comparable even for consumers that aggregate
+        // across every tag. A recreated runtime knows only its local interval.
+        let history_series = |observed, partial| {
+            if usage_history_partial { partial } else { observed }
+        };
         session_telemetry.record_duration(
-            TASK_COORDINATOR_ZERO_ACTIVE_DURATION_METRIC,
+            history_series(
+                TASK_DURATION_METRIC,
+                "codex.multi_agent.task.partial_process_history.duration_ms",
+            ),
+            self.duration,
+            &outcome_tags,
+        );
+        session_telemetry.record_duration(
+            history_series(
+                TASK_COORDINATOR_ZERO_ACTIVE_DURATION_METRIC,
+                "codex.multi_agent.task.partial_process_history.coordinator_zero_active.duration_ms",
+            ),
             self.coordinator_zero_active_time,
             &outcome_tags,
         );
         session_telemetry.histogram(
-            TASK_COORDINATOR_ZERO_ACTIVE_RATIO_METRIC,
+            history_series(
+                TASK_COORDINATOR_ZERO_ACTIVE_RATIO_METRIC,
+                "codex.multi_agent.task.partial_process_history.coordinator_zero_active.basis_points",
+            ),
             i64::from(self.coordinator_zero_active_basis_points),
             &outcome_tags,
         );
         session_telemetry.histogram(
-            TASK_CONCURRENCY_UTILIZATION_METRIC,
+            history_series(
+                TASK_CONCURRENCY_UTILIZATION_METRIC,
+                "codex.multi_agent.task.partial_process_history.concurrency_utilization.basis_points",
+            ),
             i64::from(self.concurrency_utilization_basis_points),
             &[],
         );
 
+        let token_usage_metric = history_series(
+            TASK_TOKEN_USAGE_METRIC,
+            "codex.multi_agent.task.partial_process_history.token_usage",
+        );
+        let inference_calls_metric = history_series(
+            TASK_INFERENCE_CALLS_METRIC,
+            "codex.multi_agent.task.partial_process_history.inference_calls",
+        );
         for (role_capability, usage) in &self.usage_by_role {
             let tags = [
                 (ROLE_TAG, role_capability.role.as_str()),
@@ -435,7 +456,7 @@ impl TaskMetrics {
             // from one that reused a cached prompt prefix.
             if let Some(total) = usage.tokens.known(usage.tokens.total, |c| c.total_tokens) {
                 session_telemetry.histogram(
-                    TASK_TOKEN_USAGE_METRIC,
+                    token_usage_metric,
                     saturating_metric_value(total),
                     &tags,
                 );
@@ -443,7 +464,7 @@ impl TaskMetrics {
             for (token_class, value) in usage.tokens.classes() {
                 let Some(value) = value else { continue };
                 session_telemetry.histogram(
-                    TASK_TOKEN_USAGE_METRIC,
+                    token_usage_metric,
                     saturating_metric_value(value),
                     &[
                         (ROLE_TAG, role_capability.role.as_str()),
@@ -453,7 +474,7 @@ impl TaskMetrics {
                 );
             }
             session_telemetry.histogram(
-                TASK_INFERENCE_CALLS_METRIC,
+                inference_calls_metric,
                 saturating_metric_value(usage.calls),
                 &tags,
             );
@@ -471,23 +492,20 @@ impl TaskMetrics {
             i64::from(self.final_acceptance_basis_points),
             &[(PHASE_TAG, "final")],
         );
-        if let Some(duplicate_work) = self.duplicate_work {
-            session_telemetry.histogram(TASK_DUPLICATE_WORK_METRIC, i64::from(duplicate_work), &[]);
+        if let Some(read_scope_overlap) = self.read_scope_overlap {
+            session_telemetry.histogram(
+                TASK_READ_SCOPE_OVERLAP_METRIC,
+                i64::from(read_scope_overlap),
+                &[],
+            );
         }
         session_telemetry.histogram(TASK_CONFLICT_METRIC, i64::from(self.conflicts), &[]);
         session_telemetry.histogram(TASK_DRIFT_METRIC, i64::from(self.drift), &[]);
-        for (disposition, count) in [
-            ("confirmed", Some(self.reviewer_findings.confirmed)),
-            ("rejected", self.reviewer_findings.rejected),
-            ("unresolved", Some(self.reviewer_findings.unresolved)),
-        ] {
-            let Some(count) = count else {
-                continue;
-            };
-            session_telemetry.histogram(
-                TASK_REVIEWER_FINDING_METRIC,
-                i64::from(count),
-                &[(DISPOSITION_TAG, disposition)],
+        if let Some(status) = self.review_gate_status {
+            session_telemetry.counter(
+                TASK_REVIEW_GATE_METRIC,
+                1,
+                &[("status", review_gate_status_label(status))],
             );
         }
         session_telemetry.histogram(TASK_CORRECTION_METRIC, i64::from(self.corrections), &[]);
@@ -608,10 +626,10 @@ impl TaskMetricRecorder {
                 acceptance_total: terminal.acceptance_total,
                 acceptance_first_pass_closed: terminal.acceptance_first_pass_closed,
                 acceptance_final_closed: terminal.acceptance_final_closed,
-                duplicate_work: terminal.duplicate_work,
+                read_scope_overlap: terminal.read_scope_overlap,
                 conflicts: terminal.conflicts,
                 drift: terminal.drift,
-                reviewer_findings: terminal.reviewer_findings,
+                review_gate_status: terminal.review_gate_status,
                 corrections: terminal.corrections,
                 waivers: terminal.waivers,
                 violations: terminal.violations,
@@ -719,17 +737,34 @@ impl TaskMetricRuntime {
 
     pub(super) fn finish(
         &mut self,
-        task: &AgentTask,
+        facts: TerminalMetricFacts,
     ) -> Result<Option<TerminalTaskMetrics>, MetricsError> {
         self.recorder
-            .finish(self.started_at.elapsed(), terminal_input(task))
+            .finish(self.started_at.elapsed(), facts.input)
             .map(|metrics| {
                 metrics.map(|metrics| TerminalTaskMetrics {
                     metrics,
-                    state: task.current_attempt.state,
+                    state: facts.state,
                     usage_history_partial: self.usage_history_partial,
                 })
             })
+    }
+}
+
+/// Bounded facts from a ready durable terminal snapshot. Keep these while
+/// awaiting final usage; neither retain the task body nor reread the store.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TerminalMetricFacts {
+    state: AttemptState,
+    input: TaskMetricTerminalInput,
+}
+
+impl TerminalMetricFacts {
+    pub(crate) fn capture(task: &AgentTask) -> Self {
+        Self {
+            state: task.current_attempt.state,
+            input: terminal_input(task),
+        }
     }
 }
 
@@ -742,7 +777,7 @@ pub(super) struct TerminalTaskMetrics {
 
 impl TerminalTaskMetrics {
     pub(super) fn emit(self, session_telemetry: &SessionTelemetry) {
-        self.metrics.emit(session_telemetry);
+        self.metrics.emit(session_telemetry, self.usage_history_partial);
         session_telemetry.counter(
             TASK_TERMINAL_STATE_METRIC,
             1,
@@ -816,8 +851,10 @@ pub(crate) fn terminal_metrics_ready(task: &AgentTask) -> bool {
         return false;
     }
 
-    // The first review rejection is an explicit correction opportunity, not a final outcome.
-    !(task.current_attempt.ordinal == 0
+    // A review rejection can defer a first attempt awaiting correction,
+    // but cannot defer an explicitly abandoned attempt.
+    !(task.current_attempt.state != AttemptState::Abandoned
+        && task.current_attempt.ordinal == 0
         && task.gates.iter().any(|gate| {
             gate.kind == GateKind::Review && gate.status == GateStatus::ChangesRequested
         }))
@@ -845,22 +882,13 @@ fn terminal_input(task: &AgentTask) -> TaskMetricTerminalInput {
     let acceptance_first_pass_closed =
         (task.current_attempt.ordinal == 0).then_some(acceptance_final_closed);
 
-    let mut reviewer_findings = FindingTotals::default();
-    for gate in task
+    // The task snapshot has one current verdict per gate kind. It does not
+    // count individual findings or retain previous reviews in this projection.
+    let review_gate_status = task
         .gates
         .iter()
-        .filter(|gate| gate.kind == GateKind::Review)
-    {
-        match gate.status {
-            GateStatus::ChangesRequested | GateStatus::Failed | GateStatus::Violated => {
-                reviewer_findings.confirmed = reviewer_findings.confirmed.saturating_add(1);
-            }
-            GateStatus::Waived | GateStatus::Pending => {
-                reviewer_findings.unresolved = reviewer_findings.unresolved.saturating_add(1);
-            }
-            GateStatus::Passed => {}
-        }
-    }
+        .find(|gate| gate.kind == GateKind::Review)
+        .map(|gate| gate.status);
 
     let conflicts = saturating_u32(
         task.gates
@@ -902,16 +930,27 @@ fn terminal_input(task: &AgentTask) -> TaskMetricTerminalInput {
         acceptance_total,
         acceptance_first_pass_closed,
         acceptance_final_closed,
-        // Concurrently active assignments whose read scope overlapped this one at
-        // admission: the measurable form of duplicated repository discovery.
-        duplicate_work: Some(task.assignment.benign_read_overlap_count),
+        // Concurrent assignments with declared read-scope overlap at admission.
+        // This does not measure repeated reads or actual duplication.
+        read_scope_overlap: Some(task.assignment.benign_read_overlap_count),
         conflicts,
         drift,
-        reviewer_findings,
+        review_gate_status,
         corrections: u32::from(task.current_attempt.ordinal),
         waivers,
         violations,
         final_outcome: final_outcome(task),
+    }
+}
+
+const fn review_gate_status_label(status: GateStatus) -> &'static str {
+    match status {
+        GateStatus::Pending => "pending",
+        GateStatus::Passed => "passed",
+        GateStatus::ChangesRequested => "changes_requested",
+        GateStatus::Failed => "failed",
+        GateStatus::Waived => "waived",
+        GateStatus::Violated => "violated",
     }
 }
 

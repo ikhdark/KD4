@@ -1,11 +1,11 @@
 use crate::metrics::error::MetricsError;
 use crate::metrics::error::Result;
+use crate::metrics::tags::APP_VERSION_TAG;
 use std::collections::BTreeMap;
 
 pub(crate) fn validate_tags(tags: &BTreeMap<String, String>) -> Result<()> {
     for (key, value) in tags {
-        validate_tag_key(key)?;
-        validate_tag_value(value)?;
+        validate_tag(key, value)?;
     }
     Ok(())
 }
@@ -25,22 +25,22 @@ pub(crate) fn validate_metric_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn validate_tag_key(key: &str) -> Result<()> {
-    validate_tag_component(key, "tag key")?;
-    Ok(())
+pub(crate) fn validate_tag(key: &str, value: &str) -> Result<()> {
+    validate_tag_component(key, "tag key", is_tag_char)?;
+    // SemVer build metadata is part of the exact package version. Do not
+    // broaden validation for other dimensions or for tag keys.
+    validate_tag_component(value, "tag value", |c| {
+        is_tag_char(c) || (key == APP_VERSION_TAG && c == '+')
+    })
 }
 
-pub(crate) fn validate_tag_value(value: &str) -> Result<()> {
-    validate_tag_component(value, "tag value")
-}
-
-fn validate_tag_component(value: &str, label: &str) -> Result<()> {
+fn validate_tag_component(value: &str, label: &str, accepts: impl Fn(char) -> bool) -> Result<()> {
     if value.is_empty() {
         return Err(MetricsError::EmptyTagComponent {
             label: label.to_string(),
         });
     }
-    if !value.chars().all(is_tag_char) {
+    if !value.chars().all(accepts) {
         return Err(MetricsError::InvalidTagComponent {
             label: label.to_string(),
             value: value.to_string(),

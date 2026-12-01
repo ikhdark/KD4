@@ -6,12 +6,34 @@
       "type": "string"
     }
   },
+  "description": "Supply exactly one non-null selector. The unused selector may be omitted or null.\nA name is trimmed and must not be blank.",
+  "else": {
+    "properties": {
+      "name": {
+        "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+        "type": "string"
+      }
+    },
+    "required": [
+      "name"
+    ]
+  },
+  "if": {
+    "properties": {
+      "path": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "path"
+    ]
+  },
   "properties": {
     "enabled": {
       "type": "boolean"
     },
     "name": {
-      "description": "Name-based selector.",
+      "description": "Name-based selector. Must not be blank after trimming; omit or set to null when selecting by path.",
       "type": [
         "string",
         "null"
@@ -26,12 +48,19 @@
           "type": "null"
         }
       ],
-      "description": "Path-based selector."
+      "description": "Path-based selector. Omit or set to null when selecting by name."
     }
   },
   "required": [
     "enabled"
   ],
+  "then": {
+    "properties": {
+      "name": {
+        "type": "null"
+      }
+    }
+  },
   "title": "SkillsConfigWriteParams",
   "type": "object"
 }

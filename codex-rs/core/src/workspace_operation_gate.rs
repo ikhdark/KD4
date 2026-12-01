@@ -69,10 +69,11 @@ impl Drop for GateWaitRecord {
         let Some(timing) = crate::tools::tool_dispatch_trace::active_tool_dispatch_timing() else {
             return;
         };
+        let timeout_ms = self.requested_timeout.and_then(duration_ms);
         timing.record_timer_wait(ToolLifecycleTimerWait {
             wait_kind: self.wait_kind.to_string(),
-            requested_timeout_ms: self.requested_timeout.and_then(duration_ms),
-            effective_timeout_ms: duration_ms(waited),
+            requested_timeout_ms: timeout_ms,
+            effective_timeout_ms: timeout_ms,
             wake_reason: self.wake_reason,
             ..Default::default()
         });

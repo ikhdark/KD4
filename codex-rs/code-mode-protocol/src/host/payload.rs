@@ -583,6 +583,40 @@ fn decode_nested_deadline(
     remaining_ms_at_send.and_then(|remaining_ms| Instant::now().checked_add(Duration::from_millis(remaining_ms)))
 }
 
+/// Uses the already-shared machine monotonic domain. No receive-relative
+/// fallback is admissible for causal evidence.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct WireNestedParentJoin {
+    suspended_ns: SharedMonotonicNanos,
+    resumed_ns: SharedMonotonicNanos,
+}
+
+impl WireNestedParentJoin {
+    pub fn from_local(suspended: Instant, resumed: Instant) -> Option<Self> {
+        let (now, shared) = bounded_clock_pair(Instant::now, shared_monotonic_now)?;
+        if !(suspended < resumed && resumed <= now) {
+            return None;
+        }
+        let translate = |at| {
+            shared.checked_sub(u64::try_from(now.checked_duration_since(at)?.as_nanos()).ok()?)
+        };
+        let (suspended_ns, resumed_ns) = (translate(suspended)?, translate(resumed)?);
+        Some(Self { suspended_ns, resumed_ns })
+    }
+
+    pub fn to_local(&self) -> Option<(Instant, Instant)> {
+        let (now, shared) = bounded_clock_pair(Instant::now, shared_monotonic_now)?;
+        if !(self.suspended_ns < self.resumed_ns && self.resumed_ns <= shared) {
+            return None;
+        }
+        Some((
+            now.checked_sub(Duration::from_nanos(shared - self.suspended_ns))?,
+            now.checked_sub(Duration::from_nanos(shared - self.resumed_ns))?,
+        ))
+    }
+}
+
 fn bounded_clock_pair(
     mut local_now: impl FnMut() -> Instant,
     mut shared_now: impl FnMut() -> Option<SharedMonotonicNanos>,

@@ -42,6 +42,8 @@ pub fn client_request_is_control(method: &str) -> bool {
         method,
         "turn/interrupt" | "command/exec/terminate" | "process/kill"
             | "thread/backgroundTerminals/clean" | "thread/backgroundTerminals/terminate"
+            | "thread/incrementElicitation" | "thread/increment_elicitation"
+            | "thread/decrementElicitation" | "thread/decrement_elicitation"
     )
 }
 
@@ -116,17 +118,20 @@ macro_rules! serialization_scope_expr {
             .clone()
             .map(|thread_id| ClientRequestSerializationScope::Thread { thread_id })
     };
-    ($actual_params:ident, thread_or_path($params:ident . $thread_field:ident, $params2:ident . $path_field:ident)) => {
-        if !$actual_params.$thread_field.is_empty() {
-            Some(ClientRequestSerializationScope::Thread {
-                thread_id: $actual_params.$thread_field.clone(),
-            })
-        } else if let Some(path) = $actual_params.$path_field.clone() {
+    ($actual_params:ident, rollout_source($params:ident . $thread_field:ident, $params2:ident . $path_field:ident)) => {
+        if let Some(path) = $actual_params.$path_field.clone() {
             Some(ClientRequestSerializationScope::ThreadPath { path })
         } else {
             Some(ClientRequestSerializationScope::Thread {
                 thread_id: $actual_params.$thread_field.clone(),
             })
+        }
+    };
+    ($actual_params:ident, resume_source($params:ident . $thread_field:ident, $params2:ident . $path_field:ident, $params3:ident . $history_field:ident)) => {
+        if $actual_params.$history_field.is_some() {
+            serialization_scope_expr!($actual_params, thread_id($params.$thread_field))
+        } else {
+            serialization_scope_expr!($actual_params, rollout_source($params.$thread_field, $params2.$path_field))
         }
     };
     ($actual_params:ident, optional_command_process_id($params:ident . $field:ident)) => {
@@ -493,24 +498,38 @@ macro_rules! client_request_definitions {
             Ok(())
         }
 
-        #[allow(clippy::vec_init_then_push)]
         #[doc(hidden)]
-        pub fn export_client_response_schemas(
+        pub fn export_client_response_schemas() -> ::anyhow::Result<Vec<RawSchemaEntry>> {
+            export_selected_client_response_schemas(|_| true)
+        }
+
+        #[doc(hidden)]
+        pub fn export_selected_client_response_schemas(
+            mut include: impl FnMut(&'static str) -> bool,
         ) -> ::anyhow::Result<Vec<RawSchemaEntry>> {
             let mut schemas = Vec::new();
             $(
-                schemas.push(generate_raw_json_schema::<$response>(stringify!($response))?);
+                if include(stringify!($response)) {
+                    schemas.push(generate_raw_json_schema::<$response>(stringify!($response))?);
+                }
             )*
             Ok(schemas)
         }
 
-        #[allow(clippy::vec_init_then_push)]
         #[doc(hidden)]
-        pub fn export_client_param_schemas(
+        pub fn export_client_param_schemas() -> ::anyhow::Result<Vec<RawSchemaEntry>> {
+            export_selected_client_param_schemas(|_| true)
+        }
+
+        #[doc(hidden)]
+        pub fn export_selected_client_param_schemas(
+            mut include: impl FnMut(&'static str) -> bool,
         ) -> ::anyhow::Result<Vec<RawSchemaEntry>> {
             let mut schemas = Vec::new();
             $(
-                schemas.push(generate_raw_json_schema::<$params>(stringify!($params))?);
+                if include(stringify!($params)) {
+                    schemas.push(generate_raw_json_schema::<$params>(stringify!($params))?);
+                }
             )*
             Ok(schemas)
         }
@@ -547,13 +566,13 @@ client_request_definitions! {
     ThreadResume => "thread/resume" {
         params: v2::ThreadResumeParams,
         inspect_params: true,
-        serialization: thread_or_path(params.thread_id, params.path),
+        serialization: resume_source(params.thread_id, params.path, params.history),
         response: v2::ThreadResumeResponse,
     },
     ThreadFork => "thread/fork" {
         params: v2::ThreadForkParams,
         inspect_params: true,
-        serialization: thread_or_path(params.thread_id, params.path),
+        serialization: rollout_source(params.thread_id, params.path),
         response: v2::ThreadForkResponse,
     },
     ThreadArchive => "thread/archive" {
@@ -579,7 +598,9 @@ client_request_definitions! {
     ThreadIncrementElicitation => "thread/incrementElicitation" {
         aliases: ["thread/increment_elicitation"],
         params: v2::ThreadIncrementElicitationParams,
-        serialization: thread_id(params.thread_id),
+        // The lease registry orders mutations; a dispatch-quiescence wait must
+        // not occupy either the ordinary thread queue or the interrupt lane.
+        serialization: None,
         response: v2::ThreadIncrementElicitationResponse,
     },
     /// Idempotently release a connection-owned out-of-band elicitation lease.
@@ -589,7 +610,7 @@ client_request_definitions! {
     ThreadDecrementElicitation => "thread/decrementElicitation" {
         aliases: ["thread/decrement_elicitation"],
         params: v2::ThreadDecrementElicitationParams,
-        serialization: thread_id(params.thread_id),
+        serialization: None,
         response: v2::ThreadDecrementElicitationResponse,
     },
     ThreadSetName => "thread/name/set" {
@@ -1201,6 +1222,16 @@ client_request_definitions! {
         params: #[ts(optional, type = "null | Record<string, never>")] #[schemars(default, schema_with = "crate::schema_support::no_params_schema")] #[serde(skip_serializing_if = "Option::is_none")] Option<()>,
         serialization: global_shared_read("config"),
         response: v2::ExternalAgentConfigImportHistoriesReadResponse,
+    },
+    ExternalAgentConfigImportHistoriesList => "externalAgentConfig/import/listHistories" {
+        params: v2::ExternalAgentConfigImportHistoriesListParams,
+        serialization: global_shared_read("config"),
+        response: v2::ExternalAgentConfigImportHistoriesListResponse,
+    },
+    ExternalAgentConfigImportHistoryRead => "externalAgentConfig/import/readHistory" {
+        params: v2::ExternalAgentConfigImportHistoryReadParams,
+        serialization: global_shared_read("config"),
+        response: v2::ExternalAgentConfigImportHistoryReadResponse,
     },
     ConfigValueWrite => "config/value/write" {
         params: v2::ConfigValueWriteParams,

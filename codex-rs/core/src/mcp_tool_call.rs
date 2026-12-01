@@ -28,6 +28,8 @@ use codex_hooks::PermissionRequestDecision;
 use codex_mcp::CODEX_APPS_MCP_SERVER_NAME;
 use codex_mcp::MCP_TOOL_CODEX_APPS_META_KEY;
 use codex_mcp::McpConnectionManager;
+use codex_mcp::McpOutputContractError;
+use codex_mcp::mcp_tool_contract_matches;
 use codex_mcp::McpPermissionPromptAutoApproveContext;
 use codex_mcp::SandboxState;
 use codex_mcp::ToolInfo;
@@ -58,7 +60,6 @@ use codex_protocol::mcp_approval_meta::TOOL_DESCRIPTION_KEY as MCP_TOOL_APPROVAL
 use codex_protocol::mcp_approval_meta::TOOL_PARAMS_DISPLAY_KEY as MCP_TOOL_APPROVAL_TOOL_PARAMS_DISPLAY_KEY;
 use codex_protocol::mcp_approval_meta::TOOL_PARAMS_KEY as MCP_TOOL_APPROVAL_TOOL_PARAMS_KEY;
 use codex_protocol::mcp_approval_meta::TOOL_TITLE_KEY as MCP_TOOL_APPROVAL_TOOL_TITLE_KEY;
-use codex_protocol::openai_models::InputModality;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::McpInvocation;
 use codex_protocol::protocol::ReviewDecision;
@@ -109,16 +110,6 @@ const MCP_TOOL_CALL_NOT_DISPATCHED_MESSAGE: &str =
 const MCP_TOOL_CALL_CANCELLED_MESSAGE: &str =
     "MCP tool call cancellation requested; remote completion status is unknown";
 
-fn parse_mcp_tool_arguments_before_execution(
-    arguments: &str,
-) -> serde_json::Result<Option<JsonValue>> {
-    if arguments.trim().is_empty() {
-        Ok(None)
-    } else {
-        serde_json::from_str(arguments).map(Some)
-    }
-}
-
 /// Handles the specified tool call and dispatches the appropriate MCP tool-call
 /// item lifecycle events to the `Session`.
 pub(crate) async fn handle_mcp_tool_call(
@@ -126,26 +117,15 @@ pub(crate) async fn handle_mcp_tool_call(
     step_context: &Arc<StepContext>,
     call_id: String,
     tool_info: &ToolInfo,
-    arguments: String,
+    arguments: JsonValue,
     cancellation_token: CancellationToken,
 ) -> HandledMcpToolCall {
     let turn_context = &step_context.turn;
     let manager = step_context.mcp.manager();
     let sampled_server = tool_info.server_name.clone();
     let sampled_tool_name = tool_info.tool.name.to_string();
-    // Parse the `arguments` as JSON. An empty string is OK, but invalid JSON
-    // is not.
-    let arguments_value = match parse_mcp_tool_arguments_before_execution(&arguments) {
-        Ok(value) => value,
-        Err(e) => {
-            error!("failed to parse tool call arguments: {e}");
-            return HandledMcpToolCall {
-                result: CallToolResult::from_error_text(format!("err: {e}")),
-                tool_input: JsonValue::Object(serde_json::Map::new()),
-            };
-        }
-    };
-
+    // Dispatch already parsed and validated the exact post-hook argument object.
+    let arguments_value = Some(arguments);
     if cancellation_token.is_cancelled() {
         return HandledMcpToolCall {
             result: CallToolResult::from_error_text(
@@ -216,7 +196,7 @@ pub(crate) async fn handle_mcp_tool_call(
         ) => Some(metadata),
     };
     let item_metadata = McpToolCallItemMetadata::from_tool_metadata(&server, metadata.as_ref());
-    if !mcp_contract_matches(tool_info, &live_tool_info) {
+    if !mcp_tool_contract_matches(tool_info, &live_tool_info) {
         let result = notify_mcp_tool_call_skip(
             sess.as_ref(),
             turn_context.as_ref(),
@@ -421,16 +401,6 @@ pub(crate) async fn handle_mcp_tool_call(
     }
 }
 
-fn mcp_contract_matches(sampled: &ToolInfo, live: &ToolInfo) -> bool {
-    // The aggregate catalog sanitizes/deduplicates callable aliases; single-tool
-    // lookup intentionally does not. Compare the provider contract, not aliases.
-    sampled.server_name == live.server_name
-        && sampled.server_origin == live.server_origin
-        && sampled.connector_id == live.connector_id
-        && sampled.supports_parallel_tool_calls == live.supports_parallel_tool_calls
-        && sampled.tool == live.tool
-}
-
 fn changed_mcp_contract_message(tool_info: &ToolInfo) -> String {
     format!(
         "MCP tool contract changed since authorization; no tool was executed. Refresh discovery before retrying. Current contract: {}",
@@ -549,7 +519,7 @@ async fn execute_approved_mcp_tool_call(
         .tool_info(server, tool_name)
         .await
     {
-        Some(live) if mcp_contract_matches(tool_info, &live) => {}
+        Some(live) if mcp_tool_contract_matches(tool_info, &live) => {}
         live => {
             return McpToolCallOutcome::skipped(
                 live.as_ref()
@@ -610,6 +580,7 @@ async fn execute_approved_mcp_tool_call(
             step_context,
             call_id,
             &invocation,
+            tool_info,
             rewritten_arguments,
             metadata,
             dispatched,
@@ -749,6 +720,7 @@ async fn execute_mcp_tool_call(
     step_context: &StepContext,
     call_id: &str,
     invocation: &McpInvocation,
+    tool_info: &ToolInfo,
     rewritten_arguments: crate::mcp_openai_file::PreparedOpenAiArguments,
     metadata: Option<&McpToolApprovalMetadata>,
     dispatched: &std::sync::atomic::AtomicBool,
@@ -772,9 +744,8 @@ async fn execute_mcp_tool_call(
     let (arguments, upload_custody) = rewritten_arguments.into_dispatch(dispatched);
     let on_dispatch = || turn_context.record_dispatched_mcp_server(&invocation.server);
     let result = manager
-        .call_tool_observing_dispatch(
-            &invocation.server,
-            &invocation.tool,
+        .call_tool_with_contract_observing_dispatch(
+            tool_info,
             arguments,
             request_meta,
             dispatched,
@@ -783,25 +754,32 @@ async fn execute_mcp_tool_call(
         .await;
     drop(upload_custody);
     drop(tool_execution_timing_guard);
-    let raw_server_result = result.map_err(|e| format!("tool call error: {e:?}"))?;
-    let model_result = sanitize_mcp_tool_result_for_model(
-        turn_context
-            .model_info
-            .input_modalities
-            .contains(&InputModality::Image),
-        Ok(raw_server_result),
-    )?;
-    let model_result = maybe_request_codex_apps_auth_elicitation(
+    let raw_server_result = match result {
+        Ok(result) => result,
+        Err(error) => match error.downcast::<McpOutputContractError>() {
+            Ok(error) => {
+                let mut failure = CallToolResult::from_error_text(format!(
+                    "{error}. The following server content is unvalidated."
+                ));
+                failure.content.extend(error.into_unvalidated_response().content);
+                // Do not pass invalid structured data to successful-result
+                // consumers, or process its metadata as an auth request.
+                return Ok(failure);
+            }
+            Err(error) => return Err(format!("tool call error: {error:?}")),
+        },
+    };
+    let result = maybe_request_codex_apps_auth_elicitation(
         sess,
         turn_context,
         manager,
         call_id,
         &invocation.server,
         metadata,
-        model_result,
+        raw_server_result,
     )
     .await;
-    Ok(model_result)
+    Ok(result)
 }
 
 async fn maybe_request_codex_apps_auth_elicitation(
@@ -950,37 +928,6 @@ fn sandbox_cwd_for_mcp_server(step_context: &StepContext, environment_id: &str) 
     }
 
     None
-}
-
-fn sanitize_mcp_tool_result_for_model(
-    supports_image_input: bool,
-    result: Result<CallToolResult, String>,
-) -> Result<CallToolResult, String> {
-    if supports_image_input {
-        return result;
-    }
-
-    result.map(|call_tool_result| CallToolResult {
-        content: call_tool_result
-            .content
-            .into_iter()
-            .map(|block| {
-                if let Some(content_type) = block.get("type").and_then(serde_json::Value::as_str)
-                    && content_type == "image"
-                {
-                    return serde_json::json!({
-                        "type": "text",
-                        "text": "<image content omitted because you do not support image input>",
-                    });
-                }
-
-                block
-            })
-            .collect::<Vec<_>>(),
-        structured_content: call_tool_result.structured_content,
-        is_error: call_tool_result.is_error,
-        meta: call_tool_result.meta,
-    })
 }
 
 fn truncate_mcp_tool_result_for_event(

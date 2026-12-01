@@ -3,7 +3,11 @@ pub mod auth;
 use crate::outgoing_message::ConnectionId;
 use crate::outgoing_message::OutgoingMessage;
 use crate::outgoing_message::QueuedOutgoingMessage;
+use codex_app_server_protocol_types::JSONRPCErrorError;
 use codex_app_server_protocol_types::JSONRPCMessage;
+use codex_app_server_protocol_types::OverloadReason;
+use codex_app_server_protocol_types::RequestId;
+use codex_app_server_protocol_types::overloaded_error;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_home_dir::find_codex_home;
 use std::net::SocketAddr;
@@ -24,6 +28,7 @@ use tracing::warn;
 pub const CHANNEL_CAPACITY: usize = 128;
 pub const CONTROL_INGRESS_RESERVE: usize = 64;
 const REJECTION_INGRESS_RESERVE: usize = 64;
+const MAX_REJECTION_ID_BYTES: usize = 64 * 1024;
 pub const INGRESS_CAPACITY: usize =
     CHANNEL_CAPACITY + REJECTION_INGRESS_RESERVE + CONTROL_INGRESS_RESERVE;
 
@@ -263,7 +268,8 @@ pub enum TransportEvent {
     },
     RequestRejected {
         connection_id: ConnectionId,
-        request_id: codex_app_server_protocol_types::RequestId,
+        request_id: RequestId,
+        error: JSONRPCErrorError,
     },
     IncomingMessage {
         connection_id: ConnectionId,
@@ -297,11 +303,55 @@ async fn forward_incoming_message(
         Ok(message) => {
             enqueue_incoming_message(transport_event_tx, writer, connection_id, message).await
         }
-        Err(err) => {
-            error!("Failed to deserialize JSONRPCMessage: {err}");
-            true
-        }
+        Err(error) => reject_malformed_rpc(transport_event_tx, connection_id, payload, &error),
     }
+}
+
+/// Reject only a complete, unambiguous request envelope with a safe ID. The
+/// wire protocol has no null-ID error, and a malformed reply must not provoke
+/// an error reply to a coincidentally matching client request.
+fn reject_malformed_rpc(
+    transport_event_tx: &ControlReserveSender<TransportEvent>,
+    connection_id: ConnectionId,
+    payload: &str,
+    error: &serde_json::Error,
+) -> bool {
+    #[derive(serde::Deserialize)]
+    struct RequestEnvelope {
+        id: RequestId,
+        #[serde(rename = "method")]
+        _method: serde::de::IgnoredAny,
+        #[serde(default, deserialize_with = "field_present")]
+        result: bool,
+        #[serde(default, deserialize_with = "field_present")]
+        error: bool,
+    }
+
+    fn field_present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+        serde::Deserialize::deserialize(deserializer).map(|_: serde::de::IgnoredAny| true)
+    }
+
+    warn!(?connection_id, category = ?error.classify(), "malformed inbound RPC frame");
+    if error.is_data()
+        && payload
+            .trim_start_matches([' ', '\t', '\r', '\n'])
+            .starts_with('{')
+        && let Ok(envelope) = serde_json::from_str::<RequestEnvelope>(payload)
+        && !envelope.result
+        && !envelope.error
+    {
+        return enqueue_request_rejection(
+            transport_event_tx,
+            connection_id,
+            envelope.id,
+            JSONRPCErrorError {
+                code: -32600,
+                message: "Invalid request envelope".to_string(),
+                data: None,
+            },
+        );
+    }
+    false
 }
 
 async fn enqueue_incoming_message(
@@ -326,8 +376,8 @@ async fn enqueue_incoming_message_with_admission(
     // control byte budget any more than it can borrow reserved channel cells.
     static ORDINARY_BYTES: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(BYTE_BUDGET)));
     static CONTROL_BYTES: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(BYTE_BUDGET)));
-    let control = ingress_message_is_control(&message);
     let bytes = serialized_request_bytes_up_to(&message, BYTE_BUDGET);
+    let control = ingress_message_is_control(&message, Some(bytes));
     let budget = if control { &CONTROL_BYTES } else { &ORDINARY_BYTES };
     let permit = u32::try_from(bytes.max(1)).ok()
         .filter(|_| bytes <= BYTE_BUDGET)
@@ -354,35 +404,18 @@ async fn enqueue_incoming_message_with_admission(
             connection_id,
             message: JSONRPCMessage::Request(request),
             ..
-        })) => {
-            // The RPC owner must claim the ID, including collisions with live
-            // requests. Rejection bookkeeping can use its own reserve but
-            // must not consume cells reserved for actual control messages.
-            if serialized_request_bytes_up_to(&request.id, 64 * 1024) > 64 * 1024 {
-                warn!(?connection_id, "closing connection: overload response ID exceeds the ingress rejection bound");
-                return (false, false);
-            }
-            let reserve = if transport_event_tx.max_capacity() >= INGRESS_CAPACITY {
-                CONTROL_INGRESS_RESERVE
-            } else {
-                0
-            };
-            match transport_event_tx.try_send_with_control_reserve(
-                TransportEvent::RequestRejected { connection_id, request_id: request.id },
-                false,
-                reserve,
-            ) {
-                Ok(()) => (true, false),
-                Err(mpsc::error::TrySendError::Closed(_)) => (false, false),
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    warn!(
-                        "closing connection {:?}: outbound queue cannot accept overload response",
-                        connection_id
-                    );
-                    (false, false)
-                }
-            }
-        }
+        })) => (
+            enqueue_request_rejection(
+                transport_event_tx,
+                connection_id,
+                request.id,
+                overloaded_error(
+                    OverloadReason::TransportIngress,
+                    "Server overloaded; retry later.",
+                ),
+            ),
+            false,
+        ),
         Err(mpsc::error::TrySendError::Full(_)) => {
             // Notifications cannot be rejected with an RPC error, and replies
             // must never be silently discarded. Explicitly retire this overloaded
@@ -390,6 +423,48 @@ async fn enqueue_incoming_message_with_admission(
             // the reader behind an unreserved send.
             warn!("closing connection {connection_id:?}: ingress cannot accept required message");
             (false, false)
+        }
+    }
+}
+
+fn enqueue_request_rejection(
+    transport_event_tx: &ControlReserveSender<TransportEvent>,
+    connection_id: ConnectionId,
+    request_id: RequestId,
+    error: JSONRPCErrorError,
+) -> bool {
+    // Only the RPC owner can claim the ID, including collisions with live
+    // requests. Rejections may consume their own reserve, never control cells.
+    if serialized_request_bytes_up_to(&request_id, MAX_REJECTION_ID_BYTES) > MAX_REJECTION_ID_BYTES
+    {
+        warn!(
+            ?connection_id,
+            "closing connection: RPC rejection ID exceeds the ingress bound"
+        );
+        return false;
+    }
+    let reserve = if transport_event_tx.max_capacity() >= INGRESS_CAPACITY {
+        CONTROL_INGRESS_RESERVE
+    } else {
+        0
+    };
+    match transport_event_tx.try_send_with_control_reserve(
+        TransportEvent::RequestRejected {
+            connection_id,
+            request_id,
+            error,
+        },
+        false,
+        reserve,
+    ) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            warn!(
+                ?connection_id,
+                "closing connection: ingress cannot accept RPC rejection"
+            );
+            false
         }
     }
 }
@@ -422,13 +497,16 @@ pub fn serialized_request_bytes_up_to<T: serde::Serialize + ?Sized>(request: &T,
         .unwrap_or(usize::MAX)
 }
 
-fn ingress_message_is_control(message: &JSONRPCMessage) -> bool {
+fn ingress_message_is_control(message: &JSONRPCMessage, bytes: Option<usize>) -> bool {
     match message {
         JSONRPCMessage::Response(_) | JSONRPCMessage::Error(_) => true,
         JSONRPCMessage::Notification(notification) => notification.method == "initialized",
+        // JSONRPCMessage is untagged: for a request, the admission count is
+        // also the serialized size of the inner request envelope.
         JSONRPCMessage::Request(request) => {
             codex_app_server_protocol_types::client_request_is_control(&request.method)
-                && serialized_request_bytes_up_to(request, 64 * 1024) <= 64 * 1024
+                && bytes.unwrap_or_else(|| serialized_request_bytes_up_to(request, 64 * 1024))
+                    <= 64 * 1024
         }
     }
 }

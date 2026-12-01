@@ -99,11 +99,13 @@ impl ProcessGroupControl {
             .active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *active {
-            crate::process_group::kill_process_group(self.pid)
-        } else {
-            Ok(())
+        if !*active {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "process group identity was released before tree shutdown could be confirmed",
+            ));
         }
+        crate::process_group::kill_process_group(self.pid)
     }
 
     pub(crate) fn signal_terminal(
@@ -139,26 +141,30 @@ impl ProcessGroupControl {
         }
     }
 
-    pub(crate) async fn disarm_after_exit(&self) {
-        // Only the backend waiter owns/reaps the child. WNOWAIT protects its identity
-        // until all in-flight signals finish and future signals have been disabled.
-        let mut warned = false;
-        loop {
-            match crate::process_group::wait_for_exit_without_reaping(self.pid).await {
-                Ok(()) => break,
-                Err(error) => {
-                    if !warned {
-                        log::warn!("failed to observe child exit without reaping: {error}");
-                        warned = true;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                }
-            }
+    pub(crate) async fn disarm_after_exit(&self) -> io::Result<()> {
+        let result = crate::process_group::wait_for_exit_without_reaping(self.pid).await;
+        if result.is_ok() || matches!(&result, Err(error) if error.raw_os_error() == Some(libc::ECHILD)) {
+            // WNOWAIT protects the normally exited root until group control is
+            // disarmed. An already lost child identity must not be signalled.
+            *self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = false;
         }
-        *self
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+        result
+    }
+
+    /// Fallback when WNOWAIT cannot observe the child. Serialize the reaping
+    /// check with signals and retire numeric control before exposing a reap.
+    pub(crate) fn try_reap(
+        &self,
+        wait: impl FnOnce() -> io::Result<Option<ExitStatus>>,
+    ) -> io::Result<Option<ExitStatus>> {
+        let mut active = self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let result = wait();
+        if matches!(&result, Ok(Some(_)))
+            || matches!(&result, Err(error) if error.raw_os_error() == Some(libc::ECHILD))
+        {
+            *active = false;
+        }
+        result
     }
 }
 
@@ -187,7 +193,7 @@ impl From<TerminalSize> for PtySize {
 
 pub(crate) enum PtyMasterHandle {
     #[cfg(not(unix))]
-    Resizable(Box<dyn MasterPty + Send>),
+    Resizable(Arc<StdMutex<Box<dyn MasterPty + Send>>>),
     #[cfg(unix)]
     Owned(std::fs::File),
 }
@@ -209,7 +215,7 @@ pub(crate) type SharedPtyHandles = Arc<StdMutex<Option<PtyHandles>>>;
 
 /// Bounds native output drain after root exit, including inherited write handles
 /// and a consumer that stops reading. An aborted producer leaves capture incomplete.
-const RELEASED_OUTPUT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+pub(crate) const RELEASED_OUTPUT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Releases PTY handles without blocking the async executor.
 pub(crate) fn release_pty_handles(pty_handles: &StdMutex<Option<PtyHandles>>) {
@@ -302,10 +308,13 @@ impl OutputCapture {
 
 /// Handle for driving an interactive process (PTY or pipe).
 pub struct ProcessHandle {
-    // 0: no cancellation, 1: requested, 2: tree confirmed, 3: uncertain.
-    // Root exit is independently observed by the native waiter.
+    // 0: no cancellation, 1: request accepted without tree proof,
+    // 2: tree confirmed, 3: failed/uncertain with control to retain.
+    // The killer mutex serializes in-flight control; root exit is independent.
     termination: std::sync::atomic::AtomicU8,
+    cleanup_scheduled: AtomicBool,
     finished_for_replay: AtomicBool,
+    runtime: tokio::runtime::Handle,
     stdin_close_request: Option<tokio::sync::watch::Sender<bool>>,
     stdin_close_receipt: Option<StdinCloseReceipt>,
     output_capture: OutputCapture,
@@ -317,8 +326,9 @@ pub struct ProcessHandle {
     wait_handle: StdMutex<Option<JoinHandle<()>>>,
     exit_status: Arc<AtomicBool>,
     exit_code: Arc<StdMutex<Option<i32>>>,
-    // PtyHandles must be preserved because the process will receive Control+C if the
-    // slave is closed. A Windows PTY waiter releases them once the root exits.
+    exit_observation_lost: Option<Arc<AtomicBool>>,
+    // Keep the terminal while the root uses it. The Windows waiter may retain
+    // independent console custody for attached descendants after root exit.
     pty_handles: SharedPtyHandles,
     // Whether this session was created with local PTY handles, which remain
     // meaningful for resize and reader draining after the handles are released.
@@ -356,7 +366,9 @@ impl ProcessHandle {
         let has_pty = pty_handles.is_some();
         Self {
             termination: std::sync::atomic::AtomicU8::new(0),
+            cleanup_scheduled: AtomicBool::new(false),
             finished_for_replay: AtomicBool::new(false),
+            runtime: tokio::runtime::Handle::current(),
             stdin_close_request: None,
             stdin_close_receipt: None,
             output_capture: OutputCapture::default(),
@@ -368,6 +380,7 @@ impl ProcessHandle {
             wait_handle: StdMutex::new(Some(wait_handle)),
             exit_status,
             exit_code,
+            exit_observation_lost: None,
             pty_handles: pty_handles.unwrap_or_default(),
             has_pty,
             resizer: StdMutex::new(resizer),
@@ -427,13 +440,72 @@ impl ProcessHandle {
         self.exit_status.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// The native wait owner lost the status permanently. A missing sender
+    /// alone is not sufficient: the child might still need cleanup.
+    pub fn exit_observation_lost(&self) -> bool {
+        self.exit_observation_lost.as_ref().is_some_and(|lost| lost.load(Ordering::Acquire))
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn with_exit_observation_lost(mut self, lost: Arc<AtomicBool>) -> Self {
+        self.exit_observation_lost = Some(lost);
+        self
+    }
+
     /// Returns the exit code if known.
     pub fn exit_code(&self) -> Option<i32> {
         self.exit_code.lock().ok().and_then(|guard| *guard)
     }
 
+    /// Resize from a runtime task without blocking an async executor worker.
+    pub async fn resize_async(self: &Arc<Self>, size: TerminalSize) -> anyhow::Result<()> {
+        #[cfg(windows)]
+        {
+            let session = Arc::clone(self);
+            let deadline = tokio::time::Instant::now() + crate::WINDOWS_PROCESS_OPERATION_TIMEOUT;
+            crate::managed_process::run_windows_process_operation_before(deadline, move |operation| {
+                operation.check()?;
+                session.resize(size)
+            }).await
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let session = Arc::clone(self);
+            let task = tokio::task::spawn_blocking(move || session.resize(size));
+            let abort = task.abort_handle();
+            let result = tokio::time::timeout(std::time::Duration::from_secs(30), task).await;
+            match result {
+                Ok(result) => result?,
+                Err(_) => {
+                    // A running native call keeps the master alive until it returns.
+                    abort.abort();
+                    Err(anyhow!("PTY resize did not return within 30 seconds"))
+                }
+            }
+        }
+        #[cfg(unix)]
+        self.resize(size)
+    }
+
     /// Resize the PTY in character cells.
     pub fn resize(&self, size: TerminalSize) -> anyhow::Result<()> {
+        #[cfg(not(unix))]
+        {
+            let master = {
+                let handles = self.pty_handles.lock()
+                    .map_err(|_| anyhow!("failed to lock PTY handles"))?;
+                handles.as_ref().map(|handles| {
+                    let PtyMasterHandle::Resizable(master) = &handles._master;
+                    Arc::clone(master)
+                })
+            };
+            if let Some(master) = master {
+                return master.lock()
+                    .map_err(|_| anyhow!("failed to lock PTY master"))?
+                    .resize(size.into());
+            }
+        }
+        #[cfg(unix)]
         {
             let handles = self
                 .pty_handles
@@ -441,9 +513,6 @@ impl ProcessHandle {
                 .map_err(|_| anyhow!("failed to lock PTY handles"))?;
             if let Some(handles) = handles.as_ref() {
                 return match &handles._master {
-                    #[cfg(not(unix))]
-                    PtyMasterHandle::Resizable(master) => master.resize(size.into()),
-                    #[cfg(unix)]
                     PtyMasterHandle::Owned(master) => {
                         use std::os::fd::AsRawFd;
                         let size = libc::winsize {
@@ -521,13 +590,12 @@ impl ProcessHandle {
         }
     }
 
-    /// Closes stdin and releases the pseudoconsole after
-    /// the root process exits.
+    /// Close stdin and release the session's terminal references after root exit.
     ///
-    /// ConPTY keeps its output pipe open until the pseudoconsole handles are
-    /// closed. The Windows PTY waiter already releases them once it observes
-    /// the root exit; releasing them here as well is harmless and lets the
-    /// reader drain buffered output and then observe EOF without aborting it.
+    /// The Windows waiter separately owns the native console. A known-empty job
+    /// closes it so the primary reader can observe EOF. With live descendants,
+    /// that waiter preserves the console and bounds visible capture; a cutoff
+    /// leaves the capture receipt incomplete rather than inventing EOF.
     pub fn release_pty_after_exit(&self) {
         self.close_stdin();
         // Root exit is not tree cleanup. Keep the job control handle available
@@ -542,22 +610,40 @@ impl ProcessHandle {
             .killer
             .lock()
             .map_err(|_| io::Error::other("failed to lock process terminator"))?;
+        if self.termination_is_confirmed() {
+            return Ok(());
+        }
         let Some(killer) = killer_opt.as_mut() else {
-            return if self.termination_is_confirmed() {
-                Ok(())
-            } else {
-                self.termination.store(3, Ordering::Release);
-                Err(io::Error::other("shutdown uncertain: native control was already released without tree confirmation"))
-            };
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "shutdown uncertain: native control was already released without tree confirmation",
+            ));
         };
 
         self.termination.store(1, Ordering::Release);
         if let Err(error) = killer.kill() {
-            self.termination.store(3, Ordering::Release);
+            // Unsupported control cannot become available by retrying (for
+            // example a Unix group disarmed before PID release).
+            if error.kind() != io::ErrorKind::Unsupported {
+                self.termination.store(3, Ordering::Release);
+            }
             return Err(error);
         }
-        self.termination.store(2, Ordering::Release);
-        Ok(())
+        match killer.tree_is_empty() {
+            Ok(true) => {
+                self.termination.store(2, Ordering::Release);
+                Ok(())
+            }
+            // These backends only acknowledge a request; a known accounting
+            // failure on a backend that does verify emptiness retains control.
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => Ok(()),
+            outcome => {
+                self.termination.store(3, Ordering::Release);
+                Err(outcome.err().unwrap_or_else(|| {
+                    io::Error::other("shutdown uncertain: native tree remains nonempty")
+                }))
+            }
+        }
     }
 
     pub fn termination_is_confirmed(&self) -> bool {
@@ -584,9 +670,8 @@ impl ProcessHandle {
 
     /// Releases a finished child without signalling it and aborts helper tasks.
     ///
-    /// This is used after the root process has already exited. Native PTY
-    /// readers and pipes from a known-empty tree drain to EOF with a bounded
-    /// cutoff rather than discarding kernel-buffered bytes at root exit.
+    /// A finished root's output readers drain to EOF with a bounded cutoff
+    /// independently of whether this backend can account for descendants.
     pub fn finish(&self) {
         self.finish_inner(false);
     }
@@ -610,36 +695,31 @@ impl ProcessHandle {
         let Ok(mut killer_opt) = self.killer.try_lock() else {
             return false;
         };
-        if matches!(self.termination.load(Ordering::Acquire), 1 | 3) {
-            // Do not discard the job/control handle or diagnostic readers while
-            // tree cleanup is pending or uncertain, even after root exit.
+        if self.termination.load(Ordering::Acquire) == 3 {
+            // Actual control failures still need the native handle for retry.
             return false;
         }
-        // Releasing output readers does not establish tree shutdown. For pipes
-        // only a known-empty tree or retained Windows job control permits a
-        // bounded post-exit drain. Unix groups don't provide tree accounting.
-        let exited_pipe = !self.has_pty && self.has_exited();
-        let mut drain_pipe = false;
         if for_replay && !self.termination_is_confirmed() {
             self.finished_for_replay.store(true, Ordering::Release);
             if killer_opt.as_ref().is_some_and(|killer| killer.tree_is_empty().unwrap_or(false)) {
                 self.termination.store(2, Ordering::Release);
                 killer_opt.take();
-                drain_pipe = exited_pipe;
             } else if let Some(control) = killer_opt.as_ref().and_then(|killer| killer.replay_control()) {
-                drain_pipe = exited_pipe;
-                // The root has exited. Keep its job, not its execution permit,
-                // so unrelated launches do not queue behind replay retention.
+                // Keep the job, not its completed root's execution permit.
                 *killer_opt = Some(control);
             }
         } else {
-            drain_pipe = exited_pipe
-                && killer_opt
-                    .as_ref()
-                    .is_some_and(|killer| killer.tree_is_empty().unwrap_or(false));
             killer_opt.take();
         }
         drop(killer_opt);
+        self.release_io();
+        true
+    }
+
+    fn release_io(&self) {
+        // Teardown may come from the independent cleanup thread. Drain and
+        // close work still belongs to the runtime that owns the I/O tasks.
+        let _runtime = self.runtime.enter();
         self.close_stdin();
 
         if let Ok(mut h) = self.reader_handle.lock()
@@ -647,7 +727,7 @@ impl ProcessHandle {
         {
             if self.has_pty {
                 drain_released_pty_reader(handle);
-            } else if drain_pipe {
+            } else if self.has_exited() {
                 let streams = self
                     .reader_abort_handles
                     .lock()
@@ -677,7 +757,31 @@ impl ProcessHandle {
         if let Ok(mut resizer) = self.resizer.lock() {
             resizer.take();
         }
-        true
+    }
+
+    /// Request asynchronous best-effort teardown without a foreground native
+    /// wait. Explicit callers that need a disposition use request_terminate.
+    pub fn schedule_termination(self: &Arc<Self>) {
+        if self.cleanup_scheduled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let session = Arc::clone(self);
+        let mut reported_failure = false;
+        retain_process_reconciliation(
+            "codex-process-termination",
+            move || match session.terminate() {
+                Err(error) if error.kind() == io::ErrorKind::Unsupported => Ok(()),
+                Err(error) => {
+                    if !reported_failure {
+                        log::warn!("process shutdown not confirmed; retrying: {error}");
+                        reported_failure = true;
+                    }
+                    Err(error)
+                }
+                Ok(()) => Ok(()),
+            },
+            |error| log::error!("could not start process termination worker; owner retained: {error}"),
+        );
     }
 }
 
@@ -690,64 +794,145 @@ impl Drop for ProcessHandle {
             // background descendants, just as normal completion did before.
             self.finish();
         }
-        // Ordinary finished sessions deliberately released their native control.
-        // There is no remaining terminator to transfer or cancellation to claim.
-        if self.killer.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).is_none() {
-            return;
+        let killer = self.killer.get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(killer) = killer {
+            retain_terminator(killer);
         }
-        // Windows job termination waits (up to seconds) for the tree to empty.
-        // A handle dropped on a multi-thread runtime worker hands that worker's
-        // other tasks off first; ordering and custody stay identical. Current-
-        // thread runtimes (where block_in_place panics) keep the inline path.
-        let on_multi_thread_worker = tokio::runtime::Handle::try_current()
-            .is_ok_and(|runtime| runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
-        let result = if on_multi_thread_worker {
-            tokio::task::block_in_place(|| self.terminate())
-        } else {
-            self.terminate()
-        };
-        if let Err(error) = result {
-            log::warn!("failed to terminate process while dropping its handle: {error}");
-            // The native waiter owns root reaping, but cannot certify tree
-            // cleanup. Transfer the failed terminator rather than closing its
-            // last job handle and releasing admission on an uncertain result.
-            if let Some(killer) = self.killer.get_mut()
-                .unwrap_or_else(std::sync::PoisonError::into_inner).take()
-            {
-                retain_terminator(killer);
+        self.release_io();
+    }
+}
+
+type ProcessReconciliation = Box<dyn FnMut() -> io::Result<()> + Send>;
+
+#[derive(Default)]
+struct ReconciliationQueue {
+    pending: Vec<ProcessReconciliation>,
+    worker_started: bool,
+    retry_scheduled: bool,
+}
+
+fn reconciliation_queue() -> &'static (StdMutex<ReconciliationQueue>, std::sync::Condvar) {
+    static QUEUE: std::sync::OnceLock<(StdMutex<ReconciliationQueue>, std::sync::Condvar)> =
+        std::sync::OnceLock::new();
+    QUEUE.get_or_init(Default::default)
+}
+
+fn start_reconciliation_worker() -> io::Result<()> {
+    let (queue, ready) = reconciliation_queue();
+    let mut state = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !state.worker_started {
+        std::thread::Builder::new()
+            .name("codex-process-cleanup".into())
+            .spawn(reconcile_processes)?;
+        state.worker_started = true;
+    }
+    ready.notify_one();
+    Ok(())
+}
+
+fn reconcile_processes() {
+    use std::time::{Duration, Instant};
+    let (queue, ready) = reconciliation_queue();
+    let mut retry = Vec::<ProcessReconciliation>::new();
+    let mut retry_at = Instant::now();
+    loop {
+        let mut state = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while state.pending.is_empty() {
+            if retry.is_empty() {
+                state = ready.wait(state).unwrap_or_else(std::sync::PoisonError::into_inner);
+            } else {
+                let remaining = retry_at.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                state = ready.wait_timeout(state, remaining)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner).0;
             }
+        }
+        let mut work = std::mem::take(&mut state.pending);
+        drop(state);
+        if Instant::now() >= retry_at && !retry.is_empty() {
+            work.append(&mut retry);
+            retry_at = Instant::now() + Duration::from_secs(1);
+        }
+        let first_failure = retry.is_empty();
+        for mut operation in work {
+            // A driver-supplied callback must not take down the worker or
+            // discard unrelated cleanup owners.
+            if !matches!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut operation)),
+                Ok(Ok(()))
+            ) {
+                retry.push(operation);
+            }
+        }
+        if first_failure && !retry.is_empty() {
+            retry_at = Instant::now() + Duration::from_secs(1);
         }
     }
 }
 
-type RetainedTerminator = Arc<StdMutex<Option<Box<dyn ChildTerminator>>>>;
-
-fn retained_terminators() -> &'static StdMutex<Vec<RetainedTerminator>> {
-    static OWNERS: std::sync::OnceLock<StdMutex<Vec<RetainedTerminator>>> = std::sync::OnceLock::new();
-    OWNERS.get_or_init(|| StdMutex::new(Vec::new()))
+pub(crate) fn retain_terminator(mut killer: Box<dyn ChildTerminator>) {
+    let mut reported_failure = false;
+    retain_process_reconciliation(
+        "codex-tree-cleanup",
+        move || match killer.kill() {
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => Ok(()),
+            Err(error) => {
+                if !reported_failure {
+                    log::warn!("process shutdown not confirmed; retaining cleanup owner: {error}");
+                    reported_failure = true;
+                }
+                Err(error)
+            }
+            Ok(()) => Ok(()),
+        },
+        |error| log::error!(
+            "could not start tree cleanup reconciliation; shutdown uncertain, terminator retained: {error}"
+        ),
+    );
 }
 
-pub(crate) fn retain_terminator(killer: Box<dyn ChildTerminator>) {
-    let owner = Arc::new(StdMutex::new(Some(killer)));
-    retained_terminators().lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(Arc::clone(&owner));
-    // Independent of Tokio shutdown: cancelling the caller/runtime must not
-    // discard custody. Store before spawning, including thread-start failures.
-    if let Err(error) = std::thread::Builder::new().name("codex-tree-cleanup".into()).spawn(move || {
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            let mut killer = owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if killer.as_mut().is_some_and(|killer| killer.kill().is_err()) {
-                continue;
+pub(crate) fn retain_process_reconciliation(
+    _thread_name: &str,
+    operation: impl FnMut() -> io::Result<()> + Send + 'static,
+    on_spawn_failure: impl FnOnce(io::Error),
+) {
+    let (queue, _) = reconciliation_queue();
+    queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        .pending.push(Box::new(operation));
+    if let Err(error) = start_reconciliation_worker() {
+        // Every new submission can retry startup. Also retry without needing
+        // another process when the current runtime is still available.
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        if let Some(runtime) = runtime {
+            let mut state = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !state.worker_started && !state.retry_scheduled {
+                state.retry_scheduled = true;
+                drop(state);
+                let retry = ReconciliationStartupRetry;
+                runtime.spawn(async move {
+                    let _retry = retry;
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        if start_reconciliation_worker().is_ok() {
+                            break;
+                        }
+                    }
+                });
             }
-            killer.take();
-            drop(killer);
-            retained_terminators().lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                .retain(|entry| !Arc::ptr_eq(entry, &owner));
-            break;
         }
-    }) {
-        log::error!("could not start tree cleanup reconciliation; shutdown uncertain, terminator retained: {error}");
+        on_spawn_failure(error);
+    }
+}
+
+struct ReconciliationStartupRetry;
+
+impl Drop for ReconciliationStartupRetry {
+    fn drop(&mut self) {
+        reconciliation_queue().0.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner).retry_scheduled = false;
     }
 }
 
@@ -763,10 +948,10 @@ impl ChildTerminator for ClosureTerminator {
     }
 
     fn kill(&mut self) -> io::Result<()> {
-        if let Some(inner) = self.inner.as_mut() {
-            (inner)()?;
-        }
-        Ok(())
+        let inner = self.inner.as_mut().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::Unsupported, "process driver does not support cancellation")
+        })?;
+        inner()
     }
 }
 

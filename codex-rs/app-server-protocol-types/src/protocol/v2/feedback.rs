@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use ts_rs::TS;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export_to = "v2/")]
 pub struct FeedbackUploadParams {
     pub classification: String,
@@ -14,8 +14,12 @@ pub struct FeedbackUploadParams {
     pub reason: Option<String>,
     #[ts(optional = nullable)]
     pub thread_id: Option<String>,
+    /// Include automatically collected logs and diagnostics. Defaults to false.
+    /// Explicit `extraLogFiles` are considered independently.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_logs: bool,
+    /// Explicit file attachments, considered in order within the server's
+    /// attachment-count and byte budgets, even when `includeLogs` is false.
     #[ts(optional = nullable)]
     pub extra_log_files: Option<Vec<PathBuf>>,
     #[ts(optional = nullable)]

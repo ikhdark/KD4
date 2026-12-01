@@ -18,7 +18,9 @@ use nucleo::pattern::Normalization;
 use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::ffi::OsStr;
+use std::fmt;
 use std::fs;
 use std::num::NonZero;
 use std::path::Path;
@@ -39,18 +41,23 @@ use unicode_segmentation::UnicodeSegmentation;
 const FILE_SEARCH_MAX_WALK_DEPTH: usize = 64;
 const FILE_SEARCH_MAX_WALK_DIRECTORIES: usize = 10_000;
 const FILE_SEARCH_MAX_WALK_ENTRIES: usize = 50_000;
+// Leave room for filtered entries without reducing the existing admission limit.
+const FILE_SEARCH_MAX_RAW_WALK_ENTRIES: usize = 2 * FILE_SEARCH_MAX_WALK_ENTRIES;
+const DIAGNOSTIC_TEXT_LIMIT: usize = 512;
 
 #[derive(Clone, Copy)]
 struct FileSearchWalkLimits {
     max_depth: usize,
     max_directories: usize,
     max_entries: usize,
+    max_raw_entries: usize,
 }
 
 const FILE_SEARCH_WALK_LIMITS: FileSearchWalkLimits = FileSearchWalkLimits {
     max_depth: FILE_SEARCH_MAX_WALK_DEPTH,
     max_directories: FILE_SEARCH_MAX_WALK_DIRECTORIES,
     max_entries: FILE_SEARCH_MAX_WALK_ENTRIES,
+    max_raw_entries: FILE_SEARCH_MAX_RAW_WALK_ENTRIES,
 };
 
 /// A single match result returned from the search.
@@ -92,9 +99,127 @@ pub struct FileSearchResults {
     pub matches: Vec<FileMatch>,
     pub total_match_count: usize,
     pub scanned_file_count: usize,
-    /// False if walk limits, cancellation, traversal errors, or ignore-file errors
-    /// prevented a reliable complete search.
+    /// False if walk limits, cancellation, or omitted paths prevented completion.
     pub walk_complete: bool,
+    pub incompleteness_reasons: Vec<FileSearchIncompletenessReason>,
+    pub incompleteness_details: Vec<FileSearchIncompletenessDetail>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FileSearchIncompletenessReason {
+    WalkLimit,
+    TraversalError,
+    IgnoreFileError,
+    UnsupportedPath,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FileSearchWalkLimit {
+    Depth,
+    Directories,
+    Entries,
+    RawEntries,
+}
+
+/// A count and one bounded representative diagnostic per reason or specific walk limit.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct FileSearchIncompletenessDetail {
+    pub reason: FileSearchIncompletenessReason,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub walk_limit: Option<FileSearchWalkLimit>,
+    pub occurrences: usize,
+    /// A display path, which may be lossy or truncated and is not intended for reopening.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub message: String,
+}
+
+#[derive(Clone, Default)]
+struct WalkDiagnostics {
+    reasons: Vec<FileSearchIncompletenessReason>,
+    details: Vec<FileSearchIncompletenessDetail>,
+}
+
+impl WalkDiagnostics {
+    fn record(
+        &mut self,
+        reason: FileSearchIncompletenessReason,
+        walk_limit: Option<FileSearchWalkLimit>,
+        path: Option<&Path>,
+        message: impl fmt::Display,
+    ) {
+        if let Some(detail) = self
+            .details
+            .iter_mut()
+            .find(|detail| detail.reason == reason && detail.walk_limit == walk_limit)
+        {
+            detail.occurrences = detail.occurrences.saturating_add(1);
+            return;
+        }
+        if !self.reasons.contains(&reason) {
+            self.reasons.push(reason);
+        }
+        self.details.push(FileSearchIncompletenessDetail {
+            reason,
+            walk_limit,
+            occurrences: 1,
+            path: path.map(|path| bounded_diagnostic_text(path.display())),
+            message: bounded_diagnostic_text(message),
+        });
+    }
+
+    fn record_limit(&mut self, kind: FileSearchWalkLimit, limit: usize, path: &Path) {
+        let resource = match kind {
+            FileSearchWalkLimit::Depth => "walk depth",
+            FileSearchWalkLimit::Directories => "traversed directories",
+            FileSearchWalkLimit::Entries => "admission-budget entries (including traversal errors)",
+            FileSearchWalkLimit::RawEntries => "raw walk entries (including skipped entries)",
+        };
+        self.record(
+            FileSearchIncompletenessReason::WalkLimit,
+            Some(kind),
+            Some(path),
+            format_args!("{resource} exceeded the configured limit of {limit}"),
+        );
+    }
+
+    fn record_cancelled(&mut self) {
+        if self.reasons.contains(&FileSearchIncompletenessReason::Cancelled) {
+            return;
+        }
+        self.record(
+            FileSearchIncompletenessReason::Cancelled,
+            None,
+            None,
+            "search cancelled before completion",
+        );
+    }
+}
+
+fn bounded_diagnostic_text(value: impl fmt::Display) -> String {
+    struct BoundedText(String);
+    impl fmt::Write for BoundedText {
+        fn write_str(&mut self, chunk: &str) -> fmt::Result {
+            let remaining = DIAGNOSTIC_TEXT_LIMIT.saturating_sub(self.0.len());
+            if chunk.len() <= remaining {
+                self.0.push_str(chunk);
+                return Ok(());
+            }
+            let mut boundary = remaining;
+            while !chunk.is_char_boundary(boundary) {
+                boundary -= 1;
+            }
+            self.0.push_str(&chunk[..boundary]);
+            Err(fmt::Error)
+        }
+    }
+
+    let mut output = BoundedText(String::new());
+    let _ = fmt::write(&mut output, format_args!("{value}"));
+    output.0
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq, Default)]
@@ -105,8 +230,13 @@ pub struct FileSearchSnapshot {
     pub matches: Vec<FileMatch>,
     pub total_match_count: usize,
     pub scanned_file_count: usize,
-    /// True only after the walker finishes without limits, traversal errors, or ignore-file errors.
+    /// True only after the walker finishes without omitting paths from the walk.
     pub walk_complete: bool,
+    /// Known reasons for omissions once the walk finishes, or for interrupted matching.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub incompleteness_reasons: Vec<FileSearchIncompletenessReason>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub incompleteness_details: Vec<FileSearchIncompletenessDetail>,
     /// The current query has evaluated the entire admitted walk snapshot.
     pub match_complete: bool,
     /// Cancellation interrupted this query, rather than stopping an already idle query.
@@ -214,13 +344,16 @@ fn create_session_with_walk_limits(
     if search_directories.is_empty() {
         anyhow::bail!("at least one search directory is required");
     }
-    // Validate every root's relative override context before starting workers.
+    // Keep the first spelling of each lexical root. Nested and symlink roots
+    // can have distinct relative paths and ignore contexts.
+    let mut seen_roots = HashSet::new();
     let mut walk_roots = Vec::new();
     for root in &search_directories {
-        if !walk_roots.iter().any(|(path, _)| path == root) {
+        if seen_roots.insert(root) {
             walk_roots.push((root.clone(), build_override_matcher(root, &exclude)?));
         }
     }
+    let search_directories = walk_roots.iter().map(|(root, _)| root.clone()).collect();
     let (work_tx, work_rx) = unbounded();
     let nucleo_notify_queued = Arc::new(AtomicBool::new(false));
     let notify = coalescing_nucleo_notify(work_tx.clone(), Arc::clone(&nucleo_notify_queued));
@@ -240,6 +373,7 @@ fn create_session_with_walk_limits(
         compute_indices,
         respect_gitignore,
         walk_limits,
+        walk_diagnostics: Mutex::default(),
         cancelled,
         shutdown: Arc::new(AtomicBool::new(false)),
         reporter,
@@ -275,6 +409,8 @@ pub fn run(
         total_match_count: snapshot.total_match_count,
         scanned_file_count: snapshot.scanned_file_count,
         walk_complete: snapshot.walk_complete && snapshot.match_complete && !snapshot.cancelled,
+        incompleteness_reasons: snapshot.incompleteness_reasons,
+        incompleteness_details: snapshot.incompleteness_details,
     })
 }
 
@@ -302,6 +438,7 @@ struct SessionInner {
     compute_indices: bool,
     respect_gitignore: bool,
     walk_limits: FileSearchWalkLimits,
+    walk_diagnostics: Mutex<WalkDiagnostics>,
     cancelled: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     reporter: Arc<dyn SessionReporter>,
@@ -318,7 +455,7 @@ struct IndexedPath {
 enum WorkSignal {
     QueryUpdated,
     NucleoNotify,
-    WalkComplete { complete: bool },
+    WalkComplete,
     Shutdown,
 }
 
@@ -337,8 +474,10 @@ struct QuerySubmission {
 impl LatestQuery {
     fn update(&self, query: &str, work_tx: &Sender<WorkSignal>) -> usize {
         let generation = if let Ok(mut latest) = self.value.lock() {
-            latest.text.clear();
-            latest.text.push_str(query);
+            if latest.text != query {
+                latest.text.clear();
+                latest.text.push_str(query);
+            }
             latest.generation = latest.generation.wrapping_add(1);
             latest.generation
         } else {
@@ -360,6 +499,12 @@ impl LatestQuery {
     fn read_for_worker(&self) -> QuerySubmission {
         self.notification_queued.store(false, Ordering::Release);
         self.current()
+    }
+
+    fn is_current(&self, generation: usize) -> bool {
+        self.value
+            .lock()
+            .is_ok_and(|latest| latest.generation == generation)
     }
 
     fn current(&self) -> QuerySubmission {
@@ -434,14 +579,22 @@ fn walker_worker(
         .iter()
         .filter_map(|root| fs::canonicalize(root).ok())
         .collect::<Vec<_>>();
+    use FileSearchIncompletenessReason as Reason;
+    use FileSearchWalkLimit as Limit;
+
     let entries_seen = AtomicUsize::new(0);
+    let raw_entries_seen = AtomicUsize::new(0);
     let directories_seen = AtomicUsize::new(0);
     let limits = inner.walk_limits;
-    let mut complete = true;
+    let diagnostics = || {
+        inner
+            .walk_diagnostics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
 
     'roots: for (root, overrides) in walk_roots {
         if stopped() {
-            complete = false;
             break;
         }
         let mut builder = WalkBuilder::new(&root);
@@ -466,30 +619,49 @@ fn walker_worker(
         // The incremental matcher skips an empty relative path. Initialize
         // its root/ancestor ignore state even when the root has no children.
         // This synthetic name is matched only; no source path is opened.
-        if ignore.matched_with_errors(".codex-ignore-initialization", true).1.is_some() {
-            complete = false;
+        if let (_, Some(error)) = ignore.matched_with_errors(".codex-ignore-initialization", true) {
+            diagnostics().record(Reason::IgnoreFileError, None, Some(&root), error);
         }
+        let depth_probe = limits.max_depth.saturating_add(1);
         let mut walk = walkdir::WalkDir::new(&root)
             .follow_links(true)
-            .max_depth(limits.max_depth.saturating_add(1))
+            .max_depth(depth_probe)
+            // WalkDir may open the directory at the depth probe before yielding
+            // it. Allow one handle per level, including the root and the probe,
+            // so reaching the cap never drains unvisited siblings into memory.
+            .max_open(depth_probe.saturating_add(1))
             .into_iter();
         loop {
             if stopped() {
-                complete = false;
                 break 'roots;
             }
             let Some(entry) = walk.next() else {
                 break;
             };
             if stopped() {
-                complete = false;
+                break 'roots;
+            }
+            // Charge raw work before filters can discard an entry. Looking one
+            // past the allowance distinguishes a cutoff from exact exhaustion.
+            if !reserve_walk_slot(&raw_entries_seen, limits.max_raw_entries) {
+                let path = match &entry {
+                    Ok(entry) => entry.path(),
+                    Err(error) => error.path().unwrap_or(&root),
+                };
+                diagnostics().record_limit(Limit::RawEntries, limits.max_raw_entries, path);
                 break 'roots;
             }
             let entry = match entry {
                 Ok(entry) => entry,
-                Err(_) => {
-                    complete = false;
+                Err(error) => {
+                    let path = error.path().unwrap_or(&root);
+                    let cause: &dyn fmt::Display = match error.io_error() {
+                        Some(source) => source,
+                        None => &error,
+                    };
+                    diagnostics().record(Reason::TraversalError, None, Some(path), cause);
                     if !reserve_walk_slot(&entries_seen, limits.max_entries) {
+                        diagnostics().record_limit(Limit::Entries, limits.max_entries, path);
                         break 'roots;
                     }
                     continue;
@@ -510,19 +682,32 @@ fn walker_worker(
                 }
                 continue;
             }
-            if entry.path_is_symlink()
-                && !fs::canonicalize(entry.path())
-                    .is_ok_and(|target| canonical_roots.iter().any(|root| target.starts_with(root)))
-            {
-                if is_dir {
-                    walk.skip_current_dir();
+            if entry.path_is_symlink() {
+                // Resolve containment only: in-root aliases remain distinct
+                // lexical results and use their own path-based ignore rules.
+                let target_within_roots = match fs::canonicalize(entry.path()) {
+                    Ok(target) => canonical_roots.iter().any(|root| target.starts_with(root)),
+                    Err(error) => {
+                        diagnostics().record(
+                            Reason::TraversalError,
+                            None,
+                            Some(entry.path()),
+                            format_args!("could not resolve symlink: {error}"),
+                        );
+                        false
+                    }
+                };
+                if !target_within_roots {
+                    if is_dir {
+                        walk.skip_current_dir();
+                    }
+                    continue;
                 }
-                continue;
             }
             let relative = entry.path().strip_prefix(&root).unwrap_or(entry.path());
             let (matched, error) = ignore.matched_with_errors(relative, is_dir);
-            if error.is_some() {
-                complete = false;
+            if let Some(error) = error {
+                diagnostics().record(Reason::IgnoreFileError, None, Some(entry.path()), error);
             }
             if matched.is_ignore() {
                 if is_dir {
@@ -531,22 +716,27 @@ fn walker_worker(
                 continue;
             }
             if depth > limits.max_depth.saturating_add(usize::from(!is_dir)) {
-                complete = false;
+                diagnostics().record_limit(Limit::Depth, limits.max_depth, entry.path());
                 if is_dir {
                     walk.skip_current_dir();
                 }
                 continue;
             }
             if depth > 0 && !reserve_walk_slot(&entries_seen, limits.max_entries) {
-                complete = false;
+                diagnostics().record_limit(Limit::Entries, limits.max_entries, entry.path());
                 break 'roots;
             }
             if is_dir && !reserve_walk_slot(&directories_seen, limits.max_directories) {
-                complete = false;
+                diagnostics().record_limit(Limit::Directories, limits.max_directories, entry.path());
                 break 'roots;
             }
             let Some(full_path) = entry.path().to_str() else {
-                complete = false;
+                diagnostics().record(
+                    Reason::UnsupportedPath,
+                    None,
+                    Some(entry.path()),
+                    "path cannot be represented as UTF-8",
+                );
                 continue;
             };
             if let Some((_, relative_path)) = get_file_path(entry.path(), &inner.search_directories)
@@ -566,9 +756,10 @@ fn walker_worker(
             }
         }
     }
-    let _ = inner.work_tx.send(WorkSignal::WalkComplete {
-        complete: complete && !stopped(),
-    });
+    if stopped() {
+        diagnostics().record_cancelled();
+    }
+    let _ = inner.work_tx.send(WorkSignal::WalkComplete);
 }
 
 /// Maps sorted nucleo match positions to the character positions documented
@@ -731,8 +922,8 @@ fn matcher_worker(
     let mut metadata_changed = false;
     let mut next_notify = never();
     let mut will_notify = false;
-    let mut walk_complete = false;
     let mut walk_finished = false;
+    let mut walk_diagnostics = WalkDiagnostics::default();
 
     loop {
         if cancel_requested() || shutdown_requested() {
@@ -746,23 +937,32 @@ fn matcher_worker(
                 match signal {
                     WorkSignal::QueryUpdated => {
                         let query = inner.latest_query.read_for_worker();
-                        let pattern_text = match_query(&query.text);
-                        let append = last_query
-                            .as_ref()
-                            .is_some_and(|last| can_filter_previous_candidates(&match_query(&last.text), &pattern_text));
-                        nucleo.pattern.reparse(
-                            0,
-                            &pattern_text,
-                            CaseMatching::Ignore,
-                            Normalization::Smart,
-                            append,
-                        );
-                        literal = literal_query(&pattern_text);
-                        exact = literal.as_deref().map(|literal| Atom::new(literal, CaseMatching::Ignore, Normalization::Smart, AtomKind::Exact, false));
-                        literal_tiers.clear();
+                        if let Some(last) = &last_query
+                            && last.generation == query.generation
+                        {
+                            continue;
+                        }
+                        if last_query.as_ref().is_none_or(|last| last.text != query.text) {
+                            let pattern_text = match_query(&query.text);
+                            let append = last_query
+                                .as_ref()
+                                .is_some_and(|last| can_filter_previous_candidates(&match_query(&last.text), &pattern_text));
+                            nucleo.pattern.reparse(
+                                0,
+                                &pattern_text,
+                                CaseMatching::Ignore,
+                                Normalization::Smart,
+                                append,
+                            );
+                            literal = literal_query(&pattern_text);
+                            exact = literal.as_deref().map(|literal| Atom::new(literal, CaseMatching::Ignore, Normalization::Smart, AtomKind::Exact, false));
+                            literal_tiers.clear();
+                            last_snapshot = FileSearchSnapshot::default();
+                            metadata_changed = true;
+                        }
+                        // Identical text can reuse match state, but a new
+                        // generation still needs publication and completion.
                         last_query = Some(query);
-                        last_snapshot = FileSearchSnapshot::default();
-                        metadata_changed = true;
                         will_notify = true;
                         next_notify = after(Duration::from_millis(0));
                     }
@@ -773,9 +973,10 @@ fn matcher_worker(
                             next_notify = after(Duration::from_millis(TICK_TIMEOUT_MS));
                         }
                     }
-                    WorkSignal::WalkComplete { complete } => {
+                    WorkSignal::WalkComplete => {
                         walk_finished = true;
-                        walk_complete = complete;
+                        walk_diagnostics = inner.walk_diagnostics.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                         metadata_changed = true;
                         if !will_notify {
                             will_notify = true;
@@ -794,6 +995,14 @@ fn matcher_worker(
                 // Compare the parsed pattern while allowing updates during the walk.
                 metadata_changed |= status.changed;
                 let Some(query) = last_query.as_ref() else { continue; };
+                if cancel_requested() || shutdown_requested() {
+                    break;
+                }
+                // A newer query may win before its coalesced work signal is read.
+                // Preserve the pending matcher change, but don't rank obsolete work.
+                if !inner.latest_query.is_current(query.generation) {
+                    continue;
+                }
                 let current_pattern = &nucleo.pattern.column_pattern(0).atoms;
                 let snapshot_pattern = &nucleo.snapshot().pattern().column_pattern(0).atoms;
                 if metadata_changed && current_pattern == snapshot_pattern {
@@ -860,18 +1069,30 @@ fn matcher_worker(
                         matches,
                         total_match_count: snapshot.matched_item_count() as usize,
                         scanned_file_count: snapshot.item_count() as usize,
-                        walk_complete,
+                        walk_complete: walk_finished && walk_diagnostics.reasons.is_empty(),
+                        incompleteness_reasons: walk_diagnostics.reasons.clone(),
+                        incompleteness_details: walk_diagnostics.details.clone(),
                         match_complete: walk_finished && !status.running,
                         cancelled: false,
                     };
                     last_snapshot = result;
                     inner.reporter.on_update(&last_snapshot);
                     metadata_changed = false;
+                } else if current_pattern == snapshot_pattern
+                    && last_snapshot.generation != query.generation
+                {
+                    // No matcher or walk metadata changed; acknowledge the
+                    // new generation without rebuilding the ranked top-N.
+                    last_snapshot.generation = query.generation;
+                    last_snapshot.match_complete = walk_finished && !status.running;
+                    inner.reporter.on_update(&last_snapshot);
                 }
                 if !status.running && walk_finished
                     && current_pattern == snapshot_pattern
-                    && inner.latest_query.current().generation == query.generation
+                    && inner.latest_query.is_current(query.generation)
                     && completed_generation != Some(query.generation)
+                    && !cancel_requested()
+                    && !shutdown_requested()
                 {
                     if !last_snapshot.match_complete {
                         last_snapshot.query = query.text.clone();
@@ -897,7 +1118,7 @@ fn matcher_worker(
     if completed_generation != Some(latest.generation) {
         if last_query
             .as_ref()
-            .is_none_or(|query| query.generation != latest.generation)
+            .is_none_or(|query| query.text != latest.text)
         {
             last_snapshot = FileSearchSnapshot::default();
         }
@@ -905,6 +1126,16 @@ fn matcher_worker(
         last_snapshot.generation = latest.generation;
         last_snapshot.match_complete = false;
         last_snapshot.cancelled = true;
+        // The matcher can see cancellation before WalkComplete is delivered.
+        // Preserve errors the walker had already observed at that point.
+        let mut diagnostics = inner
+            .walk_diagnostics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        diagnostics.record_cancelled();
+        last_snapshot.incompleteness_reasons = diagnostics.reasons;
+        last_snapshot.incompleteness_details = diagnostics.details;
         inner.reporter.on_update(&last_snapshot);
         inner.reporter.on_complete_snapshot(&last_snapshot);
     }

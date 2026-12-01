@@ -1,11 +1,16 @@
 //! Root-turn validation launch ownership.
 
-use std::collections::HashMap;
 use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 
+
+use codex_shell_command::validation::KDR_CONTEXT_NETWORK_COARSE_SELECTION;
+use codex_shell_command::validation::KdrContextNetworkSelection;
+use codex_shell_command::validation::kdr_context_network_reservation;
 
 /// Shared launch ownership and duplicate suppression for one root turn.
 #[derive(Debug, Default)]
@@ -18,16 +23,20 @@ pub struct FullSuiteBudget(
 #[derive(Debug, Default)]
 struct CompilationChanges {
     revision: u64,
-    paths: BTreeMap<(String, PathBuf), u64>,
+    paths: HashMap<String, HashMap<PathBuf, u64>>,
 }
 
 impl CompilationChanges {
     fn latest_reuse_edit(&self, inputs: &CompilationInputs) -> Option<u64> {
         let environment = inputs.reuse_environment.as_ref()?;
-        Some(self.paths.iter()
-            .filter(|((owner, path), _)| owner == environment && inputs.fingerprints.contains_key(path))
-            .map(|(_, revision)| *revision)
-            .max().unwrap_or(0))
+        let Some(edits) = self.paths.get(environment) else { return Some(0); };
+        Some(if edits.len() <= inputs.fingerprints.len() {
+            edits.iter().filter(|(path, _)| inputs.fingerprints.contains_key(*path))
+                .map(|(_, revision)| *revision).max().unwrap_or(0)
+        } else {
+            inputs.fingerprints.keys().filter_map(|path| edits.get(path).copied())
+                .max().unwrap_or(0)
+        })
     }
 }
 
@@ -54,13 +63,53 @@ struct CompilationInputs {
     reuse_environment: Option<String>,
     #[serde(default)]
     command: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_checkpoint: Option<CompilationRetryCheckpoint>,
+}
+
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CompilationRetryCheckpoint {
+    ConfirmedInterruption { command: Vec<String> },
+    RetryAdmitted,
+}
+
+fn revision_with_retry_checkpoint(
+    revision: &str,
+    checkpoint: &CompilationRetryCheckpoint,
+) -> Option<String> {
+    // Keep the existing opaque checkpoint tuple and leave fingerprint bytes
+    // intact, rather than serializing the parsed input map again.
+    let inputs = revision.strip_suffix('}')?;
+    let retry = serde_json::to_string(checkpoint).ok()?;
+    Some(format!(r#"{inputs},"retry_checkpoint":{retry}}}"#))
+}
+
+#[derive(Debug)]
+enum CompilationRetry {
+    Ineligible,
+    Original(Vec<String>),
+    ConfirmedInterruption(Vec<String>),
 }
 
 fn is_zero_revision(revision: &u64) -> bool { *revision == 0 }
 
-fn compilation_inputs_changed(previous: &str, current: &str) -> bool {
-    let Ok(current) = serde_json::from_str::<CompilationInputs>(current) else { return false; };
-    let Ok(previous) = serde_json::from_str::<CompilationInputs>(previous) else {
+fn same_compilation_retry_inputs(previous: &CompilationInputs, current: &CompilationInputs) -> bool {
+    // The path edit map is session-local; its checkpoint clock can reset per
+    // path on resume. Require the same observed fingerprints and no newer
+    // exact edit, rather than treating the missing in-memory clock as a change.
+    current.edit_revision <= previous.edit_revision
+        && current.compilation_inputs_v1 == previous.compilation_inputs_v1
+        && current.fingerprints == previous.fingerprints
+        && current.closed_inputs == previous.closed_inputs
+        && current.reuse_context == previous.reuse_context
+        && current.reuse_environment == previous.reuse_environment
+        && current.command == previous.command
+}
+
+fn compilation_inputs_changed(previous: Option<&CompilationInputs>, current: Option<&CompilationInputs>) -> bool {
+    let Some(current) = current else { return false; };
+    let Some(previous) = previous else {
         // A legacy epoch-only checkpoint has no source baseline. Only a new
         // exact edit observed by this budget can establish repair inputs.
         return current.edit_revision > 0;
@@ -90,9 +139,33 @@ struct SuiteReservation {
     /// None when a started entry no longer has a live handler permit.
     generation: Option<Arc<()>>,
     started: bool,
-    policy: Option<(String, String)>,
+    policy: Option<PolicyAttempt>,
     compilation_only: bool,
     success: Option<serde_json::Value>,
+}
+
+#[derive(Debug)]
+struct PolicyAttempt {
+    // Always the original scoped selection; only live reservations can refine it.
+    selection: String,
+    context_network_selection: Option<KdrContextNetworkSelection>,
+    source_revision: String,
+    compilation_inputs: Option<CompilationInputs>,
+    retry: CompilationRetry,
+}
+
+/// Peel the optional selector out of the existing scoped selection wire shape.
+fn split_context_network_selection(
+    selection: String,
+) -> (String, Option<KdrContextNetworkSelection>) {
+    if selection.contains(r#"\"kdr_context_network_selection_v1\""#)
+        && let Ok((scope, inner)) = serde_json::from_str::<(String, String)>(&selection)
+        && let Some(refinement) = kdr_context_network_reservation(&inner)
+    {
+        let coarse = serde_json::json!([scope, KDR_CONTEXT_NETWORK_COARSE_SELECTION]).to_string();
+        return (coarse, Some(refinement));
+    }
+    (selection, None)
 }
 
 /// Compilation kind travels inside the opaque selection, preserving the
@@ -147,9 +220,9 @@ impl FullSuiteBudget {
     pub fn compilation_evidence_inputs(&self, owner: &str) -> Option<Vec<PathBuf>> {
         let state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = state.get(owner).filter(|entry| entry.compilation_only)?;
-        let inputs: CompilationInputs = serde_json::from_str(&entry.policy.as_ref()?.1).ok()?;
+        let inputs = entry.policy.as_ref()?.compilation_inputs.as_ref()?;
         (inputs.closed_inputs && inputs.reuse_context.is_some())
-            .then(|| inputs.fingerprints.into_keys().collect())
+            .then(|| inputs.fingerprints.keys().cloned().collect())
     }
 
     /// Called only by the settled execution owner, with a fresh reobservation of
@@ -162,10 +235,10 @@ impl FullSuiteBudget {
         let changes = self.2.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(entry) = state.get_mut(owner).filter(|entry| entry.started && entry.compilation_only) else { return; };
-        let Some(inputs) = entry.policy.as_ref().and_then(|(_, revision)|
-            serde_json::from_str::<CompilationInputs>(revision).ok()) else { return; };
+        let Some(inputs) = entry.policy.as_ref().and_then(|policy|
+            policy.compilation_inputs.as_ref()) else { return; };
         if inputs.closed_inputs && inputs.reuse_context.is_some()
-            && changes.latest_reuse_edit(&inputs) == Some(inputs.edit_revision)
+            && changes.latest_reuse_edit(inputs) == Some(inputs.edit_revision)
             && !current.is_empty() && !inputs.command.is_empty() && inputs.fingerprints == current
             && let Some(receipt) = evidence.as_object_mut()
         {
@@ -182,8 +255,8 @@ impl FullSuiteBudget {
         let changes = self.2.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = state.get(owner)?;
-        let inputs: CompilationInputs = serde_json::from_str(&entry.policy.as_ref()?.1).ok()?;
-        (changes.latest_reuse_edit(&inputs) == Some(inputs.edit_revision))
+        let inputs = entry.policy.as_ref()?.compilation_inputs.as_ref()?;
+        (changes.latest_reuse_edit(inputs) == Some(inputs.edit_revision))
             .then(|| entry.success.clone()).flatten()
     }
 
@@ -201,7 +274,7 @@ impl FullSuiteBudget {
         let state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         state.values().find_map(|entry| {
             if !entry.started || !entry.compilation_only { return None; }
-            let prior: CompilationInputs = serde_json::from_str(&entry.policy.as_ref()?.1).ok()?;
+            let prior = entry.policy.as_ref()?.compilation_inputs.as_ref()?;
             (prior.closed_inputs && prior.reuse_context == current.reuse_context
                 && prior.command == current.command
                 && prior.compilation_inputs_v1 == current.compilation_inputs_v1
@@ -220,8 +293,9 @@ impl FullSuiteBudget {
         let mut changes = self.2.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         changes.revision = changes.revision.saturating_add(1);
         let revision = changes.revision;
+        let edits = changes.paths.entry(environment.to_owned()).or_default();
         for path in paths {
-            changes.paths.insert((environment.to_owned(), path.clone()), revision);
+            edits.insert(path.clone(), revision);
         }
     }
 
@@ -229,21 +303,50 @@ impl FullSuiteBudget {
         &self, scope: &str, environment: &str, relevant_inputs: &[PathBuf],
         closed_inputs: bool, mut fingerprints: BTreeMap<PathBuf, String>,
     ) -> String {
-        let changes = self.2.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut edit_revision = 0;
         let mut non_unicode_edit_revision = 0;
         let mut unfingerprinted_edit_revision = 0;
-        for ((owner, path), &revision) in &changes.paths {
-            if owner == environment && relevant_inputs.contains(path) {
-                edit_revision = edit_revision.max(revision);
-                if path.to_str().is_none() {
-                    non_unicode_edit_revision = non_unicode_edit_revision.max(revision);
-                } else if !fingerprints.contains_key(path) {
-                    unfingerprinted_edit_revision = unfingerprinted_edit_revision.max(revision);
+        let mut observe_edit = |path: &PathBuf, revision: u64| {
+            edit_revision = edit_revision.max(revision);
+            if path.to_str().is_none() {
+                non_unicode_edit_revision = non_unicode_edit_revision.max(revision);
+            } else if !fingerprints.contains_key(path) {
+                unfingerprinted_edit_revision = unfingerprinted_edit_revision.max(revision);
+            }
+        };
+        {
+            let changes = self.2.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(edits) = changes.paths.get(environment) {
+                if relevant_inputs.len() <= edits.len() {
+                    for path in relevant_inputs {
+                        if let Some(&revision) = edits.get(path) {
+                            observe_edit(path, revision);
+                        }
+                    }
+                } else {
+                    // Prepare membership outside the lock. Reacquire the current
+                    // edits rather than using a potentially stale copy.
+                    drop(changes);
+                    let candidates = relevant_inputs.iter().collect::<HashSet<_>>();
+                    let changes = self.2.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(edits) = changes.paths.get(environment) {
+                        if candidates.len() <= edits.len() {
+                            for path in candidates {
+                                if let Some(&revision) = edits.get(path) {
+                                    observe_edit(path, revision);
+                                }
+                            }
+                        } else {
+                            for (path, &revision) in edits {
+                                if candidates.contains(path) {
+                                    observe_edit(path, revision);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
-        drop(changes);
 
         // A non-Unicode key would fail serialization of the entire checkpoint.
         // Keep other fingerprints without replacing the key with a lossy alias.
@@ -262,6 +365,7 @@ impl FullSuiteBudget {
             reuse_context: None,
             reuse_environment: None,
             command: Vec::new(),
+            retry_checkpoint: None,
         }).unwrap_or_default()
     }
 
@@ -310,47 +414,112 @@ impl FullSuiteBudget {
 
     /// Admission is atomic with in-flight reservations. Dropped prelaunch calls
     /// release their identity; only the runtime owner can mark possible execution.
-    /// There is no attempt cap. Compilation repairs require changed inputs.
+    /// Compilation repairs require changed inputs except for one explicitly
+    /// submitted, identical retry of an owner-confirmed interrupted launch.
     pub fn reserve_policy(
         self: &Arc<Self>,
         owner: String,
         selection: String,
         source_revision: String,
         compilation_only: bool,
+        retry_command: Option<&[String]>,
     ) -> Result<FullSuitePermit, String> {
+        let (selection, context_network_selection) = if compilation_only {
+            (selection, None)
+        } else {
+            split_context_network_selection(selection)
+        };
+        let compilation_inputs = if compilation_only {
+            serde_json::from_str(&source_revision).ok()
+        } else {
+            None
+        };
         let mut state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.contains_key(&owner) {
             return Err(DUPLICATE_CALL.into());
         }
-        let attempts = state.values().filter_map(|entry|
-            entry.policy.as_ref().map(|attempt| (entry.compilation_only, attempt))
-        ).collect::<Vec<_>>();
-        if attempts.iter().any(|(previous_compilation, (previous_selection, revision))|
-            *previous_compilation == compilation_only
-                && if compilation_only { !compilation_inputs_changed(revision, &source_revision) } else { revision == &source_revision }
-                && (compilation_only || previous_selection == &selection)) {
-            return Err("validation already admitted and no relevant input change was established; retain its result or resume its live process. Unsupported or unavailable input evidence is not proof of unchanged source.".into());
-        }
+        let mut unchanged = state.values()
+            .filter(|entry| entry.compilation_only == compilation_only)
+            .filter_map(|entry| entry.policy.as_ref())
+            .filter(|previous| {
+                if compilation_only {
+                    !compilation_inputs_changed(
+                        previous.compilation_inputs.as_ref(), compilation_inputs.as_ref(),
+                    )
+                } else {
+                    previous.source_revision == source_revision
+                        && previous.selection == selection
+                        && previous.context_network_selection.zip(context_network_selection)
+                            .is_none_or(|(prior, current)| prior.conflicts_with(current))
+                }
+            });
+        let previous = unchanged.next();
+        let retry = previous.is_some_and(|previous| {
+            matches!(&previous.retry, CompilationRetry::ConfirmedInterruption(command)
+                if retry_command == Some(command.as_slice()))
+                && previous.selection == selection
+                && previous.compilation_inputs.as_ref().zip(compilation_inputs.as_ref())
+                    .is_some_and(|(previous, current)| same_compilation_retry_inputs(previous, current))
+        }) && unchanged.next().is_none();
+        let (source_revision, retry) = if retry {
+            // The second admission is distinct in a checkpoint even when the
+            // selection and every tracked input are identical. A pending or
+            // started second attempt therefore blocks all other retries.
+            let revision = revision_with_retry_checkpoint(
+                &source_revision, &CompilationRetryCheckpoint::RetryAdmitted,
+            ).ok_or("unable to checkpoint the interrupted compilation retry")?;
+            (revision, CompilationRetry::Ineligible)
+        } else if previous.is_some() {
+            return Err("validation already admitted and no relevant input change or available owner-confirmed retry was established; retain its result or resume its live process. Unsupported or unavailable input evidence is not proof of unchanged source.".into());
+        } else {
+            let retry = match (compilation_inputs.as_ref(), retry_command) {
+                (Some(_), Some(command)) => CompilationRetry::Original(command.to_vec()),
+                _ => CompilationRetry::Ineligible,
+            };
+            (source_revision, retry)
+        };
         let generation = Arc::new(());
         state.insert(owner.clone(), SuiteReservation {
             generation: Some(Arc::clone(&generation)), started: false,
-            policy: Some((selection, source_revision)),
+            policy: Some(PolicyAttempt {
+                selection, context_network_selection, source_revision, compilation_inputs, retry,
+            }),
             compilation_only, success: None,
         });
         Ok(FullSuitePermit { budget: Arc::clone(self), owner, generation })
+    }
+
+    /// Called only by the terminal execution owner, never by a status
+    /// observation or from a command's output. A retry cannot grant another one.
+    pub fn confirm_compilation_interruption(&self, owner: &str) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = state.get_mut(owner)
+            .filter(|entry| entry.started && entry.compilation_only && entry.success.is_none())
+        else { return false; };
+        let Some(policy) = entry.policy.as_mut() else { return false; };
+        let CompilationRetry::Original(command) = &policy.retry else { return false; };
+        let Some(revision) = revision_with_retry_checkpoint(
+            &policy.source_revision,
+            &CompilationRetryCheckpoint::ConfirmedInterruption { command: command.clone() },
+        ) else { return false; };
+        policy.source_revision = revision;
+        policy.retry = CompilationRetry::ConfirmedInterruption(command.clone());
+        true
     }
 
     /// These are admission facts, never passing validation evidence.
     pub fn persisted_attempts(&self) -> Vec<(String, String)> {
         let mut attempts = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
             .values().filter(|entry| entry.started).filter_map(|entry| {
-                let (selection, revision) = entry.policy.as_ref()?;
+                let policy = entry.policy.as_ref()?;
                 let selection = if entry.compilation_only {
-                    serde_json::json!({"compilation_selection_v1": selection}).to_string()
+                    serde_json::json!({"compilation_selection_v1": policy.selection}).to_string()
                 } else {
-                    selection.clone()
+                    // Restored work cannot prove a live selector. Checkpoint
+                    // the original coarse identity so old and new launches collide.
+                    policy.selection.clone()
                 };
-                Some((selection, revision.clone()))
+                Some((selection, policy.source_revision.clone()))
             })
             .collect::<Vec<_>>();
         attempts.sort();
@@ -360,27 +529,46 @@ impl FullSuiteBudget {
     pub fn restore_policy_attempts(&self, attempts: &[(String, String)]) {
         // Seed the exact-edit clock before any new repair. Restored paths are
         // fingerprint candidates, never fresh change events by themselves.
-        let restored_revision = attempts.iter().filter_map(|(_, revision)|
-            serde_json::from_str::<CompilationInputs>(revision).ok().map(|inputs| inputs.edit_revision))
-            .max().unwrap_or(0);
+        let mut restored_revision = 0;
+        let parsed_attempts = attempts.iter().map(|attempt| {
+            let compiled = serde_json::from_str::<PersistedCompilationSelection>(&attempt.0).ok();
+            let inputs = serde_json::from_str::<CompilationInputs>(&attempt.1).ok();
+            if let Some(inputs) = inputs.as_ref() {
+                restored_revision = restored_revision.max(inputs.edit_revision);
+            }
+            (attempt, compiled, inputs)
+        }).collect::<Vec<_>>();
         {
             let mut changes = self.2.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             changes.revision = changes.revision.max(restored_revision);
         }
         let mut state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        for attempt in attempts {
-            let compilation = serde_json::from_str::<PersistedCompilationSelection>(&attempt.0).ok();
+        for (attempt, compilation, mut inputs) in parsed_attempts {
             let compilation_only = compilation.is_some();
-            let policy = (
-                compilation.map(|value| value.compilation_selection_v1).unwrap_or_else(|| attempt.0.clone()),
-                attempt.1.clone(),
-            );
-            if state.values().any(|entry|
-                entry.compilation_only == compilation_only && entry.policy.as_ref() == Some(&policy)
-            ) { continue; }
+            let selection = compilation.map(|value| value.compilation_selection_v1)
+                .unwrap_or_else(|| attempt.0.clone());
+            if state.values().any(|entry| entry.compilation_only == compilation_only
+                && entry.policy.as_ref().is_some_and(|policy|
+                    policy.selection == selection && policy.source_revision == attempt.1
+                        && policy.context_network_selection.is_none()))
+            { continue; }
+            let retry = match inputs.as_mut().and_then(|inputs| inputs.retry_checkpoint.take()) {
+                Some(CompilationRetryCheckpoint::ConfirmedInterruption { command })
+                    if compilation_only && !command.is_empty() => {
+                        CompilationRetry::ConfirmedInterruption(command)
+                    }
+                _ => CompilationRetry::Ineligible,
+            };
             state.insert(format!("recovered-policy:{}", serde_json::json!(attempt)), SuiteReservation {
                 generation: None, started: true,
-                policy: Some(policy), compilation_only, success: None,
+                policy: Some(PolicyAttempt {
+                    selection,
+                    context_network_selection: None,
+                    source_revision: attempt.1.clone(),
+                    compilation_inputs: if compilation_only { inputs } else { None },
+                    retry,
+                }),
+                compilation_only, success: None,
             });
         }
     }

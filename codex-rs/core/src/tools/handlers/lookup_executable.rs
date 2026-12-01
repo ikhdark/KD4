@@ -12,7 +12,7 @@ use serde_json::json;
 use crate::FunctionCallError;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
-use crate::tools::context::boxed_tool_output;
+use crate::tools::context::deliver_exact_or_retain;
 use crate::tools::handlers::parse_arguments;
 use crate::tools::handlers::wait_for_tool_environment;
 use crate::tools::registry::CoreToolRuntime;
@@ -42,7 +42,7 @@ impl ToolExecutor<ToolInvocation> for LookupExecutableHandler {
     fn spec(&self) -> ToolSpec {
         ToolSpec::Function(ResponsesApiTool {
             name: "lookup_executable".into(),
-            description: "Resolve a literal executable name/path (`name`) or 1-32 independent names/paths (`names`, mutually exclusive) using the selected Windows execution environment's PATH and PATHEXT, without starting a shell or launching the result. Bare names search PATH directories in order, then PATHEXT suffixes in order. A PATHEXT extension is checked as-is; another dotted name (python3.12) is checked as-is first, then with each PATHEXT suffix. The current directory is searched only when a PATH entry names it (for example `.`) or the name is a path; empty PATH entries are ignored. Relative paths and PATH entries use the selected environment cwd. Missing PATHEXT defaults to .COM;.EXE;.BAT;.CMD; empty PATHEXT stays empty. Uses the executor process environment, not shell profiles, aliases, functions or command-specific env overrides. Reads go through the selected environment's filesystem; inaccessible candidates, unresolvable (for example drive-relative) PATH entries, unsupported remote peers and probe-limit failures are errors, not proof of absence. Returns the first matching regular file or found:false. Set all_matches:true with a single name for the full ordered path census and a shadowed flag. Availability at lookup time does not establish trust, launch permission, successful execution, or future availability. No permission or validation policy is changed.".into(),
+            description: "Resolve a literal executable name/path (`name`) or 1-32 independent names/paths (`names`, mutually exclusive) using the selected Windows execution environment's PATH and PATHEXT, without starting a shell or launching the result. Bare names search PATH directories in order, then PATHEXT suffixes in order. A PATHEXT extension is checked as-is; another dotted name (python3.12) is checked as-is first, then with each PATHEXT suffix. The current directory is searched only when a PATH entry names it (for example `.`) or the name is a path; empty PATH entries are ignored. Relative paths and PATH entries use the selected environment cwd. Missing PATHEXT defaults to .COM;.EXE;.BAT;.CMD; empty PATHEXT stays empty. Uses the executor process environment, not shell profiles, aliases, functions or command-specific env overrides. Reads go through the selected environment's filesystem; inaccessible candidates, unresolvable (for example drive-relative) PATH entries, unsupported remote peers and probe-limit failures are errors, not proof of absence. Returns the first matching regular file or found:false. Set all_matches:true with a single name for the full ordered path census and a shadowed flag. Availability at lookup time does not establish trust, launch permission, successful execution, or future availability. An oversized direct result returns an exact retained-result receipt with read_tool_output arguments instead of repeating the probes. No permission or validation policy is changed.".into(),
             strict: false,
             defer_loading: None,
             parameters: JsonSchema::object(BTreeMap::from([
@@ -51,7 +51,7 @@ impl ToolExecutor<ToolInvocation> for LookupExecutableHandler {
                 ("all_matches".into(), JsonSchema::boolean(Some("With name only, return all distinct matching path strings in first-match order. Incomplete/unsupported census is an error, never an empty result. Different paths may reference the same underlying image.".into()))),
                 ("environment_id".into(), JsonSchema::string(Some("Omit to use the primary execution environment; never falls back to the host.".into()))),
             ]), None, Some(false.into())),
-            output_schema: Some(json!({
+            output_schema: Some(crate::tools::context::exact_or_retained_output_schema(json!({
                 "oneOf":[{
                 "type":"object", "additionalProperties":false,
                 "properties":{
@@ -76,7 +76,7 @@ impl ToolExecutor<ToolInvocation> for LookupExecutableHandler {
                         }}
                     }, "required":["environment_id","cwd","availability_only","results"]
                 }]
-            }).into()),
+            })).into()),
         })
     }
 
@@ -132,8 +132,7 @@ impl ToolExecutor<ToolInvocation> for LookupExecutableHandler {
                 }).collect::<Vec<_>>();
                 let output = JsonToolOutput::new(json!({"environment_id":environment.environment_id,
                     "cwd":environment.cwd().inferred_native_path_string(),"availability_only":true,"results":results}));
-                crate::tools::context::ensure_exact_model_delivery(&output, &invocation)?;
-                return Ok(boxed_tool_output(output));
+                return deliver_exact_or_retain(output, &invocation).await;
             }
             let name = args.name.expect("exclusive name validated above");
             let params = LookupExecutableParams {
@@ -165,8 +164,7 @@ impl ToolExecutor<ToolInvocation> for LookupExecutableHandler {
                 result["matches"] = json!(paths.into_iter().map(|path| path.inferred_native_path_string()).collect::<Vec<_>>());
             }
             let output = JsonToolOutput::new(result);
-            crate::tools::context::ensure_exact_model_delivery(&output, &invocation)?;
-            Ok(boxed_tool_output(output))
+            deliver_exact_or_retain(output, &invocation).await
         };
         // Lookup probes candidate files without launching anything; a legacy
         // failure leaves no effects to recover.

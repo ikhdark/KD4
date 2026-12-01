@@ -1,17 +1,28 @@
 //! Best-effort textual reversal hints, never patch admission or correctness proof.
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
+use std::time::Instant;
 
 use serde::Serialize;
 use similar::TextDiff;
 
-use crate::historical::ReadCancellation;
 use crate::historical::read_git;
 use crate::historical::relative_git_path;
 use crate::historical::resolve_read_revision;
+use crate::historical::spawn_git_read;
 use crate::historical::valid_oid;
 use crate::inspection::repository_root;
 use crate::operations::GitCommandControl;
+
+const MAX_CANDIDATE_PATHS: usize = 8;
+const MAX_CANDIDATE_LINES: usize = 4096;
+const MAX_SKIPPED_PATHS: usize = MAX_CANDIDATE_PATHS;
+const MAX_SKIPPED_PATH_BYTES: usize = 4096;
+const MAX_EXACT_SNAPSHOT_BYTES: usize = 256 * 1024;
+const MAX_EXACT_SNAPSHOT_LINES: usize = 4096;
+const EXACT_DIFF_BUDGET: Duration = Duration::from_millis(50);
 
 pub struct ReversalCandidate {
     pub path: PathBuf,
@@ -50,35 +61,55 @@ pub struct HistoricalReversalCheck {
     pub warnings: Vec<HistoricalReversalWarning>,
     pub exact: Vec<ExactReversal>,
     pub skipped: Vec<String>,
+    /// Skipped paths not included in the bounded sample.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub skipped_omitted: usize,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+impl HistoricalReversalCheck {
+    fn record_skipped(&mut self, path: &Path) {
+        if self.skipped.len() < MAX_SKIPPED_PATHS
+            && path.as_os_str().len() <= MAX_SKIPPED_PATH_BYTES
+        {
+            let path = path.to_string_lossy();
+            if path.len() <= MAX_SKIPPED_PATH_BYTES {
+                self.skipped.push(path.into_owned());
+                return;
+            }
+        }
+        self.skipped_omitted += 1;
+    }
 }
 
 /// At most eight paths, 32 path-relevant first-parent commits within 30 days,
-/// and 1 MiB of Git output per path. The caller supplies an overall time budget.
+/// and 1 MiB of Git output per path. Callers may further restrict the wait.
 /// Dropping the future cancels the existing bounded Git process owner.
 pub async fn historical_reversal_warnings(
     cwd: PathBuf,
     candidates: Vec<ReversalCandidate>,
 ) -> Result<HistoricalReversalCheck, String> {
-    let control = GitCommandControl::new();
-    let _cancellation = ReadCancellation(control.clone());
-    tokio::task::spawn_blocking(move || {
-        let root = repository_root(&cwd, &control)?;
-        let head = resolve_read_revision(&root, "HEAD", &control)?;
+    spawn_git_read(move |control| {
+        let root = repository_root(&cwd, control)?;
+        let head = resolve_read_revision(&root, "HEAD", control)?;
         let mut result = HistoricalReversalCheck {
             head: Some(head.clone()),
             ..Default::default()
         };
-        for (index, candidate) in candidates.into_iter().enumerate() {
+        let mut candidates = candidates.into_iter();
+        for candidate in candidates.by_ref().take(MAX_CANDIDATE_PATHS) {
+            control.check().map_err(|error| error.to_string())?;
             let path = candidate
                 .path
                 .strip_prefix(&root)
                 .ok()
                 .and_then(|path| path.to_str())
                 .and_then(|path| relative_git_path(path).ok());
-            let Some(path) = path.filter(|_| index < 8 && candidate.lines.len() <= 4096) else {
-                result
-                    .skipped
-                    .push(candidate.path.to_string_lossy().into_owned());
+            let Some(path) = path.filter(|_| candidate.lines.len() <= MAX_CANDIDATE_LINES) else {
+                result.record_skipped(&candidate.path);
                 continue;
             };
             let log = read_git(
@@ -106,19 +137,24 @@ pub async fn historical_reversal_warnings(
                     &path,
                 ],
                 1024 * 1024,
-                &control,
+                control,
             );
             let Ok(log) = log else {
-                result.skipped.push(path);
+                result.record_skipped(Path::new(&path));
                 continue;
             };
             if let Some((old, new)) = candidate.text {
                 result.exact.extend(
-                    exact_latest_reversals(&log, &old, &new)
+                    exact_latest_reversals(&log, &old, &new, control)
                         .into_iter()
-                        .map(|(commit, line)| ExactReversal { path: candidate.path.clone(), commit, line }),
+                        .map(|(commit, line)| ExactReversal {
+                            path: candidate.path.clone(),
+                            commit,
+                            line,
+                        }),
                 );
             }
+            control.check().map_err(|error| error.to_string())?;
             let removed = removed_lines(&log);
             let mut matches = Vec::new();
             let mut omitted = 0;
@@ -145,16 +181,35 @@ pub async fn historical_reversal_warnings(
                 });
             }
         }
+        control.check().map_err(|error| error.to_string())?;
+        // Count candidates beyond the history limit without walking them all
+        // or converting their paths solely for output.
+        let sample_room = MAX_SKIPPED_PATHS - result.skipped.len();
+        result.skipped_omitted += candidates.len().saturating_sub(sample_room);
+        for candidate in candidates.take(sample_room) {
+            result.record_skipped(&candidate.path);
+        }
         Ok(result)
     })
     .await
-    .map_err(|error| error.to_string())?
 }
 
 // A byte-identical block elsewhere in the file is not evidence of a
 // reversal. Bind the preimage to the latest content change for this path;
 // otherwise leave attribution to the existing coarse advisory.
-fn exact_latest_reversals(log: &str, old: &str, new: &str) -> Vec<(String, usize)> {
+fn exact_latest_reversals(
+    log: &str,
+    old: &str,
+    new: &str,
+    control: &GitCommandControl,
+) -> Vec<(String, usize)> {
+    if control.check().is_err()
+        || old.len().saturating_add(new.len()) > MAX_EXACT_SNAPSHOT_BYTES
+        || !snapshot_lines_fit(old)
+        || !snapshot_lines_fit(new)
+    {
+        return Vec::new();
+    }
     let mut commit = "";
     let mut content_commit = "";
     let mut start = None;
@@ -163,7 +218,11 @@ fn exact_latest_reversals(log: &str, old: &str, new: &str) -> Vec<(String, usize
     let mut removed = false;
     let mut inverses = BTreeMap::new();
     let mut matches = Vec::new();
-    for line in log.split_inclusive('\n').chain(std::iter::once("")) {
+    let records = log.split_inclusive('\n').chain(std::iter::once(""));
+    for (record, line) in records.enumerate() {
+        if record % 256 == 0 && control.check().is_err() {
+            return Vec::new();
+        }
         let hunk = line.strip_prefix("@@ -");
         if let Some(index) = start
             && (hunk.is_some() || !line.starts_with(['-', '+', '\\']))
@@ -193,7 +252,16 @@ fn exact_latest_reversals(log: &str, old: &str, new: &str) -> Vec<(String, usize
                 break;
             }
             content_commit = commit;
-            let diff = TextDiff::from_lines(old, new);
+            if control.check().is_err() {
+                return Vec::new();
+            }
+            let deadline = (Instant::now() + EXACT_DIFF_BUDGET).min(control.deadline());
+            let diff = TextDiff::configure().deadline(deadline).diff_lines(old, new);
+            // Similar may approximate on timeout; never use that result as
+            // evidence of an exact inverse. Loose hints can still proceed.
+            if Instant::now() >= deadline || control.check().is_err() {
+                return Vec::new();
+            }
             for op in diff
                 .ops()
                 .iter()
@@ -232,6 +300,24 @@ fn exact_latest_reversals(log: &str, old: &str, new: &str) -> Vec<(String, usize
         }
     }
     matches
+}
+
+fn snapshot_lines_fit(text: &str) -> bool {
+    // Count the same line boundaries as similar: LF, CRLF and bare CR.
+    let mut lines = usize::from(!text.is_empty() && !text.ends_with(['\r', '\n']));
+    let mut bytes = text.bytes().peekable();
+    while let Some(byte) = bytes.next() {
+        if matches!(byte, b'\r' | b'\n') {
+            lines += 1;
+            if lines > MAX_EXACT_SNAPSHOT_LINES {
+                return false;
+            }
+            if byte == b'\r' && bytes.peek() == Some(&b'\n') {
+                bytes.next();
+            }
+        }
+    }
+    true
 }
 
 fn matches_blob(oid: &str, text: &str) -> bool {

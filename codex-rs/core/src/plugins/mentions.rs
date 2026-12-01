@@ -93,11 +93,14 @@ pub(crate) fn collect_explicit_plugin_mentions(
         return Vec::new();
     }
 
-    plugins
+    let mut mentioned_plugins: Vec<_> = plugins
         .iter()
         .filter(|plugin| mentioned_config_names.contains(plugin.config_name.as_str()))
         .cloned()
-        .collect()
+        .collect();
+    // Canonicalize the model-facing projection, not the execution or UI inventory.
+    mentioned_plugins.sort_unstable_by(|left, right| left.config_name.cmp(&right.config_name));
+    mentioned_plugins
 }
 
 pub(crate) use crate::build_skill_name_counts;

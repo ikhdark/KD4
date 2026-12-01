@@ -1,19 +1,25 @@
+mod direct_output;
+mod formatter;
 mod json_schema;
 mod schema_bundle;
 mod typescript;
 
-use json_schema::filter_experimental_json_files;
+use direct_output::OutputAttempt;
+use direct_output::with_output_attempt;
+use formatter::run_prettier_batches;
+use json_schema::constrain_fixed_width_integers;
 use json_schema::filter_experimental_schema_with_metadata;
 use json_schema::json_schema_relative_path;
 use json_schema::normalize_json_schema;
 use json_schema::normalize_raw_schemas;
 use json_schema::pretty_json_value_bytes;
+use json_schema::prune_unreachable_local_definitions;
 use json_schema::write_json_schema;
 use schema_bundle::build_flat_v2_schema;
 use schema_bundle::build_schema_bundle;
 use typescript::filter_experimental_ts;
 use typescript::generate_index_ts;
-use typescript::prepend_header_if_missing;
+use typescript::prepare_ts_with_header;
 use typescript::prettier_file_arguments;
 use typescript::prettier_file_batches;
 use typescript::normalize_ts_files;
@@ -26,8 +32,8 @@ use types::ServerNotification;
 use types::ServerRequest;
 use types::experimental_fields;
 use types::schema_support::export_client_notification_schemas;
-use types::schema_support::export_client_param_schemas;
-use types::schema_support::export_client_response_schemas;
+use types::schema_support::export_selected_client_param_schemas;
+use types::schema_support::export_selected_client_response_schemas;
 use types::export_client_responses;
 use types::schema_support::export_server_notification_schemas;
 use types::schema_support::export_server_param_schemas;
@@ -53,9 +59,9 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Command;
 use std::thread;
 use ts_rs::TS;
 
@@ -90,6 +96,8 @@ type JsonSchemaEmitter = fn() -> Result<RawSchemaEntry>;
 pub struct GenerateTsOptions {
     pub generate_indices: bool,
     pub ensure_headers: bool,
+    /// Use the supplied executable with a 120-second total timeout, overridable
+    /// by setting the positive integer CODEX_SCHEMA_PRETTIER_TIMEOUT_SECS.
     pub run_prettier: bool,
     pub experimental_api: bool,
 }
@@ -110,7 +118,70 @@ pub fn generate_ts_with_options(
     prettier: Option<&Path>,
     options: GenerateTsOptions,
 ) -> Result<()> {
+    generate_ts_export(out_dir, prettier, options, false)
+}
+
+/// Export both formats as one attempt so a JSON failure cannot strand a
+/// successful TypeScript pass in a caller's dedicated output directory.
+pub fn generate_ts_and_json(
+    out_dir: &Path,
+    prettier: Option<&Path>,
+    options: GenerateTsOptions,
+) -> Result<()> {
+    ensure_fresh_output_dir(out_dir, "json")?;
+    generate_ts_export(out_dir, prettier, options, true)
+}
+
+fn generate_ts_export(
+    out_dir: &Path,
+    prettier: Option<&Path>,
+    options: GenerateTsOptions,
+    also_json: bool,
+) -> Result<()> {
     ensure_fresh_output_dir(out_dir, "ts")?;
+    let staging = tempfile::Builder::new()
+        .prefix("codex-schema-ts-")
+        .tempdir()?;
+    generate_ts_files(staging.path(), options)?;
+
+    ensure_dir(out_dir)?;
+    with_output_attempt(out_dir, |attempt| {
+        let mut ts_files = Vec::new();
+        for source in ts_files_in_recursive(staging.path())? {
+            let relative_path = source.strip_prefix(staging.path())?;
+            let destination = out_dir.join(relative_path);
+            let mut input = fs::File::open(&source)
+                .with_context(|| format!("Failed to open {}", source.display()))?;
+            let mut output = attempt.create_file(relative_path)?;
+            std::io::copy(&mut input, &mut output)
+                .with_context(|| format!("Failed to write {}", destination.display()))?;
+            ts_files.push(destination);
+        }
+        // Keep the exported v2 directory even when no types or index are emitted.
+        attempt.ensure_subdir(Path::new("v2"))?;
+        // Prettier must see the original destination paths for config/ignore
+        // discovery and for custom executable arguments.
+        finish_ts_export(&ts_files, prettier, options)?;
+        if also_json {
+            let tree = generate_json_schema_tree(options.experimental_api)?;
+            write_json_tree(out_dir, attempt, tree)?;
+        }
+        Ok(())
+    })
+}
+
+/// The fixture publisher owns this whole staging tree and can discard it if
+/// generation fails; it does not need a second staging tree or per-file rollback.
+pub(crate) fn generate_ts_in_fixture_stage(
+    out_dir: &Path,
+    prettier: Option<&Path>,
+    options: GenerateTsOptions,
+) -> Result<()> {
+    generate_ts_files(out_dir, options)?;
+    finish_ts_export(&ts_files_in_recursive(out_dir)?, prettier, options)
+}
+
+fn generate_ts_files(out_dir: &Path, options: GenerateTsOptions) -> Result<()> {
     let v2_out_dir = out_dir.join("v2");
     ensure_dir(out_dir)?;
     ensure_dir(&v2_out_dir)?;
@@ -123,6 +194,7 @@ pub fn generate_ts_with_options(
     ServerRequest::export_all(&config)?;
     export_server_responses(out_dir)?;
     ServerNotification::export_all(&config)?;
+    types::StdioConnectionRetiredNotification::export_all(&config)?;
 
     types::OverloadErrorData::export_all(&config)?;
     types::PluginRemoteErrorData::export_all(&config)?;
@@ -137,9 +209,15 @@ pub fn generate_ts_with_options(
         generate_index_ts(&v2_out_dir, None)?;
     }
 
-    // Ensure our header is present on all TS files (root + subdirs like v2/).
-    let ts_files = ts_files_in_recursive(out_dir)?;
+    Ok(())
+}
 
+fn finish_ts_export(
+    ts_files: &[PathBuf],
+    prettier: Option<&Path>,
+    options: GenerateTsOptions,
+) -> Result<()> {
+    let prettier = prettier.filter(|_| options.run_prettier && !ts_files.is_empty());
     if options.ensure_headers {
         let worker_count = thread::available_parallelism()
             .map_or(1, usize::from)
@@ -150,7 +228,7 @@ pub fn generate_ts_with_options(
             for chunk in ts_files.chunks(chunk_size.max(1)) {
                 workers.push(scope.spawn(move || -> Result<()> {
                     for file in chunk {
-                        prepend_header_if_missing(file)?;
+                        prepare_ts_with_header(file, prettier.is_none())?;
                     }
                     Ok(())
                 }));
@@ -171,34 +249,23 @@ pub fn generate_ts_with_options(
         })?;
     }
 
-    // Optionally run Prettier on all generated TS files.
-    if options.run_prettier
-        && let Some(prettier_bin) = prettier
-        && !ts_files.is_empty()
-    {
+    // Prettier sees the header before formatting, as on the separate-pass path.
+    if let Some(prettier_bin) = prettier {
         let prettier_files = match std::env::current_dir() {
             Ok(current_dir) => {
-                std::borrow::Cow::Owned(prettier_file_arguments(&ts_files, &current_dir))
+                std::borrow::Cow::Owned(prettier_file_arguments(ts_files, &current_dir))
             }
-            Err(_) => std::borrow::Cow::Borrowed(ts_files.as_slice()),
+            Err(_) => std::borrow::Cow::Borrowed(ts_files),
         };
-        for batch in prettier_file_batches(prettier_bin, &prettier_files)? {
-            let status = Command::new(prettier_bin)
-                .arg("--write")
-                .arg("--log-level")
-                .arg("warn")
-                .args(batch)
-                .status()
-                .with_context(|| {
-                    format!("Failed to invoke Prettier at {}", prettier_bin.display())
-                })?;
-            if !status.success() {
-                return Err(anyhow!("Prettier failed with status {status}"));
-            }
-        }
+        run_prettier_batches(
+            prettier_bin,
+            prettier_file_batches(prettier_bin, &prettier_files)?,
+        )?;
     }
 
-    normalize_ts_files(&ts_files)?;
+    if !options.ensure_headers || prettier.is_some() {
+        normalize_ts_files(ts_files)?;
+    }
 
     Ok(())
 }
@@ -211,28 +278,21 @@ pub fn generate_internal_json_schema(out_dir: &Path) -> Result<()> {
 
 pub fn generate_json_with_experimental(out_dir: &Path, experimental_api: bool) -> Result<()> {
     ensure_fresh_output_dir(out_dir, "json")?;
+    let tree = generate_json_schema_tree(experimental_api)?;
     ensure_dir(out_dir)?;
-    let mut generated_paths = HashSet::new();
-    for (relative_path, bytes) in generate_json_schema_tree(experimental_api)? {
-        let path = out_dir.join(&relative_path);
-        if let Some(parent) = path.parent() {
-            ensure_dir(parent)?;
-        }
-        fs::write(&path, bytes).with_context(|| format!("Failed to write {}", path.display()))?;
-        if !experimental_api {
-            generated_paths.insert(relative_path);
-        }
-    }
-    if !experimental_api {
-        // Freshly generated values were already filtered. Preserve cleanup only
-        // for other files that remain in a reused output tree.
-        filter_experimental_json_files(
-            out_dir,
-            &generated_paths,
-            &experimental_fields(),
-            &experimental_methods(),
-            &experimental_method_types(),
-        )?;
+    with_output_attempt(out_dir, |attempt| write_json_tree(out_dir, attempt, tree))
+}
+
+fn write_json_tree(
+    out_dir: &Path,
+    attempt: &mut OutputAttempt<'_>,
+    tree: BTreeMap<PathBuf, Vec<u8>>,
+) -> Result<()> {
+    for (relative_path, bytes) in tree {
+        let mut output = attempt.create_file(&relative_path)?;
+        output.write_all(&bytes).with_context(|| {
+            format!("Failed to write {}", out_dir.join(relative_path).display())
+        })?;
     }
     Ok(())
 }
@@ -287,6 +347,7 @@ pub(crate) fn generate_json_schema_values(experimental_api: bool) -> Result<BTre
         || generate_raw_json_schema::<types::ServerRequest>("ServerRequest"),
         || generate_raw_json_schema::<types::ClientNotification>("ClientNotification"),
         || generate_raw_json_schema::<types::ServerNotification>("ServerNotification"),
+        || generate_raw_json_schema::<types::StdioConnectionRetiredNotification>("StdioConnectionRetiredNotification"),
     ];
 
     let mut schemas: Vec<GeneratedSchema> = Vec::new();
@@ -295,14 +356,28 @@ pub(crate) fn generate_json_schema_values(experimental_api: bool) -> Result<BTre
         schemas.push(normalize_json_schema(entry.name, entry.schema)?);
     }
 
-    schemas.extend(normalize_raw_schemas(export_client_param_schemas()?)?);
-    schemas.extend(normalize_raw_schemas(export_client_response_schemas()?)?);
+    // Legacy v1 standalone roots were discarded before bundle assembly. Skip
+    // them before building their graphs, but keep v1 dependencies of the
+    // allowlisted envelopes. Consecutive registrations of the exact same
+    // Rust type need only one standalone root.
+    let selected = || {
+        let mut previous = None;
+        move |name: &'static str| {
+            let fresh = previous.replace(name) != Some(name);
+            fresh && name.strip_prefix("v1::").is_none_or(|root| JSON_V1_ALLOWLIST.contains(&root))
+        }
+    };
+    schemas.extend(normalize_raw_schemas(export_selected_client_param_schemas(selected())?)?);
+    schemas.extend(normalize_raw_schemas(export_selected_client_response_schemas(selected())?)?);
     schemas.extend(normalize_raw_schemas(export_server_param_schemas()?)?);
     schemas.extend(normalize_raw_schemas(export_server_response_schemas()?)?);
     schemas.extend(normalize_raw_schemas(export_client_notification_schemas()?)?);
     schemas.extend(normalize_raw_schemas(export_server_notification_schemas()?)?);
     schemas
         .retain(|schema| !schema.in_v1_dir || JSON_V1_ALLOWLIST.contains(&schema.logical_name()));
+    for schema in &mut schemas {
+        constrain_fixed_width_integers(&mut schema.value);
+    }
 
     let mut tree = schemas
         .iter()
@@ -328,6 +403,16 @@ pub(crate) fn generate_json_schema_values(experimental_api: bool) -> Result<BTre
                 &methods,
                 &method_types,
             );
+        }
+        // Removing experimental fields disconnects their private definitions from
+        // these standalone roots. Keep the independent bundle entry points.
+        for path in [
+            "v2/ConfigRequirementsReadResponse.json",
+            "v2/ConfigReadResponse.json",
+        ] {
+            if let Some(schema) = tree.get_mut(Path::new(path)) {
+                prune_unreachable_local_definitions(schema);
+            }
         }
         for type_name in &method_types {
             for directory in ["", "v1", "v2"] {

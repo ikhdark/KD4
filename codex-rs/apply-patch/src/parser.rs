@@ -7,6 +7,7 @@
 //! whitespace around patch markers and a shell heredoc wrapper.
 use crate::ApplyPatchArgs;
 use crate::SourceHashRef;
+use crate::streaming_parser::PatchParts;
 use crate::streaming_parser::StreamingPatchParser;
 use codex_utils_path_uri::PathUri;
 use codex_utils_path_uri::PathUriParseError;
@@ -29,6 +30,12 @@ pub(crate) const EMPTY_CHANGE_CONTEXT_MARKER: &str = "@@";
 
 /// Shared bound for stdin, argument, and in-process patch inputs.
 pub(crate) const MAX_PATCH_INPUT_BYTES: usize = 64 * 1024 * 1024;
+
+pub(crate) fn patch_input_limit_error() -> ParseError {
+    InvalidPatchError(format!(
+        "PATCH input exceeds the {MAX_PATCH_INPUT_BYTES}-byte limit"
+    ))
+}
 
 #[derive(Debug, PartialEq, Error, Clone)]
 pub enum ParseError {
@@ -137,10 +144,21 @@ impl PartialEq for UpdateFileChunk {
 /// Parse patches leniently for compatibility with models that wrap patch text
 /// in a shell heredoc: `<<EOF`, `<<'EOF'`, or `<<"EOF"`, closed by `EOF`.
 pub fn parse_patch(patch: &str) -> Result<ApplyPatchArgs, ParseError> {
+    let (patch, (hunks, environment_id, revision_guards)) = parse_patch_parts(patch)?;
+    Ok(ApplyPatchArgs {
+        hunks,
+        revision_guards,
+        patch: patch.to_owned(),
+        workdir: None,
+        environment_id,
+    })
+}
+
+/// Parse while keeping the normalized patch text borrowed for callers that only
+/// need the hunks, such as shell interception's workspace-scope discovery.
+pub(crate) fn parse_patch_parts(patch: &str) -> Result<(&str, PatchParts), ParseError> {
     if patch.len() > MAX_PATCH_INPUT_BYTES {
-        return Err(InvalidPatchError(format!(
-            "PATCH input exceeds the {MAX_PATCH_INPUT_BYTES}-byte limit"
-        )));
+        return Err(patch_input_limit_error());
     }
     // Keep CRLF bytes intact: the streaming parser strips exactly one CR.
     let patch = patch.trim();
@@ -169,17 +187,10 @@ pub fn parse_patch(patch: &str) -> Result<ApplyPatchArgs, ParseError> {
             boundaries(inner)?;
             inner
         }
-    }.to_owned();
+    };
     let mut parser = StreamingPatchParser::default();
-    parser.push_delta_in_place(&patch)?;
-    let (hunks, environment_id, revision_guards) = parser.into_parts()?;
-    Ok(ApplyPatchArgs {
-        hunks,
-        revision_guards,
-        patch,
-        workdir: None,
-        environment_id,
-    })
+    parser.push_delta_in_place(patch)?;
+    Ok((patch, parser.into_parts()?))
 }
 
 fn check_start_and_end_lines_strict(

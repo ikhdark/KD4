@@ -54,6 +54,27 @@ pub fn model_visible_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> 
     if tool.namespace.is_none() && tool.name == "apply_patch" {
         return patch_without_repeated_summary(raw);
     }
+    if tool.namespace.is_none()
+        && matches!(
+            tool.name.as_str(),
+            "mcp_resources"
+                | "list_mcp_resources"
+                | "list_mcp_resource_templates"
+                | "read_mcp_resource"
+        )
+        && let Some(preview) = raw.get("mcp_resource_preview").and_then(Value::as_object)
+    {
+        // The native owner already bounded this preview and removed encoded
+        // bodies. Preserve bridge-supplied recovery without copying raw rows.
+        let mut preview = preview.clone();
+        for key in ["canonical_recovery", "operation_history"] {
+            if let Some(value) = raw.get(key) {
+                preview.insert(key.into(), value.clone());
+            }
+        }
+        omit_first_attempt_history(&mut preview);
+        return Some(Value::Object(preview));
+    }
     if let Some(projected) = grouped_findings_without_repeated_evidence(tool, raw) {
         return Some(projected);
     }

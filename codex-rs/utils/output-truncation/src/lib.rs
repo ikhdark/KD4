@@ -280,16 +280,27 @@ fn outline_oversized_json_lines(
     mut omitted_lines: Option<&mut Vec<(usize, usize)>>,
 ) -> Option<String> {
     let line_budget = max_tokens / JSON_LINE_OUTLINE_BUDGET_DIVISOR;
+    // Outlining is an optional view, not acquisition. Bound the full parse
+    // and staging pass relative to the packet; larger captures take the
+    // ordinary head/middle/tail path with exact recovery coordinates.
+    let work_budget = approx_bytes_for_tokens(max_tokens)
+        .saturating_mul(16)
+        .clamp(64 * 1024, 1024 * 1024);
+    if content.len() > work_budget {
+        return None;
+    }
     let mut outlined: Option<String> = None;
     let mut offset = 0;
     for (index, line) in content.split_inclusive('\n').enumerate() {
         let body = line.trim_end_matches(['\r', '\n']);
         let trimmed = body.trim();
-        let outline = (trimmed.starts_with('{') || trimmed.starts_with('['))
-            .then(|| approx_token_count_exceeds(body, line_budget))
-            .filter(|oversized| *oversized)
-            .and_then(|_| serde_json::from_str::<serde_json::Value>(trimmed).ok())
-            .map(|value| json_line_outline(&value, body.len(), line_budget));
+        let outline = if trimmed.starts_with(['{', '['])
+            && approx_token_count_exceeds(body, line_budget)
+        {
+            json_line_outline(trimmed, body.len(), line_budget)
+        } else {
+            None
+        };
         match outline {
             Some(outline) => {
                 if let Some(ranges) = omitted_lines.as_deref_mut() {
@@ -312,75 +323,101 @@ fn outline_oversized_json_lines(
     outlined
 }
 
-fn json_line_outline(value: &serde_json::Value, bytes: usize, max_tokens: usize) -> String {
-    let mut best = String::new();
+fn json_line_outline(line: &str, bytes: usize, max_tokens: usize) -> Option<String> {
+    let ceiling = approx_bytes_for_tokens(max_tokens).min(bytes.saturating_sub(1));
+    let notice = format!(
+        "[JSON line of {bytes} bytes outlined; recover exact source with line or byte selectors] "
+    );
+    let budget = ceiling.checked_sub(notice.len())?;
+    // Both container forms need at least the two enclosing delimiters.
+    if budget < 2 {
+        return None;
+    }
+    let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    let mut out = JsonOutlineBuffer { text: String::new(), limit: budget };
     for depth in (0..=JSON_OUTLINE_MAX_DEPTH).rev() {
-        best.clear();
-        let _ = write!(
-            best,
-            "[JSON line of {bytes} bytes outlined; recover exact source with line or byte selectors] "
-        );
-        json_outline(value, depth, &mut best);
-        if !approx_token_count_exceeds(&best, max_tokens) {
-            break;
+        out.text.clear();
+        if json_outline(&value, depth, &mut out).is_ok() {
+            return Some(notice + &out.text);
         }
     }
-    best
+    None
 }
 
-fn json_outline(value: &serde_json::Value, depth: usize, out: &mut String) {
+struct JsonOutlineBuffer {
+    text: String,
+    limit: usize,
+}
+
+impl Write for JsonOutlineBuffer {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        if text.len() > self.limit - self.text.len() {
+            return Err(std::fmt::Error);
+        }
+        self.text.push_str(text);
+        Ok(())
+    }
+}
+
+fn json_outline(
+    value: &serde_json::Value,
+    depth: usize,
+    out: &mut JsonOutlineBuffer,
+) -> std::fmt::Result {
     use serde_json::Value;
     match value {
         Value::Object(map) if depth == 0 => {
-            let _ = write!(out, "{{…{} keys}}", map.len());
+            write!(out, "{{…{} keys}}", map.len())?;
         }
         Value::Object(map) => {
-            out.push('{');
+            out.write_char('{')?;
             for (index, (key, child)) in map.iter().enumerate() {
                 if index == JSON_OUTLINE_MAX_KEYS {
-                    let _ = write!(out, ",…{} more keys", map.len() - index);
+                    write!(out, ",…{} more keys", map.len() - index)?;
                     break;
                 }
                 if index > 0 {
-                    out.push(',');
+                    out.write_char(',')?;
                 }
-                json_outline_string(key, out);
-                out.push(':');
-                json_outline(child, depth - 1, out);
+                json_outline_string(key, out)?;
+                out.write_char(':')?;
+                json_outline(child, depth - 1, out)?;
             }
-            out.push('}');
+            out.write_char('}')?;
         }
         Value::Array(items) if depth == 0 || items.is_empty() => {
-            let _ = write!(out, "[…{} items]", items.len());
+            write!(out, "[…{} items]", items.len())?;
         }
         Value::Array(items) => {
-            let _ = write!(out, "[{} items; first ", items.len());
-            json_outline(&items[0], depth - 1, out);
+            write!(out, "[{} items; first ", items.len())?;
+            json_outline(&items[0], depth - 1, out)?;
             if let Some(last) = items.get(1..).and_then(<[Value]>::last) {
-                out.push_str("; last ");
-                json_outline(last, depth - 1, out);
+                out.write_str("; last ")?;
+                json_outline(last, depth - 1, out)?;
             }
-            out.push(']');
+            out.write_char(']')?;
         }
-        Value::String(text) => json_outline_string(text, out),
+        Value::String(text) => json_outline_string(text, out)?,
         other => {
-            let _ = write!(out, "{other}");
+            write!(out, "{other}")?;
         }
     }
+    Ok(())
 }
 
 /// Bound the serialized preview of both values and object keys. The outline
 /// is lossy; the original string remains in the retained source.
-fn json_outline_string(text: &str, out: &mut String) {
+fn json_outline_string(text: &str, out: &mut JsonOutlineBuffer) -> std::fmt::Result {
     let chars = text.chars().count();
     let mut boundary = text.char_indices();
     let prefix = boundary
         .nth(JSON_OUTLINE_STRING_CHARS)
         .map_or(text, |(offset, _)| &text[..offset]);
-    let _ = write!(out, "{}", serde_json::Value::String(prefix.to_owned()));
+    write!(out, "{}", serde_json::Value::String(prefix.to_owned()))?;
     if chars > JSON_OUTLINE_STRING_CHARS {
-        let _ = write!(out, "…({chars} chars)");
+        write!(out, "…({chars} chars)")?;
     }
+    Ok(())
 }
 
 /// Ordered, non-overlapping byte spans copied verbatim from the truncator input.
@@ -983,16 +1020,40 @@ pub fn formatted_truncate_text(content: &str, policy: TruncationPolicy) -> Strin
             .0
             .text;
     }
-    if content.len() <= policy.byte_budget() {
+    let budget = policy.byte_budget();
+    if content.len() <= budget {
         return content.to_string();
     }
+    if budget == 0 {
+        return String::new();
+    }
+    let warning = format!(
+        "Warning: truncated output (estimated original tokens: {})\nTotal output lines: {}\n\n",
+        approx_token_count(content),
+        content.lines().count(),
+    );
+    if warning.len() <= budget / 2 {
+        let body = truncate_to_byte_ceiling(content, budget - warning.len());
+        return warning + &body;
+    }
+    truncate_to_byte_ceiling(content, budget)
+}
 
-    let original_token_count = approx_token_count(content);
-    let total_lines = content.lines().count();
-    let result = truncate_text(content, policy);
-    format!(
-        "Warning: truncated output (estimated original tokens: {original_token_count})\nTotal output lines: {total_lines}\n\n{result}"
-    )
+/// The public byte policy budgets source bytes, excluding its marker. Use a
+/// separate helper for packets whose entire serialized text must fit.
+fn truncate_to_byte_ceiling(content: &str, budget: usize) -> String {
+    if content.len() <= budget {
+        return content.to_owned();
+    }
+    let marker_bytes = format!("…{} chars truncated…", content.len()).len();
+    if budget > marker_bytes {
+        return truncate_text(content, TruncationPolicy::Bytes(budget - marker_bytes));
+    }
+    let marker = if budget >= "…".len() { "…" } else { "" };
+    let retain = budget - marker.len();
+    let head = content.floor_char_boundary(retain.div_ceil(2));
+    let tail = content.ceil_char_boundary(content.len() - (retain - head));
+    format!("{}{marker}{}", &content[..head], &content[tail..])
 }
 
 pub fn truncate_text(content: &str, policy: TruncationPolicy) -> String {
@@ -1000,67 +1061,58 @@ pub fn truncate_text(content: &str, policy: TruncationPolicy) -> String {
 }
 
 
-/// Spends the budget in source order and reports how many later text items
-/// were omitted. Non-text items keep their original relative order.
+/// Spend the text budget in source order, including any omission notice.
+/// A zero budget emits no text. Non-text items keep their relative order.
 pub fn truncate_function_output_items_with_policy(
     items: &[FunctionCallOutputContentItem],
     policy: TruncationPolicy,
 ) -> Vec<FunctionCallOutputContentItem> {
-    let mut out: Vec<FunctionCallOutputContentItem> = Vec::with_capacity(items.len());
-    let mut remaining_budget = match policy {
-        TruncationPolicy::Bytes(_) => policy.byte_budget(),
-        TruncationPolicy::Tokens(_) => policy.token_budget(),
+    let mut out = Vec::with_capacity(items.len());
+    let (mut remaining, cost) = match policy {
+        TruncationPolicy::Bytes(budget) => (budget, str::len as fn(&str) -> usize),
+        TruncationPolicy::Tokens(budget) => (budget, approx_token_count as fn(&str) -> usize),
     };
-    let mut omitted_text_items = 0usize;
+    let mut exhausted = remaining == 0;
+    let mut omitted = 0;
 
     for item in items {
         match item {
             FunctionCallOutputContentItem::InputText { text } => {
-                if remaining_budget == 0 {
-                    omitted_text_items += 1;
+                if exhausted {
+                    omitted += usize::from(!text.is_empty());
                     continue;
                 }
-
-                let cost = match policy {
-                    TruncationPolicy::Bytes(_) => text.len(),
-                    TruncationPolicy::Tokens(_) => approx_token_count(text),
-                };
-
-                if cost <= remaining_budget {
-                    out.push(FunctionCallOutputContentItem::InputText { text: text.clone() });
-                    remaining_budget = remaining_budget.saturating_sub(cost);
+                let text_cost = cost(text);
+                if text_cost <= remaining {
+                    remaining -= text_cost;
+                    out.push(item.clone());
+                    exhausted = remaining == 0;
                 } else {
-                    let snippet_policy = match policy {
-                        TruncationPolicy::Bytes(_) => TruncationPolicy::Bytes(remaining_budget),
-                        TruncationPolicy::Tokens(_) => TruncationPolicy::Tokens(remaining_budget),
+                    let snippet = match policy {
+                        TruncationPolicy::Bytes(_) => truncate_to_byte_ceiling(text, remaining),
+                        TruncationPolicy::Tokens(_) => {
+                            truncate_text(text, TruncationPolicy::Tokens(remaining))
+                        }
                     };
-                    let snippet = truncate_text(text, snippet_policy);
                     if snippet.is_empty() {
-                        omitted_text_items += 1;
+                        omitted += 1;
                     } else {
+                        remaining -= cost(&snippet);
                         out.push(FunctionCallOutputContentItem::InputText { text: snippet });
                     }
-                    remaining_budget = 0;
+                    exhausted = true;
                 }
             }
-            FunctionCallOutputContentItem::InputImage { image_url, detail } => {
-                out.push(FunctionCallOutputContentItem::InputImage {
-                    image_url: image_url.clone(),
-                    detail: *detail,
-                });
-            }
-            FunctionCallOutputContentItem::EncryptedContent { encrypted_content } => {
-                out.push(FunctionCallOutputContentItem::EncryptedContent {
-                    encrypted_content: encrypted_content.clone(),
-                });
-            }
+            FunctionCallOutputContentItem::InputImage { .. }
+            | FunctionCallOutputContentItem::EncryptedContent { .. } => out.push(item.clone()),
         }
     }
 
-    if omitted_text_items > 0 {
-        out.push(FunctionCallOutputContentItem::InputText {
-            text: format!("[omitted {omitted_text_items} text items ...]"),
-        });
+    if omitted > 0 {
+        let notice = format!("[omitted {omitted} text items ...]");
+        if cost(&notice) <= remaining {
+            out.push(FunctionCallOutputContentItem::InputText { text: notice });
+        }
     }
 
     out

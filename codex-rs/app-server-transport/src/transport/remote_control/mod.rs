@@ -131,6 +131,7 @@ pub fn take_remote_control_disabled_env() -> bool {
 
 pub(super) struct QueuedServerEnvelope {
     pub(super) event: ServerEvent,
+    pub(super) prepared: Option<segment::PreparedServerMessage>,
     pub(super) message_observation_id: Option<uuid::Uuid>,
     pub(super) client_id: ClientId,
     pub(super) stream_id: StreamId,
@@ -145,6 +146,21 @@ pub(super) struct ReplayCredit {
     pub(super) _stream: Option<tokio::sync::OwnedSemaphorePermit>,
     pub(super) _global: tokio::sync::OwnedSemaphorePermit,
     pub(super) _bytes: tokio::sync::OwnedSemaphorePermit,
+    pub(super) attempted_frames: std::sync::atomic::AtomicUsize,
+}
+
+impl ReplayCredit {
+    fn mark_feed_attempted(&self, segment_id: Option<usize>) {
+        self.attempted_frames.fetch_max(
+            segment_id.unwrap_or_default() + 1,
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+
+    fn feed_attempted(&self, segment_id: Option<usize>) -> bool {
+        self.attempted_frames.load(std::sync::atomic::Ordering::Acquire)
+            > segment_id.unwrap_or_default()
+    }
 }
 
 const REPLAY_BYTE_BUDGET: usize = 512 * 1024 * 1024;
@@ -187,11 +203,13 @@ impl DisableObservation {
 }
 
 fn replay_byte_cost(message_bytes: usize, client: &ClientId, stream: &StreamId) -> Option<u32> {
-    // Bound base64 plus escaped routing/metadata for every legal segment before
-    // encoding. A single envelope cannot consume more than half the byte pool.
-    let bytes = message_bytes.checked_mul(2)?.checked_add(
-        client.0.len().checked_add(stream.0.len())?.checked_mul(6)?
-            .checked_add(4096)?.checked_mul(segment::REMOTE_CONTROL_SEGMENT_COUNT_MAX)?)?;
+    // Account for base64 and escaped routing/metadata for each possible frame.
+    // Use the same size layout as the writer, with its largest possible
+    // sequence number, rather than charging all messages for 1,024 frames.
+    let segments = segment::server_message_replay_segments(message_bytes, client, stream);
+    let frame_overhead = segment::server_routing_bytes(client, stream).checked_add(4096 - 256)?;
+    let bytes = message_bytes.checked_mul(2)?
+        .checked_add(frame_overhead.checked_mul(segments)?)?;
     (bytes <= REPLAY_BYTE_BUDGET / 2).then(|| u32::try_from(bytes).ok()).flatten()
 }
 
@@ -279,11 +297,33 @@ impl RemoteControlLifecycle {
 }
 
 #[derive(Debug)]
-struct RemoteControlServiceDeferred(Option<time::OffsetDateTime>);
+struct RemoteControlServiceDeferred {
+    retry_at: Option<time::OffsetDateTime>,
+    diagnostic: Option<String>,
+}
+
+impl RemoteControlServiceDeferred {
+    fn new(retry_at: Option<time::OffsetDateTime>) -> Self {
+        Self {
+            retry_at,
+            diagnostic: None,
+        }
+    }
+
+    fn from_response(retry_at: Option<time::OffsetDateTime>, diagnostic: String) -> io::Error {
+        io::Error::other(Self {
+            retry_at,
+            diagnostic: Some(diagnostic),
+        })
+    }
+}
 
 impl fmt::Display for RemoteControlServiceDeferred {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
+        if let Some(diagnostic) = &self.diagnostic {
+            return f.write_str(diagnostic);
+        }
+        match self.retry_at {
             Some(deadline) => write!(f, "remote control service deferred until {deadline}"),
             None => f.write_str("remote control service is temporarily unavailable"),
         }
@@ -296,7 +336,7 @@ impl Error for RemoteControlServiceDeferred {}
 pub fn remote_control_retry_details(error: &io::Error) -> Option<(&'static str, Option<String>)> {
     let service_deadline = error.get_ref()
         .and_then(|cause| cause.downcast_ref::<RemoteControlServiceDeferred>())
-        .map(|deferred| deferred.0)
+        .map(|deferred| deferred.retry_at)
         .or_else(|| server_api::retryable_service_deadline(error));
     if let Some(deadline) = service_deadline {
         let retry_at = deadline.and_then(|at| at.format(&time::format_description::well_known::Rfc3339).ok());
@@ -333,24 +373,30 @@ impl RemoteControlEnrollmentState {
         if let Some(deadline) = self.retry_after() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                RemoteControlServiceDeferred(Some(deadline)),
+                RemoteControlServiceDeferred::new(Some(deadline)),
             ));
         }
         Ok(())
     }
 
-    fn record_retry_after(&self, status: axum::http::StatusCode, headers: &axum::http::HeaderMap) {
-        if status != axum::http::StatusCode::TOO_MANY_REQUESTS && !status.is_server_error() {
-            return;
+    // Parse relative advice once at headers so diagnostics cannot move its deadline.
+    fn record_retry_after(
+        &self,
+        status: axum::http::StatusCode,
+        headers: &axum::http::HeaderMap,
+    ) -> Option<time::OffsetDateTime> {
+        let retry_at = server_api::parse_retry_after(headers, time::OffsetDateTime::now_utc());
+        if server_api::is_retryable_service_status(status)
+            && let Some(deadline) = retry_at
+        {
+            let mut retry_after = self
+                .retry_after
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // An older in-flight response must not shorten another response's advice.
+            *retry_after = Some(retry_after.map_or(deadline, |previous| previous.max(deadline)));
         }
-        let Some(deadline) = server_api::parse_retry_after(headers, time::OffsetDateTime::now_utc())
-        else {
-            return;
-        };
-        let mut retry_after = self.retry_after.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // An older in-flight response must not shorten another response's advice.
-        *retry_after = Some(retry_after.map_or(deadline, |previous| previous.max(deadline)));
+        retry_at
     }
 
     async fn lock(&self) -> RemoteControlEnrollmentLease<'_> {
@@ -377,15 +423,17 @@ impl RemoteControlEnrollmentState {
         self.lifecycle.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
-    fn retire_lifecycle(&self) {
-        let retired = {
+    fn retire_lifecycle<T>(&self, commit: impl FnOnce() -> T) -> T {
+        let (retired, result) = {
             let mut lifecycle = self.lifecycle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             lifecycle.retired.store(true, Ordering::Release);
-            std::mem::replace(&mut *lifecycle, Arc::new(RemoteControlLifecycle::new()))
+            let retired = std::mem::replace(&mut *lifecycle, Arc::new(RemoteControlLifecycle::new()));
+            (retired, commit())
         };
         // Cancellation can invoke wakers synchronously. The retired flag already
         // fences old work; notify its waiters only after releasing the commit lock.
         retired.retirement_wake.cancel();
+        result
     }
 }
 
@@ -561,8 +609,21 @@ impl RemoteControlHandle {
                     }
                     !superseded
                 });
-                if recorded && policy != RemoteControlPolicy::Allowed {
-                    self.transition_disabled();
+                if recorded {
+                    if policy == RemoteControlPolicy::Allowed {
+                        let decision = self.policy.borrow();
+                        if policy_admits(*decision, identity) {
+                            self.desired_state_tx.send_if_modified(|state| {
+                                let RemoteControlDesiredState::DeferredStartup(mode) = *state else {
+                                    return false;
+                                };
+                                *state = RemoteControlDesiredState::from_startup_mode(mode);
+                                true
+                            });
+                        }
+                    } else {
+                        self.transition_disabled();
+                    }
                 }
                 recorded && identity.current_epoch == epoch
             })
@@ -651,6 +712,8 @@ impl RemoteControlHandle {
     ) -> Result<RemoteControlStatusChangedNotification, RemoteControlEnableError> {
         self.auth_manager
             .with_policy_identity(|identity| {
+                let _lifecycle_commit = self.current_enrollment.lifecycle.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 self.enable_with_preference_at_identity(identity, persistence_preference)
             })
             .map_err(|_| {
@@ -742,26 +805,32 @@ impl RemoteControlHandle {
         let observation = DisableObservation::new(request_id);
         self.ensure_remote_control_allowed_io()?;
         let epoch = self.policy_auth_epoch()?;
-        let auth = load_remote_control_auth(&self.auth_manager).await?;
-        if self.policy_auth_epoch()? != epoch {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "remote control identity changed before disable admission"));
-        }
-        let account_id = auth.account_id;
-        if let Some(probe) = &observation {
-            probe.record(701, Some(&account_id), false);
-        }
-        self.current_enrollment.retire_lifecycle();
-        let _transition = self
-            .desired_state_rpc_lock
-            .acquire()
-            .await
-            .unwrap_or_else(|_| unreachable!());
+        // Runtime stop is an admission decision, not a successful storage write.
+        // Retire the old generation before waiting for auth or either commit lock.
+        let disabled = self.with_current_operation_policy(epoch, || Ok(self.transition_disabled()))?;
+        // Capture the account while queued, not after an unrelated writer
+        // settles. A later login must not retarget an already admitted write.
+        let (account_id, _transition) = tokio::try_join!(
+            async {
+                let auth = load_remote_control_auth(&self.auth_manager).await?;
+                if self.policy_auth_epoch()? != epoch {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "remote control identity changed before disable persistence",
+                    ));
+                }
+                if let Some(probe) = &observation {
+                    probe.record(701, Some(&auth.account_id), false);
+                }
+                Ok(auth.account_id)
+            },
+            async { self.desired_state_rpc_lock.acquire().await.map_err(io::Error::other) },
+        )?;
         let _persistence = acquire_persistence_lock(&self.desired_state_persistence_lock).await;
         if let Some(probe) = &observation {
             probe.record(702, None, false);
             probe.record(703, Some(&account_id), false);
         }
-        let disabled = self.publish_disabled();
         self.persist_preference(
             app_server_client_name,
             &account_id,
@@ -776,19 +845,11 @@ impl RemoteControlHandle {
     }
 
     pub async fn disable_ephemeral(&self) -> RemoteControlStatusChangedNotification {
-        self.current_enrollment.retire_lifecycle();
-        let _transition = self
-            .desired_state_rpc_lock
-            .acquire()
-            .await
-            .unwrap_or_else(|_| unreachable!());
-        let _persistence = acquire_persistence_lock(&self.desired_state_persistence_lock).await;
-        self.publish_disabled()
+        self.transition_disabled()
     }
 
     fn transition_disabled(&self) -> RemoteControlStatusChangedNotification {
-        self.current_enrollment.retire_lifecycle();
-        self.publish_disabled()
+        self.current_enrollment.retire_lifecycle(|| self.publish_disabled())
     }
 
     fn publish_disabled(&self) -> RemoteControlStatusChangedNotification {
@@ -878,9 +939,7 @@ impl RemoteControlHandle {
         params: RemoteControlPairingStartParams,
         app_server_client_name: Option<&str>,
     ) -> io::Result<RemoteControlPairingStartResponse> {
-        let mut auth = load_remote_control_auth(&self.auth_manager)
-            .await
-            .map_err(|_| pairing_unavailable_error())?;
+        let mut auth = load_remote_control_auth(&self.auth_manager).await?;
         let status = self.status();
         let installation_id = status.installation_id;
         let app_server_client_name = self.pairing_persistence_key(app_server_client_name)?;
@@ -909,7 +968,7 @@ impl RemoteControlHandle {
             .await;
             if refresh_result
                 .as_ref()
-                .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+                .is_err_and(enroll::is_missing_remote_app_server)
             {
                 enrollment = self
                     .load_or_enroll_pairing_server(
@@ -929,39 +988,37 @@ impl RemoteControlHandle {
         let pairing_request = || protocol::StartRemoteControlPairingRequest {
             manual_code: params.manual_code,
         };
-        // Ordinary pairing HTTP neither creates nor mutates enrollment. Release
-        // ownership and validate the exact identity/token when admitting its result.
+        // Only a rejection requiring credential repair needs the mutation lease.
+        // A completed response is checked against the committed selection below.
         drop(current_enrollment);
         let response = start_pairing_request(http_clients, &enrollment, pairing_request()).await;
-        let (mut current_enrollment, refreshed_enrollment, mut token_changed) =
-            self.pairing_response_enrollment(&enrollment).await?;
-        enrollment = refreshed_enrollment;
-        let pairing_response =
-            match response {
-                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                    if !token_changed {
-                        clear_pairing_server_token(&mut current_enrollment, &mut enrollment)?;
-                    }
-                    refresh_pairing_enrollment(
-                        http_clients,
-                        &mut current_enrollment,
-                        &self.auth_manager,
-                        &mut auth,
-                        &installation_id,
-                        &mut enrollment,
-                    )
-                    .await?;
-                    let expected = enrollment.clone();
-                    drop(current_enrollment);
-                    let response = start_pairing_request(http_clients, &enrollment, pairing_request()).await;
-                    (current_enrollment, enrollment, token_changed) = self.pairing_response_enrollment(&expected).await?;
-                    response
+        let response = match response {
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                let (mut current_enrollment, current, token_changed) =
+                    self.pairing_response_enrollment(&enrollment).await?;
+                enrollment = current;
+                if !token_changed {
+                    clear_pairing_server_token(&mut current_enrollment, &mut enrollment)?;
                 }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    // A delayed response for an older bearer cannot invalidate
-                    // a newer generation installed while HTTP ran without the lease.
-                    if !token_changed {
-                        enrollment = self
+                refresh_pairing_enrollment(
+                    http_clients,
+                    &mut current_enrollment,
+                    &self.auth_manager,
+                    &mut auth,
+                    &installation_id,
+                    &mut enrollment,
+                )
+                .await?;
+                drop(current_enrollment);
+                start_pairing_request(http_clients, &enrollment, pairing_request()).await
+            }
+            Err(err) if enroll::is_missing_remote_app_server(&err) => {
+                let (mut current_enrollment, current, token_changed) =
+                    self.pairing_response_enrollment(&enrollment).await?;
+                enrollment = current;
+                // A delayed response cannot invalidate a newer bearer.
+                if !token_changed {
+                    enrollment = self
                         .load_or_enroll_pairing_server(
                             http_clients,
                             &mut current_enrollment,
@@ -972,39 +1029,27 @@ impl RemoteControlHandle {
                             RemoteControlEnrollmentSelection::ReplaceExisting,
                         )
                         .await?;
-                    }
-                    let expected = enrollment.clone();
-                    drop(current_enrollment);
-                    let response = start_pairing_request(http_clients, &enrollment, pairing_request()).await;
-                    (current_enrollment, enrollment, token_changed) = self.pairing_response_enrollment(&expected).await?;
-                    response
                 }
-                pairing_response => pairing_response,
-            };
-        if let Err(err) = &pairing_response {
-            match err.kind() {
-                io::ErrorKind::NotFound => {
-                    return Err(pairing_unavailable_error());
+                drop(current_enrollment);
+                start_pairing_request(http_clients, &enrollment, pairing_request()).await
+            }
+            response => response,
+        };
+        if let Err(err) = &response {
+            if enroll::is_missing_remote_app_server(err) {
+                return Err(pairing_unavailable_error());
+            }
+            if err.kind() == io::ErrorKind::PermissionDenied {
+                let (mut current_enrollment, mut current, token_changed) =
+                    self.pairing_response_enrollment(&enrollment).await?;
+                if !token_changed {
+                    clear_pairing_server_token(&mut current_enrollment, &mut current)?;
                 }
-                io::ErrorKind::PermissionDenied => {
-                    if !token_changed {
-                        clear_pairing_server_token(&mut current_enrollment, &mut enrollment)?;
-                    }
-                    return Err(pairing_unavailable_error());
-                }
-                _ => {}
+                return Err(pairing_unavailable_error());
             }
         }
-        let current_auth = load_remote_control_auth(&self.auth_manager)
-            .await
-            .map_err(|_| pairing_unavailable_error())?;
-        if current_auth.account_id != auth.account_id {
-            return Err(pairing_unavailable_error());
-        }
-        if !self.desired_state_tx.borrow().is_enabled() {
-            return Err(Self::pairing_disabled_error());
-        }
-        pairing_response
+        self.validate_pairing_response(&enrollment).await?;
+        response
     }
 
     // Pairing enrollment intentionally carries the selected server and persistence context.
@@ -1044,7 +1089,8 @@ impl RemoteControlHandle {
             RemoteControlDesiredState::Enabled {
                 persistence_preference,
             } => persistence_preference,
-            RemoteControlDesiredState::Unknown | RemoteControlDesiredState::Disabled => {
+            RemoteControlDesiredState::Unknown | RemoteControlDesiredState::Disabled
+            | RemoteControlDesiredState::DeferredStartup(_) => {
                 return Err(Self::pairing_disabled_error());
             }
         };
@@ -1170,9 +1216,7 @@ impl RemoteControlHandle {
         params: RemoteControlPairingStatusParams,
     ) -> io::Result<RemoteControlPairingStatusResponse> {
         let status_code = remote_control_pairing_status_code(&params)?;
-        let mut auth = load_remote_control_auth(&self.auth_manager)
-            .await
-            .map_err(|_| pairing_unavailable_error())?;
+        let mut auth = load_remote_control_auth(&self.auth_manager).await?;
         let app_server_client_name = self.pairing_persistence_key.borrow().clone();
         let app_server_client_name = app_server_client_name.as_deref();
         let mut current_enrollment = self.current_enrollment.lock().await;
@@ -1196,7 +1240,7 @@ impl RemoteControlHandle {
             .await;
             if refresh_result
                 .as_ref()
-                .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+                .is_err_and(enroll::is_missing_remote_app_server)
             {
                 self.load_or_enroll_pairing_server(
                     http_clients,
@@ -1221,11 +1265,11 @@ impl RemoteControlHandle {
             pairing_status_request(),
         )
         .await;
-        let (mut current_enrollment, refreshed_enrollment, mut token_changed) =
-            self.pairing_response_enrollment(&enrollment).await?;
-        enrollment = refreshed_enrollment;
-        let pairing_status_response = match response {
+        let response = match response {
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                let (mut current_enrollment, current, token_changed) =
+                    self.pairing_response_enrollment(&enrollment).await?;
+                enrollment = current;
                 if !token_changed {
                     clear_pairing_server_token(&mut current_enrollment, &mut enrollment)?;
                 }
@@ -1238,23 +1282,21 @@ impl RemoteControlHandle {
                     &mut enrollment,
                 )
                 .await?;
-                let expected = enrollment.clone();
                 drop(current_enrollment);
-                let response = pairing_status_request_with_source(
+                pairing_status_request_with_source(
                     http_clients,
                     &enrollment,
                     pairing_status_request(),
                 )
-                .await;
-                (current_enrollment, enrollment, token_changed) = self.pairing_response_enrollment(&expected).await?;
-                response
+                .await
             }
-            pairing_status_response => pairing_status_response,
+            response => response,
         };
-        if let Err(err) = &pairing_status_response {
-            match err.kind() {
-                io::ErrorKind::NotFound => {
-                    if token_changed { return Err(pairing_unavailable_error()); }
+        if let Err(err) = &response {
+            if enroll::is_missing_remote_app_server(err) {
+                let (mut current_enrollment, _, token_changed) =
+                    self.pairing_response_enrollment(&enrollment).await?;
+                if !token_changed {
                     self.load_or_enroll_pairing_server(
                         http_clients,
                         &mut current_enrollment,
@@ -1265,27 +1307,45 @@ impl RemoteControlHandle {
                         RemoteControlEnrollmentSelection::ReplaceExisting,
                     )
                     .await?;
-                    return Err(pairing_unavailable_error());
                 }
-                io::ErrorKind::PermissionDenied => {
-                    if !token_changed {
-                        clear_pairing_server_token(&mut current_enrollment, &mut enrollment)?;
-                    }
-                    return Err(pairing_unavailable_error());
-                }
-                _ => {}
+                return Err(pairing_unavailable_error());
             }
+            if err.kind() == io::ErrorKind::PermissionDenied {
+                let (mut current_enrollment, mut current, token_changed) =
+                    self.pairing_response_enrollment(&enrollment).await?;
+                if !token_changed {
+                    clear_pairing_server_token(&mut current_enrollment, &mut current)?;
+                }
+                return Err(pairing_unavailable_error());
+            }
+        }
+        self.validate_pairing_response(&enrollment).await?;
+        response
+    }
+
+    async fn validate_pairing_response(&self, expected: &RemoteControlEnrollment) -> io::Result<()> {
+        let current_auth = load_remote_control_auth(&self.auth_manager).await?;
+        if current_auth.account_id != expected.account_id {
+            return Err(pairing_unavailable_error());
         }
         if !self.desired_state_tx.borrow().is_enabled() {
             return Err(Self::pairing_disabled_error());
         }
-        let current_auth = load_remote_control_auth(&self.auth_manager)
-            .await
-            .map_err(|_| pairing_unavailable_error())?;
-        if current_auth.account_id != auth.account_id {
+
+        // No I/O follows this check. A refresh in progress cannot delay a response
+        // for the still-committed server; a committed replacement invalidates it.
+        let committed = self
+            .current_enrollment
+            .enrollment
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !committed
+            .as_ref()
+            .is_some_and(|current| same_remote_control_enrollment(current, expected))
+        {
             return Err(pairing_unavailable_error());
         }
-        pairing_status_response
+        Ok(())
     }
 
     async fn pairing_response_enrollment(
@@ -1406,9 +1466,7 @@ async fn enroll_pairing_server(
                 {
                     return Err(err);
                 }
-                *auth = load_remote_control_auth(auth_manager)
-                    .await
-                    .map_err(|_| pairing_unavailable_error())?;
+                *auth = load_remote_control_auth(auth_manager).await?;
             }
             Err(err) => return Err(err),
         }
@@ -1478,9 +1536,16 @@ async fn refresh_pairing_enrollment(
                     )
                     .await;
                 }
-                Ok(_) | Err(_) => {
+                Ok(_) => {
                     enrollment.clear_server_token();
                     refresh_result = Err(pairing_unavailable_error());
+                    break;
+                }
+                Err(err) => {
+                    if err.kind() != io::ErrorKind::WouldBlock {
+                        enrollment.clear_server_token();
+                    }
+                    refresh_result = Err(err);
                     break;
                 }
             }
@@ -1636,18 +1701,12 @@ pub async fn start_remote_control(
             }),
         );
     }
-    let desired_state =
-        if policy != RemoteControlPolicy::Allowed || !state_db_available {
-            RemoteControlDesiredState::Disabled
-        } else {
-            match startup_mode {
-                RemoteControlStartupMode::ResolvePersisted => RemoteControlDesiredState::Unknown,
-                RemoteControlStartupMode::DisabledEphemeral => RemoteControlDesiredState::Disabled,
-                RemoteControlStartupMode::EnabledEphemeral => RemoteControlDesiredState::Enabled {
-                    persistence_preference: None,
-                },
-            }
-        };
+    let desired_state = match (state_db_available, policy, startup_mode) {
+        (false, _, _) | (_, _, RemoteControlStartupMode::DisabledEphemeral)
+        | (_, RemoteControlPolicy::DisabledByRequirements, _) => RemoteControlDesiredState::Disabled,
+        (_, RemoteControlPolicy::Unresolved, mode) => RemoteControlDesiredState::DeferredStartup(mode),
+        (_, RemoteControlPolicy::Allowed, mode) => RemoteControlDesiredState::from_startup_mode(mode),
+    };
     let initial_enabled = desired_state.is_enabled();
     if requested_initial_enabled && !state_db_available {
         warn!("remote control disabled because sqlite state db is unavailable");
@@ -1753,7 +1812,13 @@ pub async fn start_remote_control(
                             })
                             .unwrap_or(false);
                         if !same_identity {
-                            policy_desired_state_tx.send_replace(RemoteControlDesiredState::Disabled);
+                            policy_desired_state_tx.send_if_modified(|state| {
+                                if matches!(*state, RemoteControlDesiredState::DeferredStartup(_) | RemoteControlDesiredState::Disabled) {
+                                    return false;
+                                }
+                                *state = RemoteControlDesiredState::Disabled;
+                                true
+                            });
                         }
                     }
                 }

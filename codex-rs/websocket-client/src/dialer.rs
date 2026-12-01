@@ -14,6 +14,7 @@ use codex_http_client::OutboundProxyRoute;
 use codex_http_client::TransportIntervalObservation;
 use codex_http_client::TransportIntervalObserver;
 use codex_http_client::current_transport_interval_observer;
+use codex_http_client::proxy_bypasses_url;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use rustls::ClientConfig;
@@ -252,7 +253,7 @@ async fn connect_route(
                 OutboundProxyRoute::Direct => true,
                 OutboundProxyRoute::Proxy { no_proxy, .. } => no_proxy
                     .as_deref()
-                    .is_some_and(|bypass| no_proxy_matches(bypass, request.uri())),
+                    .is_some_and(|bypass| proxy_bypasses_url(bypass, &request.uri().to_string())),
                 OutboundProxyRoute::Fallback { .. } | OutboundProxyRoute::TransportDefault => false,
             };
             if !direct {
@@ -312,11 +313,13 @@ async fn connect_route(
     // TCP, CONNECT and destination TLS have all succeeded before leaving the
     // candidate loop. Send the HTTP upgrade exactly once; never fail over on
     // an authorization/policy rejection or an ambiguous upgrade write.
-    let (stream, response) = client_async_with_config(
-        request,
-        stream,
-        Some(config),
-    ).await?;
+    let (stream, response) = observe_dial_interval(
+        observer.as_ref(),
+        "websocket_upgrade",
+        "websocket_http_upgrade",
+        client_async_with_config(request, stream, Some(config)),
+    )
+    .await?;
     Ok((stream, response))
 }
 
@@ -331,7 +334,7 @@ async fn connect_routed_stream(
         OutboundProxyRoute::Direct => None,
         OutboundProxyRoute::Proxy { url, no_proxy } => {
             let bypass = no_proxy.as_deref().is_some_and(|no_proxy| {
-                no_proxy_matches(no_proxy, request.uri())
+                proxy_bypasses_url(no_proxy, &request.uri().to_string())
             });
             (!bypass).then_some(url)
         }
@@ -369,7 +372,13 @@ async fn connect_routed_stream(
             } else {
                 Box::new(stream)
             };
-            connect_via_proxy(stream, &proxy.config, host, port).await?
+            observe_dial_interval(
+                observer,
+                "proxy_connect",
+                "websocket_proxy_tunnel",
+                connect_via_proxy(stream, &proxy.config, host, port),
+            )
+            .await?
         }
     };
 
@@ -396,55 +405,6 @@ fn redact_proxy_config_error(error: WebSocketError) -> WebSocketError {
         WebSocketError::Url(UrlError::InvalidProxyConfig(_)) => invalid_proxy_config(),
         error => error,
     }
-}
-
-// Apply the pinned Tungstenite host/suffix/port semantics to the resolved
-// snapshot. Its private matcher cannot be reused without rereading the environment,
-// and the system-proxy matcher intentionally supports broader bypass patterns.
-fn no_proxy_matches(no_proxy: &str, uri: &tokio_tungstenite::tungstenite::http::Uri) -> bool {
-    let Some(host) = uri.host() else { return false };
-    let host = host
-        .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-        .unwrap_or(host);
-    let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("wss") { 443 } else { 80 });
-    let no_proxy = no_proxy.trim();
-    if no_proxy == "*" {
-        return true;
-    }
-    no_proxy.split(',').map(str::trim).any(|entry| {
-        if entry.is_empty() {
-            return false;
-        }
-        let (entry_host, entry_port) = if entry.starts_with('[') {
-            if let Some(close) = entry.find(']') {
-                let host = &entry[..=close];
-                let remainder = &entry[close + 1..];
-                (host, remainder.strip_prefix(':').and_then(|port| port.parse::<u16>().ok()))
-            } else {
-                (entry, None)
-            }
-        } else if entry.matches(':').count() == 1 {
-            entry.rsplit_once(':').map_or((entry, None), |(host, port)| {
-                (host, port.parse::<u16>().ok())
-            })
-        } else {
-            (entry, None)
-        };
-        if entry_port.is_some_and(|entry_port| entry_port != port) { return false; }
-        let entry_host = entry_host
-            .strip_prefix('[')
-            .and_then(|host| host.strip_suffix(']'))
-            .unwrap_or(entry_host);
-        if host == entry_host {
-            return true;
-        }
-        if let Some(suffix) = entry_host.strip_prefix('.') {
-            host == suffix || host.ends_with(&format!(".{suffix}"))
-        } else {
-            host.ends_with(&format!(".{entry_host}"))
-        }
-    })
 }
 
 /// `ProxyConfig` keeps the URI brackets around an IPv6 literal, which rustls rejects as a name.

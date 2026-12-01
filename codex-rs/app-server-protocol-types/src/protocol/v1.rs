@@ -62,13 +62,17 @@ pub struct InitializeCapabilities {
     pub file_change_effects: bool,
     /// Opt into a replacement connection when the server retires this stdio
     /// connection because its output backlog cannot be admitted. The server then
-    /// writes one `transport/stdioConnectionRetired` notification and serves a
-    /// new connection on the same pipes, which must `initialize` again. Without
-    /// it the retired connection only closes. Ignored on other transports.
+    /// writes one `transport/stdioConnectionRetired` control frame (see
+    /// `StdioConnectionRetiredNotification`). Parse it before application
+    /// notifications, discard any interrupted line, and `initialize` again on
+    /// the same pipes. Without opt-in the connection only closes. Ignored on
+    /// other transports.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stdio_reattach: bool,
-    /// Exact notification method names that should be suppressed for this
-    /// connection (for example `thread/started`).
+    /// App-server notification method names to suppress for this connection
+    /// (for example `thread/started`). Matching is exact and case-sensitive.
+    /// Unrecognized names do not suppress any notification; the server logs
+    /// their positions. Transport control frames are negotiated separately.
     #[ts(optional = nullable)]
     pub opt_out_notification_methods: Option<Vec<String>>,
 }
@@ -101,17 +105,84 @@ pub struct InitializeResponse {
     pub local_watermark: Option<ServerLocalWatermark>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(untagged)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, TS)]
+#[serde(from = "ConversationSummarySelector")]
+#[ts(as = "ConversationSummarySelector")]
 pub enum GetConversationSummaryParams {
+    #[serde(untagged)]
     RolloutPath {
         #[serde(rename = "rolloutPath")]
         rollout_path: PathBuf,
     },
+    #[serde(untagged)]
     ThreadId {
         #[serde(rename = "conversationId")]
         conversation_id: ThreadId,
     },
+}
+
+// Reject only the other selector, even when it is explicitly null. Unrelated
+// extension fields remain accepted and the public Rust variants stay unchanged.
+#[derive(Deserialize, JsonSchema, TS)]
+#[serde(untagged, rename_all_fields = "camelCase")]
+enum ConversationSummarySelector {
+    RolloutPath {
+        rollout_path: PathBuf,
+        #[serde(
+            rename = "conversationId",
+            default,
+            deserialize_with = "reject_summary_selector"
+        )]
+        #[schemars(schema_with = "absent_summary_selector_schema")]
+        #[ts(optional, type = "never")]
+        _conversation_id: Option<()>,
+    },
+    ThreadId {
+        conversation_id: ThreadId,
+        #[serde(
+            rename = "rolloutPath",
+            default,
+            deserialize_with = "reject_summary_selector"
+        )]
+        #[schemars(schema_with = "absent_summary_selector_schema")]
+        #[ts(optional, type = "never")]
+        _rollout_path: Option<()>,
+    },
+}
+
+fn reject_summary_selector<'de, D: serde::Deserializer<'de>>(
+    _deserializer: D,
+) -> Result<Option<()>, D::Error> {
+    Err(serde::de::Error::custom("expected exactly one conversation selector"))
+}
+
+fn absent_summary_selector_schema(
+    _generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    schemars::schema::Schema::Bool(false)
+}
+
+impl From<ConversationSummarySelector> for GetConversationSummaryParams {
+    fn from(selector: ConversationSummarySelector) -> Self {
+        match selector {
+            ConversationSummarySelector::RolloutPath { rollout_path, .. } => {
+                Self::RolloutPath { rollout_path }
+            }
+            ConversationSummarySelector::ThreadId { conversation_id, .. } => {
+                Self::ThreadId { conversation_id }
+            }
+        }
+    }
+}
+
+impl JsonSchema for GetConversationSummaryParams {
+    fn schema_name() -> String {
+        "GetConversationSummaryParams".to_owned()
+    }
+
+    fn json_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+        ConversationSummarySelector::json_schema(generator)
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, JsonSchema, TS)]
@@ -166,15 +237,25 @@ pub struct ApplyPatchApprovalParams {
     pub file_changes: HashMap<PathBuf, FileChange>,
     /// Optional explanatory reason (e.g. request for extra write access).
     pub reason: Option<String>,
-    /// When set, the agent is asking the user to allow writes under this root
-    /// for the remainder of the session (unclear if this is honored today).
+    /// Legacy hint retained for compatibility. Approving a patch does not
+    /// grant directory-wide write access under this root.
     pub grant_root: Option<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ApplyPatchApprovalResponse {
-    pub decision: ReviewDecision,
+    pub decision: ApplyPatchApprovalDecision,
+}
+
+/// Legacy file-change decisions. Command and network policy amendments do not apply.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ApplyPatchApprovalDecision {
+    Approved,
+    ApprovedForSession,
+    Denied,
+    Abort,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]

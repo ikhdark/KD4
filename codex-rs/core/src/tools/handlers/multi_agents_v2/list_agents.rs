@@ -5,6 +5,24 @@ use codex_tools::ToolSpec;
 use serde_json::json;
 use std::sync::Arc;
 
+// Bound repeated report bodies while keeping membership and structural status inline.
+const INLINE_AGENT_REPORT_BUDGET_BYTES: usize = 32 * 1024;
+
+struct ReportBudget(usize);
+
+impl std::io::Write for ReportBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.checked_sub(bytes.len()).ok_or_else(|| {
+            std::io::Error::other("inline agent report budget exceeded")
+        })?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(crate) struct Handler;
 
 impl ToolExecutor<ToolInvocation> for Handler {
@@ -159,7 +177,10 @@ impl Handler {
             completed_report_recovery: None,
             report_retrieval,
         };
-        if args.status_only && let Some(reports) = result.completed_report_snapshot() {
+        let over_report_budget = result.reports_exceed_inline_budget(args.status_only);
+        if (args.status_only || over_report_budget)
+            && let Some(reports) = result.report_snapshot(over_report_budget)
+        {
             // Retain the exact omitted bodies, not a later current-state reread.
             // The existing snapshot owner protects and registers the recovery
             // before any completed payload is removed from this response.
@@ -172,7 +193,7 @@ impl Handler {
                     && artifact.retained_bytes == canonical.exact_bytes
                     && artifact.unavailable_ranges.is_empty()
             }) {
-                result.omit_completed_reports();
+                result.omit_reports(over_report_budget);
                 result.completed_report_recovery = Some(json!({
                     "tool": "read_tool_output",
                     "arguments": {
@@ -186,7 +207,7 @@ impl Handler {
                 // Fail open with complete reports rather than hide content
                 // behind an incomplete or unprotected recovery artifact.
                 result.task_text_recovery.get_or_insert_with(String::new)
-                    .push_str(&format!(" Status-only report retention failed; completed reports remain inline: {}", artifact.error.as_deref().unwrap_or("incomplete snapshot")));
+                    .push_str(&format!(" Report retention failed; full reports remain inline: {}", artifact.error.as_deref().unwrap_or("incomplete snapshot")));
             }
         }
         result.apply_view(&args, &session.thread_id.to_string())?;
@@ -237,6 +258,16 @@ enum ListedAgentStatus {
     StatusOnly(CompletedAgentStatus),
 }
 
+impl ListedAgentStatus {
+    fn has_completed_report(&self) -> bool {
+        matches!(self, Self::Full(AgentStatus::Completed(_) | AgentStatus::CompletedWithSurface { .. }))
+    }
+
+    fn has_failure_report(&self) -> bool {
+        matches!(self, Self::Full(AgentStatus::Errored(_) | AgentStatus::Stopped { .. }))
+    }
+}
+
 #[derive(Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum CompletedAgentStatus {
@@ -265,7 +296,7 @@ impl ListAgentsResult {
                 agent.last_task_message = None;
             }
             let failure = self.task_text_recovery.take().unwrap_or_default();
-            self.task_text_recovery = Some(format!("Call the advertised list_agents entrypoint with compact:false, status_only:false, the same path_prefix and no since_revision to retrieve current task messages and completed reports. Use completed_report_recovery for the exact omitted report snapshot. A changed/unknown revision returns a replacement snapshot for the requested view; unchanged:true preserves the prior visible snapshot, including its failures. Hidden report recovery can change independently.{failure}"));
+            self.task_text_recovery = Some(format!("Call the advertised list_agents entrypoint with compact:false, status_only:false, and no since_revision to retrieve current task messages and reports that fit inline. Use completed_report_recovery for the exact omitted report snapshot. A changed/unknown revision returns a replacement snapshot for the requested view; unchanged:true preserves the prior visible snapshot, including its failures. Hidden report recovery can change independently.{failure}"));
         }
         // Hash only the delivered view. Omitted report bytes have their own
         // canonical recovery identity, which is returned even on unchanged
@@ -287,11 +318,20 @@ impl ListAgentsResult {
         Ok(())
     }
 
-    fn completed_report_snapshot(&self) -> Option<JsonValue> {
-        let completed_reports = self.agents.iter().filter(|agent| matches!(
-            &agent.agent_status,
-            ListedAgentStatus::Full(AgentStatus::Completed(_) | AgentStatus::CompletedWithSurface { .. })
-        )).map(|agent| json!({
+    fn reports_exceed_inline_budget(&self, omit_completed: bool) -> bool {
+        let mut budget = ReportBudget(INLINE_AGENT_REPORT_BUDGET_BYTES);
+        self.agents.iter().any(|agent| {
+            let status = &agent.agent_status;
+            (status.has_failure_report() || (!omit_completed && status.has_completed_report()))
+                && serde_json::to_writer(&mut budget, status).is_err()
+        })
+    }
+
+    fn report_snapshot(&self, include_failures: bool) -> Option<JsonValue> {
+        let completed_reports = self.agents.iter().filter(|agent| {
+            agent.agent_status.has_completed_report()
+                || (include_failures && agent.agent_status.has_failure_report())
+        }).map(|agent| json!({
             "agent_name": agent.agent_name,
             "agent_status": agent.agent_status,
         })).collect::<Vec<_>>();
@@ -300,16 +340,26 @@ impl ListAgentsResult {
         }))
     }
 
-    fn omit_completed_reports(&mut self) {
+    fn omit_reports(&mut self, include_failures: bool) {
         for agent in &mut self.agents {
-            // Opt in only: preserve errors and capacity-stop reports, and never
-            // fabricate an empty authoritative surfaced value.
-            let status = match &agent.agent_status {
+            // Keep the exact failure/stop classification; only the report text
+            // moves to immutable recovery. Never invent a surfaced value.
+            let status = match &mut agent.agent_status {
                 ListedAgentStatus::Full(AgentStatus::Completed(_)) => {
                     Some(CompletedAgentStatus::Completed)
                 }
                 ListedAgentStatus::Full(AgentStatus::CompletedWithSurface { .. }) => {
                     Some(CompletedAgentStatus::CompletedWithSurface)
+                }
+                ListedAgentStatus::Full(AgentStatus::Errored(message)) if include_failures => {
+                    *message = "Full error in completed_report_recovery".into();
+                    None
+                }
+                ListedAgentStatus::Full(AgentStatus::Stopped { last_agent_message, .. })
+                    if include_failures =>
+                {
+                    *last_agent_message = None;
+                    None
                 }
                 _ => None,
             };

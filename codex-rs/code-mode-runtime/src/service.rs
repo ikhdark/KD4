@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 
 use codex_code_mode_protocol::CancellationCause;
 use codex_code_mode_protocol::CellId;
@@ -314,6 +315,21 @@ impl runtime::SessionRuntimeDelegate for ProtocolDelegate {
                 cancellation_token,
             )
             .await
+    }
+
+    fn nested_parent_joined(
+        &self,
+        cell_id: &runtime::CellId,
+        runtime_tool_call_id: &str,
+        suspended_at: Instant,
+        resumed_at: Instant,
+    ) {
+        self.delegate.nested_parent_joined(
+            &protocol_cell_id(cell_id),
+            runtime_tool_call_id,
+            suspended_at,
+            resumed_at,
+        );
     }
 
     fn cell_closed(&self, cell_id: &runtime::CellId) {

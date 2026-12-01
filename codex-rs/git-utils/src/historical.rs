@@ -4,6 +4,51 @@ use std::process::Command;
 use crate::operations::GitCommandControl;
 use crate::operations::run_git_output_with_input;
 
+/// Caller-selected working directories must not inherit repository routing.
+/// Explicit index overrides are applied only after these names are removed.
+pub(crate) const GIT_ROUTING_ENV: &[&str] = &[
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_DIR",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_GRAFT_FILE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_NAMESPACE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_WORK_TREE",
+];
+
+/// Remove exactly one Git record delimiter, not whitespace in the pathname.
+pub(crate) fn strip_git_line_ending(value: &str) -> &str {
+    let Some(line) = value.strip_suffix('\n') else {
+        return value;
+    };
+    #[cfg(windows)]
+    return line.strip_suffix('\r').unwrap_or(line);
+    #[cfg(not(windows))]
+    return line;
+}
+
+pub(crate) fn git_diagnostic(bytes: &[u8]) -> String {
+    const LIMIT: usize = 2048;
+    let truncated = bytes.len() > LIMIT;
+    let text = String::from_utf8_lossy(&bytes[..bytes.len().min(LIMIT)]);
+    let text = text.trim();
+    if truncated {
+        format!("{text} … (Git diagnostic truncated)")
+    } else {
+        text.to_string()
+    }
+}
+
 pub(crate) struct ReadCancellation(pub(crate) GitCommandControl);
 
 impl Drop for ReadCancellation {
@@ -12,8 +57,50 @@ impl Drop for ReadCancellation {
     }
 }
 
+const READ_TIMEOUT: &str = "Git read exceeded its 30-second deadline; no repository writes were requested";
+
+fn git_read_control_error(error: std::io::Error) -> String {
+    match error.kind() {
+        std::io::ErrorKind::Interrupted => {
+            "Git read cancelled; no repository writes were requested".to_string()
+        }
+        std::io::ErrorKind::TimedOut => READ_TIMEOUT.to_string(),
+        _ => error.to_string(),
+    }
+}
+
+/// Apply the operation deadline to queue admission as well as running Git.
+/// A dropped future aborts queued work and signals cancellation if it already started.
+pub(crate) async fn spawn_git_read<T: Send + 'static>(
+    run: impl FnOnce(&GitCommandControl) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+    impl<T> Drop for AbortOnDrop<T> {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    let control = GitCommandControl::new();
+    let deadline = tokio::time::Instant::from_std(control.deadline());
+    let _cancellation = ReadCancellation(control.clone());
+    let mut task = AbortOnDrop(tokio::task::spawn_blocking(move || {
+        control.check().map_err(git_read_control_error)?;
+        let output = run(&control)?;
+        control.check().map_err(git_read_control_error)?;
+        Ok(output)
+    }));
+    tokio::time::timeout_at(deadline, &mut task.0)
+        .await
+        .map_err(|_| READ_TIMEOUT.to_string())?
+        .map_err(|error| error.to_string())?
+}
+
 pub(crate) fn relative_git_path(path: &str) -> Result<String, String> {
+    #[cfg(windows)]
     let path = path.replace('\\', "/");
+    #[cfg(not(windows))]
+    let path = path.to_string();
     if path.is_empty()
         || path.contains(['\0', ':', '\n', '\r'])
         || path.split('/').any(|part| matches!(part, "" | "." | ".."))
@@ -56,7 +143,7 @@ fn read_git_bytes(
 ) -> Result<Vec<u8>, String> {
     let output = read_git_command(dir, args, limit, control)?;
     if !output.status.success() {
-        return Err(format!("Git read failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
+        return Err(format!("Git read failed: {}", git_diagnostic(&output.stderr)));
     }
     Ok(output.stdout)
 }
@@ -73,7 +160,7 @@ pub(crate) fn read_git_command(
 
 /// `index` replaces the live index (GIT_INDEX_FILE) for commands that would
 /// otherwise write refreshed stat data back to it. `config` keys are passed
-/// verbatim after inherited GIT_CONFIG_KEY_n entries: `-c` splits at the first
+/// verbatim in a fresh GIT_CONFIG_KEY_n frame: `-c` splits at the first
 /// `=`, which repository-named keys may contain (filter driver `x=y`).
 pub(crate) fn read_git_command_with(
     dir: &std::path::Path,
@@ -96,6 +183,9 @@ pub(crate) fn read_git_command_with_input(
     input: Option<&[u8]>,
 ) -> Result<std::process::Output, String> {
     let mut command = Command::new(crate::git_executable());
+    for &name in GIT_ROUTING_ENV {
+        command.env_remove(name);
+    }
     command
         .current_dir(dir)
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -108,16 +198,12 @@ pub(crate) fn read_git_command_with_input(
         command.env("GIT_INDEX_FILE", index);
     }
     if !config.is_empty() {
-        let inherited = std::env::var("GIT_CONFIG_COUNT")
-            .ok()
-            .and_then(|count| count.parse::<u32>().ok())
-            .map_or(0, |count| count as usize);
-        for (slot, (key, value)) in (inherited..).zip(config) {
+        for (slot, (key, value)) in config.iter().enumerate() {
             command
                 .env(format!("GIT_CONFIG_KEY_{slot}"), key)
                 .env(format!("GIT_CONFIG_VALUE_{slot}"), value);
         }
-        command.env("GIT_CONFIG_COUNT", (inherited + config.len()).to_string());
+        command.env("GIT_CONFIG_COUNT", config.len().to_string());
     }
     // No safe.directory override: a repository Git does not trust (e.g. a
     // C:\.git another user planted above cwd) is refused below. Every entry
@@ -125,22 +211,12 @@ pub(crate) fn read_git_command_with_input(
     // hash-object and diff would silently fall back to non-repository mode.
     command.args(args);
     // The shared owner's cancel/timeout text describes working-file writes.
-    let output = run_git_output_with_input(command, limit, control, input).map_err(|error| {
-        match error.kind() {
-            std::io::ErrorKind::Interrupted => {
-                "Git read cancelled; no repository writes were requested".to_string()
-            }
-            std::io::ErrorKind::TimedOut => {
-                "Git read exceeded its 30-second deadline; no repository writes were requested"
-                    .to_string()
-            }
-            _ => error.to_string(),
-        }
-    })?;
+    let output = run_git_output_with_input(command, limit, control, input)
+        .map_err(git_read_control_error)?;
     if crate::info::is_dubious_ownership_stderr(output.status.success(), &output.stderr) {
         return Err(format!(
             "Git refused this repository: it is not trusted by Git's safe.directory (dubious ownership), and Git reads never override that. Only the user should add a safe.directory exception, after confirming they trust its owner. Git: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            git_diagnostic(&output.stderr)
         ));
     }
     Ok(output)
@@ -152,11 +228,25 @@ pub(crate) fn disabled_filter_config(
     root: &std::path::Path,
     control: &GitCommandControl,
 ) -> Result<Vec<(String, &'static str)>, String> {
-    let config = read_git(root, &["config", "--null", "--list"], 1024 * 1024, control)?;
-    Ok(config
+    let output = read_git_command(
+        root,
+        &["config", "--null", "--name-only", "--get-regexp", r"^filter\..*\.(clean|process|required)$"],
+        1024 * 1024,
+        control,
+    )?;
+    if output.status.code() == Some(1) && output.stdout.is_empty() && output.stderr.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !output.status.success() {
+        return Err(format!("cannot discover Git filters: {}", git_diagnostic(&output.stderr)));
+    }
+    let keys = String::from_utf8(output.stdout).map_err(|_| "Git filter keys must be UTF-8")?;
+    if !keys.is_empty() && !keys.ends_with('\0') {
+        return Err("Git filter key list is not NUL-terminated".into());
+    }
+    Ok(keys
         .split_terminator('\0')
-        .filter_map(|entry| {
-            let key = entry.split('\n').next().unwrap_or("");
+        .filter_map(|key| {
             let lower = key.to_ascii_lowercase();
             let value = if lower.ends_with(".required") {
                 "false"
@@ -204,29 +294,26 @@ pub async fn read_historical_file(
     revision: String,
     max_bytes: usize,
 ) -> Result<HistoricalFile, String> {
-    let control = GitCommandControl::new();
-    let _cancellation = ReadCancellation(control.clone());
-    tokio::task::spawn_blocking(move || {
+    spawn_git_read(move |control| {
         let path = relative_git_path(&path)?;
         let run = |dir: &std::path::Path, args: &[&str], limit: usize| -> Result<String, String> {
-            read_git(dir, args, limit, &control)
+            read_git(dir, args, limit, control)
         };
         let root = run(&cwd, &["rev-parse", "--show-toplevel"], 32 * 1024)?;
-        let repository_root = PathBuf::from(root.trim_end_matches(['\r', '\n']));
-        let commit_oid = resolve_read_revision(&repository_root, &revision, &control)?;
+        let repository_root = PathBuf::from(strip_git_line_ending(&root));
+        let commit_oid = resolve_read_revision(&repository_root, &revision, control)?;
         let entry = run(&repository_root, &[
-            "--literal-pathspecs", "ls-tree", "-z", &commit_oid, "--", &path,
+            "--literal-pathspecs", "ls-tree", "-l", "-z", &commit_oid, "--", &path,
         ], 32 * 1024)?;
         let Some((header, name)) = entry.strip_suffix('\0').and_then(|entry| entry.split_once('\t')) else {
             return Err("path is missing at the resolved commit".into());
         };
-        let fields = header.split(' ').collect::<Vec<_>>();
-        if name != path || fields.len() != 3 || !matches!(fields[0], "100644" | "100755") || fields[1] != "blob" || !valid_oid(fields[2]) {
+        let fields = header.split_ascii_whitespace().collect::<Vec<_>>();
+        if name != path || fields.len() != 4 || !matches!(fields[0], "100644" | "100755") || fields[1] != "blob" || !valid_oid(fields[2]) {
             return Err("historical read requires one regular file, not a tree, symlink or submodule".into());
         }
         let blob_oid = fields[2].to_string();
-        let size = run(&repository_root, &["cat-file", "-s", &blob_oid], 1024)?
-            .trim().parse::<usize>().map_err(|_| "invalid Git blob size")?;
+        let size = fields[3].parse::<usize>().map_err(|_| "invalid Git blob size")?;
         if size > max_bytes {
             return Err(format!("historical blob exceeds the {max_bytes}-byte read limit"));
         }
@@ -235,5 +322,5 @@ pub async fn read_historical_file(
             return Err("Git blob size changed during capture".into());
         }
         Ok(HistoricalFile { repository_root, path, commit_oid, blob_oid, contents })
-    }).await.map_err(|error| error.to_string())?
+    }).await
 }

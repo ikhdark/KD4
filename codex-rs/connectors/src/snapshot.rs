@@ -4,9 +4,10 @@ use std::collections::HashSet;
 use codex_plugin::AppConnectorId;
 use codex_plugin::AppDeclaration;
 use codex_plugin::PluginCapabilitySummary;
+use indexmap::IndexSet;
 
 /// Connector declarations contributed by one plugin package.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PluginConnectorSource {
     plugin_id: String,
     plugin_display_name: String,
@@ -77,11 +78,14 @@ pub struct ConnectorSnapshot {
 }
 
 impl ConnectorSnapshot {
-    /// Builds a connector snapshot from package-scoped declarations.
+    /// Builds a connector snapshot from package-scoped declarations, keeping the first
+    /// occurrence of each identical contribution in source order.
     pub fn from_plugin_sources(sources: impl IntoIterator<Item = PluginConnectorSource>) -> Self {
         let sources = sources
             .into_iter()
             .filter(|source| !source.connector_ids().is_empty())
+            .collect::<IndexSet<_>>()
+            .into_iter()
             .collect::<Vec<_>>();
         let mut connector_ids = Vec::new();
         let mut seen_connector_ids = HashSet::new();

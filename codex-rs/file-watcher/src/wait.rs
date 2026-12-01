@@ -1,6 +1,10 @@
 use std::future::Future;
 use std::io;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio::time::sleep_until;
 
@@ -9,6 +13,7 @@ use crate::FileWatcherSubscriber;
 use crate::Receiver;
 use crate::WatchPath;
 use crate::WatchRegistration;
+use crate::check_registration_active;
 
 /// A wait only succeeds when its state check returns true, never on an event.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -25,6 +30,20 @@ pub struct Subscription {
     receiver: Receiver,
 }
 
+struct SubscriptionSetup {
+    abandoned: Arc<AtomicBool>,
+    job: JoinHandle<io::Result<Subscription>>,
+}
+
+impl Drop for SubscriptionSetup {
+    fn drop(&mut self) {
+        self.abandoned.store(true, Ordering::Release);
+        // Prevent a queued blocking job from ever running. A job already
+        // entered will instead observe the flag and unwind its RAII handles.
+        self.job.abort();
+    }
+}
+
 impl Subscription {
     /// Install coverage before capturing a baseline. Events received during
     /// capture remain queued. This grants no filesystem read authority and
@@ -36,18 +55,24 @@ impl Subscription {
                 "file subscriptions require nonempty absolute watch paths",
             ));
         }
-        tokio::task::spawn_blocking(move || {
-            let watcher = FileWatcher::shared().map_err(io::Error::other)?;
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let setup_abandoned = Arc::clone(&abandoned);
+        let job = tokio::task::spawn_blocking(move || {
+            let watcher = FileWatcher::shared_until_abandoned(Some(&setup_abandoned))
+                .map_err(io::Error::other)?;
+            check_registration_active(Some(&setup_abandoned)).map_err(io::Error::other)?;
             let (subscriber, receiver) = watcher.add_subscriber();
-            let mut subscription = Self {
-                handles: Some((WatchRegistration::default(), subscriber)),
+            let registration = subscriber
+                .register_paths_until_abandoned(paths, Some(&setup_abandoned))
+                .map_err(io::Error::other)?;
+            check_registration_active(Some(&setup_abandoned)).map_err(io::Error::other)?;
+            Ok(Self {
+                handles: Some((registration, subscriber)),
                 receiver,
-            };
-            let (registration, subscriber) = subscription.handles.as_mut()
-                .ok_or_else(|| io::Error::other("file subscription lost its handles"))?;
-            *registration = subscriber.register_paths(paths).map_err(io::Error::other)?;
-            Ok(subscription)
-        }).await.map_err(io::Error::other)?
+            })
+        });
+        let mut setup = SubscriptionSetup { abandoned, job };
+        (&mut setup.job).await.map_err(io::Error::other)?
     }
 
     /// A notification is only a reason to recheck authoritative state. In

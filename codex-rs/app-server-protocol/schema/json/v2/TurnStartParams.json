@@ -929,7 +929,12 @@
       ]
     },
     "outputSchema": {
-      "description": "Optional JSON Schema used to constrain the final assistant message for this turn."
+      "additionalProperties": true,
+      "description": "Optional JSON Schema object used to constrain the final assistant message for this turn. Omit it or set it to null to leave the answer unconstrained.",
+      "type": [
+        "object",
+        "null"
+      ]
     },
     "permissionProfile": {
       "anyOf": [

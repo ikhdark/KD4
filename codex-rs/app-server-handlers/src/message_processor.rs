@@ -72,6 +72,7 @@ use codex_exec_server::EnvironmentManager;
 use codex_feedback::CodexFeedback;
 use codex_home::CodexHomeUserInstructionsProvider;
 use codex_login::AuthManager;
+use codex_protocol::ThreadId;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::W3cTraceContext;
 use codex_rollout::StateDbHandle;
@@ -123,6 +124,7 @@ struct InitializedClientMetadata {
     rpc_gate: Arc<ConnectionRpcGate>,
     turn_start_cancellation: Option<CancellationToken>,
     mobile_observation_id: Option<String>,
+    prepared_thread_id: Option<ThreadId>,
 }
 
 fn deserialize_client_request(request: JSONRPCRequest) -> Result<ClientRequest, JSONRPCErrorError> {
@@ -659,10 +661,7 @@ impl MessageProcessor {
                         connection_id,
                         request_id: request.id,
                     },
-                    overloaded_error(
-                        OverloadReason::SerializedRequestQueue,
-                        "control envelope exceeds the 64 KiB limit; request not admitted",
-                    ),
+                    invalid_request("control envelope exceeds the 64 KiB limit; request not admitted"),
                 )
                 .await;
             return;
@@ -759,10 +758,7 @@ impl MessageProcessor {
                         connection_id,
                         request_id: request.id().clone(),
                     },
-                    overloaded_error(
-                        OverloadReason::SerializedRequestQueue,
-                        "control envelope exceeds the 64 KiB limit; request not admitted",
-                    ),
+                    invalid_request("control envelope exceeds the 64 KiB limit; request not admitted"),
                 )
                 .await;
             return;
@@ -812,23 +808,6 @@ impl MessageProcessor {
         connection_id: ConnectionId,
         notification: JSONRPCNotification,
     ) {
-        // Untrusted diagnostic claims are optional and have no runtime effect.
-        // Do not mix the frontend clock with this process's receipt clock.
-        if notification.method == "diagnostics/clientOutput" {
-            if codex_protocol::timing::observations::enabled()
-                && let Some(params) = notification.params.as_ref()
-                && let Ok(observation) = serde_json::from_value::<
-                    codex_app_server_protocol_types::ClientOutputObservation>(params.clone())
-                && observation.valid() {
-                let _ = codex_protocol::timing::observations::record(
-                    "client_output_acknowledged", &observation.thread_id,
-                    &observation.turn_id, &observation.output_id,
-                    serde_json::json!({"connection_id":connection_id.0,
-                        "source":"client_reported_not_server_verified",
-                        "observation":observation}));
-            }
-            return;
-        }
         let metadata = notification_log_metadata(connection_id, &notification);
         tracing::info!(
             connection_id = ?metadata.connection_id,
@@ -959,9 +938,12 @@ impl MessageProcessor {
             let bytes = serialized_request_bytes_up_to(&codex_request, 64 * 1024);
             let bytes = bytes.saturating_add(request_context.retained_trace_bytes_up_to(
                 (64_usize * 1024).saturating_sub(bytes)));
-            if bytes > 64 * 1024 || !self.outgoing.admit_request_work(&mut request_context, bytes, false).await {
+            if bytes > 64 * 1024 {
+                return Err(invalid_request("initialize exceeds the 64 KiB limit"));
+            }
+            if !self.outgoing.admit_request_work(&mut request_context, bytes, false).await {
                 return Err(overloaded_error(OverloadReason::SerializedRequestQueue,
-                    "initialize exceeds the 64 KiB or outstanding request budget"));
+                    "initialize outstanding request budget exhausted"));
             }
         }
         if let ClientRequest::Initialize { request_id, params } = codex_request {
@@ -1052,10 +1034,15 @@ impl MessageProcessor {
                 max_request_bytes.saturating_sub(estimated_request_bytes),
             ),
         );
-        if !self
-            .outgoing
-            .admit_request_work(&mut request_context, estimated_request_bytes, control)
-            .await
+        // Capacity released by other work cannot make an individually oversized
+        // request fit. Report that separately from temporary admission pressure.
+        let request_byte_limit = if control { 64 * 1024 } else { max_request_bytes };
+        let request_too_large = estimated_request_bytes > request_byte_limit;
+        if request_too_large
+            || !self
+                .outgoing
+                .admit_request_work(&mut request_context, estimated_request_bytes, control)
+                .await
         {
             self.initialize_processor.track_initialized_request(
                 connection_request_id.connection_id,
@@ -1066,6 +1053,13 @@ impl MessageProcessor {
                 connection_request_id.connection_id,
                 connection_request_id.request_id.clone(),
             );
+            if request_too_large {
+                return Err(invalid_request(if control {
+                    "control request exceeds the 64 KiB limit"
+                } else {
+                    "request exceeds the 16 MiB limit"
+                }));
+            }
             return Err(overloaded_error(
                 OverloadReason::SerializedRequestQueue,
                 "outstanding request budget exhausted; wait for accepted requests to finish",
@@ -1098,6 +1092,12 @@ impl MessageProcessor {
             }
             _ => None,
         };
+        let resume_thread_id = match &codex_request {
+            ClientRequest::ThreadResume { params, .. } => {
+                ThreadId::from_string(&params.thread_id).ok()
+            }
+            _ => None,
+        };
         let client_metadata = InitializedClientMetadata {
             app_server_client_name: session.app_server_client_name().map(str::to_string),
             client_version: session.client_version().map(str::to_string),
@@ -1105,6 +1105,7 @@ impl MessageProcessor {
             rpc_gate: Arc::clone(&session.rpc_gate),
             turn_start_cancellation,
             mobile_observation_id: request_context.mobile_observation_id().map(str::to_string),
+            prepared_thread_id: None,
         };
         let admission_error_request_id = connection_request_id.request_id.clone();
         let error_request_id = connection_request_id.clone();
@@ -1133,7 +1134,7 @@ impl MessageProcessor {
             codex_protocol::timing::observations::Span::start(
                 "rpc_queued", "", "", operation, serde_json::Value::Null)
         });
-        let request = QueuedInitializedRequest::new_with_estimated_bytes(
+        let make_request = move |prepared_thread_id| QueuedInitializedRequest::new_with_estimated_bytes(
             rpc_gate,
             estimated_request_bytes,
             async move {
@@ -1151,6 +1152,7 @@ impl MessageProcessor {
                         request_context,
                         InitializedClientMetadata {
                             rpc_gate: handler_rpc_gate,
+                            prepared_thread_id,
                             ..client_metadata
                         },
                     )).catch_unwind() => {
@@ -1177,25 +1179,37 @@ impl MessageProcessor {
             let preparation_rejected_request_id = admission_error_request_id.clone();
             // Resolve concurrently, but publish into per-thread queues in the
             // existing FIFO ticket order. An unresolved path may alias an ID.
-            let resolution = if matches!(&scope,
-                codex_app_server_protocol_types::ClientRequestSerializationScope::ThreadPath { .. })
-            {
-                let resolver = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
-                    RequestSerializationQueueKey::try_from_scope(connection_id, scope),
-                ));
-                futures::future::Either::Left(async move {
-                    resolver.await.map_err(std::io::Error::other).and_then(|result| result)
-                })
-            } else {
-                // Known keys resolve immediately inside their existing FIFO
-                // preparation ticket; only filesystem aliases need a worker.
-                futures::future::Either::Right(
-                    RequestSerializationQueueKey::try_from_scope(connection_id, scope),
-                )
+            let resolution = match scope {
+                codex_app_server_protocol_types::ClientRequestSerializationScope::ThreadPath { path } => {
+                    let processor = Arc::clone(self);
+                    let resolver = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                        processor.thread_processor.prepare_thread_path_identity(
+                            path,
+                            resume_thread_id,
+                        ).await
+                    }));
+                    futures::future::Either::Left(async move {
+                        let thread_id = resolver.await.map_err(|error| {
+                            internal_error(format!("thread request preparation failed: {error}"))
+                        })??;
+                        Ok((
+                            RequestSerializationQueueKey::Thread { thread_id: thread_id.to_string() },
+                            crate::request_serialization::RequestSerializationAccess::Exclusive,
+                            Some(thread_id),
+                        ))
+                    })
+                }
+                scope => futures::future::Either::Right(async move {
+                    RequestSerializationQueueKey::try_from_scope(connection_id, scope)
+                        .await
+                        .map(|(key, access)| (key, access, None))
+                        .map_err(|error| invalid_request(format!(
+                            "thread request preparation failed before dispatch: {error}"
+                        )))
+                }),
             };
             let prepare = async move {
-                let resolved = resolution.await;
-                let (key, access) = match resolved {
+                let (key, access, prepared_thread_id) = match resolution.await {
                     Ok(prepared) => prepared,
                     Err(error) => {
                         preparation_processor
@@ -1211,9 +1225,7 @@ impl MessageProcessor {
                                     connection_id,
                                     request_id: error_id,
                                 },
-                                invalid_request(format!(
-                                    "thread request preparation failed before dispatch: {error}"
-                                )),
+                                error,
                             )
                             .await;
                         return;
@@ -1237,7 +1249,7 @@ impl MessageProcessor {
                 if matches!(
                     preparation_processor
                         .request_serialization_queues
-                        .enqueue(key, access, request)
+                        .enqueue(key, access, make_request(prepared_thread_id))
                         .await,
                     RequestAdmission::Rejected(_)
                 ) {
@@ -1292,7 +1304,7 @@ impl MessageProcessor {
             }
         } else {
             tokio::spawn(async move {
-                request.run().await;
+                make_request(None).run().await;
             });
         }
         Ok(())
@@ -1316,6 +1328,7 @@ impl MessageProcessor {
                 rpc_gate,
                 turn_start_cancellation,
                 mobile_observation_id,
+                prepared_thread_id,
             } = client_metadata;
             let connection_id = connection_request_id.connection_id;
             let request_id = ConnectionRequestId {
@@ -1353,6 +1366,16 @@ impl MessageProcessor {
                     ClientRequest::ExternalAgentConfigImportHistoriesRead { .. } => self
                         .external_agent_config_processor
                         .read_import_histories()
+                        .await
+                        .map(|response| Some(response.into())),
+                    ClientRequest::ExternalAgentConfigImportHistoriesList { params, .. } => self
+                        .external_agent_config_processor
+                        .list_import_histories(params)
+                        .await
+                        .map(|response| Some(response.into())),
+                    ClientRequest::ExternalAgentConfigImportHistoryRead { params, .. } => self
+                        .external_agent_config_processor
+                        .read_import_history(params)
                         .await
                         .map(|response| Some(response.into())),
                     ClientRequest::WindowsSandboxReadiness { .. } => self
@@ -1507,6 +1530,7 @@ impl MessageProcessor {
                             /*supports_openai_form_elicitation*/
                             supports_openai_form_elicitation,
                             mobile_observation_id.as_deref(),
+                            prepared_thread_id,
                         ))
                         .await
                         .map(|()| None)
@@ -1519,6 +1543,7 @@ impl MessageProcessor {
                             client_version.clone(),
                             /*supports_openai_form_elicitation*/
                             supports_openai_form_elicitation,
+                            prepared_thread_id,
                         ))
                         .await
                         .map(|()| None)

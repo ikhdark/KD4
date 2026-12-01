@@ -1,16 +1,36 @@
+use super::command_exec::ExactOutputBase64;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use schemars::JsonSchema;
+use schemars::r#gen::SchemaGenerator;
+use schemars::schema::Schema;
+use schemars::schema::SchemaObject;
 use serde::Deserialize;
 use serde::Serialize;
 use ts_rs::TS;
 
-/// Read a file from the host filesystem.
+/// Read an entire file of up to 10 MiB from the host filesystem.
+/// Use `fs/readFileRange` when only part of a file is needed.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export_to = "v2/")]
 pub struct FsReadFileParams {
-    /// Absolute path to read.
+    /// Absolute path to read. Accepts a native path or a `file:` URI.
+    #[serde(with = "absolute_path_wire")]
+    #[schemars(with = "AbsolutePathBuf")]
+    #[ts(as = "AbsolutePathBuf")]
     pub path: AbsolutePathBuf,
+    /// Refuse a file above this many bytes without returning partial data.
+    /// Defaults to 10 MiB. Zero permits only empty files.
+    /// A size or revision refusal has error data reason `fileReadLimitOrRevisionChanged`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    #[schemars(range(min = 0, max = "FsReadFileParams::MAX_BYTES"))]
+    pub max_bytes: Option<usize>,
+}
+
+impl FsReadFileParams {
+    // Bound both the raw read buffer and the base64-expanded JSON-RPC response.
+    pub const MAX_BYTES: usize = 10 * 1024 * 1024;
 }
 
 /// Base64-encoded file contents returned by `fs/readFile`.
@@ -24,10 +44,13 @@ pub struct FsReadFileResponse {
 
 /// Read a bounded byte range without transferring the rest of a file.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export_to = "v2/")]
 pub struct FsReadFileRangeParams {
-    /// Absolute path to read.
+    /// Absolute path to read. Accepts a native path or a `file:` URI.
+    #[serde(with = "absolute_path_wire")]
+    #[schemars(with = "AbsolutePathBuf")]
+    #[ts(as = "AbsolutePathBuf")]
     pub path: AbsolutePathBuf,
     /// Zero-based starting byte offset.
     #[ts(type = "number")]
@@ -55,13 +78,46 @@ pub struct FsReadFileRangeResponse {
 
 /// Write a file on the host filesystem.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export_to = "v2/")]
 pub struct FsWriteFileParams {
-    /// Absolute path to write.
+    /// Absolute path to write. Accepts a native path or a `file:` URI.
+    #[serde(with = "absolute_path_wire")]
+    #[schemars(with = "AbsolutePathBuf")]
+    #[ts(as = "AbsolutePathBuf")]
     pub path: AbsolutePathBuf,
-    /// File contents encoded as base64. Decoded contents must not exceed 10 MiB.
+    /// File contents encoded as standard padded base64. Decoded contents must not exceed 10 MiB.
+    #[schemars(schema_with = "write_file_data_schema")]
     pub data_base64: String,
+}
+
+impl FsWriteFileParams {
+    pub const MAX_DECODED_BYTES: usize = 10 * 1024 * 1024;
+    pub const MAX_BASE64_BYTES: usize = Self::MAX_DECODED_BYTES.div_ceil(3) * 4;
+}
+
+fn write_file_data_schema(generator: &mut SchemaGenerator) -> Schema {
+    const MAX_BASE64_CHARS: u32 = FsWriteFileParams::MAX_BASE64_BYTES as u32;
+
+    let mut schema = ExactOutputBase64::json_schema(generator).into_object();
+    schema.string().max_length = Some(MAX_BASE64_CHARS);
+
+    // Only strings in the last quartet's length bucket need extra padding.
+    // At 10 MiB the last quartet can encode only one byte, not two or three.
+    let required_padding = match FsWriteFileParams::MAX_DECODED_BYTES % 3 {
+        1 => Some("==$"),
+        2 => Some("=$"),
+        _ => None,
+    };
+    if let Some(pattern) = required_padding {
+        let mut shorter = SchemaObject::default();
+        shorter.string().max_length = Some(MAX_BASE64_CHARS - 4);
+        let mut at_limit = SchemaObject::default();
+        at_limit.string().pattern = Some(pattern.to_owned());
+        schema.subschemas().any_of = Some(vec![shorter.into(), at_limit.into()]);
+    }
+
+    schema.into()
 }
 
 /// Successful response for `fs/writeFile`.
@@ -72,10 +128,13 @@ pub struct FsWriteFileResponse {}
 
 /// Create a directory on the host filesystem.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export_to = "v2/")]
 pub struct FsCreateDirectoryParams {
-    /// Absolute directory path to create.
+    /// Absolute directory path to create. Accepts a native path or a `file:` URI.
+    #[serde(with = "absolute_path_wire")]
+    #[schemars(with = "AbsolutePathBuf")]
+    #[ts(as = "AbsolutePathBuf")]
     pub path: AbsolutePathBuf,
     /// Whether parent directories should also be created. Defaults to `true`.
     #[ts(optional = nullable)]
@@ -90,10 +149,13 @@ pub struct FsCreateDirectoryResponse {}
 
 /// Request metadata for an absolute path.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export_to = "v2/")]
 pub struct FsGetMetadataParams {
-    /// Absolute path to inspect.
+    /// Absolute path to inspect. Accepts a native path or a `file:` URI.
+    #[serde(with = "absolute_path_wire")]
+    #[schemars(with = "AbsolutePathBuf")]
+    #[ts(as = "AbsolutePathBuf")]
     pub path: AbsolutePathBuf,
 }
 
@@ -121,11 +183,39 @@ pub struct FsGetMetadataResponse {
 
 /// List direct child names for a directory.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export_to = "v2/")]
 pub struct FsReadDirectoryParams {
-    /// Absolute directory path to read.
+    /// Absolute directory path to read. Accepts a native path or a `file:` URI.
+    #[serde(with = "absolute_path_wire")]
+    #[schemars(with = "AbsolutePathBuf")]
+    #[ts(as = "AbsolutePathBuf")]
     pub path: AbsolutePathBuf,
+    /// Set to an object (including `{}`) to opt into lexicographic pages.
+    /// Omit or set to null for a non-paged listing; exceeding the response budget returns an error.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub pagination: Option<FsReadDirectoryPageParams>,
+}
+
+/// Options for one opt-in directory page.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export_to = "v2/")]
+pub struct FsReadDirectoryPageParams {
+    /// Maximum names considered per page, from 1 through 1024; defaults to 256.
+    /// A name-byte budget and unavailable entries may reduce the returned count.
+    /// Names that cannot be represented as UTF-8 are not listed.
+    /// The server may enumerate all direct children to select the next page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    #[schemars(range(min = 1, max = 1024))]
+    pub limit: Option<u32>,
+    /// Opaque cursor from the previous page of this exact path on this server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    #[schemars(length(min = 1, max = 6144))]
+    pub cursor: Option<String>,
 }
 
 /// A directory entry returned by `fs/readDirectory`.
@@ -147,15 +237,40 @@ pub struct FsReadDirectoryEntry {
 #[ts(export_to = "v2/")]
 pub struct FsReadDirectoryResponse {
     /// Direct child entries in the requested directory.
+    #[schemars(length(max = "FsReadDirectoryResponse::MAX_ENTRIES"))]
     pub entries: Vec<FsReadDirectoryEntry>,
+    /// Present only when the server applied opt-in pagination.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pagination: Option<FsReadDirectoryPageInfo>,
+}
+
+impl FsReadDirectoryResponse {
+    pub const MAX_ENTRIES: usize = 10_000;
+}
+
+/// Pages are live reads, not a snapshot: additions before the cursor can be
+/// missed, and other entries can change. Retrying the same cursor and limit on
+/// an unchanged directory repeats the same range. Cursors expire on restart.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct FsReadDirectoryPageInfo {
+    /// Continue until this is absent, even if the current page has no entries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub next_cursor: Option<String>,
 }
 
 /// Remove a file or directory tree from the host filesystem.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export_to = "v2/")]
 pub struct FsRemoveParams {
-    /// Absolute path to remove.
+    /// Absolute path to remove. Accepts a native path or a `file:` URI.
+    #[serde(with = "absolute_path_wire")]
+    #[schemars(with = "AbsolutePathBuf")]
+    #[ts(as = "AbsolutePathBuf")]
     pub path: AbsolutePathBuf,
     /// Whether directory removal should recurse. Defaults to `true`.
     #[ts(optional = nullable)]
@@ -173,12 +288,18 @@ pub struct FsRemoveResponse {}
 
 /// Copy a file or directory tree on the host filesystem.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export_to = "v2/")]
 pub struct FsCopyParams {
-    /// Absolute source path.
+    /// Absolute source path. Accepts a native path or a `file:` URI.
+    #[serde(with = "absolute_path_wire")]
+    #[schemars(with = "AbsolutePathBuf")]
+    #[ts(as = "AbsolutePathBuf")]
     pub source_path: AbsolutePathBuf,
-    /// Absolute destination path.
+    /// Absolute destination path. Accepts a native path or a `file:` URI.
+    #[serde(with = "absolute_path_wire")]
+    #[schemars(with = "AbsolutePathBuf")]
+    #[ts(as = "AbsolutePathBuf")]
     pub destination_path: AbsolutePathBuf,
     /// Required for directory copies; ignored for file copies.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -193,12 +314,15 @@ pub struct FsCopyResponse {}
 
 /// Start filesystem watch notifications for an absolute path.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export_to = "v2/")]
 pub struct FsWatchParams {
     /// Connection-scoped watch identifier used for `fs/unwatch` and `fs/changed`.
     pub watch_id: String,
-    /// Absolute file or directory path to watch.
+    /// Absolute file or directory path to watch. Accepts a native path or a `file:` URI.
+    #[serde(with = "absolute_path_wire")]
+    #[schemars(with = "AbsolutePathBuf")]
+    #[ts(as = "AbsolutePathBuf")]
     pub path: AbsolutePathBuf,
 }
 
@@ -207,13 +331,16 @@ pub struct FsWatchParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct FsWatchResponse {
-    /// Canonicalized path associated with the watch.
+    /// Canonicalized path associated with the watch. Non-Unicode paths use `file:` URIs.
+    #[serde(with = "absolute_path_wire")]
+    #[schemars(with = "AbsolutePathBuf")]
+    #[ts(as = "AbsolutePathBuf")]
     pub path: AbsolutePathBuf,
 }
 
 /// Stop filesystem watch notifications for a prior `fs/watch`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export_to = "v2/")]
 pub struct FsUnwatchParams {
     /// Watch identifier previously provided to `fs/watch`.
@@ -233,6 +360,91 @@ pub struct FsUnwatchResponse {}
 pub struct FsChangedNotification {
     /// Watch identifier previously provided to `fs/watch`.
     pub watch_id: String,
-    /// File or directory paths associated with this event.
+    /// Distinct file or directory paths in this event. Non-Unicode paths are
+    /// sent as lossless `file:` URIs that can be passed to filesystem requests.
+    /// The watch root is reported if detailed changes could not be retained.
+    #[serde(with = "absolute_path_wire::list")]
+    #[schemars(with = "Vec<AbsolutePathBuf>")]
+    #[ts(as = "Vec<AbsolutePathBuf>")]
     pub changed_paths: Vec<AbsolutePathBuf>,
+}
+
+mod absolute_path_wire {
+    use codex_utils_absolute_path::AbsolutePathBuf;
+    use codex_utils_path_uri::PathUri;
+    use serde::Deserialize;
+    use serde::Deserializer;
+    use serde::Serializer;
+    use serde::de;
+    use std::borrow::Cow;
+
+    // Preserve the legacy string for every Unicode native path. A file URI
+    // uses the existing PathUri representation only when native JSON cannot
+    // represent the path.
+    fn to_wire(path: &AbsolutePathBuf) -> Cow<'_, str> {
+        match path.as_path().to_str() {
+            Some(path) => Cow::Borrowed(path),
+            None => Cow::Owned(PathUri::from_abs_path(path).to_string()),
+        }
+    }
+
+    fn from_wire<E: de::Error>(path: String) -> Result<AbsolutePathBuf, E> {
+        // No absolute native spelling starts with a URI scheme. Do not
+        // interpret percent escapes in native paths.
+        if path
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+        {
+            return PathUri::parse(&path)
+                .map_err(|_| E::custom("invalid filesystem path URI"))?
+                .to_abs_path()
+                .map_err(|_| E::custom("filesystem path URI is not a native absolute path"));
+        }
+        AbsolutePathBuf::deserialize(de::value::StringDeserializer::<E>::new(path))
+    }
+
+    pub(super) fn serialize<S>(path: &AbsolutePathBuf, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&to_wire(path))
+    }
+
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<AbsolutePathBuf, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        from_wire(String::deserialize(deserializer)?)
+    }
+
+    pub(super) mod list {
+        use super::from_wire;
+        use super::to_wire;
+        use codex_utils_absolute_path::AbsolutePathBuf;
+        use serde::Deserialize;
+        use serde::Deserializer;
+        use serde::Serializer;
+
+        pub(in super::super) fn serialize<S>(
+            paths: &[AbsolutePathBuf],
+            serializer: S,
+        ) -> Result<S::Ok, S::Error>
+        where
+            S: Serializer,
+        {
+            serializer.collect_seq(paths.iter().map(to_wire))
+        }
+
+        pub(in super::super) fn deserialize<'de, D>(
+            deserializer: D,
+        ) -> Result<Vec<AbsolutePathBuf>, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            Vec::<String>::deserialize(deserializer)?
+                .into_iter()
+                .map(from_wire)
+                .collect()
+        }
+    }
 }

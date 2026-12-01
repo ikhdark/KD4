@@ -44,8 +44,8 @@ const EXTRACTION_CACHE_CAPACITY: usize = 256;
 /// Concurrent rollout reads within one pass; capped so a cold corpus scan cannot
 /// saturate storage or the blocking pool while foreground turns are running.
 const MAX_CONCURRENT_BACKFILL_READS: usize = 8;
-/// A claim must outlive one bounded pass so live workers never overlap, yet expire soon
-/// after a worker is killed so a later one can resume behind it. Checkpoints renew it.
+/// The lease normally outlives a bounded pass. Keep it live while that pass owns
+/// the claim, even when a slow operation has not yielded to the pass deadline.
 pub(crate) const BACKFILL_LEASE_SECONDS: i64 = 30;
 /// How much a killed worker can lose. Short processes must still add up to full coverage.
 const BACKFILL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
@@ -53,29 +53,81 @@ const BACKFILL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::f
 /// A running blocking scan cannot be cancelled by dropping its join handle.
 #[derive(Clone)]
 pub(crate) struct BackfillReadStop {
-    runtime: codex_state::StateRuntime,
+    runtime: Option<codex_state::StateRuntime>,
     abandoned: Arc<AtomicBool>,
 }
 
 impl BackfillReadStop {
+    pub(crate) fn for_request() -> (Self, BackfillReadScope) {
+        let stop = Self {
+            runtime: None,
+            abandoned: Arc::new(AtomicBool::new(false)),
+        };
+        (stop.clone(), BackfillReadScope(stop))
+    }
+
     fn requested(&self) -> bool {
-        self.runtime.backfill_stop_requested() || self.abandoned.load(Ordering::Relaxed)
+        self.abandoned.load(Ordering::Relaxed)
+            || self
+                .runtime
+                .as_ref()
+                .is_some_and(codex_state::StateRuntime::backfill_stop_requested)
+    }
+
+    fn abandon(&self) {
+        self.abandoned.store(true, Ordering::Relaxed);
     }
 
     pub(crate) fn check(&self) -> std::io::Result<()> {
         if self.requested() {
             // A buffered read retries Interrupted, so return a terminal error.
-            return Err(std::io::Error::other("rollout backfill read cancelled"));
+            return Err(std::io::Error::other("rollout projection cancelled"));
         }
         Ok(())
     }
 }
 
-struct BackfillReadScope(BackfillReadStop);
+pub(crate) struct BackfillReadScope(BackfillReadStop);
 
 impl Drop for BackfillReadScope {
     fn drop(&mut self) {
-        self.0.abandoned.store(true, Ordering::Relaxed);
+        self.0.abandon();
+    }
+}
+
+/// Scoped to one claimed pass. A heartbeat owns no watermark and cannot
+/// resurrect a released or superseded claim.
+struct BackfillHeartbeat(tokio::task::JoinHandle<()>);
+
+impl BackfillHeartbeat {
+    fn start(
+        runtime: codex_state::StateRuntime,
+        claim: codex_state::BackfillClaim,
+        lease_seconds: i64,
+        stop: BackfillReadStop,
+    ) -> Self {
+        let cadence = std::time::Duration::from_secs(lease_seconds.max(1) as u64) / 3;
+        Self(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(cadence).await;
+                if stop.requested() {
+                    return;
+                }
+                if let Err(error) = runtime.renew_backfill_claim(&claim).await {
+                    if !stop.requested() {
+                        warn!(%error, "failed to renew rollout backfill claim; abandoning the pass");
+                        stop.abandon();
+                    }
+                    return;
+                }
+            }
+        }))
+    }
+}
+
+impl Drop for BackfillHeartbeat {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -180,7 +232,8 @@ pub(crate) async fn expected_thread_metadata_for_rollout(
     {
         return Ok(Some(metadata));
     }
-    let Some((_, uuid)) = rollout_path
+    let plain_rollout_path = compression::plain_rollout_path(rollout_path);
+    let Some((_, uuid)) = plain_rollout_path
         .file_name()
         .and_then(|name| name.to_str())
         .and_then(parse_timestamp_uuid_from_filename)
@@ -188,13 +241,12 @@ pub(crate) async fn expected_thread_metadata_for_rollout(
         return Ok(None);
     };
     let thread_id = ThreadId::from_string(&uuid.to_string())?;
-    let rollout_path = normalize_for_native_workdir(rollout_path);
+    let rollout_path = normalize_for_native_workdir(&plain_rollout_path);
     Ok(runtime.get_thread(thread_id).await?.filter(|metadata| {
-        // Reuse the platform's safe namespace simplification only: do not fold
-        // case or treat a genuinely moved rollout as the observed authority.
-        let stored_path = normalize_for_native_workdir(&metadata.rollout_path);
-        stored_path == rollout_path
-            || stored_path == rollout_path.with_extension("jsonl.zst")
+        // Compare the logical rollout path under the platform's safe spelling
+        // rules, without accepting a genuinely moved rollout.
+        let plain_stored_path = compression::plain_rollout_path(&metadata.rollout_path);
+        normalize_for_native_workdir(&plain_stored_path) == rollout_path
     }))
 }
 
@@ -219,7 +271,14 @@ async fn extract_metadata_inner(
         let rollout_path = rollout_path.to_path_buf();
         let default_provider = default_provider.to_string();
         move || {
-            scan_rollout_metadata(&rollout_path, &default_provider, populate_cache, stop.as_ref())
+            scan_rollout_metadata(
+                &rollout_path,
+                &default_provider,
+                populate_cache,
+                stop.as_ref(),
+                /*tolerate_unknown_record_types*/ true,
+                |_, _| {},
+            )
         }
     })
     .await
@@ -228,8 +287,9 @@ async fn extract_metadata_inner(
         accumulator,
         parse_errors,
         unresolved_payloads,
-        cache_key,
+        cache_guard,
         payload_versions,
+        ..
     } = scan;
     let mut outcome = accumulator
         .finish(rollout_path, default_provider, parse_errors)
@@ -244,12 +304,13 @@ async fn extract_metadata_inner(
             }
         })?;
     outcome.unresolved_payloads = unresolved_payloads;
-    if let Some(key) = cache_key {
+    if cache_guard.key.is_some() {
         cache_extraction_outcome(
-            ExtractionCacheGuard { key: Some(key) },
+            cache_guard,
             outcome.clone(),
             /*summary*/ None,
             payload_versions,
+            /*summary_is_strict*/ false,
         )
         .await;
     }
@@ -263,12 +324,13 @@ const METADATA_SCAN_BUFFER_BYTES: usize = 256 * 1024;
 /// Enough lookahead for ordinary writer envelopes, not a record size limit.
 const METADATA_RECORD_LOOKAHEAD_BYTES: usize = 1024;
 
-struct RolloutMetadataScan {
-    accumulator: RolloutMetadataAccumulator,
-    parse_errors: usize,
-    unresolved_payloads: usize,
-    cache_key: Option<ExtractionCacheKey>,
-    payload_versions: Vec<PayloadDependencyVersion>,
+pub(crate) struct RolloutMetadataScan {
+    pub(crate) accumulator: RolloutMetadataAccumulator,
+    pub(crate) thread_id: Option<ThreadId>,
+    pub(crate) parse_errors: usize,
+    pub(crate) unresolved_payloads: usize,
+    pub(crate) cache_guard: ExtractionCacheGuard,
+    pub(crate) payload_versions: Vec<PayloadDependencyVersion>,
 }
 
 /// True only for a rollout of the expected filename identity that yields no
@@ -295,7 +357,14 @@ pub async fn has_unavailable_session_meta(
     }
     let path = rollout_path.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let scan = scan_rollout_metadata(&path, "", /*populate_cache*/ false, None)?;
+        let scan = scan_rollout_metadata(
+            &path,
+            "",
+            /*populate_cache*/ false,
+            None,
+            /*tolerate_unknown_record_types*/ true,
+            |_, _| {},
+        )?;
         Ok(!scan.accumulator.saw_first_session_meta)
     }).await.map_err(std::io::Error::other)?
 }
@@ -308,11 +377,13 @@ pub async fn has_unavailable_session_meta(
 /// read. Only a referenced `session_meta` body is ever hydrated: an unreadable tool
 /// manifest, timing checkpoint or terminal event cannot change this projection and
 /// is therefore not a payload gap.
-fn scan_rollout_metadata(
+pub(crate) fn scan_rollout_metadata(
     rollout_path: &Path,
     default_provider: &str,
     populate_cache: bool,
     stop: Option<&BackfillReadStop>,
+    tolerate_unknown_record_types: bool,
+    mut visit: impl FnMut(&RolloutItem, usize),
 ) -> std::io::Result<RolloutMetadataScan> {
     use std::io::BufRead;
     use std::io::Read;
@@ -328,6 +399,8 @@ fn scan_rollout_metadata(
         })
         .flatten();
     let mut payload_versions = HashMap::new();
+    let mut all_payload_versions_known = true;
+    let backfill_read = stop.is_some_and(|stop| stop.runtime.is_some());
     let file = BackfillReader(file, stop);
     let input: Box<dyn Read + Send + '_> = if physical
         .extension()
@@ -343,6 +416,7 @@ fn scan_rollout_metadata(
     let mut accumulator = RolloutMetadataAccumulator::default();
     let mut unresolved_payloads = 0usize;
     let mut raw = Vec::new();
+    let mut record_number = 0usize;
     loop {
         if let Some(stop) = stop {
             stop.check()?;
@@ -376,14 +450,28 @@ fn scan_rollout_metadata(
             continue;
         }
         if !needs_parse {
+            record_number = record_number.saturating_add(1);
             decoder.note_undecoded_record();
             accumulator.note_undecoded_record(rollout_path, default_provider);
             continue;
         }
         let text = compression::decode_rollout_line(std::mem::take(&mut raw));
+        if text.trim().is_empty() {
+            continue;
+        }
+        record_number = record_number.saturating_add(1);
+        // Chunked replay references use a different field order than the
+        // ordinary writer prefix. They still occupy a physical record slot.
+        if crate::payload_artifact::is_context_replay_reference(&text) {
+            decoder.note_undecoded_record();
+            accumulator.note_undecoded_record(rollout_path, default_provider);
+            continue;
+        }
         let line = if crate::payload_artifact::may_be_reference(&text) {
-            if cache_key.is_some() {
-                for version in crate::payload_artifact::named_payload_version(&physical, &text) {
+            if cache_key.is_some() || backfill_read {
+                let versions = crate::payload_artifact::named_payload_version(&physical, &text);
+                all_payload_versions_known &= !versions.is_empty();
+                for version in versions {
                     // Repeated references share one dependency; keep the earliest
                     // observation so a repair during the scan cannot certify it.
                     payload_versions
@@ -406,20 +494,40 @@ fn scan_rollout_metadata(
             text
         };
         match decoder.decode(&line, terminated) {
-            Ok(Some(item)) => accumulator.push(item, rollout_path, default_provider),
+            Ok(Some(item)) => {
+                visit(&item, record_number);
+                accumulator.push(item, rollout_path, default_provider);
+            }
             Ok(None) => {}
-            Err(error) if is_unknown_record_type(&error, &line) => {
+            Err(error) if tolerate_unknown_record_types && is_unknown_record_type(&error, &line) => {
                 accumulator.note_undecoded_record(rollout_path, default_provider);
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::Unsupported
+                    && backfill_read
+                    && unresolved_payloads == 0
+                    && all_payload_versions_known =>
+            {
+                // Unlike the same I/O kind from the filesystem or decompressor,
+                // this error is a decision by this build's record decoder.
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    UnsupportedRollout {
+                        error,
+                        dependencies: payload_versions.into_values().collect(),
+                    },
+                ));
             }
             Err(error) => return Err(error),
         }
     }
-    decoder.finish(rollout_path)?;
+    let thread_id = decoder.finish(rollout_path)?;
     Ok(RolloutMetadataScan {
         accumulator,
+        thread_id,
         parse_errors: decoder.parse_errors(),
         unresolved_payloads,
-        cache_key,
+        cache_guard: ExtractionCacheGuard { key: cache_key },
         payload_versions: payload_versions.into_values().collect(),
     })
 }
@@ -472,8 +580,8 @@ fn metadata_record_needs_parse(line: &[u8]) -> bool {
     }
 }
 
-/// Splits `{"timestamp":"..","format_version":N,"type":"TAG"` from a current record.
-fn rollout_record_tag(line: &[u8]) -> Option<(&[u8], &[u8])> {
+/// Splits the optional writer origin and item tag from a current record envelope.
+pub(crate) fn rollout_record_tag(line: &[u8]) -> Option<(&[u8], &[u8])> {
     let rest = line.strip_prefix(br#"{"timestamp":""#)?;
     let rest = &rest[rest.iter().position(|byte| *byte == b'"')? + 1..];
     let rest = rest.strip_prefix(br#","format_version":"#)?;
@@ -484,7 +592,14 @@ fn rollout_record_tag(line: &[u8]) -> Option<(&[u8], &[u8])> {
     {
         return None;
     }
-    take_string_field(&rest[digits..], br#","type":""#)
+    let mut rest = &rest[digits..];
+    if let Some(origin) = rest.strip_prefix(br#","diagnostic_origin":{"id":""#) {
+        let (_, origin) = take_string_field(origin, b"")?;
+        let (_, origin) = take_string_field(origin, br#","thread_id":""#)?;
+        let (_, origin) = take_string_field(origin, br#","timestamp":""#)?;
+        rest = origin.strip_prefix(b"}")?;
+    }
+    take_string_field(rest, br#","type":""#)
 }
 
 /// Returns a JSON string value that cannot contain an escape, and what follows it.
@@ -492,7 +607,8 @@ fn take_string_field<'a>(input: &'a [u8], key: &[u8]) -> Option<(&'a [u8], &'a [
     let rest = input.strip_prefix(key)?;
     let end = rest.iter().position(|byte| *byte == b'"')?;
     let value = &rest[..end];
-    (!value.contains(&b'\\')).then_some((value, &rest[end + 1..]))
+    (!value.iter().any(|byte| *byte == b'\\' || *byte < 0x20))
+        .then_some((value, &rest[end + 1..]))
 }
 
 fn event_record_needs_parse(rest: &[u8]) -> bool {
@@ -564,16 +680,60 @@ fn is_repairable_payload_gap(error: &anyhow::Error) -> bool {
         )
 }
 
+/// A filesystem identity in addition to the timestamps and length: a pathname,
+/// mtime, and length can all survive an atomic replacement.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct ExtractionCacheKey {
-    path: PathBuf,
-    physical_path: PathBuf,
-    physical_identity: (u64, u64),
+struct RolloutFileStamp {
+    identity: (u64, u64),
     created: Option<SystemTime>,
     #[cfg(unix)]
     changed: (i64, i64),
     len: u64,
     modified: SystemTime,
+}
+
+impl RolloutFileStamp {
+    fn from_file(_file: &File, metadata: &std::fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(unix)]
+        let identity = (metadata.dev(), metadata.ino());
+        #[cfg(windows)]
+        let identity = {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;
+            use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
+            let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+            // SAFETY: the live file owns the handle; success initializes info.
+            if unsafe { GetFileInformationByHandle(_file.as_raw_handle().cast(), info.as_mut_ptr()) }
+                == 0
+            {
+                return None;
+            }
+            let info = unsafe { info.assume_init() };
+            (
+                u64::from(info.dwVolumeSerialNumber),
+                (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+            )
+        };
+        #[cfg(not(any(unix, windows)))]
+        let identity = return None;
+        Some(Self {
+            identity,
+            created: metadata.created().ok(),
+            #[cfg(unix)]
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+            len: metadata.len(),
+            modified: metadata.modified().ok()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct ExtractionCacheKey {
+    path: PathBuf,
+    physical_path: PathBuf,
+    stamp: RolloutFileStamp,
     default_provider: String,
 }
 
@@ -588,41 +748,10 @@ impl ExtractionCacheKey {
         if !metadata.is_file() {
             return None;
         }
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        #[cfg(unix)]
-        let physical_identity = (metadata.dev(), metadata.ino());
-        #[cfg(windows)]
-        let physical_identity = {
-            use std::os::windows::io::AsRawHandle;
-            use windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;
-            use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
-            let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
-            // SAFETY: the live file owns the handle; success initializes info.
-            if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), info.as_mut_ptr()) }
-                == 0
-            {
-                return None;
-            }
-            let info = unsafe { info.assume_init() };
-            (
-                u64::from(info.dwVolumeSerialNumber),
-                (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-            )
-        };
-        #[cfg(not(any(unix, windows)))]
-        let physical_identity = return None;
-        // An unchanged pathname, length and mtime do not identify its contents:
-        // an atomic replacement can preserve all three.
         Some(Self {
             path: rollout_path.to_path_buf(),
             physical_path,
-            physical_identity,
-            created: metadata.created().ok(),
-            #[cfg(unix)]
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
-            len: metadata.len(),
-            modified: metadata.modified().ok()?,
+            stamp: RolloutFileStamp::from_file(file, &metadata)?,
             default_provider: default_provider.to_string(),
         })
     }
@@ -638,6 +767,7 @@ struct ExtractionCacheEntry {
     outcome: ExtractionOutcome,
     payload_versions: Vec<PayloadDependencyVersion>,
     summary: Option<crate::list::HeadTailSummary>,
+    summary_is_strict: bool,
 }
 
 fn extraction_cache() -> &'static Mutex<ExtractionCache> {
@@ -691,6 +821,7 @@ pub(crate) async fn cache_extraction_outcome(
     outcome: ExtractionOutcome,
     summary: Option<crate::list::HeadTailSummary>,
     payload_versions: Vec<PayloadDependencyVersion>,
+    summary_is_strict: bool,
 ) {
     let Some(key) = guard.key else {
         return;
@@ -731,6 +862,7 @@ pub(crate) async fn cache_extraction_outcome(
             outcome,
             payload_versions,
             summary,
+            summary_is_strict,
         },
     );
     while cache.order.len() > EXTRACTION_CACHE_CAPACITY {
@@ -741,13 +873,16 @@ pub(crate) async fn cache_extraction_outcome(
 }
 
 pub(crate) async fn cached_head_summary(
-    rollout_path: &Path,
-    default_provider: &str,
+    guard: &ExtractionCacheGuard,
+    require_strict: bool,
 ) -> Option<crate::list::HeadTailSummary> {
-    let key = extraction_cache_key(rollout_path, default_provider).await?;
+    let key = guard.key.as_ref()?;
     let (summary, dependencies) = {
         let cache = extraction_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = cache.entries.get(&key)?;
+        let entry = cache.entries.get(key)?;
+        if require_strict && !entry.summary_is_strict {
+            return None;
+        }
         (entry.summary.clone()?, entry.payload_versions.clone())
     };
     (dependencies.is_empty() || crate::payload_artifact::payload_versions_match(&dependencies).await)
@@ -886,15 +1021,37 @@ impl RolloutMetadataAccumulator {
 
 
 
-/// Rollout version stamped before a read: physical path, length and mtime.
-type RolloutSourceVersion = (PathBuf, u64, Option<SystemTime>);
+/// Preserve the state owner's existing optimistic preflight and additionally
+/// require physical identity before reusing a result in this runtime's memo.
+#[derive(Debug, Eq, PartialEq)]
+struct RolloutSourceVersion {
+    state_version: (PathBuf, u64, Option<SystemTime>),
+    stamp: Option<RolloutFileStamp>,
+}
+
+async fn backfill_source_version(path: &Path) -> std::io::Result<RolloutSourceVersion> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let (physical, file) = compression::open_rollout_file_with_retry(&path)?;
+        let metadata = file.metadata()?;
+        let stamp = RolloutFileStamp::from_file(&file, &metadata);
+        let modified = stamp
+            .as_ref()
+            .map(|stamp| stamp.modified)
+            .or_else(|| metadata.modified().ok());
+        Ok(RolloutSourceVersion {
+            state_version: (physical, metadata.len(), modified),
+            stamp,
+        })
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
 
 /// Outcomes one runtime already reconciled, keyed by discovered rollout path.
 ///
-/// A later pass reuses an entry only while the rollout's physical path, length
-/// and modification time are unchanged and, for a payload gap, every payload
-/// it names is too. Appends, rewrites, moves, compression and payload repair
-/// are therefore read again. Failures a retry may resolve are never kept.
+/// Reuse requires an unchanged physical source. A provisional or unsupported
+/// result also requires its independently mutable payload dependencies to match.
 #[derive(Default)]
 pub(crate) struct BackfillMemo {
     entries: HashMap<PathBuf, BackfillMemoEntry>,
@@ -932,6 +1089,39 @@ struct BackfillMemoEntry {
     observed_at: std::time::Instant,
 }
 
+#[derive(Debug)]
+struct UnsupportedRollout {
+    error: std::io::Error,
+    dependencies: Vec<PayloadDependencyVersion>,
+}
+
+impl std::fmt::Display for UnsupportedRollout {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.error, formatter)
+    }
+}
+
+impl std::error::Error for UnsupportedRollout {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+fn unsupported_rollout_dependencies(error: &anyhow::Error) -> Option<&[PayloadDependencyVersion]> {
+    error
+        .downcast_ref::<std::io::Error>()?
+        .get_ref()?
+        .downcast_ref::<UnsupportedRollout>()
+        .map(|failure| failure.dependencies.as_slice())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackfillMemoStatus {
+    Settled,
+    PayloadGap,
+    Unsupported,
+}
+
 enum BackfillMemoOutcome {
     /// Reconciled, or content that no retry can repair.
     Settled,
@@ -939,35 +1129,45 @@ enum BackfillMemoOutcome {
     /// certify lineage or advance the checkpoint. Retry when the rollout or its
     /// payload dependencies change; `None` until a confirming read stamps them.
     PayloadGap(Option<Vec<PayloadDependencyVersion>>),
+    /// Unsupported by this binary; do not advance coverage through it.
+    Unsupported(Vec<PayloadDependencyVersion>),
 }
 
 impl BackfillMemo {
-    /// `Some(settled)` while nothing the last reconciliation read has changed.
-    async fn reusable_outcome(&self, path: &Path, source: &RolloutSourceVersion) -> Option<bool> {
-        let entry = self
-            .entries
-            .get(path)
-            .filter(|entry| entry.source == *source)?;
+    /// Returns the last disposition only while its inputs still match.
+    async fn reusable_outcome(
+        &self,
+        path: &Path,
+        source: &RolloutSourceVersion,
+    ) -> Option<BackfillMemoStatus> {
+        source.stamp.as_ref()?;
+        let entry = self.entries.get(path).filter(|entry| entry.source == *source)?;
         match &entry.outcome {
-            BackfillMemoOutcome::Settled => Some(true),
+            BackfillMemoOutcome::Settled => Some(BackfillMemoStatus::Settled),
             BackfillMemoOutcome::PayloadGap(Some(dependencies)) => {
                 if entry.observed_at.elapsed() >= std::time::Duration::from_secs(30) {
                     return None;
                 }
                 crate::payload_artifact::payload_versions_match(dependencies)
                     .await
-                    .then_some(false)
+                    .then_some(BackfillMemoStatus::PayloadGap)
             }
             BackfillMemoOutcome::PayloadGap(None) => None,
+            BackfillMemoOutcome::Unsupported(dependencies) => {
+                (dependencies.is_empty()
+                    || crate::payload_artifact::payload_versions_match(dependencies).await)
+                    .then_some(BackfillMemoStatus::Unsupported)
+            }
         }
     }
 
     /// A gap already seen at this exact rollout version: the rollout has stopped
     /// changing, so stamping its payloads now lets the next read confirm the gap.
     fn payload_gap_at(&self, path: &Path, source: &RolloutSourceVersion) -> bool {
-        self.entries.get(path).is_some_and(|entry| {
-            entry.source == *source && matches!(entry.outcome, BackfillMemoOutcome::PayloadGap(_))
-        })
+        source.stamp.is_some()
+            && self.entries.get(path).is_some_and(|entry| {
+                entry.source == *source && matches!(entry.outcome, BackfillMemoOutcome::PayloadGap(_))
+            })
     }
 
     /// What the latest [`backfill_sessions_until`] call left unsettled; `None`
@@ -991,7 +1191,8 @@ enum BackfillRead {
     SourceUnavailable,
     AuthorityUnavailable,
     Unchanged {
-        settled: bool,
+        source_version: RolloutSourceVersion,
+        status: BackfillMemoStatus,
     },
     Read {
         source_version: RolloutSourceVersion,
@@ -1018,18 +1219,24 @@ async fn start_backfill_read(
     memo: &BackfillMemo,
     stop: &BackfillReadStop,
 ) -> Result<BackfillReadStart, BackfillRead> {
-    let Ok(source_version) = rollout_source_version(&rollout.path).await else {
+    let Ok(source_version) = backfill_source_version(&rollout.path).await else {
         return Err(BackfillRead::SourceUnavailable);
     };
-    if let Some(settled) = memo.reusable_outcome(&rollout.path, &source_version).await {
-        return Err(BackfillRead::Unchanged { settled });
+    if let Some(status) = memo.reusable_outcome(&rollout.path, &source_version).await {
+        return Err(BackfillRead::Unchanged {
+            source_version,
+            status,
+        });
     }
     // Stamp a known gap's payloads before reading it again, so a payload that
     // appears during or after this read is still a change for the next pass.
     let gap_dependencies = if memo.payload_gap_at(&rollout.path, &source_version) {
-        crate::payload_artifact::named_payload_versions_for_backfill(&source_version.0, stop.clone())
-            .await
-            .ok()
+        crate::payload_artifact::named_payload_versions_for_backfill(
+            &source_version.state_version.0,
+            stop.clone(),
+        )
+        .await
+        .ok()
     } else {
         None
     };
@@ -1049,16 +1256,19 @@ async fn finish_backfill_read(
     default_provider: &str,
     stop: BackfillReadStop,
 ) -> BackfillRead {
-    match start {
-        Ok(start) => BackfillRead::Read {
-            extraction: extract_metadata_inner(&rollout.path, default_provider, false, Some(stop))
-                .await
-                .map(|(outcome, _cache_hit)| outcome),
-            source_version: start.source_version,
-            gap_dependencies: start.gap_dependencies,
-            expected: start.expected,
-        },
-        Err(read) => read,
+    let start = match start {
+        Ok(start) => start,
+        Err(read) => return read,
+    };
+    let extraction =
+        extract_metadata_inner(&rollout.path, default_provider, false, Some(stop))
+            .await
+            .map(|(outcome, _cache_hit)| outcome);
+    BackfillRead::Read {
+        extraction,
+        source_version: start.source_version,
+        gap_dependencies: start.gap_dependencies,
+        expected: start.expected,
     }
 }
 
@@ -1093,7 +1303,7 @@ pub(crate) async fn backfill_sessions_until(
     mut should_stop: impl FnMut() -> bool,
 ) -> BackfillPassReport {
     let read_scope = BackfillReadScope(BackfillReadStop {
-        runtime: runtime.clone(),
+        runtime: Some(runtime.clone()),
         abandoned: Arc::new(AtomicBool::new(false)),
     });
     let mut should_stop = || read_scope.0.requested() || should_stop();
@@ -1140,6 +1350,12 @@ pub(crate) async fn backfill_sessions_until(
             return finish_early(timer).await;
         }
     };
+    let heartbeat = BackfillHeartbeat::start(
+        runtime.clone(),
+        claim.clone(),
+        backfill_lease_seconds,
+        read_scope.0.clone(),
+    );
     let backfill_state = BackfillState {
         status: BackfillStatus::Running,
         last_watermark: claim.last_watermark.clone(),
@@ -1155,6 +1371,7 @@ pub(crate) async fn backfill_sessions_until(
         // A partial tree cannot certify a contiguous durable watermark. Retain
         // the in-memory traversal but release the cross-process claim promptly.
         memo.last_pass = Some(PassRemainder::DiscoveryPending);
+        drop(heartbeat);
         if let Err(error) = runtime.release_backfill_claim(&claim).await {
             warn!(%error, "failed to release paused rollout discovery claim");
         }
@@ -1196,9 +1413,14 @@ pub(crate) async fn backfill_sessions_until(
             // Reading is independent per rollout and dominates a pass. Results
             // still apply strictly in watermark order below.
             let memo_view = &*memo;
-            let mut unread = batch.iter();
-            let mut attempts = futures::stream::FuturesOrdered::new();
-            for rollout in batch {
+            let mut unread = batch.iter().enumerate();
+            let mut attempts = futures::stream::FuturesUnordered::new();
+            let mut ready = HashMap::new();
+            // Refill from out-of-order completions while the earliest read runs,
+            // but cap the combined in-flight/completed window independently of
+            // history size. Only the read stage owns concurrent futures.
+            let read_ahead = parallelism * 2;
+            for (index, rollout) in batch.iter().enumerate() {
                 if should_stop() {
                     stopped = true;
                     break 'batches;
@@ -1219,35 +1441,73 @@ pub(crate) async fn backfill_sessions_until(
                         checkpointed_watermark = contiguous_watermark.clone();
                     }
                 }
-                while attempts.len() < parallelism
-                    && let Some(next) = unread.next()
-                {
-                    let start =
-                        start_backfill_read(runtime, next, memo_view, &read_scope.0).await;
+                let (attempt, buffered) = loop {
+                    while attempts.len() < parallelism
+                        && attempts.len() + ready.len() < read_ahead
+                        && ((attempts.is_empty() && ready.is_empty()) || !should_stop())
+                        && let Some((next_index, next)) = unread.next()
+                    {
+                        let start =
+                            start_backfill_read(runtime, next, memo_view, &read_scope.0).await;
+                        if read_scope.0.requested() {
+                            stopped = true;
+                            break 'batches;
+                        }
+                        let stop = read_scope.0.clone();
+                        attempts.push(async move {
+                            let attempt =
+                                finish_backfill_read(start, next, default_provider, stop).await;
+                            (next_index, attempt)
+                        });
+                    }
+                    if let Some(attempt) = ready.remove(&index) {
+                        break (attempt, true);
+                    }
+                    let completed = attempts.next().await;
+                    // A cancelled scan did not observe the whole rollout: do not
+                    // count it as a failure or advance the watermark past it.
                     if read_scope.0.requested() {
                         stopped = true;
                         break 'batches;
                     }
-                    attempts.push_back(finish_backfill_read(
-                        start,
-                        next,
-                        default_provider,
-                        read_scope.0.clone(),
-                    ));
-                }
-                let attempt = attempts.next().await;
-                // A cancelled scan did not observe the whole rollout: do not
-                // count it as a failure or advance the watermark past it.
+                    let Some((finished_index, attempt)) = completed else {
+                        unresolved_failures = true;
+                        warn!("backfill read queue exhausted before its next ordered result");
+                        break 'batches;
+                    };
+                    if finished_index == index {
+                        break (attempt, false);
+                    }
+                    ready.insert(finished_index, attempt);
+                };
+                // Read-ahead can leave a completed result waiting behind other
+                // paths. Recheck identity at application, not in the read task.
+                let recheck_source = match &attempt {
+                    BackfillRead::Read { source_version, .. } => Some(source_version),
+                    BackfillRead::Unchanged { source_version, .. } if buffered => {
+                        Some(source_version)
+                    }
+                    _ => None,
+                };
+                let attempt = if let Some(source_version) = recheck_source
+                    && source_version.stamp.is_some()
+                    && !backfill_source_version(&rollout.path)
+                        .await
+                        .is_ok_and(|current| current == *source_version)
+                {
+                    BackfillRead::SourceUnavailable
+                } else {
+                    attempt
+                };
                 if read_scope.0.requested() {
                     stopped = true;
                     break 'batches;
                 }
-                let Some(attempt) = attempt else {
-                    break;
-                };
                 stats.scanned = stats.scanned.saturating_add(1);
                 let metadata_gap = match &attempt {
-                    BackfillRead::Unchanged { settled } => !settled,
+                    BackfillRead::Unchanged { status, .. } => {
+                        *status == BackfillMemoStatus::PayloadGap
+                    }
                     BackfillRead::Read { extraction: Ok(outcome), .. } => {
                         outcome.unresolved_payloads != 0
                     }
@@ -1275,10 +1535,12 @@ pub(crate) async fn backfill_sessions_until(
                         continue;
                     }
                     // Re-reading unchanged inputs reproduces the same outcome, so keep it.
-                    BackfillRead::Unchanged { settled } => {
+                    BackfillRead::Unchanged { status, .. } => {
                         report.unchanged = report.unchanged.saturating_add(1);
-                        if !settled {
-                            payload_gaps = payload_gaps.saturating_add(1);
+                        if status != BackfillMemoStatus::Settled {
+                            if status == BackfillMemoStatus::PayloadGap {
+                                payload_gaps = payload_gaps.saturating_add(1);
+                            }
                             stats.failed = stats.failed.saturating_add(1);
                             unresolved_failures = true;
                         }
@@ -1330,7 +1592,7 @@ pub(crate) async fn backfill_sessions_until(
                                 &claim,
                                 &metadata,
                                 expected.as_ref(),
-                                &source_version,
+                                &source_version.state_version,
                                 parent_thread_id,
                             )
                             .await
@@ -1364,6 +1626,8 @@ pub(crate) async fn backfill_sessions_until(
                             (true, Some(BackfillMemoOutcome::Settled))
                         } else if is_repairable_payload_gap(&err) {
                             (false, Some(BackfillMemoOutcome::PayloadGap(gap_dependencies)))
+                        } else if let Some(dependencies) = unsupported_rollout_dependencies(&err) {
+                            (false, Some(BackfillMemoOutcome::Unsupported(dependencies.to_vec())))
                         } else {
                             (false, None)
                         }
@@ -1374,10 +1638,12 @@ pub(crate) async fn backfill_sessions_until(
                 }
                 memo_updates.push((
                     rollout.path.clone(),
-                    remembered.map(|outcome| BackfillMemoEntry {
-                        source: source_version,
-                        outcome,
-                        observed_at: std::time::Instant::now(),
+                    remembered.filter(|_| source_version.stamp.is_some()).map(|outcome| {
+                        BackfillMemoEntry {
+                            source: source_version,
+                            outcome,
+                            observed_at: std::time::Instant::now(),
+                        }
                     }),
                 ));
                 if settled {
@@ -1408,6 +1674,7 @@ pub(crate) async fn backfill_sessions_until(
         }
     }
     apply_backfill_memo_updates(memo, &mut memo_updates);
+    stopped |= read_scope.0.requested();
     // A stopped run skipped its batch checkpoint; save the contiguous progress so the next
     // claim resumes after it instead of rescanning the batch.
     if stopped
@@ -1420,6 +1687,11 @@ pub(crate) async fn backfill_sessions_until(
             codex_home.display()
         );
     }
+    stopped |= read_scope.0.requested();
+    // Dropped queue entries may still own a blocking scan. Stop those before
+    // handing back the claim or awaiting final metric emission.
+    read_scope.0.abandon();
+    drop(heartbeat);
     if unresolved_failures || stopped {
         if stopped {
             info!(
@@ -1585,25 +1857,25 @@ impl BackfillDiscovery {
             let Some((entry, archived)) = self.entry.as_ref() else { continue; };
             let archived = *archived;
             let path = entry.path();
-            let inspected = entry.file_type().await;
-            self.entry.take();
-            let file_type = match inspected {
+            let file_type = match entry.file_type().await {
                 Ok(file_type) => file_type,
                 Err(error) => {
                     self.failed = true;
                     warn!(path = %path.display(), %error, "rollout entry inspection remains incomplete");
+                    self.entry.take();
                     continue;
                 }
             };
             if file_type.is_dir() {
                 self.pending.push((path, archived));
             } else if file_type.is_file()
-                && let Some(rollout_file) = compression::RolloutFile::from_path(path)
+                && let Some(rollout_file) = compression::RolloutFile::from_path_async(path).await
             {
                 let path = rollout_file.into_path();
                 let watermark = backfill_watermark_for_path(&self.home, &path);
                 self.paths.insert(watermark.clone(), BackfillRolloutPath { watermark, path, archived });
             }
+            self.entry.take();
         }
         false
     }

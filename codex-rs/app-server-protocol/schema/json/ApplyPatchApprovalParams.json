@@ -90,7 +90,7 @@
       "type": "object"
     },
     "grantRoot": {
-      "description": "When set, the agent is asking the user to allow writes under this root for the remainder of the session (unclear if this is honored today).",
+      "description": "Legacy hint retained for compatibility. Approving a patch does not grant directory-wide write access under this root.",
       "type": [
         "string",
         "null"

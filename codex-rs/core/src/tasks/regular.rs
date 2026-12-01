@@ -128,7 +128,7 @@ impl SessionTask for RegularTask {
                                     disposition.plan_revision = Some(plan.revision.clone());
                                     disposition.request_state = "incomplete".into();
                                     disposition.terminal_action = "stopped_with_unresolved_obligations".into();
-                                    disposition.unmet_obligations = plan.obligations.unresolved;
+                                    disposition.unmet_obligations = plan.obligations.unresolved.clone();
                                 }
                                 crate::session::turn::emit_status_affecting_turn_error(
                                     &sess, &ctx,

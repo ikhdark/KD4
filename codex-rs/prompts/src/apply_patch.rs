@@ -33,6 +33,19 @@ terminators byte-for-byte and use the replaced lines' terminators where present.
 Non-UTF-8 source is not supported. A successful update may flag newly introduced
 Rust or Python stub markers as bounded, non-blocking review advice.
 
+Hash-guarded line-range replacement:
+
+In an Update File hunk, use `@@ codex-range START:END sha256:HASH` followed by replacement lines prefixed with `+`. START and END are 1-based inclusive line numbers in the original file. Require `1 <= START <= END <= original line count`: equal bounds replace one line; `1:N` replaces all N lines of a nonempty file. There is no empty range or EOF insertion index; use a textual additions-only hunk for insertion. A trailing newline does not add a line. Use `+` alone for an empty replacement line, not an unprefixed blank separator. A header with no body is rejected; use ordinary `-` hunks for deletions. If a range includes explicit `-` or space-prefixed context lines, those old lines must match the entire selected region exactly; the patch does not search for another site.
+HASH is the current whole-file raw UTF-8 `source_sha256` from `read_file` (12–64 hexadecimal digits from the start of the digest, never an excerpt hash or a decoded UTF-16 hash). Read the full selected region first. Multiple ranges in one hunk refer to the same original file and must be ordered and nonoverlapping, including relative to preceding chunks. A stale hash is rejected before any write; reconcile current source before retrying. In Code Mode, a patch can be generated and applied in the same cell as the read that feeds it.
+Example (substitute the prefix from the actual file read; this replaces original lines 2 and 3 with one line):
+```text
+*** Begin Patch
+*** Update File: settings.txt
+@@ codex-range 2:3 sha256:0123456789ab
++mode=fast
+*** End Patch
+```
+
 Count-guarded literal replacement:
 
 Use an explicit `*** Update File: <path>` for each file, with one or more `@@ codex-replace COUNT sha256:HASH` chunks, each followed by `-` followed by a JSON string containing the search text and `+` followed by a JSON string containing its replacement. For example, `-"old\ntext"` and `+"new\ntext"` encode multiline literals; generate these strings with `JSON.stringify` in Code Mode. HASH is the current whole-file raw UTF-8 `source_sha256`, never an excerpt or decoded UTF-16 hash. COUNT is the exact number of case-sensitive, non-overlapping occurrences in that file; 0 asserts absence. The search string must be nonempty; `+""` deletes matches. There is no regex, glob expansion, normalization or recursive replacement. Use only one Update File hunk per endpoint, including path aliases; do not mix literal replacement with other chunk forms. All chunks use the original file snapshot; matches from different chunks may not overlap. Literal replacement preserves all bytes outside matches, including mixed line endings, BOM and final-newline state; replacement bytes may intentionally change them. All file counts, revisions and candidate prerequisites are validated before any write. Use revision guards below for read-only dependencies and move destinations too.

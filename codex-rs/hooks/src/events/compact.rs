@@ -17,6 +17,8 @@ use crate::engine::ScopedRunGate;
 use crate::engine::command_runner::CommandRunResult;
 use crate::engine::dispatcher;
 use crate::engine::output_parser;
+use crate::engine::output_parser::OutputParseError;
+use crate::engine::output_parser::UniversalOutput;
 use crate::schema::PostCompactCommandInput;
 use crate::schema::PreCompactCommandInput;
 use crate::schema::SubagentCommandInputFields;
@@ -49,14 +51,13 @@ pub(crate) fn preview_pre(
     request: &PreCompactRequest,
     gate: &ScopedRunGate<'_>,
 ) -> Vec<HookRunSummary> {
-    dispatcher::select_handlers(
+    dispatcher::matching_handlers(
         handlers,
         HookEventName::PreCompact,
         Some(request.trigger.as_str()),
     )
-    .into_iter()
     .filter(|handler| gate.admits(handler))
-    .map(|handler| dispatcher::running_summary(&handler))
+    .map(dispatcher::running_summary)
     .collect()
 }
 
@@ -66,12 +67,13 @@ pub(crate) async fn run_pre(
     request: PreCompactRequest,
     gate: &ScopedRunGate<'_>,
 ) -> StatelessHookOutcome {
-    let mut matched = dispatcher::select_handlers(
+    let matched: Vec<_> = dispatcher::matching_handlers(
         handlers,
         HookEventName::PreCompact,
         Some(request.trigger.as_str()),
-    );
-    matched.retain(|handler| gate.claim(handler));
+    )
+    .filter_map(|handler| gate.claim(handler))
+    .collect();
     if matched.is_empty() {
         return StatelessHookOutcome {
             hook_events: Vec::new(),
@@ -135,29 +137,29 @@ pub(crate) fn preview_post(
     request: &PostCompactRequest,
     gate: &ScopedRunGate<'_>,
 ) -> Vec<HookRunSummary> {
-    dispatcher::select_handlers(
+    dispatcher::matching_handlers(
         handlers,
         HookEventName::PostCompact,
         Some(request.trigger.as_str()),
     )
-    .into_iter()
     .filter(|handler| gate.admits(handler))
-    .map(|handler| dispatcher::running_summary(&handler))
+    .map(dispatcher::running_summary)
     .collect()
 }
 
 pub(crate) async fn run_post(
     handlers: &[ConfiguredHandler],
     shell: &CommandShell,
-    request: PostCompactRequest,
+    mut request: PostCompactRequest,
     gate: &ScopedRunGate<'_>,
 ) -> StatelessHookOutcome {
-    let mut matched = dispatcher::select_handlers(
+    let matched: Vec<_> = dispatcher::matching_handlers(
         handlers,
         HookEventName::PostCompact,
         Some(request.trigger.as_str()),
-    );
-    matched.retain(|handler| gate.claim(handler));
+    )
+    .filter_map(|handler| gate.claim(handler))
+    .collect();
     if matched.is_empty() {
         return StatelessHookOutcome {
             hook_events: Vec::new(),
@@ -166,7 +168,7 @@ pub(crate) async fn run_post(
         };
     }
 
-    let input_json = match post_command_input_json(&request) {
+    let input_json = match post_command_input_json(&mut request) {
         Ok(input_json) => input_json,
         Err(error) => {
             return StatelessHookOutcome {
@@ -201,7 +203,7 @@ pub(crate) async fn run_post(
     }
 }
 
-fn post_command_input_json(request: &PostCompactRequest) -> Result<String, serde_json::Error> {
+fn post_command_input_json(request: &mut PostCompactRequest) -> Result<String, serde_json::Error> {
     let subagent = SubagentCommandInputFields::from(request.subagent.as_ref());
     serde_json::to_string(&PostCompactCommandInput {
         session_id: request.session_id.to_string(),
@@ -213,7 +215,7 @@ fn post_command_input_json(request: &PostCompactRequest) -> Result<String, serde
         hook_event_name: "PostCompact".to_string(),
         model: request.model.clone(),
         trigger: request.trigger.clone(),
-        compaction_summary: request.compaction_summary.clone(),
+        compaction_summary: request.compaction_summary.take(),
     })
 }
 
@@ -256,7 +258,7 @@ fn parse_completed(
     run_result: CommandRunResult,
     turn_id: Option<String>,
     event_label: &'static str,
-    parse_output: fn(&str) -> Option<output_parser::UniversalOutput>,
+    parse_output: fn(&str) -> Result<UniversalOutput, OutputParseError>,
 ) -> dispatcher::ParsedHandler<CompactHandlerData> {
     let mut entries = Vec::new();
     let mut status = HookRunStatus::Completed;
@@ -268,14 +270,12 @@ fn parse_completed(
             status = HookRunStatus::Failed;
             entries.push(HookOutputEntry {
                 kind: HookOutputEntryKind::Error,
-                text: error.to_string(),
+                text: common::command_failure_message(error, &run_result.stderr),
             });
         }
         None => match run_result.exit_code {
-            Some(0) => {
-                let trimmed_stdout = run_result.stdout.trim();
-                if trimmed_stdout.is_empty() {
-                } else if let Some(parsed) = parse_output(&run_result.stdout) {
+            Some(0) => match parse_output(&run_result.stdout) {
+                Ok(parsed) => {
                     if let Some(system_message) = parsed.system_message {
                         entries.push(HookOutputEntry {
                             kind: HookOutputEntryKind::Warning,
@@ -293,27 +293,28 @@ fn parse_completed(
                                 .unwrap_or_else(|| format!("{event_label} hook stopped execution")),
                         });
                     }
-                } else if output_parser::looks_like_json(&run_result.stdout) {
+                }
+                Err(OutputParseError::Empty | OutputParseError::NonJson) => {}
+                Err(error) => {
                     status = HookRunStatus::Failed;
                     entries.push(HookOutputEntry {
                         kind: HookOutputEntryKind::Error,
-                        text: format!("hook returned invalid {event_label} hook JSON output"),
+                        text: common::output_parse_error_message(event_label, &error),
                     });
                 }
-            }
+            },
             Some(code) => {
                 status = HookRunStatus::Failed;
                 entries.push(HookOutputEntry {
                     kind: HookOutputEntryKind::Error,
-                    text: common::trimmed_non_empty(&run_result.stderr)
-                        .unwrap_or_else(|| format!("hook exited with code {code}")),
+                    text: common::exit_error_message(Some(code), &run_result.stderr),
                 });
             }
             None => {
                 status = HookRunStatus::Failed;
                 entries.push(HookOutputEntry {
                     kind: HookOutputEntryKind::Error,
-                    text: "hook process terminated without an exit code".to_string(),
+                    text: common::exit_error_message(None, &run_result.stderr),
                 });
             }
         },

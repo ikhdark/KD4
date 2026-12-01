@@ -259,25 +259,60 @@ struct ThreadTurnIndex {
     turns: HashMap<String, Turn>,
     item_order: Vec<IndexedItemKey>,
     item_locations: HashMap<IndexedItemKey, ItemLocation>,
+    legacy_tool_locations: HashMap<String, Vec<(String, usize)>>,
 }
 
 impl ThreadTurnIndex {
-    fn index_appended_retained_turn_items(&mut self, turn_id: &str, previous_len: usize) {
-        let new_items = self.turns[turn_id]
-            .items
-            .iter()
-            .enumerate()
-            .skip(previous_len)
-            .filter_map(|(offset, item)| {
-                let key = IndexedItemKey {
-                    turn_id: turn_id.to_string(),
-                    item_id: item.id().to_string(),
-                };
-                (!self.item_locations.contains_key(&key)).then_some((key, offset))
+    fn sync_legacy_tool_location(
+        locations: &mut HashMap<String, Vec<(String, usize)>>,
+        turn_id: &str,
+        offset: usize,
+        item: &ThreadItem,
+    ) {
+        let id = item.id();
+        if ThreadHistoryBuilder::has_unscoped_legacy_end(item) {
+            let owners = locations.entry(id.to_string()).or_default();
+            if !owners.iter().any(|(turn, index)| turn == turn_id && *index == offset) {
+                owners.push((turn_id.to_string(), offset));
+            }
+        } else if let Some(owners) = locations.get_mut(id) {
+            owners.retain(|(turn, index)| turn != turn_id || *index != offset);
+            if owners.is_empty() {
+                locations.remove(id);
+            }
+        }
+    }
+
+    fn legacy_tool_owners<'a>(
+        &'a self,
+        event: &'a EventMsg,
+        call_id: &str,
+    ) -> impl Iterator<Item = &'a str> {
+        self.legacy_tool_locations.get(call_id).into_iter().flatten()
+            .filter(move |(turn, offset)| {
+                ThreadHistoryBuilder::legacy_tool_end_matches(event, &self.turns[turn].items[*offset])
             })
-            .collect::<Vec<_>>();
-        for (key, offset) in new_items {
-            self.insert_item_key(key, offset);
+            .map(|(turn, _)| turn.as_str())
+    }
+
+    fn index_retained_turn_changes(&mut self, turn_id: &str, changes: &ThreadHistoryChangeSet) {
+        for change in &changes.changed_items {
+            let key = IndexedItemKey {
+                turn_id: turn_id.to_string(),
+                item_id: change.item.id().to_string(),
+            };
+            if let Some(location) = self.item_locations.get(&key) {
+                Self::sync_legacy_tool_location(
+                    &mut self.legacy_tool_locations,
+                    turn_id,
+                    location.offset,
+                    &change.item,
+                );
+            } else if let Some(offset) = self.turns[turn_id].items.iter()
+                .position(|item| item.id() == change.item.id())
+            {
+                self.insert_item_key(key, offset);
+            }
         }
     }
 
@@ -305,6 +340,12 @@ impl ThreadTurnIndex {
                 .get(&key)
                 .map(|location| location.offset);
             if let Some(index) = existing_offset {
+                Self::sync_legacy_tool_location(
+                    &mut self.legacy_tool_locations,
+                    &change.turn_id,
+                    index,
+                    &change.item,
+                );
                 self.turn_mut(&change.turn_id).items[index] = change.item;
             } else {
                 let offset = {
@@ -319,6 +360,12 @@ impl ThreadTurnIndex {
     }
 
     fn insert_item_key(&mut self, key: IndexedItemKey, offset: usize) {
+        Self::sync_legacy_tool_location(
+            &mut self.legacy_tool_locations,
+            &key.turn_id,
+            offset,
+            &self.turns[&key.turn_id].items[offset],
+        );
         let turn_position = self.turn_positions[&key.turn_id];
         let append = self
             .item_order
@@ -555,12 +602,14 @@ impl ThreadTurnIndex {
         self.turn_positions.clear();
         self.item_order.clear();
         self.item_locations.clear();
+        self.legacy_tool_locations.clear();
         for (turn_position, turn_id) in self.order.iter().enumerate() {
             self.turn_positions.insert(turn_id.clone(), turn_position);
             let Some(turn) = self.turns.get(turn_id) else {
                 continue;
             };
             for (offset, item) in turn.items.iter().enumerate() {
+                Self::sync_legacy_tool_location(&mut self.legacy_tool_locations, turn_id, offset, item);
                 let key = IndexedItemKey {
                     turn_id: turn_id.clone(),
                     item_id: item.id().to_string(),
@@ -655,6 +704,13 @@ struct PendingInterrupt {
 struct PendingRollback {
     request_id: ConnectionRequestId,
     cancelled: tokio_util::sync::CancellationToken,
+}
+
+pub(crate) struct PreparedTurnIndex(ThreadTurnIndex);
+
+pub(crate) struct PreparedResumeHistory {
+    turn_index: Option<ThreadTurnIndex>,
+    current_turn_history: Option<ThreadHistoryBuilder>,
 }
 
 #[derive(Default)]
@@ -884,51 +940,50 @@ impl ThreadState {
         self.turn_index_rollback_generation == expected_generation && !self.has_pending_rollback()
     }
 
-    /// Commits an asynchronous history read only if no rollback invalidated it
-    /// or is still pending. Another reader may already have initialized the
-    /// live index; never replace it.
-    pub(crate) fn try_seed_turn_index_from_history(
-        &mut self,
+    /// Project durable items without holding the live state lock.
+    pub(crate) fn prepare_turn_index(
         items: &[RolloutItem],
+    ) -> Result<PreparedTurnIndex, ()> {
+        codex_rollout::ensure_rollout_source_integrity(items).map_err(|_| ())?;
+        let (index, _) = Self::project_turn_index(items);
+        Ok(PreparedTurnIndex(index))
+    }
+
+    /// Commit only if no rollback invalidated the snapshot. A reader that lost
+    /// the race to another initializer must leave that live index intact.
+    pub(crate) fn try_seed_prepared_turn_index(
+        &mut self,
+        prepared: Result<PreparedTurnIndex, ()>,
         expected_generation: u64,
     ) -> Result<(), ()> {
-        if codex_rollout::ensure_rollout_source_integrity(items).is_err() {
+        let Ok(PreparedTurnIndex(index)) = prepared else {
             if self.turn_index_rollback_generation == expected_generation {
                 self.turn_index_source_partial = true;
             }
             return Err(());
-        }
-        if self.turn_index_source_partial {
-            if !self.history_seed_is_current(expected_generation) {
-                return Err(());
-            }
-            self.seed_turn_index_from_checked_history(items, false);
-            return Ok(());
-        }
-        if self.turn_index.initialized {
+        };
+        if self.turn_index.initialized && !self.turn_index_source_partial {
             return Ok(());
         }
         if !self.history_seed_is_current(expected_generation) {
             return Err(());
         }
-        self.seed_turn_index_from_checked_history(items, false);
+        self.install_turn_index(index, false);
         Ok(())
     }
 
-    /// Seeds a synchronous history snapshot while preserving live additions.
-    /// Asynchronous readers must use the generation-checked entrypoint above.
-    pub(crate) fn seed_turn_index_from_history(&mut self, items: &[RolloutItem]) {
-        let source_partial =
-            codex_rollout::ensure_rollout_source_integrity(items).is_err();
-        self.seed_turn_index_from_checked_history(items, source_partial);
-    }
-
-    fn seed_turn_index_from_checked_history(&mut self, items: &[RolloutItem], source_partial: bool) {
-        self.turn_index_source_partial = source_partial;
-        let mut live_index = std::mem::take(&mut self.turn_index);
+    fn project_turn_index(items: &[RolloutItem]) -> (ThreadTurnIndex, ThreadHistoryBuilder) {
+        let mut index = ThreadTurnIndex::default();
         let mut builder = ThreadHistoryBuilder::new();
-        for item in items {
-            let changes = builder.handle_rollout_item_with_changes(item);
+        // Cold seeding does not publish intermediate state. Coalesce adjacent
+        // legacy reasoning parts before cloning the accumulated item, while
+        // retaining per-record boundaries for rollback and lifecycle changes.
+        let is_legacy_reasoning = |item: &RolloutItem| matches!(
+            item,
+            RolloutItem::EventMsg(EventMsg::AgentReasoning(_) | EventMsg::AgentReasoningRawContent(_))
+        );
+        for group in items.chunk_by(|a, b| is_legacy_reasoning(a) && is_legacy_reasoning(b)) {
+            let changes = builder.handle_rollout_items_with_changes(group);
             for turn_id in changes
                 .changed_turns
                 .iter()
@@ -936,23 +991,28 @@ impl ThreadState {
                 .chain(changes.changed_items.iter().map(|change| &change.turn_id))
             {
                 if builder.is_rollback_eligible_turn(turn_id) {
-                    self.turn_index
-                        .rollback_eligible_turn_ids
-                        .insert(turn_id.clone());
+                    index.rollback_eligible_turn_ids.insert(turn_id.clone());
                 }
             }
-            self.turn_index.apply_changes(changes);
+            index.apply_changes(changes);
         }
-        self.turn_index
+        (index, builder)
+    }
+
+    fn install_turn_index(&mut self, mut index: ThreadTurnIndex, source_partial: bool) {
+        self.turn_index_source_partial = source_partial;
+        let mut live_index = std::mem::take(&mut self.turn_index);
+        index
             .rollback_eligible_turn_ids
             .extend(live_index.rollback_eligible_turn_ids);
         for turn_id in live_index.order {
             if let Some(turn) = live_index.turns.remove(&turn_id) {
-                self.turn_index.overlay_turn(turn);
+                index.overlay_turn(turn);
             }
         }
-        self.turn_index.rebuild_positions();
-        self.turn_index.initialized = true;
+        index.rebuild_positions();
+        index.initialized = true;
+        self.turn_index = index;
     }
 
     pub(crate) fn in_progress_turn_id(&self) -> Option<&str> {
@@ -1095,17 +1155,14 @@ impl ThreadState {
         let wait_owner = if let Some(call_id) =
             ThreadHistoryBuilder::legacy_tool_end_call_id(event)
         {
-            let owns_wait = |turn: &&Turn| {
-                turn.items.iter().any(|item| ThreadHistoryBuilder::legacy_tool_end_matches(event, item))
-            };
-                let mut owners = self.turn_index.turns.values().filter(owns_wait);
-                let first = owners.next().map(|turn| turn.id.clone());
-                if owners.next().is_some()
-                    || (first.is_none() && self.rolled_back_wait_ids.contains(call_id))
-                {
-                    return Vec::new();
-                }
-                first
+            let mut owners = self.turn_index.legacy_tool_owners(event, call_id);
+            let first = owners.next().map(str::to_string);
+            if owners.next().is_some()
+                || (first.is_none() && self.rolled_back_wait_ids.contains(call_id))
+            {
+                return Vec::new();
+            }
+            first
         } else {
             None
         };
@@ -1115,14 +1172,11 @@ impl ThreadState {
             .and_then(|id| self.turn_index.turns.get_mut(id).map(|turn| (id, turn)));
         let has_retained_turn = retained_turn.is_some();
         let changes = if let Some((turn_id, turn)) = retained_turn {
-            // Retained-turn reduction replaces existing IDs in place or appends
-            // new items; replacement and metadata events cannot move old offsets.
-            let previous_len = turn.items.len();
             let changes = self
                 .current_turn_history
                 .handle_event_with_retained_turn(event, turn);
             self.turn_index
-                .index_appended_retained_turn_items(turn_id, previous_len);
+                .index_retained_turn_changes(turn_id, &changes);
             changes
         } else {
             self.current_turn_history.handle_event_with_changes(event)
@@ -1171,35 +1225,62 @@ impl ThreadState {
         reconciled_wait_items
     }
 
-    fn seed_current_turn_history(&mut self, items: &[RolloutItem]) {
-        self.current_turn_history.reset();
-        for item in items {
-            self.current_turn_history.handle_rollout_item(item);
-        }
+    pub(crate) fn resume_history_preparation_needs(&self) -> (bool, bool) {
+        (
+            !self.turn_index.initialized || self.turn_index_source_partial,
+            self.current_turn_history.in_progress_turn_id().is_none(),
+        )
+    }
+
+    pub(crate) fn prepare_resume_history(
+        items: &[RolloutItem],
+        needs_index: bool,
+        needs_current_history: bool,
+    ) -> std::io::Result<PreparedResumeHistory> {
+        codex_rollout::ensure_rollout_source_integrity(items)?;
+        let (turn_index, current_turn_history) = if needs_index {
+            // The index collects change sets from the same builder that
+            // tracks the listener's active turn. Reuse that replay.
+            let (index, history) = Self::project_turn_index(items);
+            (Some(index), needs_current_history.then_some(history))
+        } else {
+            let history = needs_current_history.then(|| {
+                let mut history = ThreadHistoryBuilder::new();
+                for item in items {
+                    history.handle_rollout_item(item);
+                }
+                history
+            });
+            (None, history)
+        };
+        Ok(PreparedResumeHistory { turn_index, current_turn_history })
     }
 
     pub(crate) fn seed_resume_history_for_listener(
         &mut self,
-        items: &[RolloutItem],
+        prepared: PreparedResumeHistory,
         listener_generation: u64,
         history_generation: u64,
     ) -> bool {
         if self.listener_generation != listener_generation || self.listener_command_tx.is_none() {
             return false;
         }
-        if codex_rollout::ensure_rollout_source_integrity(items).is_err() {
-            return false;
-        }
         if !self.turn_index.initialized || self.turn_index_source_partial {
+            let Some(index) = prepared.turn_index else {
+                return false;
+            };
             if !self.history_seed_is_current(history_generation) {
                 return false;
             }
-            self.seed_turn_index_from_history(items);
+            self.install_turn_index(index, false);
         }
         // Persisted history can lag events already consumed by this listener.
         // Keep the live turn, including its pending approvals, when rejoining it.
         if self.current_turn_history.in_progress_turn_id().is_none() {
-            self.seed_current_turn_history(items);
+            let Some(history) = prepared.current_turn_history else {
+                return false;
+            };
+            self.current_turn_history = history;
             // A lagging resume snapshot must not resurrect a turn whose terminal
             // event this listener has already consumed and indexed.
             if self

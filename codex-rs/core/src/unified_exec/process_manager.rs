@@ -2,6 +2,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use futures::FutureExt;
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use tokio::sync::Notify;
 use tokio::sync::watch;
 use tokio::time::Duration;
@@ -73,6 +76,7 @@ use codex_protocol::config_types::ShellEnvironmentPolicy;
 use codex_protocol::config_types::ShellEnvironmentPolicyInherit;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::SandboxErr;
+use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ExecCommandSource;
 use codex_protocol::protocol::NextSampleBlockReason;
 use codex_protocol::protocol::ToolLifecycleTimerWait;
@@ -109,6 +113,9 @@ const UNIFIED_EXEC_PAGER: &str = "powershell.exe -NoLogo -NoProfile -NonInteract
 #[cfg(not(windows))]
 const UNIFIED_EXEC_PAGER: &str = "cat";
 const INITIAL_OUTPUT_QUIET_PERIOD: Duration = Duration::from_millis(250);
+// Keep snapshot, terminal bookkeeping and acknowledgement inside the manager's
+// budget, separate from both the observation window and transport headroom.
+const OUTPUT_FINALIZATION_RESERVE: Duration = Duration::from_millis(250);
 const INTERRUPT: &str = "\u{3}";
 // Failure confirmation can take longer than a foreground tool can wait. The
 // session terminal tracker keeps that work owned after a structured handback.
@@ -134,6 +141,13 @@ pub(crate) fn nested_poll_bound(nested_deadline: Option<std::time::Instant>) -> 
             .unwrap_or(now)
             .max(now),
     )
+}
+
+fn output_observation_bound(finalization_bound: Option<Instant>) -> Option<Instant> {
+    finalization_bound.map(|bound| {
+        let now = Instant::now();
+        bound.checked_sub(OUTPUT_FINALIZATION_RESERVE).unwrap_or(now).max(now)
+    })
 }
 
 struct StdinMutation<'a> {
@@ -180,7 +194,8 @@ struct CollectedOutput {
     stream_ranges: Option<[std::ops::Range<u64>; 2]>,
     ranges: Option<crate::unified_exec::head_tail_buffer::OutputChunkRanges>,
     wake_reason: ToolLifecycleWakeReason,
-    observation_deadline: Instant,
+    finalization_deadline: Instant,
+    observed: bool,
 }
 
 // Record the manager's actual deadline, including failures before collection.
@@ -272,16 +287,12 @@ async fn exec_server_env_for_request(
     UnifiedExecError,
 > {
     let request_env = request.env.clone();
-    let env_config = request.exec_server_env_config.clone();
+    let Some(env_config) = request.exec_server_env_config.clone() else {
+        return Ok((None, request_env));
+    };
     tokio::task::spawn_blocking(move || {
-        if let Some(exec_server_env_config) = &env_config {
-            let env =
-                env_overlay_for_exec_server(&request_env, &exec_server_env_config.local_policy_env);
-            let policy = exec_server_env_config.policy.clone();
-            (Some(policy), env)
-        } else {
-            (None, request_env)
-        }
+        let env = env_overlay_for_exec_server(&request_env, &env_config.local_policy_env);
+        (Some(env_config.policy), env)
     })
     .await
     .map_err(|err| {
@@ -338,6 +349,7 @@ struct FailureOutputContext {
     hook_command: String,
     hook_cwd: Option<PathUri>,
     tty: bool,
+    executor_cancelled: bool,
 }
 
 impl FailureOutputContext {
@@ -348,6 +360,7 @@ impl FailureOutputContext {
             hook_cwd: (!request.turn_environment.environment.is_remote())
                 .then(|| request.cwd.clone()),
             tty: request.tty,
+            executor_cancelled: false,
         }
     }
 
@@ -357,6 +370,7 @@ impl FailureOutputContext {
             hook_command: handles.hook_command.clone(),
             hook_cwd: handles.hook_cwd.clone(),
             tty: handles.tty,
+            executor_cancelled: false,
         }
     }
 }
@@ -386,15 +400,24 @@ pub(super) struct PendingProcessRegistration {
     committed: bool,
 }
 
+type StartupDispatch =
+    std::pin::Pin<Box<dyn std::future::Future<Output = std::thread::Result<()>> + Send>>;
+
 enum StartupBegin {
     LiveOnly,
     Appending(tokio::task::JoinHandle<std::io::Result<()>>),
+    Persisted,
+    Dispatching {
+        dispatch: StartupDispatch,
+        accepted: Arc<AtomicBool>,
+    },
     Accepted,
     Unconfirmed { observed: bool, message: String },
 }
 
 struct PendingStartupCompletion {
     begin: StartupBegin,
+    event: Option<EventMsg>,
     turn: Arc<TurnContext>,
     call_id: String,
     command: Vec<String>,
@@ -408,10 +431,10 @@ struct PendingStartupCompletion {
 }
 
 impl PendingStartupCompletion {
-    async fn observe_begin_append(&mut self) {
+    async fn deliver_begin(&mut self, session: &Arc<Session>) {
         if let StartupBegin::Appending(append) = &mut self.begin {
             self.begin = match append.await {
-                Ok(Ok(())) => StartupBegin::Accepted,
+                Ok(Ok(())) => StartupBegin::Persisted,
                 Ok(Err(error)) => StartupBegin::Unconfirmed {
                     observed: true,
                     message: format!("startup Begin rollout append failed: {error}"),
@@ -419,6 +442,45 @@ impl PendingStartupCompletion {
                 Err(error) => StartupBegin::Unconfirmed {
                     observed: false,
                     message: format!("startup Begin rollout append outcome is unknown: {error}"),
+                },
+            };
+        }
+        if matches!(self.begin, StartupBegin::LiveOnly | StartupBegin::Persisted)
+            && let Some(event) = self.event.take()
+        {
+            let accepted = Arc::new(AtomicBool::new(matches!(self.begin, StartupBegin::Persisted)));
+            let dispatch = {
+                let session = Arc::clone(session);
+                let turn = Arc::clone(&self.turn);
+                let accepted = Arc::clone(&accepted);
+                let timing = self.timing.clone();
+                async move {
+                    let emit = session.dispatch_unified_exec_command_start(&turn, event, || {
+                        accepted.store(true, Ordering::Release);
+                    });
+                    match timing {
+                        Some(timing) => scope_tool_dispatch_timing(timing, emit).await,
+                        None => emit.await,
+                    }
+                }
+            };
+            // Poll the same live/legacy send after handback if cancellation
+            // wins. Dropping the foreground borrow does not drop or replay it.
+            self.begin = StartupBegin::Dispatching {
+                dispatch: Box::pin(std::panic::AssertUnwindSafe(dispatch).catch_unwind()),
+                accepted,
+            };
+        }
+        if let StartupBegin::Dispatching { dispatch, accepted } = &mut self.begin {
+            self.begin = match dispatch.as_mut().await {
+                Ok(()) => StartupBegin::Accepted,
+                Err(_) if accepted.load(Ordering::Acquire) => {
+                    tracing::warn!("unified exec Begin dispatch panicked after acceptance");
+                    StartupBegin::Accepted
+                }
+                Err(_) => StartupBegin::Unconfirmed {
+                    observed: false,
+                    message: "startup Begin dispatch panicked before its outcome was observed".into(),
                 },
             };
         }
@@ -430,14 +492,17 @@ impl PendingStartupCompletion {
         process: Arc<UnifiedExecProcess>,
         append: BackgroundTerminalAppend,
     ) {
-        self.observe_begin_append().await;
+        self.deliver_begin(&session).await;
         match self.begin {
             StartupBegin::Accepted => {}
             StartupBegin::Unconfirmed { observed, message } => {
                 append.settle(Some((observed, message)));
                 return;
             }
-            StartupBegin::LiveOnly | StartupBegin::Appending(_) => return,
+            StartupBegin::LiveOnly
+            | StartupBegin::Appending(_)
+            | StartupBegin::Persisted
+            | StartupBegin::Dispatching { .. } => return,
         }
         let record_append = |receipt| append.record(receipt);
         let emit = emit_exec_end_for_unified_exec(
@@ -858,10 +923,7 @@ impl Drop for PendingProcessRegistration {
         if let Some(active) = self.initial_exec_command_active.as_ref() {
             active.store(false, Ordering::Release);
         }
-        let startup = self
-            .pending_startup_completion
-            .take()
-            .filter(|startup| !matches!(&startup.begin, StartupBegin::LiveOnly));
+        let startup = self.pending_startup_completion.take();
         let cleanup = Arc::new(self.cleanup_payload());
         let abandoned = {
             // Publish both debts together, before either owner can be
@@ -958,17 +1020,30 @@ fn enqueue_pending_process_cleanup(cleanup: Arc<PendingProcessCleanup>) {
 async fn drain_pending_process_cleanups(
     mut receiver: tokio::sync::mpsc::UnboundedReceiver<Arc<PendingProcessCleanup>>,
 ) {
-    let mut tasks = tokio::task::JoinSet::new();
+    const MAX_ACTIVE_ATTEMPTS: usize = 8;
+    let mut attempts = FuturesUnordered::new();
+    let mut retries = FuturesUnordered::new();
     let mut closed = false;
     loop {
+        let can_admit = attempts.len() < MAX_ACTIVE_ATTEMPTS;
         tokio::select! {
-            cleanup = receiver.recv(), if !closed && tasks.len() < 8 => match cleanup {
-                Some(cleanup) => { tasks.spawn(run_pending_process_cleanup(cleanup)); }
+            cleanup = receiver.recv(), if !closed && can_admit => match cleanup {
+                Some(cleanup) => {
+                    if let Some(claim) = PendingCleanupClaim::acquire(cleanup) {
+                        attempts.push(claim.attempt());
+                    }
+                }
                 None => closed = true,
             },
-            result = tasks.join_next(), if !tasks.is_empty() => {
-                if let Some(Err(error)) = result {
-                    tracing::error!(%error, "process cleanup task failed; custody remains retained");
+            Some(claim) = retries.next(), if can_admit && !retries.is_empty() => {
+                let claim: PendingCleanupClaim = claim;
+                attempts.push(claim.attempt());
+            }
+            Some(retry) = attempts.next(), if !attempts.is_empty() => {
+                if let Some((claim, retry_at)) = retry {
+                    // Delayed retries keep custody but do not occupy an active
+                    // slot. Unrelated startup cleanups can run in the meantime.
+                    retries.push(claim.after(retry_at));
                 }
             }
             else => break,
@@ -976,36 +1051,73 @@ async fn drain_pending_process_cleanups(
     }
 }
 
-async fn run_pending_process_cleanup(cleanup: Arc<PendingProcessCleanup>) {
-    // Shutdown may discover the same retained payload as the Drop-owned runner.
-    // Only one runner may reconcile/release its reservation, including after reuse.
-    if cleanup.reconciliation_started.swap(true, Ordering::AcqRel) {
-        return;
+struct PendingCleanupClaim {
+    cleanup: Arc<PendingProcessCleanup>,
+    backoff: Duration,
+    settled: bool,
+}
+
+impl PendingCleanupClaim {
+    fn acquire(cleanup: Arc<PendingProcessCleanup>) -> Option<Self> {
+        // Shutdown and the original runner can discover the same retained
+        // payload. A settled claim stays closed to stale scheduled work.
+        if cleanup.reconciliation_started.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        Some(Self {
+            cleanup,
+            backoff: Duration::from_millis(100),
+            settled: false,
+        })
     }
-    let mut backoff = Duration::from_millis(100);
-    loop {
-        match cleanup_pending_process_registration(&cleanup).await {
-        Ok(()) => {
-            if let Some(owners) = cleanup.cleanup_owners.upgrade() {
-                owners
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .retain(|owner| !matches!(
-                        owner,
-                        PendingProcessOwner::Startup(pending) if Arc::ptr_eq(pending, &cleanup)
-                    ));
+
+    async fn attempt(mut self) -> Option<(Self, Instant)> {
+        let result = std::panic::AssertUnwindSafe(cleanup_pending_process_registration(&self.cleanup))
+            .catch_unwind()
+            .await;
+        let error = match result {
+            Ok(Ok(())) => {
+                if let Some(owners) = self.cleanup.cleanup_owners.upgrade() {
+                    owners
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .retain(|owner| !matches!(
+                            owner,
+                            PendingProcessOwner::Startup(pending) if Arc::ptr_eq(pending, &self.cleanup)
+                        ));
+                }
+                self.settled = true;
+                return None;
             }
-            return;
+            Ok(Err(error)) => error,
+            Err(_) => "process cleanup attempt panicked".into(),
+        };
+        tracing::error!(%error, process_id = self.cleanup.process_id,
+            retry_after_ms = self.backoff.as_millis(),
+            "retaining cancelled unified exec startup for cleanup reconciliation");
+        let retry_at = Instant::now() + self.backoff;
+        self.backoff = self.backoff.saturating_mul(2).min(Duration::from_secs(5));
+        Some((self, retry_at))
+    }
+
+    async fn after(self, retry_at: Instant) -> Self {
+        tokio::time::sleep_until(retry_at).await;
+        self
+    }
+}
+
+impl Drop for PendingCleanupClaim {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.cleanup.reconciliation_started.store(false, Ordering::Release);
         }
-        Err(error) => {
-            tracing::error!(%error, process_id = cleanup.process_id,
-                retry_after_ms = backoff.as_millis(),
-                "retaining cancelled unified exec startup for cleanup reconciliation");
-            // The retained owner and exact process identities survive each retry.
-            // No process-store guard is held while terminating or sleeping.
-            tokio::time::sleep(backoff).await;
-            backoff = backoff.saturating_mul(2).min(Duration::from_secs(5));
-        }
+    }
+}
+
+async fn run_pending_process_cleanup(cleanup: Arc<PendingProcessCleanup>) {
+    if let Some(mut claim) = PendingCleanupClaim::acquire(cleanup) {
+        while let Some((retry, retry_at)) = claim.attempt().await {
+            claim = retry.after(retry_at).await;
         }
     }
 }
@@ -1288,7 +1400,11 @@ impl UnifiedExecProcessManager {
                 if process.termination_was_requested() {
                     None
                 } else {
-                    process.request_cancellation();
+                    if metadata.executor_cancelled {
+                        process.request_executor_cancellation();
+                    } else {
+                        process.request_cancellation();
+                    }
                     let process = Arc::clone(process);
                     let failure = message.clone();
                     let owners = Arc::clone(&self.pending_cleanup_owners);
@@ -1302,7 +1418,7 @@ impl UnifiedExecProcessManager {
                 }
             };
             if let Some(cleanup) = cleanup {
-                let _ = tokio::time::timeout_at(bound, cleanup).await;
+                let _ = tokio::time::timeout_at(bound - OUTPUT_FINALIZATION_RESERVE, cleanup).await;
             }
         }
         self.process_failure_output(process_id, process, message, metadata, started, bound)
@@ -1320,18 +1436,20 @@ impl UnifiedExecProcessManager {
     ) -> UnifiedExecError {
         // Observe terminal publication before taking the final snapshot, not
         // after consuming any bytes. A pending publisher retains its own work.
+        let snapshot_bound = bound - OUTPUT_FINALIZATION_RESERVE / 2;
         let terminal_error = if process.has_exited() && !process.shutdown_is_pending() {
-            tokio::time::timeout_at(bound, process.wait_for_terminal_completion())
+            tokio::time::timeout_at(snapshot_bound, process.wait_for_terminal_completion())
                 .await
                 .ok()
                 .and_then(Result::err)
         } else {
             None
         };
-        let process_output = tokio::time::timeout_at(bound, process.snapshot_tool_output(metadata.tty))
-            .await
-            .ok();
-        let raw_output_artifact = tokio::time::timeout_at(bound, process.raw_output_artifact())
+        let process_output =
+            tokio::time::timeout_at(snapshot_bound, process.snapshot_tool_output(metadata.tty))
+                .await
+                .ok();
+        let raw_output_artifact = tokio::time::timeout_at(snapshot_bound, process.raw_output_artifact())
             .await
             .ok()
             .flatten()
@@ -1382,6 +1500,7 @@ impl UnifiedExecProcessManager {
         // consumed bytes. Neither the worker nor a timed-out poll acknowledges
         // bytes. No suspension follows a successful commit.
         let commit = async {
+            let mut buffer = handles.output_buffer.lock().await;
             let mut store = self.process_store.lock().await;
             let matches = store.processes.get(&process_id)
                 .is_some_and(|entry| Arc::ptr_eq(&entry.process, process));
@@ -1389,7 +1508,6 @@ impl UnifiedExecProcessManager {
                 output.process_id = None;
                 return;
             }
-            let mut buffer = handles.output_buffer.lock().await;
             buffer.collect_pending_output();
             let lag_marker = buffer.pending_output()
                 .filter(|pending| pending.lagged_chunks() > 0)
@@ -1540,6 +1658,7 @@ impl UnifiedExecProcessManager {
         mut process_id_reservation: ProcessIdReservation,
         context: &UnifiedExecContext,
         cancellation_token: &CancellationToken,
+        validation_owner: &mut crate::validation_task::ExecValidationOwner,
     ) -> Result<ExecCommandToolOutput, UnifiedExecError> {
         debug_assert_eq!(request.process_id, process_id_reservation.process_id());
         let mut registration = PendingProcessRegistration::new(
@@ -1553,17 +1672,11 @@ impl UnifiedExecProcessManager {
         process_id_reservation.transfer_to_store();
         let request_started_at = Instant::now();
         let mut cancelled = false;
-        // Finish an accepted event and its legacy dispatch before cancellation
-        // takes ownership of the command's terminal transition.
-        let event_delivery = tokio::sync::Mutex::new(());
         let speculative_commit = SpeculativeCommitWatch::current_or_new();
         let launch = registration.pending_spawns();
         let mut result = tokio::select! {
             biased;
-            _ = async {
-                cancellation_token.cancelled().await;
-                let _event_delivery = event_delivery.lock().await;
-            } => {
+            _ = cancellation_token.cancelled() => {
                 cancelled = true;
                 if speculative_commit.is_uncertain() {
                     Err(UnifiedExecError::process_failed(
@@ -1585,11 +1698,18 @@ impl UnifiedExecProcessManager {
                 &mut process_id_reservation,
                 context,
                 &mut registration,
-                &event_delivery,
+                validation_owner,
             )) => result,
         };
         let failure_bound = failure_handback_bound(context.source.nested_deadline());
-        if let Err(error) = &result
+        let startup_delivery_pending = registration
+            .pending_startup_completion
+            .as_ref()
+            .is_some_and(|startup| !matches!(startup.begin, StartupBegin::Accepted));
+        // If delivery is still pending, Drop transfers the pending Begin,
+        // unique End and cleanup without joining a backpressured live send.
+        if !startup_delivery_pending
+            && let Err(error) = &result
             && let Some(startup) = registration.pending_startup_completion.take()
         {
             // Begin was accepted, but registration never assigned an exit
@@ -1618,7 +1738,10 @@ impl UnifiedExecProcessManager {
                         request.process_id,
                         process,
                         "unified exec cancelled".into(),
-                        FailureOutputContext::for_exec(context, &request),
+                        FailureOutputContext {
+                            executor_cancelled: request.validation_launch,
+                            ..FailureOutputContext::for_exec(context, &request)
+                        },
                         Some(&context.session.terminal_tasks),
                         failure_bound,
                     )
@@ -1627,7 +1750,7 @@ impl UnifiedExecProcessManager {
                     mark_exec_process_exited();
                 }
             }
-        } else if !registration.committed {
+        } else if !startup_delivery_pending && !registration.committed {
             // No Begin obligation remains. If provisional shutdown or its
             // bookkeeping cannot finish soon, Drop hands it to its tracked owner.
             let cleanup = tokio::time::timeout_at(failure_bound, registration.cleanup()).await;
@@ -1656,15 +1779,19 @@ impl UnifiedExecProcessManager {
                 mark_exec_process_exited();
             }
         }
-        let result = finish_exited_process_result(
-            registration.primary_process.as_ref(),
-            result,
-            Instant::now().saturating_duration_since(request_started_at),
-            registration
-                .observation_deadline
-                .or_else(|| nested_poll_bound(context.source.nested_deadline())),
-        )
-        .await;
+        let result = if startup_delivery_pending || result.is_ok() {
+            result
+        } else {
+            finish_exited_process_result(
+                registration.primary_process.as_ref(),
+                result,
+                Instant::now().saturating_duration_since(request_started_at),
+                registration
+                    .observation_deadline
+                    .or_else(|| nested_poll_bound(context.source.nested_deadline())),
+            )
+            .await
+        };
         tracing::info!(event.name = "codex.exec.handler_completed",
             operation = "exec_command", call_id = %context.call_id,
             handler_elapsed_ms = u64::try_from(request_started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -1673,17 +1800,13 @@ impl UnifiedExecProcessManager {
         result
     }
 
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "Keep the request-local cancellation gate held until command lifecycle event delivery finishes"
-    )]
     async fn exec_command_inner(
         &self,
         request: &mut ExecCommandRequest,
         process_id_reservation: &mut ProcessIdReservation,
         context: &UnifiedExecContext,
         registration: &mut PendingProcessRegistration,
-        event_delivery: &tokio::sync::Mutex<()>,
+        validation_owner: &mut crate::validation_task::ExecValidationOwner,
     ) -> Result<ExecCommandToolOutput, UnifiedExecError> {
         let cwd = request.cwd.clone();
         // Hooks run on the host; only a local command cwd can replace the host cwd.
@@ -1725,7 +1848,6 @@ impl UnifiedExecProcessManager {
             Some(request.process_id.to_string()),
         )
         .with_captured_environment(&request.turn_environment);
-        let event_delivery_guard = event_delivery.lock().await;
         let item = emitter.unified_exec_startup_item(event_ctx);
         let (event, append) = context
             .session
@@ -1734,6 +1856,7 @@ impl UnifiedExecProcessManager {
         // longer drop the exact ordered receipt, even before it is observed.
         let startup = registration.pending_startup_completion.insert(PendingStartupCompletion {
             begin: append.map_or(StartupBegin::LiveOnly, StartupBegin::Appending),
+            event: Some(event),
             turn: Arc::clone(&context.turn),
             call_id: context.call_id.clone(),
             command: request.command_for_safety.clone(),
@@ -1745,7 +1868,7 @@ impl UnifiedExecProcessManager {
             tracker: context.tracker.clone(),
             timing: active_tool_dispatch_timing(),
         });
-        startup.observe_begin_append().await;
+        startup.deliver_begin(&context.session).await;
         if let StartupBegin::Unconfirmed { observed, message } = &startup.begin {
             let observed = *observed;
             let message = message.clone();
@@ -1760,23 +1883,22 @@ impl UnifiedExecProcessManager {
             registration.pending_startup_completion = None;
             return Err(UnifiedExecError::process_failed(message));
         }
-        context
-            .session
-            .dispatch_unified_exec_command_start(&context.turn, event, || {
-                startup.begin = StartupBegin::Accepted;
-            })
-            .await;
-
         let start = Instant::now();
         startup.started_at = start;
-        drop(event_delivery_guard);
         start_streaming_output(&process, context, Arc::clone(&transcript))?;
         // Persist live sessions before the initial yield wait so handler cancellation cannot
         // orphan the process. Mutating sessions are explicitly terminated when their owning turn
         // reaches a terminal state; non-mutating sessions remain resumable across turns.
+        let finalization_bound = nested_poll_bound(context.source.nested_deadline());
+        let observation_bound = output_observation_bound(finalization_bound);
+        // A nested direct return must have exact terminal custody already
+        // available without a further poll. Otherwise retain the managed path.
+        let nested_direct_output = observation_bound
+            .filter(|bound| Instant::now() < *bound)
+            .and_then(|_| process.try_terminal_output(request.tty));
         let process_started_alive = (!process.has_exited() && process.exit_code().is_none())
             || !process.output_is_closed()
-            || context.source.nested_deadline().is_some();
+            || (finalization_bound.is_some() && nested_direct_output.is_none());
         let _initial_exec_command_guard = if process_started_alive {
             let initial_exec_command_active = Arc::new(AtomicBool::new(true));
             registration.set_initial_exec_command_active(Arc::clone(&initial_exec_command_active));
@@ -1803,6 +1925,7 @@ impl UnifiedExecProcessManager {
                     registration,
                     !request.tty && request.validation_launch,
                     validation_process.then_some(executor_started_at),
+                    validation_owner,
                 )
                 .await;
             store_result?;
@@ -1813,9 +1936,8 @@ impl UnifiedExecProcessManager {
 
         let yield_time_ms = clamp_initial_yield_time(request.yield_time_ms);
         let cold_start_allowance = cold_start_yield_allowance(yield_time_ms, executor_was_ready);
-        // Registration above already completed, so an initial launch that runs
-        // out of nested budget here still returns a registered process id.
-        let poll_bound = nested_poll_bound(context.source.nested_deadline());
+        // A launch that still needs a continuation was registered above, so
+        // reaching the nested observation budget here cannot orphan it.
         // For the initial exec_command call, we both stream output to events
         // (via start_streaming_output above) and collect a snapshot here for
         // the tool response body.
@@ -1827,16 +1949,7 @@ impl UnifiedExecProcessManager {
             cancellation_token,
             ..
         } = process.output_handles();
-        let deadline = match poll_bound {
-            Some(bound) => (start + Duration::from_millis(yield_time_ms)).min(bound),
-            None => start + Duration::from_millis(yield_time_ms),
-        };
-        // Finalizers keep the full cold-start bound even when the wait below
-        // ends at the requested time.
-        registration.observation_deadline = Some(match poll_bound {
-            Some(bound) => (deadline + cold_start_allowance).min(bound),
-            None => deadline + cold_start_allowance,
-        });
+        let deadline = start + Duration::from_millis(yield_time_ms);
         // A burst from a noninteractive command is progress, not completion.
         // Keep its existing observation window attached across quiet periods;
         // interactive terminals still yield promptly when a prompt is ready.
@@ -1849,21 +1962,19 @@ impl UnifiedExecProcessManager {
             &cancellation_token,
             Some(context.session.subscribe_elicitation_pause_state()),
             deadline,
-            poll_bound,
+            observation_bound,
+            finalization_bound,
             quiet_period,
             cold_start_allowance,
             &mut stall_handoff,
         )
         .await;
-        let deadline = collected.observation_deadline;
+        let deadline = collected.finalization_deadline;
         registration.observation_deadline = Some(deadline);
         let output_ranges = collected.ranges;
         let stream_ranges = collected.stream_ranges;
+        let observed = collected.observed;
         let collected = collected.bytes;
-        // Root exit is not output closure. All post-observation finalizers,
-        // including the outer caller, share the collector's pause-adjusted
-        // observation bound, still capped by any enclosing hard deadline.
-        let poll_bound = Some(deadline);
         // Observer shutdown wakes the collector but is not an exit receipt.
         // The independent watcher records a later confirmed termination.
         if process.has_exited() {
@@ -1952,17 +2063,25 @@ impl UnifiedExecProcessManager {
         let original_token_count = approx_token_count(&text);
         let response = ExecCommandToolOutput {
             stream_chunks: if !process_started_alive {
-                tokio::time::timeout_at(deadline, process.stream_chunks(stream_ranges.as_ref(), request.tty))
-                    .await
-                    .ok()
-                    .flatten()
+                if let Some((snapshot, _)) = &nested_direct_output {
+                    snapshot.stream_chunks(stream_ranges.as_ref())
+                } else {
+                    tokio::time::timeout_at(deadline, process.stream_chunks(stream_ranges.as_ref(), request.tty))
+                        .await
+                        .ok()
+                        .flatten()
+                }
             } else {
                 None
             },
             process_output: if !process_started_alive {
-                tokio::time::timeout_at(deadline, process.snapshot_tool_output(request.tty))
-                    .await
-                    .ok()
+                if let Some((snapshot, _)) = &nested_direct_output {
+                    Some(Arc::clone(snapshot))
+                } else {
+                    tokio::time::timeout_at(deadline, process.snapshot_tool_output(request.tty))
+                        .await
+                        .ok()
+                }
             } else {
                 None
             },
@@ -1992,13 +2111,19 @@ impl UnifiedExecProcessManager {
             original_token_count: Some(original_token_count),
             hook_command: Some(request.hook_command.clone()),
             tool_cwd: hook_cwd,
-            raw_output_artifact: match poll_bound {
-                Some(bound) => tokio::time::timeout_at(bound, process.raw_output_artifact())
+            raw_output_artifact: if let Some((_, artifact)) = nested_direct_output {
+                artifact
+            } else {
+                let artifact_bound = if process_started_alive {
+                    deadline - OUTPUT_FINALIZATION_RESERVE / 2
+                } else {
+                    deadline
+                };
+                tokio::time::timeout_at(artifact_bound, process.raw_output_artifact())
                     .await
                     .ok()
                     .flatten()
-                    .or_else(|| process.try_raw_output_artifact()),
-                None => process.raw_output_artifact().await,
+                    .or_else(|| process.try_raw_output_artifact())
             },
             repair_notice: completion_pending.then(|| {
                 "Process exited; command completion is still being recorded. Do not rerun the command.".into()
@@ -2016,12 +2141,7 @@ impl UnifiedExecProcessManager {
                 .services
                 .command_execution
                 .update_running_artifact(process_id, finalized_artifact);
-            match poll_bound {
-                Some(bound) => {
-                    let _ = tokio::time::timeout_at(bound, update).await;
-                }
-                None => update.await,
-            }
+            let _ = tokio::time::timeout_at(deadline - OUTPUT_FINALIZATION_RESERVE / 2, update).await;
         }
 
         if let Some(error) = tool_history_error {
@@ -2045,21 +2165,17 @@ impl UnifiedExecProcessManager {
             };
         }
         let mut response =
-            finish_exited_process_result(Some(&process), Ok(response), start.elapsed(), poll_bound)
+            finish_exited_process_result(Some(&process), Ok(response), start.elapsed(), Some(deadline))
                 .await?;
-        if !response.process_exited || process.terminal_completion_is_ready() {
-            let commit =
-                self.acknowledge_output(&process, &output_buffer, request.tty, &mut response);
-            let committed = match poll_bound {
-                Some(bound) => {
-                    tokio::time::timeout_at(bound, commit).await.is_ok()
-                }
-                None => { commit.await; true }
-            };
-            if !committed {
-                response.withhold_unacknowledged_output();
-            }
-        } else {
+        if !observed
+            || (response.process_exited && !process.terminal_completion_is_ready())
+            || tokio::time::timeout_at(
+                deadline,
+                self.acknowledge_output(&process, &output_buffer, request.tty, &mut response),
+            )
+            .await
+            .is_err()
+        {
             response.withhold_unacknowledged_output();
         }
         Ok(response)
@@ -2109,42 +2225,44 @@ impl UnifiedExecProcessManager {
     ) -> Result<ExecCommandToolOutput, UnifiedExecError> {
         let handler_started_at = Instant::now();
         let process_id = request.process_id;
-        let poll_bound = nested_poll_bound(request.nested_deadline);
-        let process = {
-            let store = self.process_store.lock().await;
-            if observation != WriteStdinObservation::BackgroundCompletion
-                && let Some(response) = Self::finished_stdin_response(&store, &request)
-            {
-                return response;
+        let finalization_bound = nested_poll_bound(request.nested_deadline);
+        let result = async {
+            let process = {
+                let store = self.process_store.lock().await;
+                if observation != WriteStdinObservation::BackgroundCompletion
+                    && let Some(response) = Self::finished_stdin_response(&store, &request)
+                {
+                    return response;
+                }
+                store
+                    .processes
+                    .get(&request.process_id)
+                    .map(|entry| Arc::clone(&entry.process))
+                    .ok_or(UnifiedExecError::UnknownProcessId {
+                        process_id: request.process_id,
+                    })?
+            };
+            let started_at = Instant::now();
+            let mut hard_deadline = finalization_bound;
+            let result = self
+                .write_stdin_inner(request, &process, observation, mutation, &mut hard_deadline)
+                .await;
+            if observation == WriteStdinObservation::BackgroundCompletion || result.is_ok() {
+                // The inner poll has already finalized successful output.
+                // A background drain also hands back errors without suspending
+                // after taking ownership of their output.
+                result
+            } else {
+                finish_exited_process_result(
+                    Some(&process),
+                    result,
+                    Instant::now().saturating_duration_since(started_at),
+                    hard_deadline,
+                )
+                .await
             }
-            store
-                .processes
-                .get(&request.process_id)
-                .map(|entry| Arc::clone(&entry.process))
-                .ok_or(UnifiedExecError::UnknownProcessId {
-                    process_id: request.process_id,
-                })?
-        };
-        let started_at = Instant::now();
-        let mut hard_deadline = poll_bound;
-        let result = self
-            .write_stdin_inner(request, &process, observation, mutation, &mut hard_deadline)
-            .await;
-        let result = if observation == WriteStdinObservation::BackgroundCompletion {
-            // The exit watcher was already settled when this poll was admitted.
-            // The inner poll finalized successful output before acknowledging it;
-            // output-bearing errors are delivered as-is by the background collector.
-            // Do not suspend between consuming output and handing it to that owner.
-            result
-        } else {
-            finish_exited_process_result(
-                Some(&process),
-                result,
-                Instant::now().saturating_duration_since(started_at),
-                hard_deadline,
-            )
-            .await
-        };
+        }
+        .await;
         tracing::info!(event.name = "codex.exec.handler_completed",
             operation = "write_stdin", process_id,
             handler_elapsed_ms = u64::try_from(handler_started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -2201,15 +2319,19 @@ impl UnifiedExecProcessManager {
             notified
         });
         let queue_started_at = Instant::now();
-        // Queueing behind another interaction is charged against the nested
-        // budget like every other pre-observation stage, so a call that waits
-        // out its budget here still reports a live process instead of being
-        // cancelled at the wrapper's hard deadline.
-        let poll_bound = if input_operation {
-            *observation_deadline
+        // Queueing shares the requested yield window even for direct calls.
+        // An empty admitted poll may still use its existing idle minimum; we
+        // cannot inspect its output until it owns the interaction.
+        let max_yield = if input_operation {
+            MAX_YIELD_TIME_MS
         } else {
-            nested_poll_bound(request.nested_deadline)
+            self.max_write_stdin_yield_time_ms
         };
+        let observation_bound = output_observation_bound(*observation_deadline);
+        let requested_admission_ms = request.yield_time_ms.max(MIN_YIELD_TIME_MS).min(max_yield);
+        let admission_deadline = queue_started_at + Duration::from_millis(requested_admission_ms);
+        let admission_deadline =
+            observation_bound.map_or(admission_deadline, |bound| admission_deadline.min(bound));
         let cancellation = mutation.as_ref().map(|mutation| mutation.cancellation);
         let lock = locked_process.interaction_lock().lock_owned();
         tokio::pin!(lock);
@@ -2229,12 +2351,9 @@ impl UnifiedExecProcessManager {
         let guard = if background_interaction.is_some() {
             background_interaction
         } else if input_operation {
-            poll_stdin_before(poll_bound, cancellation, guard).await
+            poll_stdin_before(Some(admission_deadline), cancellation, guard).await
         } else {
-            match poll_bound {
-                Some(bound) => tokio::time::timeout_at(bound, guard).await.ok(),
-                None => Some(guard.await),
-            }
+            tokio::time::timeout_at(admission_deadline, guard).await.ok()
         };
         let not_admitted = || {
             Self::unadmitted_interaction_result(
@@ -2260,12 +2379,15 @@ impl UnifiedExecProcessManager {
         // A preceding poll may have retired this process while we queued.
         let store = self.process_store.lock();
         let store = if input_operation {
-            let Some(store) = poll_stdin_before(poll_bound, cancellation, store).await else {
+            let Some(store) = poll_stdin_before(Some(admission_deadline), cancellation, store).await else {
                 return Ok(not_admitted());
             };
             store
         } else {
-            store.await
+            let Ok(store) = tokio::time::timeout_at(admission_deadline, store).await else {
+                return Ok(not_admitted());
+            };
+            store
         };
         if observation == WriteStdinObservation::BackgroundCompletion {
             if !store.processes.get(&process_id).is_some_and(|entry| {
@@ -2304,7 +2426,10 @@ impl UnifiedExecProcessManager {
             let new_output = if input_operation {
                 false
             } else {
-                let output = prepared_handles.output_buffer.lock().await;
+                let output = match tokio::time::timeout_at(admission_deadline, prepared_handles.output_buffer.lock()).await {
+                    Ok(output) => output,
+                    Err(_) => return Ok(not_admitted()),
+                };
                 output.has_uncollected_output()
                     || output
                         .pending_output()
@@ -2315,12 +2440,7 @@ impl UnifiedExecProcessManager {
             } else {
                 MIN_YIELD_TIME_MS
             };
-            let time_ms = request.yield_time_ms.max(minimum);
-            if !input_operation {
-                time_ms.min(self.max_write_stdin_yield_time_ms)
-            } else {
-                time_ms.min(MAX_YIELD_TIME_MS)
-            }
+            request.yield_time_ms.max(minimum).min(max_yield)
         };
         // The yield timeout bounds the write and process-reaction window.
         // Failure cleanup confirms termination under its separate deadline.
@@ -2328,11 +2448,8 @@ impl UnifiedExecProcessManager {
         // Whatever the caller asked for, observation ends inside the nested
         // budget that queueing has already drawn down. The minimum yield
         // durations above bound the request, never the enclosing deadline.
-        let deadline = match poll_bound {
-            Some(bound) => (start + Duration::from_millis(yield_time_ms)).min(bound),
-            None => start + Duration::from_millis(yield_time_ms),
-        };
-        *observation_deadline = Some(deadline);
+        let deadline = queue_started_at + Duration::from_millis(yield_time_ms);
+        let deadline = observation_bound.map_or(deadline, |bound| deadline.min(bound));
         let effective_timeout_ms =
             u64::try_from(deadline.saturating_duration_since(start).as_millis())
                 .unwrap_or(u64::MAX);
@@ -2467,7 +2584,7 @@ impl UnifiedExecProcessManager {
             let now = Instant::now();
             (now, Some(now))
         } else {
-            (deadline, poll_bound)
+            (deadline, observation_bound)
         };
         let collected = Self::collect_output_until_deadline_with_quiet_yield(
             &output_buffer,
@@ -2478,10 +2595,12 @@ impl UnifiedExecProcessManager {
             pause_state,
             deadline,
             collection_bound,
-            // Validation polls continue through progress bursts even in
-            // until-output mode, bounded by exit, handoff, or the deadline.
-            (!input_operation
-                && (observation == WriteStdinObservation::UntilOutput || tty)
+            *observation_deadline,
+            // Only a successful TTY write may use the interactive quiet
+            // policy. Piped writes and validation progress keep their waits.
+            ((tty && input_error.is_none()
+                || !input_operation && observation == WriteStdinObservation::UntilOutput)
+                && !request.acknowledge_only
                 && !validation_launch
                 && process.validation().is_none())
             .then_some(INITIAL_OUTPUT_QUIET_PERIOD),
@@ -2490,13 +2609,14 @@ impl UnifiedExecProcessManager {
         )
         .await;
         wait.0.wake_reason = collected.wake_reason;
-        let deadline = collected.observation_deadline;
+        let deadline = collected.finalization_deadline;
         *observation_deadline = Some(deadline);
         let output_ranges = collected.ranges;
         let stream_ranges = collected.stream_ranges;
+        let observed = collected.observed;
         let collected = collected.bytes;
         let wall_time = Instant::now().saturating_duration_since(start);
-        let poll_bound = Some(deadline);
+
 
         let chunk_id = generate_chunk_id();
         if let Some(message) = process.failure_message() {
@@ -2552,7 +2672,7 @@ impl UnifiedExecProcessManager {
         let response = ExecCommandToolOutput {
             stream_chunks: None,
             process_output: if process_exited && process_id.is_none() {
-                Some(process.snapshot_tool_output(tty).await)
+                tokio::time::timeout_at(deadline, process.snapshot_tool_output(tty)).await.ok()
             } else {
                 None
             },
@@ -2576,13 +2696,14 @@ impl UnifiedExecProcessManager {
             original_token_count: Some(original_token_count),
             hook_command: Some(hook_command),
             tool_cwd: hook_cwd,
-            raw_output_artifact: match poll_bound {
-                Some(bound) => tokio::time::timeout_at(bound, process.raw_output_artifact())
-                    .await
-                    .ok()
-                    .flatten(),
-                None => process.raw_output_artifact().await,
-            },
+            raw_output_artifact: tokio::time::timeout_at(
+                deadline - OUTPUT_FINALIZATION_RESERVE / 2,
+                process.raw_output_artifact(),
+            )
+            .await
+            .ok()
+            .flatten()
+            .or_else(|| process.try_raw_output_artifact()),
             repair_notice: None,
             validation_receipt_id: None,
             criterion_evidence: None,
@@ -2590,20 +2711,17 @@ impl UnifiedExecProcessManager {
         };
 
         let mut response =
-            finish_exited_process_result(Some(&process), Ok(response), start.elapsed(), poll_bound)
+            finish_exited_process_result(Some(&process), Ok(response), start.elapsed(), Some(deadline))
                 .await?;
-        if !response.process_exited || process.terminal_completion_is_ready() {
-            let commit = self.acknowledge_output(&process, &output_buffer, tty, &mut response);
-            let committed = match poll_bound {
-                Some(bound) => {
-                    tokio::time::timeout_at(bound, commit).await.is_ok()
-                }
-                None => { commit.await; true }
-            };
-            if !committed {
-                response.withhold_unacknowledged_output();
-            }
-        } else {
+        if !observed
+            || (response.process_exited && !process.terminal_completion_is_ready())
+            || tokio::time::timeout_at(
+                deadline,
+                self.acknowledge_output(&process, &output_buffer, tty, &mut response),
+            )
+            .await
+            .is_err()
+        {
             response.withhold_unacknowledged_output();
         }
         Ok(response)
@@ -2630,23 +2748,36 @@ impl UnifiedExecProcessManager {
         let stream_chunks = process.stream_chunks(response.stream_ranges.as_ref(), tty).await;
         // Acquire both owners before acknowledging. No await follows the commit,
         // so cancellation cannot consume evidence and then lose the result.
-        let mut store = self.process_store.lock().await;
         let mut buffer = output_buffer.lock().await;
+        let mut store = self.process_store.lock().await;
         response.stream_chunks = stream_chunks;
+        let Some(id) = response.process_id else {
+            return;
+        };
+        if !store
+            .processes
+            .get(&id)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.process, process))
+        {
+            // An explicit retirement can race with a poll that already owns
+            // this incarnation. Return its snapshot without committing a
+            // cursor or returning a handle for an entry that no longer exists.
+            response.process_id = None;
+            response.session_capabilities =
+                process.shutdown_status().map(|_| process.session_capabilities(tty));
+            response.process_output = terminal_output;
+            return;
+        }
         buffer.acknowledge_pending_output();
         if response.process_exited
             && terminal_output.is_some()
             && Self::process_can_retire(process, &buffer)
-            && let Some(id) = response.process_id
-            && store
-                .processes
-                .get(&id)
-                .is_some_and(|entry| Arc::ptr_eq(&entry.process, process))
         {
             store.remove(id);
             response.process_id = None;
             response.session_capabilities = process.shutdown_status().map(|_| process.session_capabilities(tty));
             response.process_output = terminal_output;
+            process.attach_native_validation_proof(response);
             store.remember_finished(id, response);
         }
     }
@@ -2674,8 +2805,9 @@ impl UnifiedExecProcessManager {
                     return None;
                 }
                 let (_, response, _) = store.finished.iter().find(|(id, _, _)| *id == process_id)?;
+                // Replay the lifecycle facts without re-delivering consumed
+                // output; the finished cache already cleared those ranges.
                 let mut response = response.clone();
-                response.process_output = None;
                 response.truncation_policy = truncation_policy;
                 response.max_output_tokens = max_output_tokens;
                 return Some(response);
@@ -2685,19 +2817,21 @@ impl UnifiedExecProcessManager {
         let _interaction = process.interaction_lock().try_lock_owned().ok()?;
         let (snapshot, artifact) = process.try_terminal_output(entry.tty)?;
         let handles = process.output_handles();
+        let mut buffer = handles.output_buffer.try_lock().ok()?;
         let mut store = self.process_store.try_lock().ok()?;
         if !store.processes.get(&process_id).is_some_and(|current| Arc::ptr_eq(&current.process, process)) {
             return None;
         }
-        let mut buffer = handles.output_buffer.try_lock().ok()?;
         buffer.collect_pending_output();
         let lag_marker = buffer.pending_output().filter(|output| output.lagged_chunks() > 0)
             .map(|output| lagged_output_marker(output.lagged_chunks())).unwrap_or_default();
         let (raw_output, output_ranges) = buffer.projected_pending_output(true, &lag_marker);
         let stream_ranges = buffer.pending_stream_ranges();
         let exit_code = process.exit_code();
+        // This recovery response carries process lifetime, not handler
+        // elapsed. End-to-end comparisons use codex.exec.handler_completed.
         let wall_time = snapshot.process_duration.unwrap_or_default();
-        let response = ExecCommandToolOutput {
+        let mut response = ExecCommandToolOutput {
             stream_chunks: snapshot.stream_chunks(stream_ranges.as_ref()),
             process_output: Some(snapshot), error: process.failure_message(),
             environment_receipt: process.environment_receipt(),
@@ -2715,6 +2849,7 @@ impl UnifiedExecProcessManager {
         };
         buffer.acknowledge_pending_output();
         store.remove(process_id);
+        process.attach_native_validation_proof(&mut response);
         store.remember_finished(process_id, &response);
         Some(response)
     }
@@ -2730,8 +2865,10 @@ impl UnifiedExecProcessManager {
         // store lock, then verify the process identity before removing it.
         let drained = if expected_process.has_exited() && expected_process.output_is_closed() {
             let handles = expected_process.output_handles();
-            let buffer = handles.output_buffer.lock().await;
-            Self::process_can_retire(expected_process, &buffer)
+            handles
+                .output_buffer
+                .try_lock()
+                .is_ok_and(|buffer| Self::process_can_retire(expected_process, &buffer))
         } else {
             false
         };
@@ -2908,6 +3045,7 @@ impl UnifiedExecProcessManager {
         registration: &mut PendingProcessRegistration,
         validation_launch: bool,
         validation_started_at: Option<Instant>,
+        validation_owner: &mut crate::validation_task::ExecValidationOwner,
     ) -> Result<(), UnifiedExecError> {
         let command_execution_id = context
             .session
@@ -2994,6 +3132,7 @@ impl UnifiedExecProcessManager {
                 tty,
                 classified_search,
                 validation_started_at,
+                validation_owner.transfer_to_watcher(),
                 append,
             );
             let reserved = store.reserved_process_slots.remove(&process_id);
@@ -3278,7 +3417,7 @@ impl UnifiedExecProcessManager {
 
         let direct_argv_analysis = async {
             if request.shell_wrapper_is_owned
-                && request.shell_type == crate::shell::ShellType::PowerShell
+                && request.shell_type == Some(crate::shell::ShellType::PowerShell)
             {
                 match request.normalization_cwd.as_ref() {
                     Some(cwd) => {
@@ -3470,11 +3609,11 @@ impl UnifiedExecProcessManager {
         mut pause_state: Option<watch::Receiver<bool>>,
         mut deadline: Instant,
         hard_deadline: Option<Instant>,
+        finalization_bound: Option<Instant>,
         quiet_period: Option<Duration>,
         mut cold_start_allowance: Duration,
         handoff: &mut Option<std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>>,
     ) -> CollectedOutput {
-        output_buffer.lock().await.begin_output_report();
         // Draining frees producer capacity, so the entire collection window needs
         // its own bound. Raw output is still captured by the process artifact writer.
         let tool_dispatch_timing = active_tool_dispatch_timing();
@@ -3518,7 +3657,12 @@ impl UnifiedExecProcessManager {
             tokio::pin!(closed);
             closed.as_mut().enable();
             let (output_arrived, meaningful_output_arrived, output_was_closed) = {
-                let mut guard = output_buffer.lock().await;
+                let buffer_bound = deadline + cold_start_allowance;
+                let buffer_bound = hard_deadline.map_or(buffer_bound, |bound| buffer_bound.min(bound));
+                let Ok(mut guard) = tokio::time::timeout_at(buffer_bound, output_buffer.lock()).await
+                else {
+                    break ToolLifecycleWakeReason::Timeout;
+                };
                 // Observe closure before the drain under the producer's buffer
                 // lock. If it is closed, this drain includes every final byte.
                 let closed = output_closed.load(Ordering::Acquire);
@@ -3720,7 +3864,24 @@ impl UnifiedExecProcessManager {
             }
         };
 
-        let mut guard = output_buffer.lock().await;
+        let finalization_deadline = deadline + cold_start_allowance + OUTPUT_FINALIZATION_RESERVE;
+        let finalization_deadline =
+            finalization_bound.map_or(finalization_deadline, |bound| finalization_deadline.min(bound));
+        let Ok(mut guard) = tokio::time::timeout_at(
+            finalization_deadline - OUTPUT_FINALIZATION_RESERVE / 2,
+            output_buffer.lock(),
+        ).await else {
+            // No output cursor advances without a projected result. Pending
+            // bytes (including a partially collected report) remain pollable.
+            return CollectedOutput {
+                bytes: Vec::new(),
+                stream_ranges: None,
+                ranges: None,
+                wake_reason,
+                finalization_deadline,
+                observed: false,
+            };
+        };
         // A handoff can win the select before the ordinary output drain. Include
         // its diagnostic and any bytes already committed by the producer.
         guard.collect_pending_output();
@@ -3741,12 +3902,8 @@ impl UnifiedExecProcessManager {
             stream_ranges: guard.pending_stream_ranges(),
             ranges,
             wake_reason,
-            // Unspent cold-start allowance still bounds the finalizers, so
-            // ending the wait at the requested time does not shorten them.
-            observation_deadline: {
-                let bound_for_finalizers = deadline + cold_start_allowance;
-                hard_deadline.map_or(bound_for_finalizers, |bound| bound_for_finalizers.min(bound))
-            },
+            finalization_deadline,
+            observed: true,
         }
     }
 
@@ -3841,14 +3998,18 @@ impl UnifiedExecProcessManager {
             return None;
         }
 
-        let mut meta: Vec<(u32, Instant, bool)> = store
+        let mut candidates: Vec<(u32, Instant)> = store
             .processes
             .iter()
-            .filter(|(_, entry)| !entry.initial_exec_command_active.load(Ordering::Acquire))
-            .map(|(id, entry)| (*id, entry.last_used, entry.process.has_exited()))
+            .filter(|(_, entry)| {
+                !entry.initial_exec_command_active.load(Ordering::Acquire)
+                    && entry.process.has_exited()
+            })
+            .map(|(id, entry)| (*id, entry.last_used))
             .collect();
+        candidates.sort_by_key(|(_, last_used)| *last_used);
 
-        while let Some(process_id) = Self::process_id_to_prune_from_meta(&meta) {
+        for (process_id, _) in candidates {
             // Do not prune a process while write_stdin owns its interaction lock.
             if let Some(interaction_lock) = store
                 .processes
@@ -3866,23 +4027,9 @@ impl UnifiedExecProcessManager {
                     return store.remove(process_id);
                 }
             }
-            meta.retain(|(id, _, _)| *id != process_id);
         }
 
         None
-    }
-
-    // Centralized pruning policy so we can easily swap strategies later.
-    fn process_id_to_prune_from_meta(meta: &[(u32, Instant, bool)]) -> Option<u32> {
-        if meta.is_empty() {
-            return None;
-        }
-
-        let mut lru = meta.to_vec();
-        lru.sort_by_key(|(_, last_used, _)| *last_used);
-        lru.into_iter()
-            .find(|(_, _, exited)| *exited)
-            .map(|(process_id, _, _)| process_id)
     }
 
     pub(crate) async fn terminate_all_processes(&self) -> Result<(), String> {
@@ -4243,7 +4390,7 @@ impl UnifiedExecProcessManager {
     }
 
     pub(crate) async fn terminate_process(&self, process_id: u32) -> bool {
-        self.terminate_process_inner(process_id, false).await
+        self.terminate_process_inner(process_id, None).await
     }
 
     pub(crate) async fn process_incarnation(&self, process_id: u32) -> Option<uuid::Uuid> {
@@ -4264,17 +4411,28 @@ impl UnifiedExecProcessManager {
 
     /// Keep the output consumer alive so write_stdin can deliver the final bytes
     /// and retire the process through its ordinary completion path.
-    pub(crate) async fn terminate_process_for_poll(&self, process_id: u32) -> bool {
-        self.terminate_process_inner(process_id, true).await
+    pub(crate) async fn terminate_process_for_poll(&self, process_id: u32, incarnation: Uuid) -> bool {
+        self.terminate_process_inner(process_id, Some(incarnation)).await
     }
 
-    async fn terminate_process_inner(&self, process_id: u32, retain_for_poll: bool) -> bool {
+    async fn terminate_process_inner(&self, process_id: u32, poll_incarnation: Option<Uuid>) -> bool {
         let process = {
             let store = self.process_store.lock().await;
             let Some(entry) = store.processes.get(&process_id) else {
                 return false;
             };
-            entry.process.request_cancellation();
+            if let Some(incarnation) = poll_incarnation {
+                if entry.process.incarnation() != incarnation {
+                    return false;
+                }
+                if entry.validation_launch {
+                    entry.process.request_validation_cancellation();
+                } else {
+                    entry.process.request_cancellation();
+                }
+            } else {
+                entry.process.request_cancellation();
+            }
             Arc::clone(&entry.process)
         };
 
@@ -4283,7 +4441,7 @@ impl UnifiedExecProcessManager {
         if self.terminate_stored_process(process_id, &process).await.is_err() {
             return false;
         }
-        if retain_for_poll {
+        if poll_incarnation.is_some() {
             return true;
         }
 

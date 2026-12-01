@@ -236,95 +236,437 @@ const MAX_TOOL_NAME_LENGTH: usize = 64;
 const CALLABLE_NAME_HASH_LEN: usize = 12;
 const META_OPENAI_FILE_PARAMS: &str = "openai/fileParams";
 
-fn rewrite_input_schema_for_local_file_paths(input_schema: &mut JsonValue, file_params: &[String]) {
-    let Some(properties) = input_schema
-        .as_object_mut()
-        .and_then(|schema| schema.get_mut("properties"))
-        .and_then(JsonValue::as_object_mut)
-    else {
-        return;
-    };
+const FILE_PATH_GUIDANCE: &str = "Path to the file to upload, relative to the primary execution environment's working directory. Absolute paths and parent-directory (`..`) components are not allowed.";
+const FILE_PATHS_GUIDANCE: &str = "Paths to the files to upload, relative to the primary execution environment's working directory. Absolute paths and parent-directory (`..`) components are not allowed.";
+const MAX_INLINE_FILE_SCHEMA_REFS: usize = 256;
 
-    for field_name in file_params {
-        let Some(property_schema) = properties.get_mut(field_name) else {
-            continue;
+struct FileSchemaRefs<'a> {
+    document: &'a JsonValue,
+    active: Vec<*const JsonValue>,
+    remaining: usize,
+}
+
+impl<'a> FileSchemaRefs<'a> {
+    fn with_local_ref<T>(
+        &mut self,
+        reference: &str,
+        rewrite: impl FnOnce(&mut Self, &'a JsonValue) -> T,
+    ) -> Option<T> {
+        let fragment = reference.strip_prefix('#')?;
+        // Decoding the fragment preserves literal '+' and JSON Pointer '~' escapes.
+        let pointer = if fragment.contains('%') {
+            let mut decoded = Vec::with_capacity(fragment.len());
+            let mut bytes = fragment.as_bytes().iter().copied();
+            while let Some(byte) = bytes.next() {
+                decoded.push(if byte == b'%' {
+                    ((bytes.next()? as char).to_digit(16)? * 16
+                        + (bytes.next()? as char).to_digit(16)?) as u8
+                } else {
+                    byte
+                });
+            }
+            String::from_utf8(decoded).ok()?
+        } else {
+            fragment.to_owned()
         };
-        rewrite_input_property_schema_as_local_file_path(property_schema);
+        // Only document-local JSON Pointers are expanded; never retrieve external schemas.
+        let target = self.document.pointer(&pointer)?;
+        let identity = std::ptr::from_ref(target);
+        if self.remaining == 0 || self.active.contains(&identity) {
+            return None;
+        }
+        self.remaining -= 1;
+        self.active.push(identity);
+        let rewritten = rewrite(self, target);
+        self.active.pop();
+        Some(rewritten)
     }
 }
 
-fn rewrite_input_property_schema_as_local_file_path(schema: &mut JsonValue) {
-    if schema == &JsonValue::Bool(true) {
-        *schema = serde_json::json!({"type": "string"});
-        return;
-    }
-    let Some(object) = schema.as_object_mut() else {
-        return;
+fn rewrite_input_schema_for_local_file_paths(input_schema: &mut JsonValue, file_params: &[String]) {
+    let mut refs = FileSchemaRefs {
+        document: input_schema,
+        active: Vec::new(),
+        remaining: MAX_INLINE_FILE_SCHEMA_REFS,
     };
-
-    let null_only = object.get("type").and_then(JsonValue::as_str) == Some("null")
-        || object.get("const").is_some_and(JsonValue::is_null)
-        || object.get("enum").and_then(JsonValue::as_array)
-            .is_some_and(|values| !values.is_empty() && values.iter().all(JsonValue::is_null));
-    if null_only { return; }
-    let mut composed = false;
-    for keyword in ["anyOf", "oneOf", "allOf"] {
-        if let Some(branches) = object.get_mut(keyword).and_then(JsonValue::as_array_mut) {
-            composed = true;
-            for branch in branches { rewrite_input_property_schema_as_local_file_path(branch); }
-        }
+    let file_params = file_params
+        .iter()
+        .map(String::as_str)
+        .collect::<HashSet<_>>();
+    if let Some(lowered) = rewrite_file_properties(input_schema, &file_params, &mut refs) {
+        *input_schema = lowered;
     }
-    // Distinct provider object variants may lower to the same local string.
-    // Exclusive alternatives would then reject that string for matching twice.
-    if let Some(branches) = object.remove("oneOf") {
-        if object.contains_key("anyOf") {
-            if let Some(all) = object.entry("allOf").or_insert_with(|| serde_json::json!([])).as_array_mut() {
-                all.push(serde_json::json!({"anyOf":branches}));
+}
+
+fn rewrite_file_properties(
+    schema: &JsonValue,
+    file_params: &HashSet<&str>,
+    refs: &mut FileSchemaRefs<'_>,
+) -> Option<JsonValue> {
+    let source = schema.as_object()?;
+    // A nested $id changes the document for fragment references. Leave such
+    // resources untouched rather than resolve their references against the wrong root.
+    if source.contains_key("$id") && !std::ptr::eq(schema, refs.document) {
+        return None;
+    }
+    let mut schema = source.clone();
+    if let Some(properties) = schema
+        .get_mut("properties")
+        .and_then(JsonValue::as_object_mut)
+    {
+        for (name, property) in properties {
+            if !file_params.contains(name.as_str()) {
+                continue;
             }
-        } else {
-            object.insert("anyOf".into(), branches);
+            *property = lower_file_schema(property, refs, true);
+            if let Some(property) = property.as_object_mut()
+                && property.get("type").is_none_or(|kind| kind != "null")
+            {
+                let guidance = if property.get("type").is_some_and(|kind| {
+                    kind == "array"
+                        || kind.as_array().is_some_and(|types| {
+                            types.iter().any(|kind| kind == "array")
+                                && types.iter().all(|kind| kind == "array" || kind == "null")
+                        })
+                }) {
+                    FILE_PATHS_GUIDANCE
+                } else if file_schema_mentions_array(property) {
+                    "Use a relative path for a file, or an array of relative paths for a file list, as specified below. Paths are relative to the primary execution environment's working directory; absolute paths and parent-directory (`..`) components are not allowed."
+                } else {
+                    FILE_PATH_GUIDANCE
+                };
+                let description = property.entry("description").or_insert(JsonValue::Null);
+                match description.as_str() {
+                    Some(previous) if previous.contains(guidance) => {}
+                    Some(previous) if !previous.is_empty() => {
+                        *description = JsonValue::String(format!("{previous} {guidance}"));
+                    }
+                    _ => *description = JsonValue::String(guidance.to_string()),
+                }
+            }
         }
     }
+    for keyword in ["anyOf", "oneOf", "allOf"] {
+        if let Some(branches) = schema.get_mut(keyword).and_then(JsonValue::as_array_mut) {
+            // Keep root exclusivity; only collapse equivalent branches newly
+            // created by lowering independently unique root alternatives.
+            let distinct_before = keyword == "oneOf"
+                && branches
+                    .iter()
+                    .enumerate()
+                    .all(|(i, branch)| !branches[..i].contains(branch));
+            let mut changed = false;
+            for branch in branches.iter_mut() {
+                if let Some(lowered) = rewrite_file_properties(branch, file_params, refs) {
+                    *branch = lowered;
+                    changed = true;
+                }
+            }
+            if distinct_before && changed {
+                let mut unique = Vec::with_capacity(branches.len());
+                for branch in std::mem::take(branches) {
+                    if !unique.contains(&branch) {
+                        unique.push(branch);
+                    }
+                }
+                *branches = unique;
+            }
+        }
+    }
+    if let Some(reference) = source.get("$ref").and_then(JsonValue::as_str)
+        && let Some(Some(lowered)) = refs.with_local_ref(reference, |refs, target| {
+            rewrite_file_properties(target, file_params, refs)
+        })
+    {
+        // Specialize this occurrence, not its reusable definition: a non-file
+        // property may reference the same definition.
+        schema.remove("$ref");
+        add_file_schema_constraint(&mut schema, lowered);
+    }
+    (schema != *source).then_some(JsonValue::Object(schema))
+}
 
-    let mut description = object
-        .get("description")
-        .and_then(JsonValue::as_str)
-        .map(str::to_string)
-        .unwrap_or_default();
-    let is_array = object.get("type").and_then(JsonValue::as_str) == Some("array")
-        || object.get("type").and_then(JsonValue::as_array)
-            .is_some_and(|types| types.iter().any(|kind| kind.as_str() == Some("array")))
-        || object.get("items").is_some();
-    let guidance = if is_array {
-        "Paths to the files to upload, relative to the primary execution environment's working directory. Absolute paths and parent-directory (`..`) components are not allowed."
-    } else {
-        "Path to the file to upload, relative to the primary execution environment's working directory. Absolute paths and parent-directory (`..`) components are not allowed."
+fn add_file_schema_constraint(schema: &mut Map<String, JsonValue>, constraint: JsonValue) {
+    match constraint {
+        JsonValue::Object(object)
+            if schema
+                .keys()
+                .all(|key| matches!(key.as_str(), "description" | "title"))
+                && object.keys().all(|key| !schema.contains_key(key)) =>
+        {
+            schema.extend(object);
+        }
+        constraint => {
+            let all_of = schema
+                .entry("allOf")
+                .or_insert_with(|| JsonValue::Array(Vec::new()));
+            if let Some(branches) = all_of.as_array_mut() {
+                branches.push(constraint);
+            }
+        }
+    }
+}
+
+fn lower_file_type(kind: &str) -> &str {
+    match kind {
+        "array" | "null" => kind,
+        _ => "string",
+    }
+}
+
+fn lowered_file_literal(value: &JsonValue) -> JsonValue {
+    match value {
+        JsonValue::Null => serde_json::json!({"type": "null"}),
+        JsonValue::Array(values) => {
+            let mut schema = serde_json::json!({
+                "type": "array",
+                "minItems": values.len(),
+                "maxItems": values.len(),
+            });
+            let shapes: Vec<_> = values.iter().map(lowered_file_literal).collect();
+            if let Some((first, rest)) = shapes.split_first() {
+                if rest.iter().all(|shape| shape == first) {
+                    schema["items"] = first.clone();
+                } else {
+                    schema["prefixItems"] = JsonValue::Array(shapes);
+                }
+            }
+            schema
+        }
+        _ => serde_json::json!({"type": "string"}),
+    }
+}
+
+const FILE_ARRAY_ITEM_KEYWORDS: [&str; 5] = [
+    "items",
+    "prefixItems",
+    "additionalItems",
+    "contains",
+    "unevaluatedItems",
+];
+
+fn file_schema_has(
+    schema: &Map<String, JsonValue>,
+    predicate: &impl Fn(&Map<String, JsonValue>) -> bool,
+) -> bool {
+    predicate(schema)
+        || ["allOf", "anyOf"].iter().any(|key| {
+            schema
+                .get(*key)
+                .and_then(JsonValue::as_array)
+                .is_some_and(|branches| {
+                    branches
+                        .iter()
+                        .filter_map(JsonValue::as_object)
+                        .any(|branch| file_schema_has(branch, predicate))
+                })
+        })
+}
+
+fn file_schema_mentions_array(schema: &Map<String, JsonValue>) -> bool {
+    file_schema_has(schema, &|schema| {
+        schema.get("type").is_some_and(|kind| {
+            kind == "array"
+                || kind
+                    .as_array()
+                    .is_some_and(|types| types.iter().any(|kind| kind == "array"))
+        }) || FILE_ARRAY_ITEM_KEYWORDS
+            .iter()
+            .any(|key| schema.contains_key(*key))
+    })
+}
+
+fn lower_file_schema(
+    schema: &JsonValue,
+    refs: &mut FileSchemaRefs<'_>,
+    value_position: bool,
+) -> JsonValue {
+    let Some(source) = schema.as_object() else {
+        return match schema {
+            JsonValue::Bool(false) => schema.clone(),
+            _ if value_position => serde_json::json!({"type": "string"}),
+            _ => schema.clone(),
+        };
     };
-    if description.is_empty() {
-        description = guidance.to_string();
-    } else if !description.contains(guidance) {
-        description = format!("{description} {guidance}");
-    }
 
-    object.insert("description".to_string(), JsonValue::String(description));
-    // A provider-side reference/object constraint is not a local-path
-    // constraint. In particular, $ref applies alongside type in JSON Schema.
-    object.remove("$ref");
-    if is_array {
-        let items = object.entry("items").or_insert_with(|| serde_json::json!({}));
-        let had_description = items.get("description").is_some();
-        rewrite_input_property_schema_as_local_file_path(items);
-        if !had_description && let Some(items) = items.as_object_mut() {
-            items.remove("description");
+    let mut lowered = Map::new();
+    // Only constraints on the local value survive. Provider object constraints
+    // (including object enums/consts) cannot constrain a path string directly.
+    for key in [
+        "description",
+        "title",
+        "$defs",
+        "definitions",
+        "minItems",
+        "maxItems",
+        "uniqueItems",
+        "minContains",
+        "maxContains",
+    ] {
+        if let Some(value) = source.get(key) {
+            lowered.insert(key.to_string(), value.clone());
         }
-    } else if !composed || object.contains_key("type") || object.contains_key("properties") {
-        let nullable = object.get("type").and_then(JsonValue::as_array)
-            .is_some_and(|types| types.iter().any(|kind| kind.as_str() == Some("null")));
-        object.retain(|key, _| matches!(key.as_str(), "description" | "title" | "anyOf" | "allOf"));
-        object.insert("type".to_string(), if nullable {
-            serde_json::json!(["string", "null"])
-        } else { JsonValue::String("string".to_string()) });
     }
+    if let Some(kind) = source.get("type") {
+        if let Some(kind) = kind.as_str() {
+            lowered.insert(
+                "type".into(),
+                JsonValue::String(lower_file_type(kind).into()),
+            );
+        } else if let Some(kinds) = kind.as_array() {
+            let mut unique = Vec::new();
+            for kind in kinds
+                .iter()
+                .filter_map(JsonValue::as_str)
+                .map(lower_file_type)
+            {
+                if !unique.contains(&kind) {
+                    unique.push(kind);
+                }
+            }
+            if let [kind] = unique.as_slice() {
+                lowered.insert("type".into(), JsonValue::String((*kind).into()));
+            } else if !unique.is_empty() {
+                lowered.insert("type".into(), serde_json::json!(unique));
+            }
+        }
+    }
+    for keyword in FILE_ARRAY_ITEM_KEYWORDS {
+        if let Some(child) = source.get(keyword) {
+            let child = if let Some(items) = child.as_array() {
+                JsonValue::Array(
+                    items
+                        .iter()
+                        .map(|item| lower_file_schema(item, refs, true))
+                        .collect(),
+                )
+            } else {
+                lower_file_schema(child, refs, true)
+            };
+            lowered.insert(keyword.into(), child);
+        }
+    }
+    let explicit_array = FILE_ARRAY_ITEM_KEYWORDS
+        .iter()
+        .any(|key| lowered.contains_key(*key));
+    if let Some(items) = lowered.get("items")
+        && lowered.get("contains") == Some(items)
+        && !lowered.contains_key("prefixItems")
+        && !lowered.contains_key("minContains")
+        && !lowered.contains_key("maxContains")
+        && items.is_object()
+    {
+        // If every array item already matches contains, the default match
+        // count is precisely a nonempty array. The provider supports minItems.
+        lowered.remove("contains");
+        if lowered
+            .get("minItems")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0)
+            < 1
+        {
+            lowered.insert("minItems".into(), serde_json::json!(1));
+        }
+    }
+    if refs
+        .document
+        .get("$schema")
+        .and_then(JsonValue::as_str)
+        .is_none_or(|dialect| dialect.contains("2020-12"))
+        && lowered.get("items") == Some(&JsonValue::Bool(false))
+        && let Some(prefix) = lowered.get("prefixItems").and_then(JsonValue::as_array)
+    {
+        let max_items = prefix.len() as u64;
+        if let Some((first, rest)) = prefix.split_first()
+            && rest.iter().all(|item| item == first)
+        {
+            // A homogeneous closed prefix can live in the provider's
+            // supported items/minItems/maxItems subset without approximation.
+            let item = first.clone();
+            lowered.remove("prefixItems");
+            lowered.insert("items".into(), item);
+        }
+        if lowered
+            .get("maxItems")
+            .and_then(JsonValue::as_u64)
+            .is_none_or(|max| max > max_items)
+        {
+            lowered.insert("maxItems".into(), serde_json::json!(max_items));
+        }
+    }
+    if explicit_array || source.get("type").is_some_and(|kind| kind == "array") {
+        for keyword in ["not", "if", "then", "else"] {
+            if let Some(child) = source.get(keyword) {
+                lowered.insert(keyword.into(), lower_file_schema(child, refs, false));
+            }
+        }
+    }
+    let alternative_position = value_position && !explicit_array && !lowered.contains_key("type");
+    for keyword in ["allOf", "anyOf", "oneOf"] {
+        if let Some(branches) = source.get(keyword).and_then(JsonValue::as_array) {
+            let branch_is_value = keyword != "allOf" && alternative_position;
+            let mut unique = Vec::with_capacity(branches.len());
+            for branch in branches {
+                let lowered = lower_file_schema(branch, refs, branch_is_value);
+                if !unique.contains(&lowered) {
+                    unique.push(lowered);
+                }
+            }
+            if unique.len() == 1 {
+                add_file_schema_constraint(&mut lowered, unique.remove(0));
+            } else if keyword == "allOf" {
+                lowered.insert("allOf".into(), JsonValue::Array(unique));
+            } else {
+                // Provider alternatives can overlap after projection to paths.
+                add_file_schema_constraint(&mut lowered, serde_json::json!({"anyOf": unique}));
+            }
+        }
+    }
+    if let Some(reference) = source.get("$ref").and_then(JsonValue::as_str)
+        && (!source.contains_key("$id") || std::ptr::eq(schema, refs.document))
+        && let Some(target) = refs.with_local_ref(reference, |refs, target| {
+            lower_file_schema(target, refs, false)
+        })
+    {
+        add_file_schema_constraint(&mut lowered, target);
+    }
+    if let Some(values) = source.get("enum").and_then(JsonValue::as_array) {
+        let mut unique = Vec::new();
+        for value in values {
+            let shape = lowered_file_literal(value);
+            if !unique.contains(&shape) {
+                unique.push(shape);
+            }
+        }
+        let shape = if unique.len() == 1 {
+            unique.remove(0)
+        } else {
+            serde_json::json!({"anyOf": unique})
+        };
+        add_file_schema_constraint(&mut lowered, shape);
+    }
+    if let Some(value) = source.get("const") {
+        add_file_schema_constraint(&mut lowered, lowered_file_literal(value));
+    }
+    if value_position && !file_schema_has(&lowered, &|schema| schema.contains_key("type")) {
+        let kind = if file_schema_mentions_array(&lowered) {
+            "array"
+        } else {
+            "string"
+        };
+        lowered.insert("type".into(), serde_json::json!(kind));
+    }
+    if value_position
+        && file_schema_mentions_array(&lowered)
+        && !file_schema_has(&lowered, &|schema| {
+            FILE_ARRAY_ITEM_KEYWORDS
+                .iter()
+                .any(|key| schema.contains_key(*key))
+        })
+    {
+        lowered.insert("items".into(), serde_json::json!({"type": "string"}));
+    }
+    JsonValue::Object(lowered)
 }
 
 fn callable_namespace_with_prefix(namespace: &str, prefix_mcp_tool_names: bool) -> String {

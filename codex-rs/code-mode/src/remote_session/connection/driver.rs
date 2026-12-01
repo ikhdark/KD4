@@ -122,6 +122,7 @@ pub(super) struct ConnectionDriver {
     pub(super) named_state_snapshots: bool,
     pub(super) receipt_recovery: bool,
     pub(super) timeout_pause: bool,
+    pub(super) nested_parent_join: bool,
     catalogs: std::collections::HashMap<
         codex_code_mode_protocol::host::SessionId,
         (u64, Arc<[codex_code_mode_protocol::ToolDefinition]>),
@@ -176,6 +177,7 @@ impl ConnectionDriver {
                 named_state_snapshots: false,
                 receipt_recovery: false,
                 timeout_pause: false,
+                nested_parent_join: false,
                 catalogs: std::collections::HashMap::new(),
                 command_rx,
                 event_rx,

@@ -6,6 +6,7 @@ use std::future::Future;
 use sha2::Digest;
 use sha2::Sha384;
 use sqlx::SqlitePool;
+use sqlx::migrate::Migrate;
 use sqlx::migrate::Migrator;
 
 
@@ -45,11 +46,16 @@ pub(crate) async fn run_state_migrations(
         .map(|migration| migration.version)
         .max()
         .unwrap_or(0);
+    const GOALS_RETIREMENT: i64 = 34;
+    let retires_goals = migrator.version_exists(GOALS_RETIREMENT);
     let current = migrations_table_exists(pool).await?
         && sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = ?)",
+            "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = ?)
+                AND (NOT ? OR EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = ?))",
         )
         .bind(latest)
+        .bind(retires_goals)
+        .bind(GOALS_RETIREMENT)
         .fetch_one(pool)
         .await?;
     if current {
@@ -57,33 +63,41 @@ pub(crate) async fn run_state_migrations(
         migrator.run(pool).await?;
     } else {
         let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
-        // Migration 34 intentionally retires the live API, not user data. Keep
-        // the deployed SQL/checksum intact and archive before its DROP, within
-        // the same migration transaction (never on the warm-open path).
-        if migrator.iter().any(|migration| migration.version == 34) {
-            // Older databases still need migration 33's goal-table rewrite.
-            // Reach that boundary before preserving its final legacy schema.
-            let before_retirement = Migrator {
-                migrations: Cow::Owned(migrator.iter().filter(|migration| migration.version < 34).cloned().collect()),
-                ignore_missing: true,
-                locking: migrator.locking,
-                no_tx: migrator.no_tx,
-                table_name: migrator.table_name.clone(),
-                create_schemas: migrator.create_schemas.clone(),
-            };
-            before_retirement.run_direct(None, &mut *transaction, false).await?;
-        }
-        let legacy_goals = migrator.iter().any(|migration| migration.version == 34)
-            && sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'thread_goals')",
-        ).fetch_one(&mut *transaction).await?;
-        if legacy_goals {
-            sqlx::query("CREATE TABLE IF NOT EXISTS thread_goals_legacy_archive AS SELECT * FROM thread_goals WHERE 0")
-                .execute(&mut *transaction).await?;
-            sqlx::query("INSERT INTO thread_goals_legacy_archive SELECT * FROM thread_goals")
-                .execute(&mut *transaction).await?;
-            // The deployed DROP below retires the original only after the
-            // copy; a failure rolls back both within this transaction.
+        if retires_goals {
+            // Read the retirement row under the writer lock. A later upgrade
+            // (or another initializer that applied 34 first) must not archive
+            // a leftover/restored thread_goals table again.
+            transaction
+                .ensure_migrations_table(&migrator.table_name)
+                .await?;
+            let retirement_pending = !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = ?)",
+            )
+            .bind(GOALS_RETIREMENT)
+            .fetch_one(&mut *transaction)
+            .await?;
+            if retirement_pending {
+                let legacy_goals = sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'thread_goals')",
+                )
+                .fetch_one(&mut *transaction)
+                .await?;
+                if legacy_goals {
+                    // Reach the final legacy schema before copying existing
+                    // data. Fresh databases do not need an empty archive.
+                    migrator
+                        .run_direct(Some(GOALS_RETIREMENT - 1), &mut *transaction, false)
+                        .await?;
+                    sqlx::query("CREATE TABLE IF NOT EXISTS thread_goals_legacy_archive AS SELECT * FROM thread_goals WHERE 0")
+                        .execute(&mut *transaction)
+                        .await?;
+                    sqlx::query("INSERT INTO thread_goals_legacy_archive SELECT * FROM thread_goals")
+                        .execute(&mut *transaction)
+                        .await?;
+                    // Failure of this copy or the subsequent DROP rolls back
+                    // both together with the rest of the upgrade.
+                }
+            }
         }
         migrator.run_direct(None, &mut *transaction, false).await?;
         transaction.commit().await?;
@@ -175,9 +189,9 @@ fn matching_line_endings(
 ///
 /// SQLx hashes the migration file bytes, so semantically identical SQL checked
 /// out with different line endings otherwise fails as a modified migration.
-/// Applied rows are never rewritten. We accept only an exact LF or CRLF hash
-/// of the embedded SQL. Pending migrations inherit a convention only when the
-/// recognized applied history is consistent and unambiguous.
+/// Applied rows are never rewritten. Each known version is checked against the
+/// exact embedded hash or its LF/CRLF equivalent. Mixed conventions are valid
+/// when nothing is pending; upgrades still require one unambiguous convention.
 pub(crate) async fn runtime_migrator_for_pool(
     pool: &SqlitePool,
     migrator: &Migrator,
@@ -209,17 +223,21 @@ pub(crate) async fn runtime_migrator_for_pool(
         }
     }
 
-    if recognized_line_endings.len() > 1 {
-        anyhow::bail!("applied migration history mixes LF and CRLF checksum conventions");
-    }
     let has_pending_migrations = migrator
         .migrations
         .iter()
         .any(|migration| !applied.contains_key(&migration.version));
-    if !applied.is_empty() && has_pending_migrations && recognized_line_endings.len() != 1 {
-        anyhow::bail!("cannot infer one unambiguous checksum convention for pending migrations");
-    }
-    let preferred_line_endings = recognized_line_endings.first().copied();
+    let preferred_line_endings = if has_pending_migrations && !applied.is_empty() {
+        match recognized_line_endings.len() {
+            1 => recognized_line_endings.first().copied(),
+            0 => {
+                anyhow::bail!("cannot infer one unambiguous checksum convention for pending migrations");
+            }
+            _ => anyhow::bail!("applied migration history mixes LF and CRLF checksum conventions"),
+        }
+    } else {
+        None
+    };
 
     let mut compatible = Migrator {
         migrations: Cow::Owned(migrator.migrations.iter().cloned().collect()),
@@ -351,24 +369,31 @@ pub(crate) async fn repair_legacy_recency_migration_version(
         return Ok(());
     }
 
-    // Even a no-op UPDATE requires SQLite's writer slot. Keep current histories
-    // read-only, and retain the atomic predicates below if another initializer repairs first.
-    let needs_repair = sqlx::query_scalar::<_, i64>(
+    // Read the candidate before asking for SQLite's writer slot. The exact
+    // SQL checksum is enough to recognize the old version independent of the
+    // line-ending convention inferred after all version repairs.
+    let checksum = sqlx::query_scalar::<_, Vec<u8>>(
         r#"
-SELECT 1 FROM _sqlx_migrations
-WHERE version = ? AND checksum = ?
+SELECT checksum FROM _sqlx_migrations
+WHERE version = ?
   AND NOT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = ?)
         "#,
     )
     .bind(38_i64)
-    .bind(recency_migration.checksum.as_ref())
     .bind(recency_migration.version)
     .fetch_optional(pool)
-    .await?
-    .is_some();
-    if !needs_repair {
+    .await?;
+    let Some(checksum) = checksum else {
+        return Ok(());
+    };
+    if checksum.as_slice() != recency_migration.checksum.as_ref()
+        && matching_line_endings(recency_migration, &checksum).is_empty()
+    {
         return Ok(());
     }
+
+    // Retain the exact checksum and absent-target predicates if another
+    // initializer changed the ledger after the candidate read.
 
     sqlx::query(
         r#"
@@ -384,7 +409,7 @@ WHERE version = ?
     .bind(recency_migration.version)
     .bind(recency_migration.description.as_ref())
     .bind(38_i64)
-    .bind(recency_migration.checksum.as_ref())
+    .bind(checksum)
     .bind(recency_migration.version)
     .execute(pool)
     .await?;

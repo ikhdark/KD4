@@ -23,6 +23,24 @@ use tokio::task::JoinError;
 
 pub type Result<T> = std::result::Result<T, CodexErr>;
 
+fn is_retryable_io_kind(kind: io::ErrorKind) -> bool {
+    // Do not replay an unchanged request to repair a local path, permission,
+    // or data error. Keep unknown kinds retryable: auth recovery can carry a
+    // transient transport error wrapped in io::ErrorKind::Other.
+    !matches!(
+        kind,
+        io::ErrorKind::NotFound
+            | io::ErrorKind::PermissionDenied
+            | io::ErrorKind::AlreadyExists
+            | io::ErrorKind::NotADirectory
+            | io::ErrorKind::IsADirectory
+            | io::ErrorKind::ReadOnlyFilesystem
+            | io::ErrorKind::InvalidInput
+            | io::ErrorKind::InvalidData
+            | io::ErrorKind::Unsupported
+    )
+}
+
 /// Limit UI error messages to a reasonable size while keeping useful context.
 const ERROR_MESSAGE_UI_MAX_BYTES: usize = 2 * 1024;
 
@@ -299,10 +317,25 @@ impl CodexErr {
             | CodexErr::Spawn
             | CodexErr::SessionConfiguredNotFirstEvent
             | CodexErr::UsageLimitReached(_)
-            | CodexErr::CyberPolicy { .. } => false,
+            | CodexErr::CyberPolicy { .. }
+            | CodexErr::TokioJoin(_) => false,
             CodexErr::UnexpectedStatus(error) => {
-                error.status == StatusCode::TOO_MANY_REQUESTS || error.status.is_server_error()
+                let status = error.status;
+                // These statuses report an unsupported request or protocol, not
+                // temporary service failure. An upgrade rejection can still
+                // recover through the bounded WebSocket-to-HTTP fallback.
+                let unsupported = matches!(
+                    status,
+                    StatusCode::NOT_IMPLEMENTED | StatusCode::HTTP_VERSION_NOT_SUPPORTED
+                );
+                let websocket_upgrade = error.url.as_deref().is_some_and(|url| {
+                    url.starts_with("ws://") || url.starts_with("wss://")
+                });
+                status == StatusCode::TOO_MANY_REQUESTS
+                    || (status.is_server_error() && (!unsupported || websocket_upgrade))
             }
+            CodexErr::Io(error) => is_retryable_io_kind(error.kind()),
+            CodexErr::Json(error) => error.io_error_kind().is_some_and(is_retryable_io_kind),
             CodexErr::Stream(..)
             | CodexErr::McpAuthScopeChanged
             | CodexErr::WebsocketRejected { .. }
@@ -314,10 +347,7 @@ impl CodexErr {
             // backoff instead of immediately ending the turn and its agents.
             | CodexErr::ServerOverloaded { .. }
             | CodexErr::InternalServerError { .. }
-            | CodexErr::InternalAgentDied
-            | CodexErr::Io(_)
-            | CodexErr::Json(_)
-            | CodexErr::TokioJoin(_) => true,
+            | CodexErr::InternalAgentDied => true,
         }
     }
 

@@ -27,7 +27,6 @@ use url::Url;
 
 const REMOTE_PLUGIN_BUNDLE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 const REMOTE_PLUGIN_BUNDLE_MAX_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024;
-const REMOTE_PLUGIN_BUNDLE_ERROR_BODY_MAX_BYTES: u64 = 8 * 1024;
 const REMOTE_PLUGIN_BUNDLE_MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
 const REMOTE_PLUGIN_INSTALL_STAGING_DIR: &str = "plugins/.remote-plugin-install-staging";
 #[cfg(debug_assertions)]
@@ -327,6 +326,14 @@ pub(crate) async fn download_and_extract_remote_plugin_bundle_to_path<T>(
 where
     T: Send + 'static,
 {
+    let checkout_destination = destination.clone();
+    let extract_dir = tokio::task::spawn_blocking(move || stage_plugin_checkout(&checkout_destination))
+        .await
+        .map_err(|err| {
+            RemotePluginBundleInstallError::InvalidBundle(format!(
+                "failed to join plugin checkout preparation task: {err}"
+            ))
+        })??;
     let bundle_bytes = download_remote_plugin_bundle_with_limit(
         &bundle.bundle_download_url,
         /*max_bytes*/ REMOTE_PLUGIN_BUNDLE_MAX_DOWNLOAD_BYTES,
@@ -336,7 +343,8 @@ where
     // Keep the download cancellable, but once extraction is admitted its owner must also
     // finish local registration even if the caller stops observing the blocking task.
     tokio::task::spawn_blocking(move || {
-        let destination = extract_remote_plugin_bundle_to_path(bundle, bundle_bytes, destination)?;
+        let destination =
+            extract_remote_plugin_bundle_to_path(bundle, bundle_bytes, destination, extract_dir)?;
         Ok(finalize(destination))
     })
     .await
@@ -395,38 +403,12 @@ async fn download_remote_plugin_bundle_with_limit(
     let url = safe_bundle_url(final_url.as_str());
     let status = response.status();
     if !status.is_success() {
-        let mut response = response;
-        let mut body = Vec::new();
-        let mut body_truncated = false;
-        let mut body_read_failed = false;
-        loop {
-            let chunk = match response.chunk().await {
-                Ok(Some(chunk)) => chunk,
-                Ok(None) => break,
-                Err(_) => {
-                    body_read_failed = true;
-                    break;
-                }
-            };
-            let remaining = REMOTE_PLUGIN_BUNDLE_ERROR_BODY_MAX_BYTES as usize - body.len();
-            if chunk.len() > remaining {
-                body.extend_from_slice(&chunk[..remaining]);
-                body_truncated = true;
-                break;
-            }
-            body.extend_from_slice(&chunk);
-        }
-
-        // A server can echo the signed URL or its credentials in arbitrary body text.
-        let body = if body_read_failed {
-            "[response body omitted; read failed]"
-        } else if body_truncated {
-            "[response body omitted; truncated]"
-        } else {
-            "[response body omitted]"
-        }
-        .to_string();
-        return Err(RemotePluginBundleInstallError::DownloadStatus { url, status, body });
+        // An error body is never displayed: it may echo the signed URL or its credentials.
+        return Err(RemotePluginBundleInstallError::DownloadStatus {
+            url,
+            status,
+            body: "[response body omitted]".to_string(),
+        });
     }
 
     read_response_body_with_limit(response, &url, max_bytes).await
@@ -495,8 +477,11 @@ fn install_remote_plugin_bundle(
             )
         })?;
 
-    extract_plugin_bundle_tar_gz(&bundle_bytes, extract_dir.path())?;
-    let plugin_root = find_extracted_plugin_root(extract_dir.path())?;
+    // Keep the extracted root beneath the private temporary directory. Its own
+    // permissions come from ordinary directory creation, not the TempDir wrapper.
+    let extraction_root = extract_dir.path().join("plugin");
+    extract_plugin_bundle_tar_gz(&bundle_bytes, &extraction_root)?;
+    let plugin_root = find_extracted_plugin_root(&extraction_root)?;
     prepare_extracted_remote_plugin_root(&plugin_root, &bundle)?;
     let plugin_root = AbsolutePathBuf::try_from(plugin_root).map_err(|err| {
         RemotePluginBundleInstallError::InvalidBundle(format!(
@@ -507,8 +492,9 @@ fn install_remote_plugin_bundle(
     let store = PluginStore::try_new(codex_home)?;
     let remote_plugin_id = bundle.remote_plugin_id;
     let pending_install = store
-        .begin_install_with_version_and_publication_guard(
+        .begin_install_from_extracted_bundle(
             plugin_root,
+            extract_dir,
             bundle.plugin_id,
             bundle.plugin_version,
             || mutation.lock_for_publication(),
@@ -521,16 +507,23 @@ fn install_remote_plugin_bundle(
     pending_install.commit().map_err(RemotePluginBundleInstallError::from)
 }
 
-fn extract_remote_plugin_bundle_to_path(
-    bundle: ValidatedRemotePluginBundle,
-    bundle_bytes: Vec<u8>,
-    destination: AbsolutePathBuf,
-) -> Result<AbsolutePathBuf, RemotePluginBundleInstallError> {
-    if destination.as_path().exists() {
-        return Err(RemotePluginBundleInstallError::InvalidBundle(format!(
-            "plugin checkout destination already exists: {}",
-            destination.display()
-        )));
+fn stage_plugin_checkout(
+    destination: &AbsolutePathBuf,
+) -> Result<tempfile::TempDir, RemotePluginBundleInstallError> {
+    match fs::symlink_metadata(destination.as_path()) {
+        Ok(_) => {
+            return Err(RemotePluginBundleInstallError::InvalidBundle(format!(
+                "plugin checkout destination already exists: {}",
+                destination.display()
+            )));
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(RemotePluginBundleInstallError::io(
+                "failed to inspect plugin checkout destination",
+                err,
+            ));
+        }
     }
 
     let parent = destination.as_path().parent().ok_or_else(|| {
@@ -543,7 +536,7 @@ fn extract_remote_plugin_bundle_to_path(
         RemotePluginBundleInstallError::io("failed to create plugin checkout directory", source)
     })?;
 
-    let extract_dir = tempfile::Builder::new()
+    tempfile::Builder::new()
         .prefix("remote-plugin-checkout-")
         .tempdir_in(parent)
         .map_err(|source| {
@@ -551,8 +544,15 @@ fn extract_remote_plugin_bundle_to_path(
                 "failed to create remote plugin bundle extraction directory",
                 source,
             )
-        })?;
+        })
+}
 
+fn extract_remote_plugin_bundle_to_path(
+    bundle: ValidatedRemotePluginBundle,
+    bundle_bytes: Vec<u8>,
+    destination: AbsolutePathBuf,
+    extract_dir: tempfile::TempDir,
+) -> Result<AbsolutePathBuf, RemotePluginBundleInstallError> {
     extract_plugin_bundle_tar_gz(&bundle_bytes, extract_dir.path())?;
     let plugin_root = find_extracted_plugin_root(extract_dir.path())?;
     let manifest = crate::manifest::load_plugin_manifest(&plugin_root).ok_or_else(|| {
@@ -568,15 +568,59 @@ fn extract_remote_plugin_bundle_to_path(
         )));
     }
 
-    let staged_path = extract_dir.path();
-    fs::rename(staged_path, destination.as_path()).map_err(|source| {
+    publish_checkout_noreplace(extract_dir.path(), destination.as_path()).map_err(|source| {
         RemotePluginBundleInstallError::io(
             "failed to activate checked out plugin directory",
             source,
         )
     })?;
-
+    // Publication moved the staging directory; don't clean up its old pathname.
+    let _ = extract_dir.keep();
     Ok(destination)
+}
+
+// Unix rename can silently replace an empty directory. Use the platform's
+// no-replace directory rename rather than a check-then-rename publication.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn publish_checkout_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let source = CString::new(source.as_os_str().as_bytes())?;
+    let destination = CString::new(destination.as_os_str().as_bytes())?;
+    // SAFETY: both paths are live, NUL-terminated strings.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            libc::AT_FDCWD,
+            destination.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_vendor = "apple")]
+    let result = unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn publish_checkout_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
+    // Windows directory rename cannot replace an existing destination directory or file.
+    fs::rename(source, destination)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn publish_checkout_noreplace(_source: &Path, _destination: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "this platform does not support no-replace plugin checkout publication",
+    ))
 }
 
 fn prepare_extracted_remote_plugin_root(

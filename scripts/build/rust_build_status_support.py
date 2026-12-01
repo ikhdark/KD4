@@ -319,18 +319,20 @@ def lane_report_lines(
         repo_root=repo_root,
         processes=processes,
     )
-    lane_root = _runtime().cargo_lanes_root(repo_root)
+    lane_roots = _runtime().cargo_lanes_roots(repo_root)
+    def lane_label(path: Path) -> str:
+        return str(path) if len(lane_roots) > 1 else path.name
+
     # Match on-disk names case-insensitively, as stale detection does.
     existing_by_folded = {
         path.name.casefold(): path.name for path in snapshot.lane_dirs
     }
+    active_folded = {name.casefold() for name in snapshot.active_lanes}
     active_existing = sorted(
-        {
-            existing_by_folded[name.casefold()]
-            for name in snapshot.active_lanes
-            if name.casefold() in existing_by_folded
-        }
-        - snapshot.quarantined_lanes
+        lane_label(path) for path in snapshot.lane_dirs
+        if (str(path) in snapshot.active_lane_paths if snapshot.active_lane_paths is not None
+            else path.name.casefold() in active_folded)
+        and not (path / ".lane-cleanup-unconfirmed").exists()
     )
     active_external = sorted(
         name
@@ -338,7 +340,7 @@ def lane_report_lines(
         if name.casefold() not in existing_by_folded
     )
     stale = snapshot.stale_lanes
-    protected = _runtime().protected_warm_lane_names(
+    protected = _runtime().protected_warm_lanes(
         stale,
         keep_warm_per_base=keep_warm_per_base,
         lane_mtime=snapshot.lane_mtime,
@@ -364,7 +366,7 @@ def lane_report_lines(
     ) as exc:
         prunable, prune_refusal = set(), str(exc)
 
-    lines = ["lane report", f"lane root: {lane_root}"]
+    lines = ["lane report", *(f"lane root: {root}" for root in lane_roots)]
     lines.append(
         "active: " + (", ".join(active_existing) if active_existing else "(none)")
     )
@@ -377,25 +379,25 @@ def lane_report_lines(
     if active_external:
         lines.append("active without directory: " + ", ".join(active_external))
     lines.append(
-        "stale: " + (", ".join(path.name for path in stale) if stale else "(none)")
+        "stale: " + (", ".join(lane_label(path) for path in stale) if stale else "(none)")
     )
     warm_protected = sorted(
-        path.name for path in stale if path.name in protected and path not in prunable
+        lane_label(path) for path in stale if str(path) in protected and path not in prunable
     )
     if warm_protected:
         lines.append("warm-protected: " + ", ".join(warm_protected))
-    trash = _runtime().lane_trash_dirs(lane_root)
+    trash = [path for root in lane_roots for path in _runtime().lane_trash_dirs(root)]
     if trash:
         lines.append(
             "pending deletion (renamed by an earlier prune): "
-            + ", ".join(path.name for path in trash)
+            + ", ".join(lane_label(path) for path in trash)
         )
     if prune_refusal is not None:
         lines.append(f"pruning refused: {prune_refusal}")
     elif prunable:
         lines.append("prunable:")
         for path in sorted(prunable):
-            lines.append(f"  {path.name}")
+            lines.append(f"  {lane_label(path)}")
         if (
             keep_warm_per_base == DEFAULT_PRUNE_KEEP_WARM_PER_BASE
             and max_age_days == DEFAULT_PRUNE_MAX_AGE_DAYS

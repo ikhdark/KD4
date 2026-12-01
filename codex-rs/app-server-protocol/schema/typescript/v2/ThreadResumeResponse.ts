@@ -9,6 +9,7 @@ import type { ApprovalsReviewer } from "./ApprovalsReviewer";
 import type { AskForApproval } from "./AskForApproval";
 import type { SandboxPolicy } from "./SandboxPolicy";
 import type { Thread } from "./Thread";
+import type { TurnsPage } from "./TurnsPage";
 
 export type ThreadResumeResponse = {subagentSettings?: SubagentModelSettings, thread: Thread, model: string, modelProvider: string, serviceTier: string | null, cwd: AbsolutePathBuf,
 /**
@@ -24,4 +25,8 @@ approvalsReviewer: ApprovalsReviewer,
  * should prefer `permissionProfile` for exact permissions and
  * `activePermissionProfile` for profile provenance.
  */
-sandbox: SandboxPolicy, reasoningEffort: ReasoningEffort | null};
+sandbox: SandboxPolicy, reasoningEffort: ReasoningEffort | null,
+/**
+ * `thread/turns/list` page returned when requested by `initialTurnsPage`.
+ */
+initialTurnsPage?: TurnsPage | null};

@@ -2,18 +2,57 @@
 use crate::ProviderKind;
 use serde_json::Value;
 use std::io;
+use url::Url;
 
-pub fn ollama_host_root(base_url: &str) -> &str {
-    let base = base_url.trim_end_matches('/');
-    base.strip_suffix("/v1")
-        .unwrap_or(base)
+fn parse_base_url(base_url: &str) -> io::Result<Url> {
+    let url =
+        Url::parse(base_url).map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+    if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "local provider base URL must have an HTTP(S) origin",
+        ));
+    }
+    Ok(url)
+}
+
+pub fn ollama_uses_openai_compat(base_url: &str) -> io::Result<bool> {
+    Ok(parse_base_url(base_url)?
+        .path()
         .trim_end_matches('/')
+        .ends_with("/v1"))
+}
+
+/// Append a local backend endpoint without interpreting the base query as path.
+pub fn local_endpoint_url(
+    base_url: &str,
+    endpoint: &str,
+    strip_ollama_v1: bool,
+) -> io::Result<String> {
+    let mut url = parse_base_url(base_url)?;
+    let base_path = url.path().trim_end_matches('/');
+    let base_path = if strip_ollama_v1 {
+        base_path
+            .strip_suffix("/v1")
+            .unwrap_or(base_path)
+            .trim_end_matches('/')
+    } else {
+        base_path
+    };
+    let path = format!("{base_path}/{}", endpoint.trim_start_matches('/'));
+    url.set_path(&path);
+    url.set_fragment(None);
+    Ok(url.into())
 }
 
 pub fn model_list_url(kind: ProviderKind, base_url: &str) -> io::Result<String> {
     match kind {
-        ProviderKind::Ollama => Ok(format!("{}/api/tags", ollama_host_root(base_url))),
-        ProviderKind::LmStudio => Ok(format!("{}/models", base_url.trim_end_matches('/'))),
+        ProviderKind::Ollama => {
+            local_endpoint_url(base_url, "/api/tags", /*strip_ollama_v1*/ true)
+        }
+        ProviderKind::LmStudio => {
+            local_endpoint_url(base_url, "/models", /*strip_ollama_v1*/ false)
+        }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "not a local provider",

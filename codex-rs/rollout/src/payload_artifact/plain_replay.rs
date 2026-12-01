@@ -1,5 +1,6 @@
 //! Validate discardable replay captures during append preflight without building a JSON tree.
 
+use super::replay_chunks;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use std::fmt;
@@ -29,6 +30,8 @@ pub(super) fn try_project(line: &str, authenticated_body: &[u8]) -> Option<Value
         sha256: &'a str,
         bytes: u64,
         item_type: &'a str,
+        #[serde(default, deserialize_with = "deserialize_present_chunks")]
+        replay_chunks_v1: Option<Vec<replay_chunks::Block>>,
     }
     let reference = serde_json::from_str::<Reference<'_>>(line).ok()?;
     if reference.kind != super::KIND
@@ -36,6 +39,11 @@ pub(super) fn try_project(line: &str, authenticated_body: &[u8]) -> Option<Value
         || reference.payload.item_type != CONTEXT_REPLAY
         || reference.payload.bytes != authenticated_body.len() as u64
         || reference.payload.sha256.len() != 64
+        || reference
+            .payload
+            .replay_chunks_v1
+            .as_deref()
+            .is_some_and(|blocks| !replay_chunks::valid_manifest(blocks, reference.payload.bytes))
         || time::OffsetDateTime::parse(
             reference.timestamp,
             &time::format_description::well_known::Rfc3339,
@@ -49,6 +57,16 @@ pub(super) fn try_project(line: &str, authenticated_body: &[u8]) -> Option<Value
     let result = Envelope::Body.deserialize(&mut parser).ok()?;
     parser.end().ok()?;
     Some(result)
+}
+
+// Absence selects the legacy format; a present field must be a manifest, not null.
+fn deserialize_present_chunks<'de, D>(
+    parser: D,
+) -> Result<Option<Vec<replay_chunks::Block>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde::Deserialize::deserialize(parser).map(Some)
 }
 
 #[derive(Clone, Copy)]

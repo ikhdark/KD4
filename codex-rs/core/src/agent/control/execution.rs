@@ -107,6 +107,23 @@ impl AgentControl {
         self.reserve_execution_capacity(multi_agent_version, &thread.session_source)
     }
 
+    /// Reject known execution saturation early without tying up an active slot
+    /// during spawn preparation. Initial submission still acquires a real permit.
+    pub(super) fn check_execution_capacity(
+        &self,
+        multi_agent_version: MultiAgentVersion,
+        session_source: &SessionSource,
+    ) -> CodexResult<()> {
+        if is_execution_limited(multi_agent_version, session_source)
+            && self.agent_execution_limiter.permits().available_permits() == 0
+        {
+            return Err(CodexErr::AgentLimitReached {
+                max_threads: self.agent_execution_limiter.max_threads(),
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn reserve_execution_capacity(
         &self,
         multi_agent_version: MultiAgentVersion,

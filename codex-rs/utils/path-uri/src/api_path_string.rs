@@ -1,3 +1,4 @@
+use crate::OpaquePath;
 use crate::PathConvention;
 use crate::PathUri;
 use crate::is_windows_separator_byte;
@@ -57,19 +58,17 @@ impl LegacyAppPathString {
         path: &PathUri,
         convention: PathConvention,
     ) -> Result<Self, LegacyAppPathStringError> {
-        if let Some(path_bytes) = path.opaque_fallback_bytes() {
-            if path.infer_path_convention() != Some(convention) {
-                return Err(LegacyAppPathStringError::OpaqueFallback {
-                    path: path.to_string(),
-                });
+        if let Some(opaque) = path.decode_opaque_path() {
+            if opaque.convention() == Some(convention)
+                && let Some(rendered) = render_opaque_fallback(opaque)
+            {
+                return Ok(Self(rendered));
             }
-            return render_opaque_fallback(path, &path_bytes, convention).map(Self);
+            return Err(LegacyAppPathStringError::OpaqueFallback {
+                path: path.to_string(),
+            });
         }
-        match convention {
-            PathConvention::Posix => render_posix_path(path),
-            PathConvention::Windows => render_windows_path(path),
-        }
-        .map(Self)
+        render_ordinary_path(path, convention).map(Self)
     }
 
     /// Parses this API string as an absolute path using the requested native
@@ -186,63 +185,32 @@ impl TryFrom<LegacyAppPathString> for AbsolutePathBuf {
     }
 }
 
-fn render_opaque_fallback(
+pub(super) fn render_inferred_path(path: &PathUri) -> Option<String> {
+    match path.decode_opaque_path() {
+        Some(opaque) => render_opaque_fallback(opaque),
+        None => render_ordinary_path(path, path.ordinary_path_convention()).ok(),
+    }
+}
+
+fn render_opaque_fallback(path: OpaquePath) -> Option<String> {
+    match path {
+        OpaquePath::Posix(bytes) => Some(
+            String::from_utf8(bytes)
+                .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()),
+        ),
+        OpaquePath::Windows(wide) => Some(String::from_utf16_lossy(&wide)),
+        OpaquePath::Unknown => None,
+    }
+}
+
+fn render_ordinary_path(
     path: &PathUri,
-    path_bytes: &[u8],
     convention: PathConvention,
 ) -> Result<String, LegacyAppPathStringError> {
-    // A tagged Windows fallback can begin with '/' as UTF-16LE. Its bytes
-    // must not be rendered as POSIX text (with embedded NULs).
-    if convention == PathConvention::Posix
-        && path.infer_path_convention() == Some(PathConvention::Windows)
-    {
-        return Err(LegacyAppPathStringError::OpaqueFallback {
-            path: path.to_string(),
-        });
+    match convention {
+        PathConvention::Posix => render_posix_path(path),
+        PathConvention::Windows => render_windows_path(path),
     }
-    let rendered = match convention {
-        PathConvention::Posix if path_bytes.starts_with(b"/") => {
-            Some(String::from_utf8_lossy(path_bytes).into_owned())
-        }
-        PathConvention::Windows => render_windows_opaque_fallback(path_bytes),
-        PathConvention::Posix => None,
-    };
-    rendered.ok_or_else(|| LegacyAppPathStringError::OpaqueFallback {
-        path: path.to_string(),
-    })
-}
-
-fn render_windows_opaque_fallback(path_bytes: &[u8]) -> Option<String> {
-    if !path_bytes.len().is_multiple_of(2) {
-        return None;
-    }
-    let path_wide = path_bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
-        .collect::<Vec<_>>();
-
-    // Windows absolute paths either have a rooted drive prefix (`C:\\`) or a
-    // rooted namespace/UNC prefix (`\\server`, `\\.\\`, or `\\?\\`).
-    let has_drive_root = matches!(
-        path_wide.as_slice(),
-        [drive, colon, separator, ..]
-            if ((u16::from(b'A')..=u16::from(b'Z')).contains(drive)
-                || (u16::from(b'a')..=u16::from(b'z')).contains(drive))
-                && *colon == u16::from(b':')
-                && is_windows_separator(*separator)
-    );
-    let has_namespace_or_unc_root = matches!(
-        path_wide.as_slice(),
-        [first, second, ..]
-            if is_windows_separator(*first) && is_windows_separator(*second)
-    );
-    (has_drive_root || has_namespace_or_unc_root).then(|| String::from_utf16_lossy(&path_wide))
-}
-
-fn is_windows_separator(character: u16) -> bool {
-    character == u16::from(b'\\') || character == u16::from(b'/')
 }
 
 impl fmt::Display for LegacyAppPathString {
@@ -271,7 +239,7 @@ impl JsonSchema for LegacyAppPathString {
 }
 
 fn render_posix_path(path: &PathUri) -> Result<String, LegacyAppPathStringError> {
-    let url = path.to_url();
+    let url = &path.0;
     // POSIX file paths do not have a UNC authority, so `file://server/share`
     // cannot be represented as `/share` without losing the server identity.
     if url.host_str().is_some() {
@@ -280,33 +248,33 @@ fn render_posix_path(path: &PathUri) -> Result<String, LegacyAppPathStringError>
 
     // URI segments are already separated with `/` on every host. Decode each
     // one independently so `file:///a%20dir/file` becomes `/a dir/file`.
-    let mut rendered = String::new();
-    for segment in path_segments(&url) {
+    let mut rendered = String::with_capacity(url.path().len());
+    for segment in path_segments(url) {
         rendered.push('/');
-        rendered.push_str(&decode_native_segment(segment));
+        append_native_segment(&mut rendered, segment);
     }
     Ok(rendered)
 }
 
 fn render_windows_path(path: &PathUri) -> Result<String, LegacyAppPathStringError> {
-    let url = path.to_url();
-    let mut segments = path_segments(&url);
-    let mut rendered = String::new();
-    if let Some(host) = url.host_str() {
+    let url = &path.0;
+    let host = url.host_str();
+    let mut segments = path_segments(url);
+    let mut rendered = String::with_capacity(url.path().len() + host.map_or(0, |host| host.len() + 2));
+    if let Some(host) = host {
         // A URI authority selects the UNC form: `file://server/share/file`
         // becomes `\\server\share\file`. The first segment is the share name,
         // which must be present.
         let Some(share) = segments.next() else {
             return Err(incompatible_convention(path, PathConvention::Windows));
         };
-        let share = decode_native_segment(share);
         if share.is_empty() {
             return Err(incompatible_convention(path, PathConvention::Windows));
         }
         rendered.push_str(r"\\");
         rendered.push_str(host);
         rendered.push('\\');
-        rendered.push_str(&share);
+        append_native_segment(&mut rendered, share);
     } else {
         // Without an authority, Windows requires a drive root. For example,
         // `file:///C:/src/main.rs` begins with the `C:` URI segment and renders
@@ -314,20 +282,22 @@ fn render_windows_path(path: &PathUri) -> Result<String, LegacyAppPathStringErro
         let Some(drive) = segments.next() else {
             return Err(incompatible_convention(path, PathConvention::Windows));
         };
-        let drive = decode_native_segment(drive);
-        let bytes = drive.as_bytes();
-        if bytes.len() != 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        let drive = urlencoding::decode_binary(drive.as_bytes());
+        let [letter, b':'] = drive.as_ref() else {
+            return Err(incompatible_convention(path, PathConvention::Windows));
+        };
+        if !letter.is_ascii_alphabetic() {
             return Err(incompatible_convention(path, PathConvention::Windows));
         }
-        rendered.push_str(&drive);
+        rendered.push(char::from(*letter));
+        rendered.push(':');
     }
 
     for segment in segments {
         // URL path separators become Windows separators after each component
         // has been decoded.
-        let segment = decode_native_segment(segment);
         rendered.push('\\');
-        rendered.push_str(&segment);
+        append_native_segment(&mut rendered, segment);
     }
     // `file:///C:` and `file:///C:/` both identify the drive root, never the
     // drive-relative path `C:`.
@@ -342,11 +312,17 @@ fn path_segments(url: &url::Url) -> std::str::Split<'_, char> {
         .unwrap_or_else(|| unreachable!("validated file URLs have path segments"))
 }
 
-fn decode_native_segment(segment: &str) -> String {
-    // Decode exactly once. Thus `%20` becomes a space and `%252F` becomes the
-    // literal text `%2F`, rather than being decoded a second time into `/`.
+fn append_native_segment(rendered: &mut String, segment: &str) {
+    // Decode exactly once. Thus `%252F` renders as the literal text `%2F`.
+    // Append valid UTF-8 directly and substitute each invalid byte sequence
+    // in place, without allocating a temporary lossy string.
     let bytes = urlencoding::decode_binary(segment.as_bytes());
-    String::from_utf8_lossy(&bytes).into_owned()
+    for chunk in bytes.utf8_chunks() {
+        rendered.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            rendered.push(char::REPLACEMENT_CHARACTER);
+        }
+    }
 }
 
 fn incompatible_convention(path: &PathUri, convention: PathConvention) -> LegacyAppPathStringError {

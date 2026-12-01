@@ -119,6 +119,13 @@ pub struct ExternalAgentConfigMigrationItem {
     pub description: String,
     /// Null or empty means home-scoped migration; non-empty means repo-scoped migration.
     pub cwd: Option<PathBuf>,
+    /// Import selection or detection metadata for this item's category. Non-empty
+    /// lists for another category are rejected on import.
+    ///
+    /// Plugins and sessions require details and import the listed entries; a
+    /// present details object with no matching entries selects none. For other
+    /// categories, missing, null, or empty details are valid category-level
+    /// selections. Their lists describe detected entries and do not narrow import.
     pub details: Option<MigrationDetails>,
 }
 
@@ -142,7 +149,7 @@ pub struct ExternalAgentConfigDetectParams {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export_to = "v2/")]
 pub struct ExternalAgentConfigImportParams {
     pub migration_items: Vec<ExternalAgentConfigMigrationItem>,
@@ -163,10 +170,15 @@ pub struct ExternalAgentConfigImportResponse {
 #[ts(export_to = "v2/")]
 pub struct ExternalAgentConfigImportItemTypeFailure {
     pub item_type: ExternalAgentConfigMigrationItemType,
+    /// Machine-readable error code when the failure has a specific classification.
     pub error_type: Option<String>,
+    /// Machine-readable phase; present even for unclassified errors.
     pub failure_stage: String,
+    /// Human-readable diagnostic; do not parse it to identify the selection.
     pub message: String,
     pub cwd: Option<PathBuf>,
+    /// Source identity within this category (for example a skill name, session
+    /// path, or plugin key), when the failure applies to one identifiable entry.
     pub source: Option<String>,
 }
 
@@ -176,7 +188,9 @@ pub struct ExternalAgentConfigImportItemTypeFailure {
 pub struct ExternalAgentConfigImportItemTypeSuccess {
     pub item_type: ExternalAgentConfigMigrationItemType,
     pub cwd: Option<PathBuf>,
+    /// Source identity within this category, when available.
     pub source: Option<String>,
+    /// Destination identity within this category, when available.
     pub target: Option<String>,
 }
 
@@ -184,6 +198,7 @@ pub struct ExternalAgentConfigImportItemTypeSuccess {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ExternalAgentConfigImportTypeResult {
+    /// Category shared by every outcome in this group.
     pub item_type: ExternalAgentConfigMigrationItemType,
     pub successes: Vec<ExternalAgentConfigImportItemTypeSuccess>,
     pub failures: Vec<ExternalAgentConfigImportItemTypeFailure>,
@@ -206,6 +221,57 @@ pub struct ExternalAgentConfigImportHistoriesReadResponse {
     pub data: Vec<ExternalAgentConfigImportHistory>,
 }
 
+/// Ordering key and compact summary for an import history entry.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ExternalAgentConfigImportHistorySummary {
+    pub import_id: String,
+    pub completed_at_ms: i64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export_to = "v2/")]
+pub struct ExternalAgentConfigImportHistoriesListParams {
+    /// Resume after this ordering key. Omit or pass null to start at the newest entry.
+    #[ts(optional = nullable)]
+    pub cursor: Option<ExternalAgentConfigImportHistorySummary>,
+    /// Number of summaries to return, 1–100. Defaults to 50.
+    #[schemars(range(min = 1, max = 100))]
+    #[ts(optional = nullable)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ExternalAgentConfigImportHistoriesListResponse {
+    /// Newest timestamps first, then ascending import ID for timestamp ties.
+    pub data: Vec<ExternalAgentConfigImportHistorySummary>,
+    /// Null when there are no more entries.
+    pub next_cursor: Option<ExternalAgentConfigImportHistorySummary>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export_to = "v2/")]
+pub struct ExternalAgentConfigImportHistoryReadParams {
+    pub import_id: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ExternalAgentConfigImportHistoryReadResponse {
+    /// Null if the import has no persisted completion.
+    pub data: Option<ExternalAgentConfigImportHistory>,
+}
+
+/// Advisory incremental outcomes for one import. Append received outcomes to
+/// progress for the same import ID; this is neither a snapshot nor a replacement
+/// for an earlier group of the same type. Progress can be dropped under load.
+/// The completion notification contains the full terminal outcomes.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
@@ -214,6 +280,7 @@ pub struct ExternalAgentConfigImportProgressNotification {
     pub item_type_results: Vec<ExternalAgentConfigImportTypeResult>,
 }
 
+/// Full terminal outcomes; replace any advisory progress for this import ID.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]

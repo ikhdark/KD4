@@ -3,6 +3,8 @@ use crate::loader::plugin_app_declarations_from_value;
 use crate::store::PLUGINS_CACHE_DIR;
 use crate::store::PluginStore;
 use codex_app_server_protocol::JSONRPCErrorError;
+use codex_app_server_protocol::PLUGIN_STARTER_PROMPT_MAX_COUNT;
+use codex_app_server_protocol::PLUGIN_STARTER_PROMPT_MAX_LENGTH;
 use codex_app_server_protocol::PluginAuthPolicy;
 use codex_app_server_protocol::PluginAvailability;
 use codex_app_server_protocol::PluginInstallPolicy;
@@ -33,17 +35,27 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs;
+use std::future::Future;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::instrument;
 use url::Url;
 
 mod catalog_cache;
+mod installed_seed;
 mod remote_installed_plugin_sync;
 mod share;
 
 pub use catalog_cache::GlobalRemotePluginCatalogObservation;
+
+pub(crate) use installed_seed::RemoteInstalledPluginSeedEntry;
+pub(crate) use installed_seed::load_remote_installed_plugins_seed;
+pub(crate) use installed_seed::remote_installed_plugins_seed_entries;
+pub(crate) use installed_seed::remote_installed_plugins_seed_path;
+pub(crate) use installed_seed::write_remote_installed_plugins_seed;
 
 pub use remote_installed_plugin_sync::RemoteInstalledPluginBundleSyncError;
 pub use remote_installed_plugin_sync::RemoteInstalledPluginBundleSyncOutcome;
@@ -88,17 +100,20 @@ const OPENAI_CURATED_REMOTE_COLLECTION_KEY: &str = "vertical";
 const OAI_PRODUCT_SKU_HEADER: &str = "OAI-Product-Sku";
 const CODEX_PRODUCT_SKU: &str = "codex";
 const REMOTE_PLUGIN_CATALOG_TIMEOUT: Duration = Duration::from_secs(30);
+const REMOTE_PLUGIN_LIST_TIMEOUT: Duration = Duration::from_secs(60);
 const REMOTE_INSTALLED_PLUGIN_INVENTORY_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_REMOTE_INSTALLED_PLUGIN_INVENTORY_PAGES: usize = 100;
 const RECOMMENDED_PLUGINS_TIMEOUT: Duration = Duration::from_secs(5);
 const REMOTE_PLUGIN_LIST_PAGE_LIMIT: u32 = 200;
 /// Upper bound on pages followed for one aggregate catalog listing.
 const MAX_REMOTE_PLUGIN_LIST_PAGES: usize = 100;
+/// Aggregate response body budget per directory, shared, or installed listing.
+const MAX_REMOTE_PLUGIN_LIST_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RECOMMENDED_PLUGINS: usize = 50;
 const MAX_RECOMMENDED_PLUGIN_NAME_LEN: usize = 64;
 const MAX_RECOMMENDED_PLUGIN_DISPLAY_NAME_LEN: usize = 64;
-const MAX_REMOTE_DEFAULT_PROMPT_COUNT: usize = 3;
-const MAX_REMOTE_DEFAULT_PROMPT_LEN: usize = 128;
+const MAX_REMOTE_DEFAULT_PROMPT_COUNT: usize = PLUGIN_STARTER_PROMPT_MAX_COUNT as usize;
+const MAX_REMOTE_DEFAULT_PROMPT_LEN: usize = PLUGIN_STARTER_PROMPT_MAX_LENGTH as usize;
 const INVALID_REQUEST_ERROR_CODE: i64 = -32600;
 const REMOTE_INSTALLED_MARKETPLACE_DISPLAY_ORDER: [(&str, &str); 6] = [
     (
@@ -174,6 +189,33 @@ pub enum RemoteMarketplaceSource {
     CreatedByMeRemote,
     WorkspaceDirectory,
     SharedWithMe,
+}
+
+#[derive(Debug)]
+pub struct RemoteMarketplaceLoadFailure {
+    pub marketplace_names: &'static [&'static str],
+    pub error: Arc<RemotePluginCatalogError>,
+}
+
+#[derive(Debug, Default)]
+pub struct RemoteMarketplaceListOutcome {
+    pub marketplaces: Vec<RemoteMarketplace>,
+    pub failures: Vec<RemoteMarketplaceLoadFailure>,
+    pub successful_sources: usize,
+}
+
+impl RemoteMarketplaceSource {
+    fn marketplace_names(self) -> &'static [&'static str] {
+        match self {
+            Self::Global => &[REMOTE_GLOBAL_MARKETPLACE_NAME],
+            Self::CreatedByMeRemote => &[REMOTE_CREATED_BY_ME_MARKETPLACE_NAME],
+            Self::WorkspaceDirectory => &[REMOTE_WORKSPACE_MARKETPLACE_NAME],
+            Self::SharedWithMe => &[
+                REMOTE_WORKSPACE_SHARED_WITH_ME_PRIVATE_MARKETPLACE_NAME,
+                REMOTE_WORKSPACE_SHARED_WITH_ME_UNLISTED_MARKETPLACE_NAME,
+            ],
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -359,6 +401,9 @@ pub enum RemotePluginCatalogError {
     #[error("remote installed plugin inventory timed out")]
     InventoryTimeout,
 
+    #[error("{listing} timed out")]
+    ListingTimeout { listing: &'static str },
+
     #[error("remote plugin catalog request to {url} failed with status {status}: {body}")]
     UnexpectedStatus {
         url: String,
@@ -444,7 +489,7 @@ impl RemotePluginCatalogError {
             Self::AuthToken(_) => "remote_catalog_auth_token",
             Self::Request { .. } | Self::SignedUploadRequest { .. } => "remote_catalog_request",
             Self::Body { .. } => "remote_catalog_body",
-            Self::InventoryTimeout => "remote_catalog_timeout",
+            Self::InventoryTimeout | Self::ListingTimeout { .. } => "remote_catalog_timeout",
             Self::UnexpectedStatus { .. } => "remote_catalog_unexpected_status",
             Self::Decode { .. } => "remote_catalog_decode",
             Self::InvalidBaseUrl(_) => "remote_catalog_invalid_base_url",
@@ -480,9 +525,11 @@ impl RemotePluginCatalogError {
             Self::UnexpectedStatus { status, .. } if *status == http::StatusCode::NOT_FOUND => {
                 PluginRemoteErrorReason::NotFound
             }
-            Self::Request { .. } | Self::SignedUploadRequest { .. } | Self::Body { .. } | Self::InventoryTimeout => {
-                PluginRemoteErrorReason::Transient
-            }
+            Self::Request { .. }
+            | Self::SignedUploadRequest { .. }
+            | Self::Body { .. }
+            | Self::InventoryTimeout
+            | Self::ListingTimeout { .. } => PluginRemoteErrorReason::Transient,
             Self::UnexpectedStatus { status, .. }
                 if *status == http::StatusCode::REQUEST_TIMEOUT
                     || *status == http::StatusCode::TOO_MANY_REQUESTS
@@ -806,191 +853,245 @@ pub async fn fetch_remote_marketplaces_with_global_cache_observation(
     auth: Option<&CodexAuth>,
     sources: &[RemoteMarketplaceSource],
     global_catalog_cache_path: Option<&Path>,
-    mut global_observation: Option<&mut GlobalRemotePluginCatalogObservation>,
-) -> Result<Vec<RemoteMarketplace>, RemotePluginCatalogError> {
+    global_observation: Option<&mut GlobalRemotePluginCatalogObservation>,
+) -> Result<RemoteMarketplaceListOutcome, RemotePluginCatalogError> {
     let auth = ensure_chatgpt_auth(auth)?;
     let client = &config.http_clients;
-    let mut marketplaces = Vec::new();
-    let needs_workspace_installed = sources.iter().any(|source| {
-        matches!(
-            source,
-            RemoteMarketplaceSource::WorkspaceDirectory | RemoteMarketplaceSource::SharedWithMe
-        )
-    });
-    let workspace_installed_plugins = if needs_workspace_installed {
-        Some(
-            fetch_installed_plugins_for_scope_with_client(
-                client,
-                config,
-                auth,
-                RemotePluginScope::Workspace,
-            )
-            .await?,
-        )
-    } else {
-        None
-    };
+    let requested = |source| sources.contains(&source);
+    let workspace_directory = requested(RemoteMarketplaceSource::WorkspaceDirectory);
+    let shared_with_me = requested(RemoteMarketplaceSource::SharedWithMe);
 
-    for source in sources {
-        match source {
-            RemoteMarketplaceSource::Global => {
-                let scope = RemotePluginScope::Global;
-                if let Some(codex_home) = global_catalog_cache_path {
-                    let mut owned_observation;
-                    let observed = if let Some(observed) = global_observation.as_deref_mut() {
-                        if !observed.matches(codex_home, config, auth) {
-                            *observed = catalog_cache::observe_cached_global_directory_plugins_async(
-                                codex_home, config, auth,
-                            ).await;
-                        }
-                        observed
-                    } else {
-                        owned_observation = catalog_cache::observe_cached_global_directory_plugins_async(
-                            codex_home, config, auth,
-                        ).await;
-                        &mut owned_observation
-                    };
-                    if observed.is_cached_for(codex_home, config, Some(auth)) {
-                        let installed_plugins = fetch_installed_plugins_for_scope_with_client(
-                            client, config, auth, scope,
-                        ).await?;
-                        // Auth storage may refresh across either await. Never combine
-                        // a previous partition's directory with the current account.
-                        if observed.matches(codex_home, config, auth)
-                            && let Some(directory_plugins) = observed.take_plugins()
-                        {
-                            if let Some(marketplace) = build_remote_marketplace(
-                                scope.marketplace_name(), scope.marketplace_display_name(),
-                                directory_plugins, installed_plugins,
-                                /*include_installed_only*/ true,
-                            )? {
-                                marketplaces.push(marketplace);
-                            }
-                            continue;
-                        }
-                    }
-                }
-                let (directory_plugins, installed_plugins) = tokio::try_join!(
-                    fetch_directory_plugins_for_scope_with_client(client, config, auth, scope),
-                    fetch_installed_plugins_for_scope_with_client(client, config, auth, scope),
-                )?;
-                let directory_plugins_for_cache =
-                    global_catalog_cache_path.map(|_| directory_plugins.clone());
-                if let Some(marketplace) = build_remote_marketplace(
-                    scope.marketplace_name(),
-                    scope.marketplace_display_name(),
-                    directory_plugins,
-                    installed_plugins,
-                    /*include_installed_only*/ true,
-                )? {
-                    marketplaces.push(marketplace);
-                }
-                if let (Some(codex_home), Some(directory_plugins)) =
-                    (global_catalog_cache_path, directory_plugins_for_cache)
-                {
-                    catalog_cache::write_cached_global_directory_plugins(
-                        codex_home,
-                        config,
-                        auth,
-                        directory_plugins,
-                    )
-                    .await;
-                }
-            }
-            RemoteMarketplaceSource::CreatedByMeRemote => {
+    // Four source lanes and one shared workspace inventory, independent of the caller's
+    // source order or repetitions. Each paginated request still follows tokens serially.
+    let (global, created, workspace, shared, workspace_installed) = tokio::join!(
+        fetch_requested_remote_component(
+            requested(RemoteMarketplaceSource::Global),
+            fetch_global_remote_marketplace(
+                config, auth, global_catalog_cache_path, global_observation,
+            ),
+        ),
+        fetch_requested_remote_component(
+            requested(RemoteMarketplaceSource::CreatedByMeRemote),
+            async {
                 let scope = RemotePluginScope::User;
-                let (directory_plugins, installed_plugins) = tokio::try_join!(
+                let (directory, installed) = tokio::try_join!(
                     fetch_directory_plugins_for_scope_with_client(client, config, auth, scope),
                     fetch_installed_plugins_for_scope_with_client(client, config, auth, scope),
                 )?;
-                if let Some(marketplace) = build_remote_marketplace(
+                build_remote_marketplace(
                     scope.marketplace_name(),
                     scope.marketplace_display_name(),
-                    directory_plugins,
-                    installed_plugins,
+                    &directory,
+                    &installed,
                     /*include_installed_only*/ false,
-                )? {
-                    marketplaces.push(marketplace);
-                }
-            }
-            RemoteMarketplaceSource::WorkspaceDirectory => {
-                let scope = RemotePluginScope::Workspace;
-                let directory_plugins =
-                    fetch_directory_plugins_for_scope_with_client(client, config, auth, scope)
-                        .await?;
-                if let Some(marketplace) = build_remote_marketplace(
-                    scope.marketplace_name(),
-                    scope.marketplace_display_name(),
-                    directory_plugins,
-                    workspace_installed_plugins.clone().unwrap_or_default(),
-                    /*include_installed_only*/ false,
-                )? {
-                    marketplaces.push(marketplace);
-                }
-            }
-            RemoteMarketplaceSource::SharedWithMe => {
-                // The shared endpoint is the source of truth for plugins explicitly shared
-                // with the user. Installed unlisted plugins that are not returned there are
-                // link-installed and stay in the separate unlisted bucket.
-                let shared_plugins =
-                    fetch_shared_workspace_plugins_with_client(client, config, auth).await?;
-                let shared_plugin_ids = shared_plugins
-                    .iter()
-                    .map(|plugin| plugin.id.clone())
-                    .collect::<BTreeSet<_>>();
-                let directly_shared_plugins = shared_plugins
-                    .into_iter()
-                    .filter_map(|plugin| match workspace_plugin_discoverability(&plugin) {
-                        Ok(
-                            RemotePluginShareDiscoverability::Private
-                            | RemotePluginShareDiscoverability::Unlisted,
-                        ) => Some(Ok(plugin)),
-                        Ok(RemotePluginShareDiscoverability::Listed) => None,
-                        Err(err) => Some(Err(err)),
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                if let Some(marketplace) = build_remote_marketplace(
-                    REMOTE_WORKSPACE_SHARED_WITH_ME_PRIVATE_MARKETPLACE_NAME,
-                    REMOTE_WORKSPACE_SHARED_WITH_ME_PRIVATE_MARKETPLACE_DISPLAY_NAME,
-                    directly_shared_plugins,
-                    workspace_installed_plugins.clone().unwrap_or_default(),
-                    /*include_installed_only*/ false,
-                )? {
-                    marketplaces.push(marketplace);
-                }
+                )
+            },
+        ),
+        fetch_requested_remote_component(
+            workspace_directory,
+            fetch_directory_plugins_for_scope_with_client(
+                client, config, auth, RemotePluginScope::Workspace,
+            ),
+        ),
+        fetch_requested_remote_component(
+            shared_with_me,
+            fetch_shared_workspace_plugins_with_client(client, config, auth),
+        ),
+        fetch_requested_remote_component(
+            workspace_directory || shared_with_me,
+            fetch_installed_plugins_for_scope_with_client(
+                client, config, auth, RemotePluginScope::Workspace,
+            ),
+        ),
+    );
+    let workspace_installed = workspace_installed.map_err(Arc::new);
+    let workspace = workspace.map_err(Arc::new).and_then(|directory| {
+        let Some(directory) = directory else {
+            return Ok(Vec::new());
+        };
+        let installed = workspace_installed.as_ref().map_err(Arc::clone)?;
+        let scope = RemotePluginScope::Workspace;
+        build_remote_marketplace(
+            scope.marketplace_name(),
+            scope.marketplace_display_name(),
+            &directory,
+            installed.as_deref().unwrap_or_default(),
+            /*include_installed_only*/ false,
+        )
+        .map(|marketplace| marketplace.into_iter().collect::<Vec<_>>())
+        .map_err(Arc::new)
+    });
+    let shared = shared.map_err(Arc::new).and_then(|shared| {
+        let Some(shared) = shared else {
+            return Ok(Vec::new());
+        };
+        let installed = workspace_installed.as_ref().map_err(Arc::clone)?;
+        build_shared_workspace_marketplaces(shared, installed.as_deref().unwrap_or_default())
+            .map_err(Arc::new)
+    });
 
-                let unlisted_installed_plugins = workspace_installed_plugins
-                    .clone()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(
-                        |plugin| match workspace_plugin_discoverability(&plugin.plugin) {
-                            Ok(RemotePluginShareDiscoverability::Unlisted)
-                                if !shared_plugin_ids.contains(&plugin.plugin.id) =>
-                            {
-                                Some(Ok(plugin))
-                            }
-                            Ok(RemotePluginShareDiscoverability::Unlisted) => None,
-                            Ok(RemotePluginShareDiscoverability::Listed)
-                            | Ok(RemotePluginShareDiscoverability::Private) => None,
-                            Err(err) => Some(Err(err)),
-                        },
-                    )
-                    .collect::<Result<Vec<_>, _>>()?;
-                if let Some(marketplace) = build_remote_marketplace(
-                    REMOTE_WORKSPACE_SHARED_WITH_ME_UNLISTED_MARKETPLACE_NAME,
-                    REMOTE_WORKSPACE_SHARED_WITH_ME_UNLISTED_MARKETPLACE_DISPLAY_NAME,
-                    Vec::new(),
-                    unlisted_installed_plugins,
+    let one_marketplace = |result: Result<Option<Option<RemoteMarketplace>>, _>| {
+        result
+            .map(|marketplace| marketplace.flatten().into_iter().collect::<Vec<_>>())
+            .map_err(Arc::new)
+    };
+    let mut lanes = [
+        (RemoteMarketplaceSource::Global, Some(one_marketplace(global))),
+        (RemoteMarketplaceSource::CreatedByMeRemote, Some(one_marketplace(created))),
+        (RemoteMarketplaceSource::WorkspaceDirectory, Some(workspace)),
+        (RemoteMarketplaceSource::SharedWithMe, Some(shared)),
+    ];
+    let mut outcome = RemoteMarketplaceListOutcome::default();
+    for source in sources {
+        let Some(result) = lanes
+            .iter_mut()
+            .find(|(candidate, _)| candidate == source)
+            .and_then(|(_, result)| result.take())
+        else {
+            continue;
+        };
+        match result {
+            Ok(marketplaces) => {
+                outcome.successful_sources += 1;
+                outcome.marketplaces.extend(marketplaces);
+            }
+            Err(error) => outcome.failures.push(RemoteMarketplaceLoadFailure {
+                marketplace_names: source.marketplace_names(),
+                error,
+            }),
+        }
+    }
+    Ok(outcome)
+}
+
+async fn fetch_requested_remote_component<T>(
+    requested: bool,
+    fetch: impl Future<Output = Result<T, RemotePluginCatalogError>>,
+) -> Result<Option<T>, RemotePluginCatalogError> {
+    if requested {
+        fetch.await.map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+async fn fetch_global_remote_marketplace(
+    config: &RemotePluginServiceConfig,
+    auth: &CodexAuth,
+    global_catalog_cache_path: Option<&Path>,
+    global_observation: Option<&mut GlobalRemotePluginCatalogObservation>,
+) -> Result<Option<RemoteMarketplace>, RemotePluginCatalogError> {
+    let client = &config.http_clients;
+    let scope = RemotePluginScope::Global;
+    if let Some(codex_home) = global_catalog_cache_path {
+        let mut owned_observation;
+        let observed = if let Some(observed) = global_observation {
+            if !observed.matches(codex_home, config, auth) {
+                *observed = catalog_cache::observe_cached_global_directory_plugins_async(
+                    codex_home, config, auth,
+                )
+                .await;
+            }
+            observed
+        } else {
+            owned_observation =
+                catalog_cache::observe_cached_global_directory_plugins_async(codex_home, config, auth)
+                    .await;
+            &mut owned_observation
+        };
+        if observed.is_cached_for(codex_home, config, Some(auth)) {
+            let installed_plugins =
+                fetch_installed_plugins_for_scope_with_client(client, config, auth, scope).await?;
+            // Auth storage may refresh across either await. Never combine a previous
+            // partition's directory with the current account.
+            if observed.matches(codex_home, config, auth)
+                && let Some(mut directory_plugins) = observed.take_plugins()
+            {
+                dedup_cached_directory_plugins(&mut directory_plugins);
+                return build_remote_marketplace(
+                    scope.marketplace_name(),
+                    scope.marketplace_display_name(),
+                    &directory_plugins,
+                    &installed_plugins,
                     /*include_installed_only*/ true,
-                )? {
-                    marketplaces.push(marketplace);
-                }
+                );
             }
         }
     }
 
-    Ok(marketplaces)
+    let (directory_plugins, installed_plugins) = tokio::try_join!(
+        fetch_directory_plugins_for_scope_with_client(client, config, auth, scope),
+        fetch_installed_plugins_for_scope_with_client(client, config, auth, scope),
+    )?;
+    let marketplace = build_remote_marketplace(
+        scope.marketplace_name(),
+        scope.marketplace_display_name(),
+        &directory_plugins,
+        &installed_plugins,
+        /*include_installed_only*/ true,
+    )?;
+    if let Some(codex_home) = global_catalog_cache_path {
+        catalog_cache::write_cached_global_directory_plugins(
+            codex_home, config, auth, directory_plugins,
+        )
+        .await;
+    }
+    Ok(marketplace)
+}
+
+fn build_shared_workspace_marketplaces(
+    shared_plugins: Vec<RemotePluginDirectoryItem>,
+    workspace_installed: &[RemotePluginInstalledItem],
+) -> Result<Vec<RemoteMarketplace>, RemotePluginCatalogError> {
+    // This endpoint is authoritative for explicitly shared plugins. Installed unlisted
+    // plugins absent here are link-installed and belong in the separate unlisted bucket.
+    let shared_plugin_ids = shared_plugins
+        .iter()
+        .map(|plugin| plugin.id.clone())
+        .collect::<BTreeSet<_>>();
+    let directly_shared_plugins = shared_plugins
+        .into_iter()
+        .filter_map(|plugin| match workspace_plugin_discoverability(&plugin) {
+            Ok(
+                RemotePluginShareDiscoverability::Private
+                | RemotePluginShareDiscoverability::Unlisted,
+            ) => Some(Ok(plugin)),
+            Ok(RemotePluginShareDiscoverability::Listed) => None,
+            Err(err) => Some(Err(err)),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let directly_shared = build_remote_marketplace(
+        REMOTE_WORKSPACE_SHARED_WITH_ME_PRIVATE_MARKETPLACE_NAME,
+        REMOTE_WORKSPACE_SHARED_WITH_ME_PRIVATE_MARKETPLACE_DISPLAY_NAME,
+        &directly_shared_plugins,
+        workspace_installed,
+        /*include_installed_only*/ false,
+    )?;
+
+    let unlisted_installed_plugins = workspace_installed
+        .iter()
+        .filter_map(|plugin| match workspace_plugin_discoverability(&plugin.plugin) {
+            Ok(RemotePluginShareDiscoverability::Unlisted)
+                if !shared_plugin_ids.contains(&plugin.plugin.id) =>
+            {
+                Some(Ok(plugin))
+            }
+            Ok(
+                RemotePluginShareDiscoverability::Unlisted
+                | RemotePluginShareDiscoverability::Listed
+                | RemotePluginShareDiscoverability::Private,
+            ) => None,
+            Err(err) => Some(Err(err)),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let unlisted = build_remote_marketplace(
+        REMOTE_WORKSPACE_SHARED_WITH_ME_UNLISTED_MARKETPLACE_NAME,
+        REMOTE_WORKSPACE_SHARED_WITH_ME_UNLISTED_MARKETPLACE_DISPLAY_NAME,
+        &[],
+        unlisted_installed_plugins,
+        /*include_installed_only*/ true,
+    )?;
+    Ok(directly_shared.into_iter().chain(unlisted).collect())
 }
 
 pub async fn fetch_and_cache_global_remote_plugin_catalog(
@@ -1106,10 +1207,12 @@ pub async fn cached_global_remote_discoverable_plugins(
     config: &RemotePluginServiceConfig,
     auth: &CodexAuth,
 ) -> Vec<RemoteDiscoverablePlugin> {
-    catalog_cache::load_cached_global_directory_plugins_async(codex_home, config, auth)
-        .await
-        .unwrap_or_default()
-        .into_iter()
+    let mut plugins =
+        catalog_cache::load_cached_global_directory_plugins_async(codex_home, config, auth)
+            .await
+            .unwrap_or_default();
+    dedup_cached_directory_plugins(&mut plugins);
+    plugins.into_iter()
         .filter_map(|plugin| match remote_discoverable_plugin_from_directory_item(&plugin) {
             Ok(plugin) => Some(plugin),
             Err(err) => {
@@ -1141,28 +1244,34 @@ pub async fn fetch_openai_curated_remote_collection_marketplace(
     build_remote_marketplace(
         REMOTE_GLOBAL_MARKETPLACE_NAME,
         REMOTE_GLOBAL_MARKETPLACE_DISPLAY_NAME,
-        directory_plugins,
-        installed_plugins,
+        &directory_plugins,
+        &installed_plugins,
         /*include_installed_only*/ false,
     )
 }
 
-fn build_remote_marketplace(
+fn dedup_cached_directory_plugins(plugins: &mut Vec<RemotePluginDirectoryItem>) {
+    // Older cache files can predate overlap handling. Apply the same first-record policy.
+    let mut seen = HashSet::new();
+    plugins.retain(|plugin| seen.insert(plugin.id.clone()));
+}
+
+fn build_remote_marketplace<'a>(
     name: &str,
     display_name: &str,
-    directory_plugins: Vec<RemotePluginDirectoryItem>,
-    installed_plugins: Vec<RemotePluginInstalledItem>,
+    directory_plugins: &[RemotePluginDirectoryItem],
+    installed_plugins: impl IntoIterator<Item = &'a RemotePluginInstalledItem>,
     include_installed_only: bool,
 ) -> Result<Option<RemoteMarketplace>, RemotePluginCatalogError> {
     let mut installed_plugins = installed_plugins
         .into_iter()
-        .map(|plugin| (plugin.plugin.id.clone(), plugin))
+        .map(|plugin| (plugin.plugin.id.as_str(), plugin))
         .collect::<BTreeMap<_, _>>();
     let mut plugins = directory_plugins
-        .into_iter()
+        .iter()
         .map(|plugin| {
-            let installed_plugin = installed_plugins.remove(&plugin.id);
-            build_remote_plugin_summary(&plugin, installed_plugin.as_ref())
+            let installed_plugin = installed_plugins.remove(plugin.id.as_str());
+            build_remote_plugin_summary(plugin, installed_plugin)
         })
         .collect::<Result<Vec<_>, _>>()?;
     if include_installed_only {
@@ -1223,12 +1332,62 @@ async fn fetch_remote_installed_plugins_with_client(
         .flat_map(|(_scope, plugins)| plugins)
         .map(|plugin| remote_installed_plugin_to_cache_entry(&plugin))
         .collect::<Result<Vec<_>, _>>()?;
-    installed_plugins.sort_by(|left, right| {
+    sort_remote_installed_plugins_by_marketplace(&mut installed_plugins);
+    Ok(installed_plugins)
+}
+
+fn sort_remote_installed_plugins_by_marketplace(plugins: &mut [RemoteInstalledPlugin]) {
+    plugins.sort_by(|left, right| {
         left.marketplace_name
             .cmp(&right.marketplace_name)
             .then_with(|| left.id.cmp(&right.id))
     });
-    Ok(installed_plugins)
+}
+
+/// Read all installed-inventory scopes without treating one unavailable scope
+/// as evidence that plugins from an unrelated scope are absent.
+pub(crate) async fn fetch_remote_installed_plugins_partial(
+    config: &RemotePluginServiceConfig,
+    auth: Option<&CodexAuth>,
+) -> Result<(Vec<RemoteInstalledPlugin>, Vec<RemoteMarketplaceLoadFailure>), RemotePluginCatalogError> {
+    let auth = ensure_chatgpt_auth(auth)?;
+    let fetch = |scope| async move {
+        fetch_installed_plugins_for_scope_with_client(&config.http_clients, config, auth, scope)
+            .await?
+            .iter()
+            .map(remote_installed_plugin_to_cache_entry)
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let (global, workspace, user) = tokio::join!(
+        fetch(RemotePluginScope::Global),
+        fetch(RemotePluginScope::Workspace),
+        fetch(RemotePluginScope::User),
+    );
+    let mut plugins = Vec::new();
+    let mut failures = Vec::new();
+    for (marketplace_names, result) in [
+        (RemoteMarketplaceSource::Global.marketplace_names(), global),
+        (
+            &[
+                REMOTE_WORKSPACE_MARKETPLACE_NAME,
+                REMOTE_WORKSPACE_SHARED_WITH_ME_MARKETPLACE_NAME,
+                REMOTE_WORKSPACE_SHARED_WITH_ME_PRIVATE_MARKETPLACE_NAME,
+                REMOTE_WORKSPACE_SHARED_WITH_ME_UNLISTED_MARKETPLACE_NAME,
+            ],
+            workspace,
+        ),
+        (RemoteMarketplaceSource::CreatedByMeRemote.marketplace_names(), user),
+    ] {
+        match result {
+            Ok(scoped_plugins) => plugins.extend(scoped_plugins),
+            Err(error) => failures.push(RemoteMarketplaceLoadFailure {
+                marketplace_names,
+                error: Arc::new(error),
+            }),
+        }
+    }
+    sort_remote_installed_plugins_by_marketplace(&mut plugins);
+    Ok((plugins, failures))
 }
 
 pub fn group_remote_installed_plugins_by_marketplaces(
@@ -1389,10 +1548,18 @@ async fn build_remote_plugin_detail(
     plugin_id: &str,
     plugin: RemotePluginDirectoryItem,
 ) -> Result<RemotePluginDetail, RemotePluginCatalogError> {
-    let installed_plugin = fetch_installed_plugins_for_scope(config, auth, scope)
-        .await?
-        .into_iter()
-        .find(|installed_plugin| installed_plugin.plugin.id == plugin_id);
+    let installed_plugin = scan_installed_plugin_pages(
+        &config.http_clients,
+        config,
+        auth,
+        scope,
+        /*include_download_urls*/ false,
+        |plugins| match plugins.into_iter().find(|plugin| plugin.plugin.id == plugin_id) {
+            Some(plugin) => ControlFlow::Break(plugin),
+            None => ControlFlow::Continue(()),
+        },
+    )
+    .await?;
     let disabled_skill_names = installed_plugin
         .as_ref()
         .map(|plugin| {
@@ -1681,6 +1848,11 @@ fn build_remote_plugin_summary(
     plugin: &RemotePluginDirectoryItem,
     installed_plugin: Option<&RemotePluginInstalledItem>,
 ) -> Result<RemotePluginSummary, RemotePluginCatalogError> {
+    if !is_valid_remote_plugin_id(&plugin.id) {
+        return Err(RemotePluginCatalogError::UnexpectedResponse(
+            "remote plugin summary did not include a valid remote plugin id".to_string(),
+        ));
+    }
     let marketplace_name = remote_plugin_canonical_marketplace_name(plugin)?;
     let plugin_id =
         PluginId::new(plugin.name.clone(), marketplace_name.to_string()).map_err(|err| {
@@ -1931,35 +2103,19 @@ async fn fetch_directory_plugins_for_scope_with_optional_collection_with_client(
     scope: RemotePluginScope,
     collection: Option<&str>,
 ) -> Result<Vec<RemotePluginDirectoryItem>, RemotePluginCatalogError> {
-    let mut plugins = Vec::new();
-    let mut page_token = None;
-    let mut seen_page_tokens = HashSet::new();
-    for _ in 0..MAX_REMOTE_PLUGIN_LIST_PAGES {
-        let response = get_remote_plugin_list_page(
+    fetch_plugin_list_pages("remote plugin catalog", |page_token, remaining| async move {
+        get_remote_plugin_list_page(
             client,
             config,
             auth,
             scope,
             page_token.as_deref(),
             collection,
+            remaining,
         )
-        .await?;
-        plugins.extend(response.plugins);
-        let Some(next_page_token) = response.pagination.next_page_token else {
-            return Ok(plugins);
-        };
-        if !seen_page_tokens.insert(next_page_token.clone()) {
-            return Err(RemotePluginCatalogError::UnexpectedResponse(
-                "remote plugin catalog returned a repeated pagination token".to_string(),
-            ));
-        }
-        page_token = Some(next_page_token);
-    }
-    // Callers cache and merge the aggregate as the complete catalog, so an
-    // unfinished listing is an error rather than a truncated success.
-    Err(RemotePluginCatalogError::UnexpectedResponse(format!(
-        "remote plugin catalog exceeded {MAX_REMOTE_PLUGIN_LIST_PAGES} pages"
-    )))
+        .await
+    })
+    .await
 }
 
 async fn fetch_shared_workspace_plugins_with_client(
@@ -1967,36 +2123,69 @@ async fn fetch_shared_workspace_plugins_with_client(
     config: &RemotePluginServiceConfig,
     auth: &CodexAuth,
 ) -> Result<Vec<RemotePluginDirectoryItem>, RemotePluginCatalogError> {
-    let mut plugins = Vec::new();
-    let mut page_token = None;
-    let mut seen_page_tokens = HashSet::new();
-    for _ in 0..MAX_REMOTE_PLUGIN_LIST_PAGES {
-        let response =
-            get_remote_shared_workspace_plugins_page(client, config, auth, page_token.as_deref())
-                .await?;
-        plugins.extend(response.plugins);
-        let Some(next_page_token) = response.pagination.next_page_token else {
-            return Ok(plugins);
-        };
-        if !seen_page_tokens.insert(next_page_token.clone()) {
-            return Err(RemotePluginCatalogError::UnexpectedResponse(
-                "remote plugin catalog returned a repeated pagination token".to_string(),
-            ));
-        }
-        page_token = Some(next_page_token);
-    }
-    Err(RemotePluginCatalogError::UnexpectedResponse(format!(
-        "remote shared workspace plugin listing exceeded {MAX_REMOTE_PLUGIN_LIST_PAGES} pages"
-    )))
+    fetch_plugin_list_pages(
+        "remote shared workspace plugin listing",
+        |page_token, remaining| async move {
+            get_remote_shared_workspace_plugins_page(
+                client, config, auth, page_token.as_deref(), remaining,
+            )
+            .await
+        },
+    )
+    .await
 }
 
-async fn fetch_installed_plugins_for_scope(
-    config: &RemotePluginServiceConfig,
-    auth: &CodexAuth,
-    scope: RemotePluginScope,
-) -> Result<Vec<RemotePluginInstalledItem>, RemotePluginCatalogError> {
-    let client = &config.http_clients;
-    fetch_installed_plugins_for_scope_with_client(client, config, auth, scope).await
+async fn fetch_plugin_list_pages<F>(
+    listing: &'static str,
+    mut fetch_page: impl FnMut(Option<String>, usize) -> F,
+) -> Result<Vec<RemotePluginDirectoryItem>, RemotePluginCatalogError>
+where
+    F: Future<Output = Result<(RemotePluginListResponse, usize), RemotePluginCatalogError>>,
+{
+    let deadline = tokio::time::Instant::now() + REMOTE_PLUGIN_LIST_TIMEOUT;
+    let result = tokio::time::timeout_at(deadline, async {
+        let mut plugins = Vec::new();
+        let mut page_token = None;
+        let mut seen_page_tokens = HashSet::new();
+        let mut seen_plugin_ids = HashSet::new();
+        let mut remaining_bytes = MAX_REMOTE_PLUGIN_LIST_BYTES;
+        for _ in 0..MAX_REMOTE_PLUGIN_LIST_PAGES {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(RemotePluginCatalogError::ListingTimeout { listing });
+            }
+            if remaining_bytes == 0 {
+                return Err(remote_plugin_list_budget_exceeded());
+            }
+            let (response, page_bytes) = fetch_page(page_token, remaining_bytes).await?;
+            remaining_bytes -= page_bytes;
+            // Keep the first record in endpoint order, including when later records conflict.
+            plugins.extend(
+                response
+                    .plugins
+                    .into_iter()
+                    .filter(|plugin| seen_plugin_ids.insert(plugin.id.clone())),
+            );
+            let Some(next_page_token) = response.pagination.next_page_token else {
+                return Ok(plugins);
+            };
+            if !seen_page_tokens.insert(next_page_token.clone()) {
+                return Err(RemotePluginCatalogError::UnexpectedResponse(
+                    "remote plugin catalog returned a repeated pagination token".to_string(),
+                ));
+            }
+            page_token = Some(next_page_token);
+        }
+        // Callers cache and merge the aggregate as complete. Never return a partial listing.
+        Err(RemotePluginCatalogError::UnexpectedResponse(format!(
+            "{listing} exceeded {MAX_REMOTE_PLUGIN_LIST_PAGES} pages"
+        )))
+    })
+    .await;
+    match result {
+        // Inline decoding can complete on the same poll that crosses the deadline.
+        Ok(result) if tokio::time::Instant::now() < deadline => result,
+        _ => Err(RemotePluginCatalogError::ListingTimeout { listing }),
+    }
 }
 
 async fn fetch_installed_plugins_for_scope_with_download_url(
@@ -2034,23 +2223,54 @@ async fn fetch_installed_plugins_for_scope_with_download_url_with_client(
     scope: RemotePluginScope,
     include_download_urls: bool,
 ) -> Result<Vec<RemotePluginInstalledItem>, RemotePluginCatalogError> {
+    let mut plugins = Vec::new();
+    let _ = scan_installed_plugin_pages(
+        client,
+        config,
+        auth,
+        scope,
+        include_download_urls,
+        |page| {
+            plugins.extend(page);
+            ControlFlow::<()>::Continue(())
+        },
+    )
+    .await?;
+    Ok(plugins)
+}
+
+async fn scan_installed_plugin_pages<T>(
+    client: &RouteAwareClientPool,
+    config: &RemotePluginServiceConfig,
+    auth: &CodexAuth,
+    scope: RemotePluginScope,
+    include_download_urls: bool,
+    mut visit_page: impl FnMut(Vec<RemotePluginInstalledItem>) -> ControlFlow<T>,
+) -> Result<Option<T>, RemotePluginCatalogError> {
     tokio::time::timeout(REMOTE_INSTALLED_PLUGIN_INVENTORY_TIMEOUT, async {
-        let mut plugins = Vec::new();
-        let mut page_token = None;
+        let mut page_token: Option<String> = None;
         let mut seen_page_tokens = HashSet::new();
+        let mut remaining_bytes = MAX_REMOTE_PLUGIN_LIST_BYTES;
         for _ in 0..MAX_REMOTE_INSTALLED_PLUGIN_INVENTORY_PAGES {
-            let response = get_remote_plugin_installed_page(
+            if remaining_bytes == 0 {
+                return Err(remote_plugin_list_budget_exceeded());
+            }
+            let (response, page_bytes) = get_remote_plugin_installed_page(
                 client,
                 config,
                 auth,
                 scope,
                 page_token.as_deref(),
                 include_download_urls,
+                remaining_bytes,
             )
             .await?;
-            plugins.extend(response.plugins);
+            remaining_bytes -= page_bytes;
+            if let ControlFlow::Break(found) = visit_page(response.plugins) {
+                return Ok(Some(found));
+            }
             let Some(next_page_token) = response.pagination.next_page_token else {
-                return Ok(plugins);
+                return Ok(None);
             };
             if !seen_page_tokens.insert(next_page_token.clone()) {
                 return Err(RemotePluginCatalogError::UnexpectedResponse(
@@ -2074,7 +2294,8 @@ async fn get_remote_plugin_list_page(
     scope: RemotePluginScope,
     page_token: Option<&str>,
     collection: Option<&str>,
-) -> Result<RemotePluginListResponse, RemotePluginCatalogError> {
+    remaining_bytes: usize,
+) -> Result<(RemotePluginListResponse, usize), RemotePluginCatalogError> {
     let url = remote_plugin_service_url(config, &["ps", "plugins", "list"])?;
     let mut request = authenticated_request(client.get(&url), auth);
     request = request.query(&[("scope", scope.api_value())]);
@@ -2085,7 +2306,7 @@ async fn get_remote_plugin_list_page(
     if let Some(page_token) = page_token {
         request = request.query(&[("pageToken", page_token)]);
     }
-    send_and_decode(request, &url).await
+    send_and_decode_with_limit(request, &url, remaining_bytes.min(MAX_PLUGIN_JSON_BYTES)).await
 }
 
 async fn get_remote_shared_workspace_plugins_page(
@@ -2093,14 +2314,15 @@ async fn get_remote_shared_workspace_plugins_page(
     config: &RemotePluginServiceConfig,
     auth: &CodexAuth,
     page_token: Option<&str>,
-) -> Result<RemotePluginListResponse, RemotePluginCatalogError> {
+    remaining_bytes: usize,
+) -> Result<(RemotePluginListResponse, usize), RemotePluginCatalogError> {
     let url = remote_plugin_service_url(config, &["ps", "plugins", "workspace", "shared"])?;
     let mut request = authenticated_request(client.get(&url), auth);
     request = request.query(&[("limit", REMOTE_PLUGIN_LIST_PAGE_LIMIT)]);
     if let Some(page_token) = page_token {
         request = request.query(&[("pageToken", page_token)]);
     }
-    send_and_decode(request, &url).await
+    send_and_decode_with_limit(request, &url, remaining_bytes.min(MAX_PLUGIN_JSON_BYTES)).await
 }
 
 async fn get_remote_plugin_installed_page(
@@ -2110,7 +2332,8 @@ async fn get_remote_plugin_installed_page(
     scope: RemotePluginScope,
     page_token: Option<&str>,
     include_download_urls: bool,
-) -> Result<RemotePluginInstalledResponse, RemotePluginCatalogError> {
+    remaining_bytes: usize,
+) -> Result<(RemotePluginInstalledResponse, usize), RemotePluginCatalogError> {
     let url = remote_plugin_service_url(config, &["ps", "plugins", "installed"])?;
     let mut request = authenticated_request(client.get(&url), auth);
     request = request.query(&[("scope", scope.api_value())]);
@@ -2120,7 +2343,7 @@ async fn get_remote_plugin_installed_page(
     if let Some(page_token) = page_token {
         request = request.query(&[("pageToken", page_token)]);
     }
-    send_and_decode(request, &url).await
+    send_and_decode_with_limit(request, &url, remaining_bytes.min(MAX_PLUGIN_JSON_BYTES)).await
 }
 
 async fn fetch_plugin_detail(
@@ -2194,6 +2417,16 @@ async fn send_and_decode<T: for<'de> Deserialize<'de>>(
     request: RouteAwareRequestBuilder,
     url: &str,
 ) -> Result<T, RemotePluginCatalogError> {
+    send_and_decode_with_limit(request, url, MAX_PLUGIN_JSON_BYTES)
+        .await
+        .map(|(value, _)| value)
+}
+
+async fn send_and_decode_with_limit<T: for<'de> Deserialize<'de>>(
+    request: RouteAwareRequestBuilder,
+    url: &str,
+    max_bytes: usize,
+) -> Result<(T, usize), RemotePluginCatalogError> {
     let response = request
         .send()
         .await
@@ -2201,7 +2434,7 @@ async fn send_and_decode<T: for<'de> Deserialize<'de>>(
             url: url.to_string(),
             source,
         })?;
-    let body = read_plugin_http_response(response, MAX_PLUGIN_JSON_BYTES)
+    let body = read_plugin_http_response(response, max_bytes)
         .await
         .map_err(|error| match error {
             PluginHttpResponseError::Status { status, body } => {
@@ -2215,6 +2448,11 @@ async fn send_and_decode<T: for<'de> Deserialize<'de>>(
                 url: url.to_string(),
                 source,
             },
+            PluginHttpResponseError::TooLarge { max_bytes }
+                if max_bytes < MAX_PLUGIN_JSON_BYTES =>
+            {
+                remote_plugin_list_budget_exceeded()
+            }
             PluginHttpResponseError::TooLarge { max_bytes } => {
                 RemotePluginCatalogError::UnexpectedResponse(format!(
                     "remote plugin response exceeds {max_bytes} bytes"
@@ -2222,10 +2460,17 @@ async fn send_and_decode<T: for<'de> Deserialize<'de>>(
             }
         })?;
 
-    serde_json::from_slice(&body).map_err(|source| RemotePluginCatalogError::Decode {
+    let value = serde_json::from_slice(&body).map_err(|source| RemotePluginCatalogError::Decode {
         url: url.to_string(),
         source,
-    })
+    })?;
+    Ok((value, body.len()))
+}
+
+fn remote_plugin_list_budget_exceeded() -> RemotePluginCatalogError {
+    RemotePluginCatalogError::UnexpectedResponse(format!(
+        "remote plugin listing exceeded {MAX_REMOTE_PLUGIN_LIST_BYTES} total response bytes"
+    ))
 }
 
 pub(crate) const MAX_PLUGIN_JSON_BYTES: usize = 16 * 1024 * 1024;

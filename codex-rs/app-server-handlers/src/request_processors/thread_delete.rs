@@ -23,7 +23,7 @@ use super::warn;
 impl ThreadRequestProcessor {
     #[expect(
         clippy::await_holding_invalid_type,
-        reason = "Deletion is an exclusive thread-list mutation; hold the permit until it completes"
+        reason = "Keep exclusive thread-list admission through the durable deletion boundary"
     )]
     pub(crate) async fn thread_delete(
         &self,
@@ -31,8 +31,8 @@ impl ThreadRequestProcessor {
         params: ThreadDeleteParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         let processor = self.clone();
-        // A committed deletion must finish live cleanup and publish all completed
-        // deletions even if its originating RPC is cancelled after the commit.
+        // Retain custody after commit even if the originating RPC is cancelled:
+        // dispatch exact-instance cleanup and publish every completed deletion.
         self.background_tasks
             .spawn(
                 async move {
@@ -44,6 +44,22 @@ impl ThreadRequestProcessor {
                             .thread_delete_response(params, &mut deleted_thread_ids)
                             .await
                     };
+                    if !deleted_thread_ids.is_empty() {
+                        let retire_processor = processor.clone();
+                        let retire_ids = deleted_thread_ids.clone();
+                        // The removal guard has permanently fenced these IDs.
+                        // This tracked owner can retry without retaining global
+                        // admission or delaying the durable deletion receipt.
+                        drop(processor.background_tasks.spawn(
+                            async move {
+                                futures::future::join_all(retire_ids.into_iter().map(|thread_id| {
+                                    retire_processor.prepare_thread_for_removal(thread_id)
+                                }))
+                                .await;
+                            }
+                            .instrument(tracing::Span::current()),
+                        ));
+                    }
                     // Let log entries buffered for the deleted threads settle before the
                     // response is published, but only for a bounded time: the flush is
                     // queued behind every pending insert batch and each batch can wait out
@@ -89,7 +105,7 @@ impl ThreadRequestProcessor {
     async fn thread_delete_response(
         &self,
         params: ThreadDeleteParams,
-        deleted_thread_ids: &mut Vec<String>,
+        deleted_thread_ids: &mut Vec<ThreadId>,
     ) -> Result<ThreadDeleteResponse, JSONRPCErrorError> {
         let thread_id = ThreadId::from_string(&params.thread_id)
             .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
@@ -145,8 +161,10 @@ impl ThreadRequestProcessor {
             }
             let database_committed = self.state_db.is_some();
             if database_committed {
-                // The primary transaction is already irreversible.
+                // The primary transaction is already irreversible. Carry
+                // its receipt even if finishing the filesystem stage fails.
                 removal_guard.commit(delete_order.as_slice());
+                deleted_thread_ids.extend(delete_order.iter().copied());
             }
             staged_delete
                 .commit(database_committed)
@@ -156,10 +174,7 @@ impl ThreadRequestProcessor {
                 // A failed filesystem commit restored the staged rollouts and
                 // must not retire their in-process ownership.
                 removal_guard.commit(delete_order.as_slice());
-            }
-            for thread_id_to_delete in delete_order {
-                self.prepare_thread_for_delete(thread_id_to_delete).await;
-                deleted_thread_ids.push(thread_id_to_delete.to_string());
+                deleted_thread_ids.extend(delete_order);
             }
             return Ok(ThreadDeleteResponse {});
         }
@@ -185,10 +200,9 @@ impl ThreadRequestProcessor {
                     return Err(thread_store_delete_error(err));
                 }
             }
-            self.prepare_thread_for_delete(thread_id_to_delete).await;
             removal_guard.commit_thread(thread_id_to_delete);
             completed_thread_ids.push(thread_id_to_delete);
-            deleted_thread_ids.push(thread_id_to_delete.to_string());
+            deleted_thread_ids.push(thread_id_to_delete);
         }
 
         if let Some(state_db) = self.state_db.as_ref() {
@@ -223,11 +237,13 @@ impl ThreadRequestProcessor {
         }
     }
 
-    async fn send_thread_deleted_notifications(&self, deleted_thread_ids: Vec<String>) {
+    async fn send_thread_deleted_notifications(&self, deleted_thread_ids: Vec<ThreadId>) {
         for thread_id in deleted_thread_ids {
             self.outgoing
                 .send_server_notification(ServerNotification::ThreadDeleted(
-                    ThreadDeletedNotification { thread_id },
+                    ThreadDeletedNotification {
+                        thread_id: thread_id.to_string(),
+                    },
                 ))
                 .await;
         }
@@ -284,10 +300,6 @@ impl ThreadRequestProcessor {
             }
             Err(err) => Err(thread_store_delete_error(err)),
         }
-    }
-
-    async fn prepare_thread_for_delete(&self, thread_id: ThreadId) {
-        self.prepare_thread_for_removal(thread_id).await;
     }
 }
 

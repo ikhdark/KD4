@@ -41,19 +41,20 @@ use crate::render::MAX_SELECTED_PROMPT_BYTES;
 use crate::render::MAX_SELECTED_PROMPT_READ_BYTES;
 use crate::render::available_skills_fragment;
 use crate::render::main_prompt_fragment;
+use crate::render::minimum_selected_prompt_bytes;
 use crate::render::selected_prompt_budgets;
-use crate::selection::collect_explicit_skill_mentions;
+use crate::selection::SkillMentions;
 use crate::sources::SkillProviders;
 use crate::state::EmittedTurnWarnings;
-use crate::state::ExecutorSkillsStepState;
+use crate::state::ExecutorSkillPlanningReads;
 use crate::state::SkillsThreadState;
 use crate::tools::skill_tools;
 use crate::world_state::SKILLS_WORLD_STATE_ID;
 use crate::world_state::SKILLS_DISCOVERY_WORLD_STATE_ID;
+use crate::world_state::SKILLS_PARTIAL_WORLD_STATE_ID;
 use crate::world_state::executor_skills_world_state_sections;
 
-// Reserve time for world-state projection, but leave most of the turn-input
-// window available to selection after its earlier host and orchestrator discovery.
+// Reserve time for projection and selected reads after bounded discovery.
 const WORLD_STATE_CATALOG_SETTLEMENT_MARGIN: Duration = Duration::from_secs(1);
 const TURN_INPUT_CATALOG_SETTLEMENT_MARGIN: Duration = Duration::from_millis(100);
 
@@ -121,7 +122,7 @@ where
     C: Send + Sync + 'static,
 {
     fn world_state_section_ids(&self) -> &'static [&'static str] {
-        &[SKILLS_WORLD_STATE_ID, SKILLS_DISCOVERY_WORLD_STATE_ID]
+        &[SKILLS_WORLD_STATE_ID, SKILLS_DISCOVERY_WORLD_STATE_ID, SKILLS_PARTIAL_WORLD_STATE_ID]
     }
 
     fn estimate_thread_context<'a>(
@@ -153,6 +154,7 @@ where
                     },
                     &thread_state,
                     true,
+                    None,
                 )
                 .await;
             thread_skill_catalog_fragments(&catalog)
@@ -188,6 +190,7 @@ where
                     },
                     &thread_state,
                     false,
+                    None,
                 )
                 .await;
             for warning in &catalog.warnings {
@@ -216,7 +219,7 @@ where
                     false,
                 );
             }
-            let catalog = thread_state
+            let mut catalog = thread_state
                 .estimate_executor_catalog_snapshot(
                     &self.providers,
                     SkillListQuery {
@@ -234,10 +237,8 @@ where
                     settlement_deadline,
                 )
                 .await;
-            executor_skills_world_state_sections(
-                &catalog,
-                config.include_instructions,
-            )
+            catalog.discovery_incomplete |= !input.selected_capability_roots_complete;
+            executor_skills_world_state_sections(&catalog, true)
         })
     }
 
@@ -254,7 +255,10 @@ where
                 return Vec::new();
             };
             let config = thread_state.config();
-            let catalog = thread_state
+            if !config.include_instructions {
+                return executor_skills_world_state_sections(&SkillCatalog::default(), false);
+            }
+            let mut catalog = thread_state
                 .executor_catalog_snapshot(
                     &self.providers,
                     SkillListQuery {
@@ -273,14 +277,8 @@ where
                 )
                 .await
                 .catalog;
-            let catalog = Arc::new(catalog);
-            input
-                .turn_store
-                .insert(ExecutorSkillsStepState(catalog.clone()));
-            executor_skills_world_state_sections(
-                &catalog,
-                config.include_instructions,
-            )
+            catalog.discovery_incomplete |= !input.selected_capability_roots_complete;
+            executor_skills_world_state_sections(&catalog, true)
         })
     }
 }
@@ -311,11 +309,37 @@ where
     }
 }
 
+/// Preserve viable ordinary allocations first, then redistribute space from
+/// shares that could not carry a complete body or its recovery instructions.
+fn recovery_aware_budgets(costs: &[usize], minimums: &[usize], cap: usize) -> Vec<usize> {
+    let fair = selected_prompt_budgets(costs, cap);
+    let mut budgets = vec![0; costs.len()];
+    let mut remaining = cap;
+    for already_viable in [true, false] {
+        for (index, (&minimum, &share)) in minimums.iter().zip(&fair).enumerate() {
+            if minimum == 0 || (share >= minimum) != already_viable {
+                continue;
+            }
+            if let Some(rest) = remaining.checked_sub(minimum) {
+                budgets[index] = minimum;
+                remaining = rest;
+            }
+        }
+    }
+    let extra_costs = costs.iter().zip(&budgets).map(|(&cost, &minimum)| {
+        if minimum == 0 { 0 } else { cost - minimum }
+    }).collect::<Vec<_>>();
+    for (budget, extra) in budgets.iter_mut().zip(selected_prompt_budgets(&extra_costs, remaining)) {
+        *budget += extra;
+    }
+    budgets
+}
+
 fn thread_skill_catalog_fragments(catalog: &SkillCatalog) -> Vec<PromptFragment> {
     if let Some(fragment) = available_skills_fragment(catalog) {
         return vec![PromptFragment::developer_capability(fragment.render())];
     }
-    if !catalog.warnings.is_empty() {
+    if !catalog.is_complete() {
         // A provider failure can leave no renderable entries or continuation.
         // Do not revoke a previously admitted catalog as if discovery succeeded.
         return vec![PromptFragment::unavailable()];
@@ -346,6 +370,12 @@ where
                 return Vec::new();
             };
 
+            let mentions = SkillMentions::collect(&input.user_input);
+            if mentions.is_empty() {
+                turn_store.insert(InjectedHostSkillPrompts::default());
+                return Vec::new();
+            }
+
             let config = thread_state.config();
             let host_snapshot = turn_store.get::<HostSkillsSnapshot>();
             let query = SkillListQuery {
@@ -360,9 +390,15 @@ where
                 include_orchestrator_skills: thread_state.orchestrator_skills_enabled(),
                 mcp_resources: session_store.get::<McpResourceClient>(),
             };
-            let mut catalog = self.list_skills(query, &thread_state, false).await;
-            if !input.ready_selected_capability_roots.is_empty() {
-                let snapshot = thread_state
+            let settlement_deadline = executor_catalog_settlement_deadline(
+                input.contribution_deadline,
+                TURN_INPUT_CATALOG_SETTLEMENT_MARGIN,
+            );
+            let executor = async {
+                if input.ready_selected_capability_roots.is_empty() {
+                    return None;
+                }
+                Some(thread_state
                     .executor_catalog_snapshot(
                         &self.providers,
                         SkillListQuery {
@@ -377,32 +413,31 @@ where
                             include_orchestrator_skills: false,
                             mcp_resources: session_store.get::<McpResourceClient>(),
                         },
-                        executor_catalog_settlement_deadline(
-                            input.contribution_deadline,
-                            TURN_INPUT_CATALOG_SETTLEMENT_MARGIN,
-                        ),
+                        settlement_deadline,
                     )
-                    .await;
-                if !snapshot.all_roots_settled {
-                    // A missing root can hide a match or ambiguity. As on a host timeout,
-                    // leave selection pending and do not substitute a partial or host-only match.
-                    tracing::warn!(
-                        "executor skill discovery did not settle before turn-input selection"
-                    );
-                    return Vec::new();
-                }
-                catalog.extend(snapshot.catalog);
+                    .await)
+            };
+            let (mut catalog, executor) = tokio::join!(
+                self.list_skills(query, &thread_state, false, Some(settlement_deadline)),
+                executor,
+            );
+            let mut executor_settled = true;
+            if let Some(executor) = executor {
+                executor_settled = executor.all_roots_settled;
+                catalog.extend(executor.catalog);
             }
-            if let Some(executor_skills) = turn_store.get::<ExecutorSkillsStepState>() {
-                catalog.extend_ref(&executor_skills.0);
-            }
+            let complete = executor_settled
+                && catalog.is_complete()
+                && input.selected_capability_roots_complete;
             for warning in &catalog.warnings {
                 self.emit_turn_warning(thread_store, turn_store, &input.turn_id, warning.clone());
             }
 
-            let selected_entries = match collect_explicit_skill_mentions(&input.user_input, &catalog) {
-                Ok(selected) => {
-                    let _ = turn_store.remove::<codex_core_skills::injection::UnresolvedSkillSelections>();
+            let selected_entries = match mentions.resolve(&catalog, complete) {
+                Ok((selected, warnings)) => {
+                    for warning in warnings {
+                        self.emit_turn_warning(thread_store, turn_store, &input.turn_id, warning);
+                    }
                     selected
                 }
                 Err(unresolved) => {
@@ -410,76 +445,114 @@ where
                     return Vec::new();
                 }
             };
+            // Catalog publication is owned by thread context (orchestrator and custom),
+            // host core, and executor World State. Only selected bodies belong here.
             let mut fragments: Vec<Box<dyn ContextualUserFragment + Send>> = Vec::new();
-            if config.include_instructions {
-                // Selection has already copied its entries, so the catalog can be narrowed in place.
-                // Core owns the host catalog's model-aware budget and recovery locators.
-                // Re-emitting it here would bypass that budget with duplicate descriptions.
-                catalog.entries.retain(|entry| {
-                    entry.authority.kind != SkillSourceKind::Host
-                        && entry.authority.kind != SkillSourceKind::Executor
-                        && entry.authority.kind != SkillSourceKind::Orchestrator
-                });
-                // Orchestrator discovery and its recovery route belong to thread context.
-                catalog.continuation = None;
-                if let Some(fragment) = available_skills_fragment(&catalog) {
-                    fragments.push(Box::new(fragment));
-                }
-            }
 
             let mut injected_host_skill_prompts = InjectedHostSkillPrompts::default();
             // Publish the authoritative merged selection even when it is empty:
             // core must not resolve ambiguous names from its host-only catalog.
-            let unavailable = SkillInstructions {
+            let mut unavailable = SkillInstructions {
                 name: "Unavailable selected instructions".to_string(),
                 path: String::new(),
-                contents: "Some selected skills could not be included within the instruction budget. Their instructions have not been loaded into context. Use skills.list and skills.read for orchestrator skills, or the listed filesystem resources for host and environment skills, before following them.".to_string(),
+                contents: "Some selected skills did not fit the instruction budget. Their instructions were not loaded. Use the skill catalog or filesystem locators to recover them before following them.".to_string(),
                 source_scope: None,
             };
-            let mut omitted_instructions = false;
-            let mut remaining_prompt_bytes = MAX_SELECTED_PROMPT_BYTES;
-            // At most four provider reads are polled together. No detached tasks:
-            // dropping this contribution cancels the entire pending read set.
-            // Ordered admission preserves instruction priority and error identity.
-            let mut selected_reads = Vec::with_capacity(selected_entries.len());
-            let mut complete_costs = Vec::with_capacity(selected_entries.len());
-            let mut reads = futures::stream::iter(0..selected_entries.len())
-                .map(|index: usize| {
-                    let entry = &selected_entries[index];
-                    let snapshot = host_snapshot.clone();
-                    let state = &thread_state;
-                    async move {
-                        (
-                            entry,
-                            self.read_main_prompt(
+            // Charge the exact empty-fragment lower bound first. This cannot
+            // rule out a short complete body merely because truncation would
+            // need a larger recovery envelope.
+            let envelope_costs = selected_entries.iter().map(|entry| {
+                SkillInstructions::rendered_len_parts(
+                    &entry.name, entry.main_prompt.as_str(), &[], entry.source_scope,
+                )
+            }).collect::<Vec<_>>();
+            let reserve_notice = unavailable.rendered_len() + 640;
+            let needs_preflight_omission = envelope_costs.iter().copied()
+                .fold(0usize, usize::saturating_add) > MAX_SELECTED_PROMPT_BYTES;
+            let mut minimum_remaining = if needs_preflight_omission {
+                MAX_SELECTED_PROMPT_BYTES.saturating_sub(reserve_notice)
+            } else {
+                MAX_SELECTED_PROMPT_BYTES
+            };
+            let mut admitted_to_read = vec![false; selected_entries.len()];
+            for (index, minimum) in envelope_costs.into_iter().enumerate() {
+                if let Some(remaining) = minimum_remaining.checked_sub(minimum) {
+                    admitted_to_read[index] = true;
+                    minimum_remaining = remaining;
+                }
+            }
+            let mut omitted_instructions = Vec::new();
+            // Use unordered I/O completion and store results by selection priority.
+            // Reads that cannot finish within this contribution do not erase their
+            // siblings' completed results or leave detached work running.
+            let mut selected_reads = vec![None; selected_entries.len()];
+            let planning_reads = turn_store.get_or_init(ExecutorSkillPlanningReads::default);
+            {
+                let reads = futures::stream::iter((0..selected_entries.len()).filter(|&index| admitted_to_read[index]))
+                    .map(|index| {
+                        let entry = &selected_entries[index];
+                        let snapshot = host_snapshot.clone();
+                        let state = &thread_state;
+                        let planning_reads = &planning_reads;
+                        async move {
+                            (index, self.read_main_prompt(
                                 entry,
                                 snapshot,
                                 &input.file_system_sandboxes,
                                 session_store,
                                 state,
-                            )
-                            .await,
-                        )
-                    }
-                })
-                .buffered(4);
-            while let Some((entry, read)) = reads.next().await {
-                let contents = match &read {
+                                planning_reads,
+                            ).await)
+                        }
+                    })
+                    .buffer_unordered(4)
+                    .take_until(tokio::time::sleep_until(executor_catalog_settlement_deadline(
+                        input.contribution_deadline,
+                        Duration::from_millis(25),
+                    )));
+                let mut reads = std::pin::pin!(reads);
+                while let Some((index, read)) = reads.next().await {
+                    selected_reads[index] = Some(read);
+                }
+            }
+            let selected_reads = selected_reads.into_iter().map(|result| {
+                result.unwrap_or_else(|| Err("Skill read did not complete before turn-input settlement.".to_string()))
+            }).collect::<Vec<_>>();
+            let complete_costs = selected_entries.iter().zip(&selected_reads).zip(&admitted_to_read).map(|((entry, read), admitted)| {
+                if !*admitted {
+                    return 0;
+                }
+                let contents = match read {
                     Ok(read) => std::borrow::Cow::Borrowed(read.contents.as_str()),
                     Err(message) => std::borrow::Cow::Owned(format!("Instructions were not loaded. {message}")),
                 };
-                complete_costs.push(SkillInstructions::rendered_len_parts(
+                SkillInstructions::rendered_len_parts(
                     &entry.name, entry.main_prompt.as_str(), &[contents.as_ref()], entry.source_scope,
-                ));
-                selected_reads.push(read);
-            }
-            if complete_costs.iter().copied().try_fold(0usize, usize::checked_add)
-                .is_none_or(|total| total > MAX_SELECTED_PROMPT_BYTES)
-            {
-                remaining_prompt_bytes -= unavailable.rendered_len();
-            }
-            let budgets = selected_prompt_budgets(&complete_costs, remaining_prompt_bytes);
-            for ((entry, read), budget) in selected_entries.iter().zip(selected_reads).zip(budgets) {
+                )
+            }).collect::<Vec<_>>();
+            let over_budget = needs_preflight_omission
+                || complete_costs.iter().copied().try_fold(0usize, usize::checked_add)
+                    .is_none_or(|total| total > MAX_SELECTED_PROMPT_BYTES);
+            let remaining_prompt_bytes = if over_budget {
+                MAX_SELECTED_PROMPT_BYTES.saturating_sub(reserve_notice)
+            } else {
+                MAX_SELECTED_PROMPT_BYTES
+            };
+            let budgets = if over_budget {
+                let minimum_costs = selected_entries.iter().zip(&selected_reads).zip(&complete_costs)
+                    .map(|((entry, result), &complete_cost)| {
+                        if complete_cost == 0 || result.is_err() {
+                            complete_cost
+                        } else {
+                            complete_cost.min(minimum_selected_prompt_bytes(entry))
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                recovery_aware_budgets(&complete_costs, &minimum_costs, remaining_prompt_bytes)
+            } else {
+                complete_costs
+            };
+            for (index, ((entry, read), budget)) in selected_entries.iter().zip(selected_reads).zip(budgets).enumerate() {
                 let host_metadata = host_snapshot.as_ref().and_then(|snapshot| {
                     (entry.authority.kind == SkillSourceKind::Host)
                         .then(|| {
@@ -509,6 +582,10 @@ where
                 if entry.authority.kind == SkillSourceKind::Host {
                     injected_host_skill_prompts.suppress_path(entry.main_prompt.as_str());
                 }
+                if !admitted_to_read[index] {
+                    omitted_instructions.push(entry);
+                    continue;
+                }
                 match read {
                     Ok(read_result) => {
                         let Some((fragment, truncated)) =
@@ -520,7 +597,7 @@ where
                                 &input.turn_id,
                                 format!("Skill `{}` could not fit its complete recovery identity in the selected-instruction budget.", entry.name),
                             );
-                            omitted_instructions = true;
+                            omitted_instructions.push(entry);
                             continue;
                         };
                         if truncated {
@@ -574,13 +651,24 @@ where
                         if failure.rendered_len() <= budget {
                             fragments.push(Box::new(failure));
                         } else {
-                            omitted_instructions = true;
+                            omitted_instructions.push(entry);
                         }
                     }
                 }
             }
 
-            if omitted_instructions {
+            if !omitted_instructions.is_empty() {
+                unavailable.contents.push_str(&format!(" Omitted selections: {}.", omitted_instructions.len()));
+                for entry in omitted_instructions.into_iter().take(8) {
+                    let label = &entry.name[..entry.name.floor_char_boundary(entry.name.len().min(80))];
+                    let prior_len = unavailable.contents.len();
+                    unavailable.contents.push_str("\n- ");
+                    unavailable.contents.extend(label.chars().filter(|ch| !ch.is_control()));
+                    if unavailable.rendered_len() > reserve_notice {
+                        unavailable.contents.truncate(prior_len);
+                        break;
+                    }
+                }
                 fragments.push(Box::new(unavailable));
             }
             if let Some(host_snapshot) = &host_snapshot {
@@ -614,28 +702,38 @@ impl<C> SkillsExtension<C> {
         mut query: SkillListQuery,
         thread_state: &SkillsThreadState,
         estimate: bool,
+        settlement_deadline: Option<tokio::time::Instant>,
     ) -> SkillCatalog {
-        let include_orchestrator_skills = query.include_orchestrator_skills;
-        let orchestrator_query = query.clone();
-        let mcp_resources = orchestrator_query.mcp_resources.clone();
+        let orchestrator_query = query.include_orchestrator_skills.then(|| query.clone());
         query.include_orchestrator_skills = false;
 
-        let mut catalog = self.providers.list_for_turn(query).await;
-        if include_orchestrator_skills {
-            let initialize = self
-                .providers
-                .list_orchestrator_for_turn(orchestrator_query);
-            let orchestrator_catalog = if estimate {
+        let orchestrator = async {
+            let Some(orchestrator_query) = orchestrator_query else {
+                return SkillCatalog::default();
+            };
+            if estimate {
                 thread_state
-                    .estimate_orchestrator_catalog_snapshot(mcp_resources.as_deref(), initialize)
+                    .estimate_orchestrator_catalog_snapshot(
+                        &self.providers,
+                        orchestrator_query,
+                        settlement_deadline,
+                    )
                     .await
             } else {
                 thread_state
-                    .orchestrator_catalog_snapshot(mcp_resources.as_deref(), initialize)
+                    .orchestrator_catalog_snapshot(
+                        &self.providers,
+                        orchestrator_query,
+                        settlement_deadline,
+                    )
                     .await
-            };
-            catalog.extend(orchestrator_catalog);
-        }
+            }
+        };
+        let (mut catalog, orchestrator) = tokio::join!(
+            self.providers.list_for_turn(query, settlement_deadline),
+            orchestrator,
+        );
+        catalog.extend(orchestrator);
         catalog
     }
 
@@ -647,9 +745,10 @@ impl<C> SkillsExtension<C> {
         file_system_sandboxes: &[codex_extension_api::EnvironmentFileSystemSandbox],
         session_store: &ExtensionData,
         thread_state: &SkillsThreadState,
+        planning_reads: &ExecutorSkillPlanningReads,
     ) -> Result<Arc<SkillReadResult>, String> {
         thread_state
-            .read_skill(
+            .read_main_skill(
                 &self.providers,
                 SkillReadRequest {
                     authority: entry.authority.clone(),
@@ -673,6 +772,7 @@ impl<C> SkillsExtension<C> {
                     )
                     .then_some(MAX_SELECTED_PROMPT_READ_BYTES),
                 },
+                planning_reads,
             )
             .await
             .map_err(|err| err.model_message().to_string())

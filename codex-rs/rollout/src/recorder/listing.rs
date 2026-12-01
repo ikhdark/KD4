@@ -2,8 +2,10 @@
 
 use super::RolloutRecorder;
 use crate::ARCHIVED_SESSIONS_SUBDIR;
+use crate::SESSIONS_SUBDIR;
 use crate::config::RolloutConfigView;
 use crate::list::Cursor;
+use crate::list::RolloutPathFilter;
 use crate::list::SortDirection;
 use crate::list::ThreadItem;
 use crate::list::ThreadListConfig;
@@ -14,6 +16,7 @@ use crate::list::get_threads;
 use crate::list::get_threads_ascending;
 use crate::list::get_threads_in_root;
 use crate::list::get_threads_in_root_ascending;
+use crate::list::get_threads_in_root_by_summary;
 use crate::list::thread_item_sort_key;
 use crate::session_index::find_thread_names_by_ids;
 use crate::state_integration;
@@ -72,6 +75,7 @@ impl RolloutRecorder {
             ThreadListArchiveFilter::Active,
             ThreadListRepairMode::ScanAndRepair,
             search_term,
+            None,
         )
         .await
     }
@@ -104,6 +108,7 @@ impl RolloutRecorder {
             ThreadListArchiveFilter::Active,
             ThreadListRepairMode::StateDbOnly,
             search_term,
+            None,
         )
         .await
     }
@@ -137,6 +142,7 @@ impl RolloutRecorder {
             ThreadListArchiveFilter::Archived,
             ThreadListRepairMode::ScanAndRepair,
             search_term,
+            None,
         )
         .await
     }
@@ -169,6 +175,45 @@ impl RolloutRecorder {
             ThreadListArchiveFilter::Archived,
             ThreadListRepairMode::StateDbOnly,
             search_term,
+            None,
+        )
+        .await
+    }
+
+    /// Select content-search candidates with the normal filesystem sort, source
+    /// and archive rules, without reading summaries for nonmatching rollouts.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn list_matching_rollouts(
+        state_db_ctx: Option<StateDbHandle>,
+        config: &impl RolloutConfigView,
+        page_size: usize,
+        cursor: Option<&Cursor>,
+        sort_key: ThreadSortKey,
+        sort_direction: SortDirection,
+        allowed_sources: &[SessionSource],
+        default_provider: &str,
+        archived: bool,
+        matches_path: &(dyn Fn(&Path) -> bool + Sync),
+    ) -> std::io::Result<ThreadsPage> {
+        Self::list_threads_with_db_fallback(
+            state_db_ctx,
+            config,
+            page_size,
+            cursor,
+            sort_key,
+            sort_direction,
+            allowed_sources,
+            None,
+            None,
+            default_provider,
+            if archived {
+                ThreadListArchiveFilter::Archived
+            } else {
+                ThreadListArchiveFilter::Active
+            },
+            ThreadListRepairMode::ScanAndRepair,
+            None,
+            Some(matches_path),
         )
         .await
     }
@@ -188,6 +233,7 @@ impl RolloutRecorder {
         archive_filter: ThreadListArchiveFilter,
         repair_mode: ThreadListRepairMode,
         search_term: Option<&str>,
+        path_filter: RolloutPathFilter<'_>,
     ) -> std::io::Result<ThreadsPage> {
         let codex_home = config.codex_home();
         let archived = match archive_filter {
@@ -214,54 +260,30 @@ impl RolloutRecorder {
             .ok_or_else(|| std::io::Error::other("state DB unavailable for thread listing"))?;
             return page.try_into();
         }
-        if cwd_filters.is_some_and(<[std::path::PathBuf]>::is_empty) {
+        // A zero-sized filesystem page cannot expose a usable continuation.
+        // Do not expand it to a full title-search candidate window.
+        if page_size == 0 || cwd_filters.is_some_and(<[std::path::PathBuf]>::is_empty) {
             return Ok(ThreadsPage::default());
         }
 
-        let listing_has_metadata_filters = !allowed_sources.is_empty()
-            || model_providers.is_some()
-            || cwd_filters.is_some()
-            || search_term.is_some();
-        // Filesystem-first listing intentionally overfetches so we can repair stale/missing
-        // SQLite rows while keeping the returned page and cursor filesystem-backed.
-        let fs_page = match sort_direction {
-            SortDirection::Asc => {
-                list_threads_from_files_asc(
-                    state_db_ctx.as_deref(),
-                    codex_home,
-                    page_size,
-                    cursor,
-                    sort_key,
-                    allowed_sources,
-                    model_providers,
-                    cwd_filters,
-                    default_provider,
-                    archived,
-                    search_term,
-                )
-                .await?
-            }
-            SortDirection::Desc => {
-                list_threads_from_files_desc(
-                    state_db_ctx.as_deref(),
-                    codex_home,
-                    if state_db_ctx.is_some() {
-                        page_size.saturating_mul(2)
-                    } else {
-                        page_size
-                    },
-                    cursor,
-                    sort_key,
-                    allowed_sources,
-                    model_providers,
-                    cwd_filters,
-                    default_provider,
-                    archived,
-                    search_term,
-                )
-                .await?
-            }
-        };
+        // Select only the requested filesystem page; background backfill owns
+        // rollouts that aren't needed to serve this response.
+        let fs_page = list_threads_from_files(
+            state_db_ctx.as_deref(),
+            codex_home,
+            page_size,
+            cursor,
+            sort_key,
+            allowed_sources,
+            model_providers,
+            cwd_filters,
+            default_provider,
+            archived,
+            search_term,
+            matches!(sort_direction, SortDirection::Asc),
+            path_filter,
+        )
+        .await?;
 
         if state_db_ctx.is_none() {
             // Keep legacy behavior when SQLite is unavailable: return filesystem results
@@ -271,21 +293,8 @@ impl RolloutRecorder {
                 "db_unavailable",
                 /*telemetry_override*/ None,
             );
-            return Ok(page_from_filesystem_scan(
-                fs_page,
-                sort_direction,
-                page_size,
-                sort_key,
-            ));
+            return Ok(fs_page);
         }
-
-        // Track filesystem IDs so the later DB comparison only triggers full reconciliation for
-        // DB-only hits.
-        let fs_page_thread_ids = fs_page
-            .items
-            .iter()
-            .filter_map(|item| item.thread_id)
-            .collect::<HashSet<_>>();
 
         // Reconcile each filesystem hit once, then use SQLite as the authoritative projection.
         // Filesystem filtering already reduced the complete persisted-settings history, so the
@@ -306,111 +315,15 @@ impl RolloutRecorder {
             }
         }
 
-        if !listing_has_metadata_filters {
-            let page = page_from_filesystem_scan(fs_page, sort_direction, page_size, sort_key);
-            return Ok(overlay_thread_item_metadata_from_state_db(
-                state_db_ctx.as_deref(),
-                page,
-                &reconciled_ids,
-            )
-            .await);
-        }
-
-        let db_page = state_integration::list_threads_db(
-            state_db_ctx.as_deref(),
-            codex_home,
-            page_size,
-            cursor,
-            sort_key,
-            sort_direction,
-            allowed_sources,
-            model_providers,
-            cwd_filters,
-            /*relation_filter*/ None,
-            archived,
-            /*project_id*/ None,
-            search_term,
-        )
-        .await;
-        if let Some(db_page) = db_page {
-            // Filesystem hits were reconciled above. DB-only hits can still be
-            // stale metadata matches and need the same repair in every branch.
-            for item in &db_page.items {
-                if !Self::db_hit_needs_reconciliation(&fs_page_thread_ids, item.id) {
-                    continue;
-                }
-                state_integration::reconcile_rollout(
-                    state_db_ctx.as_deref(),
-                    item.rollout_path.as_path(),
-                    default_provider,
-                    /*builder*/ None,
-                    &[],
-                    Some(archived),
-                )
-                .await;
-            }
-            if !(search_term.is_some() && (!db_page.items.is_empty() || cursor.is_some()))
-                && sort_key != ThreadSortKey::RecencyAt
-            {
-                codex_state::record_fallback(
-                    "list_threads",
-                    "metadata_filter",
-                    /*telemetry_override*/ None,
-                );
-            }
-            let page = page_from_filesystem_scan(fs_page, sort_direction, page_size, sort_key);
-            return Ok(overlay_thread_item_metadata_from_state_db(
-                state_db_ctx.as_deref(),
-                page,
-                &reconciled_ids,
-            )
-            .await);
-        }
-        // SQLite listing failed and list_threads_db already logged why. Return the
-        // filesystem page rather than failing the list.
-        let page = page_from_filesystem_scan(fs_page, sort_direction, page_size, sort_key);
-        codex_state::record_fallback("list_threads", "db_error", /*telemetry_override*/ None);
+        // Do not issue a second, repair-only database listing. The periodic
+        // backfill reconciles other rollouts, and database-backed reads still
+        // validate and repair any stale locations they encounter.
         Ok(overlay_thread_item_metadata_from_state_db(
             state_db_ctx.as_deref(),
-            page,
+            fs_page,
             &reconciled_ids,
         )
         .await)
-    }
-
-    fn db_hit_needs_reconciliation(
-        filesystem_thread_ids: &HashSet<ThreadId>,
-        db_thread_id: ThreadId,
-    ) -> bool {
-        !filesystem_thread_ids.contains(&db_thread_id)
-    }
-}
-
-fn truncate_fs_page(
-    mut page: ThreadsPage,
-    page_size: usize,
-    sort_key: ThreadSortKey,
-) -> ThreadsPage {
-    if page.items.len() <= page_size {
-        return page;
-    }
-    page.items.truncate(page_size);
-    page.next_cursor = page
-        .items
-        .last()
-        .and_then(|item| cursor_from_thread_item(item, sort_key));
-    page
-}
-
-fn page_from_filesystem_scan(
-    page: ThreadsPage,
-    sort_direction: SortDirection,
-    page_size: usize,
-    sort_key: ThreadSortKey,
-) -> ThreadsPage {
-    match sort_direction {
-        SortDirection::Asc => page,
-        SortDirection::Desc => truncate_fs_page(page, page_size, sort_key),
     }
 }
 
@@ -423,19 +336,20 @@ async fn overlay_thread_item_metadata_from_state_db(
         return page;
     };
 
+    let ids: Vec<_> = page.items.iter().filter_map(|item| item.thread_id).collect();
+    let metadata: HashMap<_, _> = match state_db_ctx.get_threads_for_listing(&ids).await {
+        Ok(rows) => rows.into_iter().map(|row| (row.id, row)).collect(),
+        Err(err) => {
+            warn!("state db batch lookup failed while overlaying filesystem thread metadata: {err}");
+            return page;
+        }
+    };
     for item in &mut page.items {
         let Some(thread_id) = item.thread_id else {
             continue;
         };
-        let metadata = match state_db_ctx.get_thread(thread_id).await {
-            Ok(Some(metadata)) => metadata,
-            Ok(None) => continue,
-            Err(err) => {
-                warn!(
-                    "state db get_thread failed while overlaying filesystem scan thread metadata: {err}"
-                );
-                continue;
-            }
+        let Some(metadata) = metadata.get(&thread_id) else {
+            continue;
         };
         if !reconciled_ids.contains(&thread_id) {
             if metadata.title_is_explicit {
@@ -444,13 +358,13 @@ async fn overlay_thread_item_metadata_from_state_db(
                 && metadata.first_user_message.as_deref().map(str::trim)
                     != Some(metadata.title.trim())
             {
-                item.title = Some(metadata.title);
+                item.title = Some(metadata.title.clone());
             }
             continue;
         }
         overlay_thread_item_metadata(
             item,
-            thread_item_from_state_metadata(metadata, /*parent_thread_id*/ None),
+            thread_item_from_state_metadata(metadata.clone(), /*parent_thread_id*/ None),
         );
     }
 
@@ -503,7 +417,7 @@ fn overlay_thread_item_metadata(item: &mut ThreadItem, state_item: ThreadItem) {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn list_threads_from_files_desc(
+async fn list_threads_from_files(
     state_db_ctx: Option<&StateRuntime>,
     codex_home: &Path,
     page_size: usize,
@@ -515,92 +429,23 @@ async fn list_threads_from_files_desc(
     default_provider: &str,
     archived: bool,
     search_term: Option<&str>,
+    ascending: bool,
+    path_filter: RolloutPathFilter<'_>,
 ) -> std::io::Result<ThreadsPage> {
-    if let Some(search_term) = search_term {
-        let mut matching_items = Vec::new();
-        let mut scanned_files = 0usize;
-        let mut reached_scan_cap = false;
-        let mut page_cursor = cursor.cloned();
-        let scan_page_size = page_size.saturating_mul(8).clamp(256, 2048);
-
-        let found_extra_match = loop {
-            let mut page = list_threads_from_files_desc_unfiltered(
-                codex_home,
-                scan_page_size,
-                page_cursor.as_ref(),
-                sort_key,
-                allowed_sources,
-                model_providers,
-                cwd_filters,
-                default_provider,
-                archived,
-            )
-            .await?;
-            scanned_files = scanned_files.saturating_add(page.num_scanned_files);
-            reached_scan_cap |= page.reached_scan_cap;
-            filter_thread_items_by_search_term(
-                state_db_ctx,
-                codex_home,
-                &mut page.items,
-                Some(search_term),
-            )
-            .await?;
-            let found_extra_match = append_page_prefix(&mut matching_items, page.items, page_size);
-            page_cursor = page.next_cursor;
-            if found_extra_match || page_cursor.is_none() {
-                break found_extra_match;
-            }
-        };
-
-        let more_matches_available =
-            found_extra_match || page_cursor.is_some() || reached_scan_cap;
-        let next_cursor = if more_matches_available {
-            matching_items
-                .last()
-                .and_then(|item| cursor_from_thread_item(item, sort_key))
+    // Title filtering gets one candidate window per request. In particular,
+    // RecencyAt requires inspecting the catalog to establish its order; do
+    // not restart that traversal just to look for more title matches.
+    let scan_page_size =
+        search_term.map_or(page_size, |_| page_size.saturating_mul(8).clamp(256, 2048));
+    let mut page = if path_filter.is_some() {
+        let (subdir, layout) = if archived {
+            (ARCHIVED_SESSIONS_SUBDIR, ThreadListLayout::Flat)
         } else {
-            None
+            (SESSIONS_SUBDIR, ThreadListLayout::NestedByDate)
         };
-
-        return Ok(ThreadsPage {
-            items: matching_items,
-            next_cursor,
-            num_scanned_files: scanned_files,
-            reached_scan_cap,
-        });
-    }
-
-    list_threads_from_files_desc_unfiltered(
-        codex_home,
-        page_size,
-        cursor,
-        sort_key,
-        allowed_sources,
-        model_providers,
-        cwd_filters,
-        default_provider,
-        archived,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn list_threads_from_files_desc_unfiltered(
-    codex_home: &Path,
-    page_size: usize,
-    cursor: Option<&Cursor>,
-    sort_key: ThreadSortKey,
-    allowed_sources: &[SessionSource],
-    model_providers: Option<&[String]>,
-    cwd_filters: Option<&[PathBuf]>,
-    default_provider: &str,
-    archived: bool,
-) -> std::io::Result<ThreadsPage> {
-    if archived {
-        let root = codex_home.join(ARCHIVED_SESSIONS_SUBDIR);
-        get_threads_in_root(
-            root,
-            page_size,
+        get_threads_in_root_by_summary(
+            codex_home.join(subdir),
+            scan_page_size,
             cursor,
             sort_key,
             ThreadListConfig {
@@ -608,123 +453,80 @@ async fn list_threads_from_files_desc_unfiltered(
                 model_providers,
                 cwd_filters,
                 default_provider,
-                include_empty_preview: true,
-                layout: ThreadListLayout::Flat,
+                include_empty_preview: archived,
+                layout,
             },
+            ascending,
+            path_filter,
         )
-        .await
+        .await?
     } else {
-        get_threads(
-            codex_home,
-            page_size,
-            cursor,
-            sort_key,
-            allowed_sources,
-            model_providers,
-            cwd_filters,
-            default_provider,
-        )
-        .await
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn list_threads_from_files_asc(
-    state_db_ctx: Option<&StateRuntime>,
-    codex_home: &Path,
-    page_size: usize,
-    cursor: Option<&Cursor>,
-    sort_key: ThreadSortKey,
-    allowed_sources: &[SessionSource],
-    model_providers: Option<&[String]>,
-    cwd_filters: Option<&[PathBuf]>,
-    default_provider: &str,
-    archived: bool,
-    search_term: Option<&str>,
-) -> std::io::Result<ThreadsPage> {
-    let scan_page_size =
-        search_term.map_or(page_size, |_| page_size.saturating_mul(8).clamp(256, 2048));
-    let mut page = ThreadsPage::default();
-    let mut page_cursor = cursor.cloned();
-    let found_extra_match = loop {
-        let mut scanned = if archived {
-            get_threads_in_root_ascending(
-                codex_home.join(ARCHIVED_SESSIONS_SUBDIR),
-                scan_page_size,
-                page_cursor.as_ref(),
-                sort_key,
-                ThreadListConfig {
+        match (archived, ascending) {
+            (true, ascending) => {
+                let root = codex_home.join(ARCHIVED_SESSIONS_SUBDIR);
+                let config = ThreadListConfig {
                     allowed_sources,
                     model_providers,
                     cwd_filters,
                     default_provider,
                     include_empty_preview: true,
                     layout: ThreadListLayout::Flat,
-                },
-            )
-            .await?
-        } else {
-            get_threads_ascending(
+                };
+                if ascending {
+                    get_threads_in_root_ascending(root, scan_page_size, cursor, sort_key, config).await?
+                } else {
+                    get_threads_in_root(root, scan_page_size, cursor, sort_key, config).await?
+                }
+            }
+            (false, true) => get_threads_ascending(
                 codex_home,
                 scan_page_size,
-                page_cursor.as_ref(),
+                cursor,
                 sort_key,
                 allowed_sources,
                 model_providers,
                 cwd_filters,
                 default_provider,
             )
-            .await?
-        };
-        page.num_scanned_files = page
-            .num_scanned_files
-            .saturating_add(scanned.num_scanned_files);
-        page.reached_scan_cap |= scanned.reached_scan_cap;
-        filter_thread_items_by_search_term(
-            state_db_ctx,
-            codex_home,
-            &mut scanned.items,
-            search_term,
-        )
-        .await?;
-        let found_extra_match = append_page_prefix(&mut page.items, scanned.items, page_size);
-        page_cursor = scanned.next_cursor;
-        if search_term.is_none() || found_extra_match || page_cursor.is_none() {
-            break found_extra_match;
+            .await?,
+            (false, false) => get_threads(
+                codex_home,
+                scan_page_size,
+                cursor,
+                sort_key,
+                allowed_sources,
+                model_providers,
+                cwd_filters,
+                default_provider,
+            )
+            .await?,
         }
     };
-
-    let more_matches_available =
-        page_cursor.is_some() || found_extra_match || page.reached_scan_cap;
-    page.next_cursor = if more_matches_available {
-        page.items
-            .last()
-            .and_then(|item| cursor_from_thread_item(item, sort_key))
-    } else {
-        None
+    let Some(search_term) = search_term else {
+        return Ok(page);
     };
+    filter_thread_items_by_search_term(state_db_ctx, codex_home, &mut page.items, search_term)
+        .await?;
+    if page.items.len() > page_size {
+        // Keep unreturned matches reachable. Otherwise use the scan cursor:
+        // short and empty result pages can still advance beyond this window.
+        page.items.truncate(page_size);
+        page.next_cursor = page
+            .items
+            .last()
+            .and_then(|item| cursor_from_thread_item(item, sort_key));
+    } else {
+        page.reached_scan_cap |= page.next_cursor.is_some();
+    }
     Ok(page)
-}
-
-/// Consume an already filtered scan batch without growing the result beyond
-/// the requested size. Report the extra match separately for cursor creation.
-fn append_page_prefix(items: &mut Vec<ThreadItem>, batch: Vec<ThreadItem>, page_size: usize) -> bool {
-    let remaining = page_size.saturating_sub(items.len());
-    let found_extra_match = batch.len() > remaining;
-    items.extend(batch.into_iter().take(remaining));
-    found_extra_match
 }
 
 async fn filter_thread_items_by_search_term(
     state_db_ctx: Option<&StateRuntime>,
     codex_home: &Path,
     items: &mut Vec<ThreadItem>,
-    search_term: Option<&str>,
+    search_term: &str,
 ) -> std::io::Result<()> {
-    let Some(search_term) = search_term else {
-        return Ok(());
-    };
-
     // Match the title the listing displays: SQLite owns explicit titles, and the sidecar index
     // is the compatibility fallback (it can lack a committed rename). Previews come from the
     // rollout summary. Match SQLite's title-or-preview substring predicate in both sort orders.

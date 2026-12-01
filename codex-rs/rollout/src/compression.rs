@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::fs::FileTimes;
@@ -15,13 +16,14 @@ use tokio::io::AsyncBufReadExt;
 use crate::payload_artifact::HydratedRecord;
 
 const COMPRESSED_SUFFIX: &str = ".zst";
-const COMPRESSED_READER_CHANNEL_CAPACITY: usize = 64;
+const COMPRESSED_READER_BATCH_RECORDS: usize = 64;
+const RAW_READER_STEP_BYTES: usize = 256 * 1024;
 const MAX_OPEN_RETRIES: usize = 3;
 const OPEN_ROLLOUT_LINE_READER_RETRY_DELAY: Duration = Duration::from_millis(50);
 const TEMP_SUFFIX: &str = ".tmp";
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// A shared maintenance lifetime. Last-owner release stops future passes;
+/// A shared maintenance lifetime. Last-owner release stops new work in any pass;
 /// an already accepted file transaction is joined, never aborted.
 pub struct RolloutCompressionWorker {
     stop: tokio::sync::watch::Sender<bool>,
@@ -755,14 +757,17 @@ impl RolloutFile {
     /// Creates a logical rollout file from a physical path found during discovery.
     ///
     /// Returns `None` for non-rollout names and for compressed siblings hidden by
-    /// an existing plain `.jsonl` file.
-    pub(crate) fn from_path(path: PathBuf) -> Option<Self> {
-        let file_name = path.file_name().and_then(|name| name.to_str())?;
+    /// an existing plain `.jsonl` file, without blocking the executor.
+    pub(crate) async fn from_path_async(path: PathBuf) -> Option<Self> {
+        let file_name = path.file_name().and_then(OsStr::to_str)?;
         let plain_file_name = file_name::parse_rollout_file_name(file_name)?.to_string();
-        if path::should_skip_compressed_sibling(path.as_path()) {
+        if path::is_compressed_rollout_path(&path)
+            && tokio::fs::try_exists(plain_rollout_path(&path))
+                .await
+                .unwrap_or(false)
+        {
             return None;
         }
-
         Some(Self {
             path,
             plain_file_name,
@@ -806,13 +811,148 @@ pub struct RolloutLineReader {
 }
 
 enum RolloutLineReaderInner {
-    Plain(tokio::io::BufReader<tokio::fs::File>),
+    Plain {
+        reader: tokio::io::BufReader<tokio::fs::File>,
+        partial: Vec<u8>,
+    },
     Blocking(BlockingRolloutLineReader),
 }
 
+type RawRecord = (Vec<u8>, bool);
+
 struct BlockingRolloutLineReader {
-    receiver: tokio::sync::mpsc::Receiver<io::Result<(String, bool)>>,
-    task: Option<tokio::task::JoinHandle<io::Result<()>>>,
+    // The decoder only has to be Send. Exclusive get_mut access avoids locking
+    // and preserves the public rollout reader's existing Sync auto-trait.
+    state: std::sync::Mutex<Option<BlockingReaderState>>,
+    pending: Option<tokio::task::JoinHandle<BlockingReaderState>>,
+}
+
+struct BlockingReaderState {
+    reader: io::BufReader<Box<dyn io::Read + Send>>,
+    partial: Vec<u8>,
+    ready: VecDeque<(String, bool)>,
+    eof: bool,
+    error: Option<io::Error>,
+}
+
+impl BlockingReaderState {
+    fn read_step(mut self) -> Self {
+        use std::io::BufRead;
+
+        let mut budget = RAW_READER_STEP_BYTES;
+        // Historical inline records have no format-level size limit. Only one
+        // unfinished record can grow across steps; don't prefetch behind it.
+        while budget != 0 && self.ready.len() < COMPRESSED_READER_BATCH_RECORDS {
+            let buf = match self.reader.fill_buf() {
+                Ok([]) => {
+                    self.eof = true;
+                    if !self.partial.is_empty() {
+                        let tail = decode_rollout_line(std::mem::take(&mut self.partial));
+                        self.ready.push_back((tail, false));
+                    }
+                    break;
+                }
+                Ok(buf) => &buf[..buf.len().min(budget)],
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    self.partial = Vec::new();
+                    self.error = Some(error);
+                    self.eof = true;
+                    break;
+                }
+            };
+            let newline = buf.iter().position(|&byte| byte == b'\n');
+            let count = newline.map_or(buf.len(), |index| index + 1);
+            self.partial.extend_from_slice(&buf[..count]);
+            self.reader.consume(count);
+            budget -= count;
+            if newline.is_some() {
+                let line = std::mem::take(&mut self.partial);
+                let oversized = line.len() >= RAW_READER_STEP_BYTES;
+                self.ready.push_back((decode_rollout_line(line), true));
+                if oversized {
+                    break;
+                }
+            }
+        }
+        self
+    }
+}
+
+impl BlockingRolloutLineReader {
+    async fn next_line(&mut self) -> io::Result<Option<(String, bool)>> {
+        loop {
+            let cached = self
+                .state
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(state) = cached.as_mut() {
+                if let Some(record) = state.ready.pop_front() {
+                    return Ok(Some(record));
+                }
+                if let Some(error) = state.error.take() {
+                    return Err(error);
+                }
+                if state.eof {
+                    return Ok(None);
+                }
+            }
+            if self.pending.is_none() {
+                let Some(state) = cached.take() else {
+                    return Ok(None);
+                };
+                // Never keep a worker waiting for the consumer: the consumer
+                // may need that same blocking pool to hydrate this batch.
+                self.pending = Some(tokio::task::spawn_blocking(move || state.read_step()));
+            }
+            // Keep the join handle in the reader when the caller cancels this
+            // particular read, so a later read can still collect the same bytes.
+            let state = self.pending.as_mut().expect("rollout read is pending").await;
+            self.pending = None;
+            *cached = Some(state.map_err(io::Error::other)?);
+        }
+    }
+}
+
+impl Drop for BlockingRolloutLineReader {
+    fn drop(&mut self) {
+        if let Some(pending) = &self.pending {
+            // A queued step need not run; an active step finishes its byte slice.
+            pending.abort();
+        }
+    }
+}
+
+async fn next_plain_raw_record(
+    reader: &mut tokio::io::BufReader<tokio::fs::File>,
+    partial: &mut Vec<u8>,
+) -> io::Result<Option<RawRecord>> {
+    let mut budget = RAW_READER_STEP_BYTES;
+    loop {
+        let buf = match reader.fill_buf().await {
+            Ok(buf) => buf,
+            Err(error) => {
+                *partial = Vec::new();
+                return Err(error);
+            }
+        };
+        if buf.is_empty() {
+            return Ok((!partial.is_empty()).then(|| (std::mem::take(partial), false)));
+        }
+        let buf = &buf[..buf.len().min(budget)];
+        let newline = buf.iter().position(|&byte| byte == b'\n');
+        let count = newline.map_or(buf.len(), |index| index + 1);
+        partial.extend_from_slice(&buf[..count]);
+        reader.consume(count);
+        if newline.is_some() {
+            return Ok(Some((std::mem::take(partial), true)));
+        }
+        budget -= count;
+        if budget == 0 {
+            tokio::task::yield_now().await;
+            budget = RAW_READER_STEP_BYTES;
+        }
+    }
 }
 
 impl RolloutLineReader {
@@ -867,23 +1007,10 @@ impl RolloutLineReader {
         timing: Option<&mut crate::payload_artifact::AppendPayloadTiming>,
     ) -> io::Result<Option<HydratedRecord>> {
         let line = match &mut self.inner {
-            RolloutLineReaderInner::Plain(reader) => {
-                let mut line = Vec::new();
-                if reader.read_until(b'\n', &mut line).await? == 0 {
-                    return Ok(None);
-                }
-                let terminated = line.last() == Some(&b'\n');
-                Ok(Some((decode_rollout_line(line), terminated)))
-            }
-            RolloutLineReaderInner::Blocking(reader) => match reader.receiver.recv().await {
-                Some(line) => line.map(Some),
-                None => {
-                    if let Some(task) = reader.task.take() {
-                        task.await.map_err(io::Error::other)??;
-                    }
-                    Ok(None)
-                }
-            },
+            RolloutLineReaderInner::Plain { reader, partial } => next_plain_raw_record(reader, partial)
+                .await
+                .map(|line| line.map(|(line, terminated)| (decode_rollout_line(line), terminated))),
+            RolloutLineReaderInner::Blocking(reader) => reader.next_line().await,
         }?;
         let Some((line, terminated)) = line else {
             return Ok(None);
@@ -1003,10 +1130,17 @@ pub(crate) fn existing_rollout_path_blocking(path: &Path) -> Option<PathBuf> {
 /// Blocking open with the same bounded representation-transition retry as
 /// [`open_rollout_line_reader`].
 pub(crate) fn open_rollout_file_with_retry(path: &Path) -> io::Result<(PathBuf, File)> {
+    open_rollout_file_with(path, |physical| File::open(physical))
+}
+
+fn open_rollout_file_with(
+    path: &Path,
+    open: impl Fn(&Path) -> io::Result<File>,
+) -> io::Result<(PathBuf, File)> {
     let open_once = || {
         let physical = path::try_existing_rollout_path_blocking(path)?
             .unwrap_or_else(|| path.to_path_buf());
-        File::open(&physical).map(|file| (physical, file))
+        open(&physical).map(|file| (physical, file))
     };
     for _ in 0..MAX_OPEN_RETRIES {
         match open_once() {
@@ -1028,8 +1162,10 @@ pub fn read_rollout_for_feedback(path: &Path, max_bytes: usize) -> io::Result<Ve
     use std::io::BufRead;
     use std::io::Read;
 
-    let file = File::open(path)?;
-    let input: Box<dyn Read> = if path::is_compressed_rollout_path(path) {
+    let (physical, file) = open_rollout_file_with(path, |physical| {
+        codex_file_system::open_regular_file_for_read(physical).map(|(file, _)| file)
+    })?;
+    let input: Box<dyn Read> = if path::is_compressed_rollout_path(&physical) {
         Box::new(zstd::stream::read::Decoder::new(file)?)
     } else {
         Box::new(file)
@@ -1055,7 +1191,7 @@ pub fn read_rollout_for_feedback(path: &Path, max_bytes: usize) -> io::Result<Ve
         }
         let line = String::from_utf8(line)
             .map_err(|_| io::Error::other(format!("rollout record {record} has invalid UTF-8")))?;
-        let line = crate::payload_artifact::hydrate_line_bounded(path, line, remaining as u64)
+        let line = crate::payload_artifact::hydrate_line_bounded(&physical, line, remaining as u64)
             .map_err(|error| io::Error::other(format!("rollout record {record}: {error}")))?;
         let needs_newline = !line.ends_with('\n');
         if line.len().saturating_add(usize::from(needs_newline)) > remaining {
@@ -1092,7 +1228,6 @@ mod worker {
     use crate::ARCHIVED_SESSIONS_SUBDIR;
     use crate::SESSIONS_SUBDIR;
 
-    use super::RolloutFile;
     use super::metrics;
     use super::path;
     use super::try_lock_rollout_for_compression;
@@ -1192,16 +1327,14 @@ mod worker {
             if *stopped.borrow() {
                 break;
             }
-            if let Err(err) = run(codex_home.clone()).await {
+            if let Err(err) = run(codex_home.clone(), &stopped).await {
                 warn!(
                     "rollout compression worker failed for {}: {err}",
                     codex_home.display()
                 );
             }
-            if let Err(error) =
-                crate::payload_artifact::reclaim_payload_artifacts(&codex_home).await
-            {
-                warn!(%error, "rollout payload stage reclamation failed");
+            if *stopped.borrow() {
+                break;
             }
             tokio::select! {
                 _ = stopped.changed() => break,
@@ -1210,7 +1343,10 @@ mod worker {
         }
     }
 
-    pub(super) async fn run(codex_home: PathBuf) -> io::Result<()> {
+    async fn run(
+        codex_home: PathBuf,
+        stopped: &tokio::sync::watch::Receiver<bool>,
+    ) -> io::Result<()> {
         let marker_home = codex_home.clone();
         let marker = match tokio::task::spawn_blocking(move || {
             CompressionRunMarker::try_claim(marker_home.as_path())
@@ -1234,26 +1370,37 @@ mod worker {
         };
 
         metrics::run("started");
-        let started_at = Instant::now();
+        let window = SchedulingWindow {
+            started_at: Instant::now(),
+            stopped,
+        };
         let result = async {
             let mut stats = CompressionStats::default();
             for root in [
                 codex_home.join(ARCHIVED_SESSIONS_SUBDIR),
                 codex_home.join(SESSIONS_SUBDIR),
             ] {
-                if started_at.elapsed() >= WORKER_MAX_RUNTIME {
+                if !window.is_open() {
                     break;
                 }
-                compress_rollouts_in_root(root.as_path(), started_at, &mut stats).await?;
+                compress_rollouts_in_root(root.as_path(), &window, &mut stats).await?;
             }
             Ok::<_, io::Error>(stats)
         }
         .await;
+        // Keep the marker through reclamation. A skipped compression pass
+        // must not start a second process-wide inventory of payload objects.
+        let should_reclaim = !*stopped.borrow();
+        if should_reclaim
+            && let Err(error) = crate::payload_artifact::reclaim_payload_artifacts(&codex_home).await
+        {
+            warn!(%error, "rollout payload stage reclamation failed");
+        }
         let stats = match result {
             Ok(stats) => stats,
             Err(err) => {
                 metrics::run("failed");
-                metrics::run_duration("failed", started_at.elapsed());
+                metrics::run_duration("failed", window.started_at.elapsed());
                 tokio::task::spawn_blocking(move || drop(marker))
                     .await
                     .map_err(io::Error::other)?;
@@ -1264,24 +1411,54 @@ mod worker {
             "rollout compression worker finished: scanned={}, compressed={}, skipped={}, failed={}",
             stats.scanned, stats.compressed, stats.skipped, stats.failed
         );
-        metrics::run("completed");
-        metrics::run_duration("completed", started_at.elapsed());
-        marker.persist();
+        if *stopped.borrow() {
+            metrics::run("stopped");
+            metrics::run_duration("stopped", window.started_at.elapsed());
+            // An interrupted pass must not impose the completed-pass cooldown.
+            tokio::task::spawn_blocking(move || drop(marker))
+                .await
+                .map_err(io::Error::other)?;
+        } else {
+            metrics::run("completed");
+            metrics::run_duration("completed", window.started_at.elapsed());
+            marker.persist();
+        }
         Ok(())
+    }
+
+    struct SchedulingWindow<'a> {
+        started_at: Instant,
+        stopped: &'a tokio::sync::watch::Receiver<bool>,
+    }
+
+    impl SchedulingWindow<'_> {
+        fn is_open(&self) -> bool {
+            !*self.stopped.borrow() && self.started_at.elapsed() < WORKER_MAX_RUNTIME
+        }
+
+        fn admit<T>(&self, schedule: impl FnOnce() -> T) -> Option<T> {
+            // Keep the read guard through the synchronous submission: it
+            // cannot pass a stop publication by the last owner.
+            let stopped = self.stopped.borrow();
+            if *stopped || self.started_at.elapsed() >= WORKER_MAX_RUNTIME {
+                return None;
+            }
+            Some(schedule())
+        }
     }
 
     async fn compress_rollouts_in_root(
         root: &Path,
-        started_at: Instant,
+        window: &SchedulingWindow<'_>,
         stats: &mut CompressionStats,
     ) -> io::Result<()> {
-        if !tokio::fs::try_exists(root).await? {
+        if !window.is_open() || !tokio::fs::try_exists(root).await? {
             return Ok(());
         }
         let mut stack = vec![root.to_path_buf()];
         let mut jobs = JoinSet::new();
-        while let Some(dir) = stack.pop() {
-            if started_at.elapsed() >= WORKER_MAX_RUNTIME {
+        'walk: while let Some(dir) = stack.pop() {
+            if !window.is_open() {
                 break;
             }
             let mut read_dir = match tokio::fs::read_dir(dir.as_path()).await {
@@ -1295,6 +1472,9 @@ mod worker {
                 }
             };
             loop {
+                if !window.is_open() {
+                    break 'walk;
+                }
                 let entry = match read_dir.next_entry().await {
                     Ok(Some(entry)) => entry,
                     Ok(None) => break,
@@ -1303,8 +1483,8 @@ mod worker {
                         return Err(err);
                     }
                 };
-                if started_at.elapsed() >= WORKER_MAX_RUNTIME {
-                    break;
+                if !window.is_open() {
+                    break 'walk;
                 }
                 let path = entry.path();
                 let file_type = match entry.file_type().await {
@@ -1326,12 +1506,12 @@ mod worker {
                 }
                 // Metadata may have completed after the scheduling cutoff.
                 // Do not start housekeeping then; already owned jobs still drain.
-                if started_at.elapsed() >= WORKER_MAX_RUNTIME {
-                    break;
+                if !window.is_open() {
+                    break 'walk;
                 }
-                cleanup_stale_temp(&entry).await;
-                if started_at.elapsed() >= WORKER_MAX_RUNTIME {
-                    break;
+                cleanup_stale_temp(&entry, window).await;
+                if !window.is_open() {
+                    break 'walk;
                 }
                 #[cfg(windows)]
                 if path
@@ -1339,36 +1519,45 @@ mod worker {
                     .is_some_and(|extension| extension == "lock")
                 {
                     let lock_path = path.clone();
-                    match tokio::task::spawn_blocking(move || {
-                        super::cleanup_orphan_rollout_lock(&lock_path)
-                    })
-                    .await
-                    {
+                    let Some(task) = window.admit(|| {
+                        tokio::task::spawn_blocking(move || {
+                            super::cleanup_orphan_rollout_lock(&lock_path)
+                        })
+                    }) else {
+                        break 'walk;
+                    };
+                    match task.await {
                         Ok(Ok(_)) => {}
                         result => debug!(?result, "orphan rollout lock cleanup skipped"),
                     }
                 }
-                let Some(rollout_file) = RolloutFile::from_path(path) else {
-                    continue;
-                };
-                if rollout_file.is_compressed() {
+                // Only plain rollout files are eligible. Do not probe the
+                // plain sibling of a compressed entry we would discard anyway.
+                if path::is_compressed_rollout_path(&path)
+                    || path
+                        .file_name()
+                        .and_then(OsStr::to_str)
+                        .and_then(super::parse_rollout_file_name)
+                        .is_none()
+                {
                     continue;
                 }
-                let path = rollout_file.into_path();
                 stats.scanned = stats.scanned.saturating_add(1);
                 metrics::file("scanned");
                 while jobs.len() >= MAX_CONCURRENT_COMPRESSION_JOBS {
                     collect_next_compression_job(&mut jobs, stats).await;
                 }
-                if started_at.elapsed() >= WORKER_MAX_RUNTIME {
-                    break;
-                }
-                jobs.spawn_blocking(move || {
-                    let started_at = Instant::now();
-                    let result = compress_rollout_if_cold_blocking(path.as_path());
-                    let duration = started_at.elapsed();
-                    (path, duration, result)
+                let scheduled = window.admit(|| {
+                    jobs.spawn_blocking(move || {
+                        let started_at = Instant::now();
+                        let result = compress_rollout_if_cold_blocking(path.as_path());
+                        let duration = started_at.elapsed();
+                        (path, duration, result)
+                    })
                 });
+                if scheduled.is_none() {
+                    break 'walk;
+                }
             }
         }
         drain_compression_jobs(&mut jobs, stats).await;
@@ -1514,7 +1703,9 @@ mod worker {
         };
         let source_bytes = Some(before.len);
         let compressed_path = path::compressed_rollout_path(path);
-        if compressed_path.exists() {
+        if compressed_path.try_exists()?
+            && !rollback_duplicate_compression(path, &compressed_path, &before)?
+        {
             return Ok(CompressionMeasurement::new(
                 CompressionOutcome::SkippedAlreadyCompressed,
                 source_bytes,
@@ -1565,10 +1756,14 @@ mod worker {
             ));
         }
         if let Err(error) = std::fs::remove_file(path) {
-            if error.kind() == io::ErrorKind::NotFound {
-                super::remove_owned_rollout_file(&compressed_path, &published).map_err(|cleanup| {
-                    io::Error::other(format!("rollout source disappeared; compressed publication cleanup failed: {cleanup}"))
-                })?;
+            // Roll back a failed publication rather than leaving an ambiguous pair.
+            // For non-NotFound errors only roll back while the plain source remains.
+            if (error.kind() == io::ErrorKind::NotFound || same_file_state(path, &before)?)
+                && let Err(cleanup) = super::remove_owned_rollout_file(&compressed_path, &published)
+            {
+                return Err(io::Error::other(format!(
+                    "rollout source removal failed: {error}; compressed publication cleanup failed: {cleanup}"
+                )));
             }
             return Err(error);
         }
@@ -1579,6 +1774,44 @@ mod worker {
         ))
     }
 
+
+    fn rollback_duplicate_compression(
+        plain_path: &Path,
+        compressed_path: &Path,
+        expected: &FileState,
+    ) -> io::Result<bool> {
+        let compressed = super::open_rollout_duplicate(compressed_path)?;
+        let metadata = compressed.metadata()?;
+        // Our compressor copies these attributes. A different stamp is not
+        // evidence of an interrupted publication; keep both representations.
+        if metadata.modified()? != expected.modified || metadata.permissions() != expected.permissions
+        {
+            return Ok(false);
+        }
+        let plain = super::open_rollout_duplicate(plain_path)?;
+        if !super::rollouts_have_identical_bytes(
+            (plain_path, &plain),
+            (compressed_path, &compressed),
+        )? || !same_file_state(plain_path, expected)?
+            || !super::rollout_handles_same_identity(
+                &super::open_rollout_duplicate(plain_path)?,
+                &plain,
+            )?
+        {
+            return Ok(false);
+        }
+        let compared = compressed.metadata()?;
+        if compared.len() != metadata.len()
+            || compared.modified()? != metadata.modified()?
+            || compared.permissions() != metadata.permissions()
+        {
+            return Ok(false);
+        }
+        // Keep the authoritative plain copy. Drop only the exact redundant
+        // object we compared, then let the normal compression transaction retry.
+        super::remove_owned_rollout_file(compressed_path, &compressed)?;
+        Ok(true)
+    }
 
     struct FileState {
         len: u64,
@@ -1672,7 +1905,7 @@ mod worker {
             .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
     }
 
-    async fn cleanup_stale_temp(entry: &tokio::fs::DirEntry) {
+    async fn cleanup_stale_temp(entry: &tokio::fs::DirEntry, window: &SchedulingWindow<'_>) {
         if !is_rollout_temp_file_name(entry.file_name().to_str().unwrap_or_default()) {
             return;
         }
@@ -1680,8 +1913,12 @@ mod worker {
         let cleanup_path = path.clone();
         // The worker owns physical exclusion through unlink, including when its
         // async observer is cancelled while storage is blocked.
-        match tokio::task::spawn_blocking(move || cleanup_stale_temp_blocking(&cleanup_path)).await
-        {
+        let Some(task) = window.admit(|| {
+            tokio::task::spawn_blocking(move || cleanup_stale_temp_blocking(&cleanup_path))
+        }) else {
+            return;
+        };
+        match task.await {
             Ok(Ok(true)) => metrics::temp_cleanup("removed"),
             Ok(Ok(false)) => {}
             result => {
@@ -1880,10 +2117,6 @@ mod path {
             .is_some_and(|name| name.ends_with(".jsonl.zst"))
     }
 
-    pub(super) fn should_skip_compressed_sibling(path: &Path) -> bool {
-        is_compressed_rollout_path(path) && plain_rollout_path(path).exists()
-    }
-
     pub(super) async fn existing_rollout_path(path: &Path) -> Option<PathBuf> {
         try_existing_rollout_path(path).await.ok().flatten()
     }
@@ -1947,15 +2180,13 @@ mod file_name {
 mod reader {
     use std::fs::File;
     use std::io;
-    use std::io::BufRead;
     use std::io::Read;
     use std::path::Path;
 
+    use super::BlockingReaderState;
     use super::BlockingRolloutLineReader;
-    use super::COMPRESSED_READER_CHANNEL_CAPACITY;
     use super::RolloutLineReader;
     use super::RolloutLineReaderInner;
-    use super::decode_rollout_line;
     use super::path;
 
     pub(super) async fn open_once(path: &Path) -> io::Result<RolloutLineReader> {
@@ -1964,32 +2195,13 @@ mod reader {
             .unwrap_or_else(|| path.to_path_buf());
         let source_path = path.clone();
         if path::is_compressed_rollout_path(path.as_path()) {
-            let mut reader = tokio::task::spawn_blocking(move || {
+            let reader = tokio::task::spawn_blocking(move || {
                 let input = File::open(path.as_path())?;
                 let decoder = zstd::stream::read::Decoder::new(input)?;
                 Ok::<_, io::Error>(io::BufReader::new(Box::new(decoder) as Box<dyn Read + Send>))
             })
             .await
             .map_err(io::Error::other)??;
-            let (sender, receiver) = tokio::sync::mpsc::channel(COMPRESSED_READER_CHANNEL_CAPACITY);
-            let task = tokio::task::spawn_blocking(move || {
-                loop {
-                    let mut line = Vec::new();
-                    let line = match reader.read_until(b'\n', &mut line) {
-                        Ok(0) => break,
-                        Ok(_) => {
-                            let terminated = line.last() == Some(&b'\n');
-                            Ok((decode_rollout_line(line), terminated))
-                        }
-                        Err(error) => Err(error),
-                    };
-                    let failed = line.is_err();
-                    if sender.blocking_send(line).is_err() || failed {
-                        break;
-                    }
-                }
-                Ok(())
-            });
             return Ok(RolloutLineReader {
                 path: source_path,
                 last_line_terminated: true,
@@ -2000,8 +2212,14 @@ mod reader {
                 unresolved_payloads: 0,
                 payload_versions: None,
                 inner: RolloutLineReaderInner::Blocking(BlockingRolloutLineReader {
-                    receiver,
-                    task: Some(task),
+                    state: std::sync::Mutex::new(Some(BlockingReaderState {
+                        reader,
+                        partial: Vec::new(),
+                        ready: Default::default(),
+                        eof: false,
+                        error: None,
+                    })),
+                    pending: None,
                 }),
             });
         }
@@ -2015,7 +2233,10 @@ mod reader {
             enroll_payloads: false,
             unresolved_payloads: 0,
             payload_versions: None,
-            inner: RolloutLineReaderInner::Plain(tokio::io::BufReader::new(file)),
+            inner: RolloutLineReaderInner::Plain {
+                reader: tokio::io::BufReader::new(file),
+                partial: Vec::new(),
+            },
         })
     }
 }

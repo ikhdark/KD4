@@ -261,6 +261,7 @@ impl std::fmt::Debug for TurnEnvironment {
 #[derive(Debug)]
 pub(crate) struct PreparedOutputSchema {
     original: Value,
+    request: Arc<crate::client_common::RequestOutputSchema>,
     validator: jsonschema::Validator,
 }
 
@@ -281,14 +282,23 @@ impl PreparedOutputSchema {
                 error.schema_path(),
             )
         })?;
+        let request = Arc::new(crate::client_common::RequestOutputSchema::new(
+            original.clone(),
+            true,
+        ));
         Ok(Arc::new(Self {
             original,
+            request,
             validator,
         }))
     }
 
     pub(crate) fn original(&self) -> &Value {
         &self.original
+    }
+
+    pub(crate) fn request_schema(&self) -> &Arc<crate::client_common::RequestOutputSchema> {
+        &self.request
     }
 
     pub(crate) fn validate_text(&self, text: Option<&str>) -> Result<(), Value> {
@@ -636,11 +646,23 @@ impl TurnContext {
             .push(tool_name.to_string());
     }
 
-    pub(crate) fn dispatched_tool_names(&self) -> Vec<String> {
+    // History is append-only, so the length is a cheap snapshot for a hook
+    // that might be gated out or might not reference the history at all.
+    pub(crate) fn dispatched_tool_count(&self) -> usize {
         self.dispatched_tool_names
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .len()
+    }
+
+    pub(crate) fn dispatched_tool_names(&self, limit: usize) -> Vec<String> {
+        self.dispatched_tool_names
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .take(limit)
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn record_dispatched_mcp_server(&self, server: &str) {
@@ -817,12 +839,7 @@ impl TurnContext {
     }
 
     pub(crate) fn model_context_window(&self) -> Option<i64> {
-        let effective_context_window_percent = self.model_info.effective_context_window_percent;
-        self.model_info
-            .resolved_context_window()
-            .map(|context_window| {
-                context_window.saturating_mul(effective_context_window_percent) / 100
-            })
+        self.model_info.effective_context_window()
     }
 
     pub(crate) fn apps_enabled(&self) -> bool {
@@ -1110,7 +1127,7 @@ impl TurnContext {
             file_system_sandbox_policy: self.non_legacy_file_system_sandbox_policy(),
             model: self.model_info.slug.clone(),
             comp_hash: self.model_info.comp_hash.clone(),
-            personality: self.personality,
+            personality: Some(self.personality),
             collaboration_mode: Some(self.collaboration_mode.clone()),
             multi_agent_version: Some(self.multi_agent_version),
             multi_agent_mode: super::multi_agents::effective_multi_agent_mode(self)
@@ -1118,7 +1135,7 @@ impl TurnContext {
             validation_mode: Some(self.validation_mode),
             validation_root_turn: Some(self.validation_root_turn.clone()),
             validation_attempts: self.full_suite_budget.persisted_attempts(),
-            effort: self.reasoning_effort.clone(),
+            effort: Some(self.reasoning_effort.clone()),
             context_provenance: None,
         }
     }
@@ -1321,19 +1338,7 @@ impl Session {
         let mut permissions = config.permissions.clone();
         permissions.set_workspace_roots(session_configuration.workspace_roots.clone());
         session_configuration.apply_permission_profile_to_permissions(&mut permissions);
-        let permission_profile = session_configuration.permission_profile();
-        let mut web_search_mode = config.web_search_mode.clone();
-        let resolved_web_search_mode =
-            resolve_web_search_mode_for_turn(&web_search_mode, &permission_profile);
-        if let Err(err) = web_search_mode.set(resolved_web_search_mode) {
-            let fallback_value = web_search_mode.value();
-            tracing::warn!(
-                error = %err,
-                ?resolved_web_search_mode,
-                ?fallback_value,
-                "resolved web_search_mode is disallowed by requirements; keeping constrained value"
-            );
-        }
+        // Startup already resolved the search preference against managed requirements.
         let matches_projection = |candidate: &Config| {
             Arc::ptr_eq(&candidate.config_layer_stack, &config.config_layer_stack)
                 && candidate.cwd == cwd
@@ -1345,7 +1350,7 @@ impl Session {
                 && candidate.service_tier == session_configuration.service_tier
                 && candidate.validation_mode == session_configuration.validation_mode
                 && candidate.personality == session_configuration.personality
-                && candidate.web_search_mode == web_search_mode
+                && candidate.web_search_mode == config.web_search_mode
                 && candidate.features == config.features
         };
         if matches_projection(&config) {
@@ -1366,7 +1371,6 @@ impl Session {
         per_turn_config.service_tier = session_configuration.service_tier.clone();
         per_turn_config.validation_mode = session_configuration.validation_mode;
         per_turn_config.personality = session_configuration.personality;
-        per_turn_config.web_search_mode = web_search_mode;
         Arc::new(per_turn_config)
     }
 

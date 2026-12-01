@@ -10,6 +10,7 @@ pub use experimental_api::*;
 pub use protocol::common::*;
 pub use protocol::item_builders::*;
 pub use protocol::server_info::*;
+pub use protocol::v1::ApplyPatchApprovalDecision;
 pub use protocol::v1::ApplyPatchApprovalParams;
 pub use protocol::v1::ApplyPatchApprovalResponse;
 pub use protocol::v1::ClientInfo;

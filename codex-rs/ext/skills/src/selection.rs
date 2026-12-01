@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use codex_core_skills::injection::ToolMentionKind;
@@ -11,78 +12,137 @@ use crate::catalog::SkillCatalog;
 use crate::catalog::SkillCatalogEntry;
 use crate::catalog::SkillPackageId;
 
-#[tracing::instrument(
-    level = "trace",
-    skip_all,
-    fields(
-        input_count = inputs.len(),
-        catalog_entry_count = catalog.entries.len()
-    )
-)]
-pub(crate) fn collect_explicit_skill_mentions(
-    inputs: &[UserInput],
-    catalog: &SkillCatalog,
-) -> Result<Vec<SkillCatalogEntry>, Vec<String>> {
-    let catalog = std::cell::LazyCell::new(|| CanonicalSkillCatalog::new(catalog));
-    let mut selected = Vec::new();
-    let mut seen = HashSet::new();
-    let mut blocked_plain_names = HashSet::new();
-    let mut unresolved = Vec::new();
+/// Parse once, before discovery. Eligibility and resolution share the same
+/// syntax, so escaped, literal, or non-skill links never trigger discovery.
+#[derive(Default)]
+pub(crate) struct SkillMentions<'a>(Vec<SkillMention<'a>>);
 
-    for input in inputs {
-        match input {
-            UserInput::Skill { name, path } => {
-                let path = path.to_string_lossy();
-                if select_by_path(
-                    &catalog,
-                    CanonicalSkillPath::new(&path),
-                    &mut seen,
-                    &mut selected,
-                ) {
-                    blocked_plain_names.insert(name.clone());
-                } else {
-                    unresolved.push(format!("Selected skill `{name}` at {path} is unavailable, disabled, or ambiguous"));
+enum SkillMention<'a> {
+    Path {
+        name: Option<&'a str>,
+        path: Cow<'a, str>,
+        required: bool,
+    },
+    Plain(&'a str),
+}
+
+impl<'a> SkillMentions<'a> {
+    pub(crate) fn collect(inputs: &'a [UserInput]) -> Self {
+        let mut mentions = Vec::new();
+        let mut qualified_names = HashSet::new();
+        for input in inputs {
+            match input {
+                UserInput::Skill { name, path } => {
+                    qualified_names.insert(name.as_str());
+                    mentions.push(SkillMention::Path {
+                        name: Some(name),
+                        path: path.to_string_lossy(),
+                        required: true,
+                    });
                 }
-            }
-            UserInput::Mention { name, path } => {
-                if let Some(path) = CanonicalSkillPath::from_mention(path) {
-                    blocked_plain_names.insert(name.clone());
-                    select_by_path(&catalog, path, &mut seen, &mut selected);
+                UserInput::Mention { name, path }
+                    if tool_kind_for_path(path) == ToolMentionKind::Skill =>
+                {
+                    qualified_names.insert(name.as_str());
+                    mentions.push(SkillMention::Path {
+                        name: Some(name),
+                        path: Cow::Borrowed(path),
+                        required: false,
+                    });
                 }
-            }
-            UserInput::Text { .. } | UserInput::Image { .. } | UserInput::LocalImage { .. } => {}
-            _ => {}
-        }
-    }
-
-    for input in inputs {
-        let UserInput::Text { text, .. } = input else {
-            continue;
-        };
-
-        let mentions = extract_tool_mentions(text);
-        for path in mentions.paths() {
-            if let Some(path) = CanonicalSkillPath::from_mention(path) {
-                select_by_path(&catalog, path, &mut seen, &mut selected);
+                _ => {}
             }
         }
-        for name in mentions.plain_names() {
-            if blocked_plain_names.contains(name) {
+
+        for input in inputs {
+            let UserInput::Text { text, .. } = input else {
                 continue;
-            }
-            let mut matches = catalog
-                .entries
-                .iter()
-                .filter(|entry| entry.entry.name == name);
-            if let Some(entry) = matches.next()
-                && matches.next().is_none()
+            };
+            let parsed = extract_tool_mentions(text);
+            for (name, _) in parsed
+                .linked_paths()
+                .filter(|(_, path)| tool_kind_for_path(path) == ToolMentionKind::Skill)
             {
-                push_selected(entry.entry, &mut seen, &mut selected);
+                qualified_names.insert(name);
             }
+            let mut paths: Vec<_> = parsed.paths()
+                .filter(|path| tool_kind_for_path(path) == ToolMentionKind::Skill)
+                .collect();
+            paths.sort_unstable();
+            mentions.extend(paths.into_iter().map(|path| SkillMention::Path {
+                name: None,
+                path: Cow::Borrowed(path),
+                required: false,
+            }));
+            let mut names: Vec<_> = parsed.plain_names().collect();
+            names.sort_unstable();
+            mentions.extend(names.into_iter().map(SkillMention::Plain));
         }
+        let mut seen_names = HashSet::new();
+        mentions.retain(|mention| match mention {
+            SkillMention::Path { .. } => true,
+            SkillMention::Plain(name) => !qualified_names.contains(name) && seen_names.insert(*name),
+        });
+        Self(mentions)
     }
 
-    if unresolved.is_empty() { Ok(selected) } else { Err(unresolved) }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn resolve(
+        self,
+        catalog: &SkillCatalog,
+        complete: bool,
+    ) -> Result<(Vec<SkillCatalogEntry>, Vec<String>), Vec<String>> {
+        let catalog = CanonicalSkillCatalog::new(catalog);
+        let mut selected = Vec::new();
+        let mut seen = HashSet::new();
+        let mut unresolved = Vec::new();
+        let mut warnings = Vec::new();
+
+        for mention in self.0 {
+            match mention {
+                SkillMention::Path { name, path, required } => {
+                    if select_by_path(&catalog, CanonicalSkillPath::new(&path), &mut seen, &mut selected) {
+                        continue;
+                    }
+                    let label = name.map_or_else(|| "Skill link".to_string(), |name| format!("Selected skill `{name}`"));
+                    let reason = if complete {
+                        "is unavailable, disabled, or ambiguous"
+                    } else {
+                        "could not be resolved in the incomplete skill catalog"
+                    };
+                    let warning = format!("{label} at {path} {reason}");
+                    if required {
+                        unresolved.push(warning);
+                    } else {
+                        warnings.push(warning);
+                    }
+                }
+                SkillMention::Plain(name) => {
+                    let mut matches = catalog.entries.iter().filter(|entry| entry.entry.name == name);
+                    let first = matches.next();
+                    if matches.next().is_some() {
+                        warnings.push(format!("Skill name `{name}` is ambiguous; use an exact skill path."));
+                    } else if !complete {
+                        warnings.push(format!("Could not resolve `${name}` as a skill: discovery is incomplete. Use an exact skill path."));
+                    } else if let Some(entry) = first {
+                        push_selected(entry.entry, &mut seen, &mut selected);
+                    } else {
+                        // Plain dollar mentions are shared with other capability owners.
+                        // A missing skill must not reject a valid non-skill mention.
+                        warnings.push(format!("No available skill matched `${name}`."));
+                    }
+                }
+            }
+        }
+        if unresolved.is_empty() {
+            Ok((selected, warnings))
+        } else {
+            Err(unresolved)
+        }
+    }
 }
 
 fn select_by_path(
@@ -118,10 +178,6 @@ struct CanonicalSkillPath<'a>(&'a str);
 impl<'a> CanonicalSkillPath<'a> {
     fn new(path: &'a str) -> Self {
         Self(normalize_skill_path(path))
-    }
-
-    fn from_mention(path: &'a str) -> Option<Self> {
-        (tool_kind_for_path(path) == ToolMentionKind::Skill).then(|| Self::new(path))
     }
 }
 

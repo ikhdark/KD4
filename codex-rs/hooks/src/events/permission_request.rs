@@ -22,6 +22,7 @@ use crate::engine::ScopedRunGate;
 use crate::engine::command_runner::CommandRunResult;
 use crate::engine::dispatcher;
 use crate::engine::output_parser;
+use crate::engine::output_parser::OutputParseError;
 use crate::schema::PermissionRequestCommandInput;
 use crate::schema::SubagentCommandInputFields;
 use codex_protocol::ThreadId;
@@ -76,16 +77,15 @@ pub(crate) fn preview(
     gate: &ScopedRunGate<'_>,
 ) -> Vec<HookRunSummary> {
     let matcher_inputs = common::matcher_inputs(&request.tool_name, &request.matcher_aliases);
-    dispatcher::select_handlers_for_matcher_inputs(
+    dispatcher::matching_handlers_for_matcher_inputs(
         handlers,
         HookEventName::PermissionRequest,
         &matcher_inputs,
     )
-    .into_iter()
     .filter(|handler| gate.admits(handler))
     .map(|handler| {
         common::hook_run_for_tool_use(
-            dispatcher::running_summary(&handler),
+            dispatcher::running_summary(handler),
             &request.run_id_suffix,
         )
     })
@@ -99,12 +99,13 @@ pub(crate) async fn run(
     gate: &ScopedRunGate<'_>,
 ) -> PermissionRequestOutcome {
     let matcher_inputs = common::matcher_inputs(&request.tool_name, &request.matcher_aliases);
-    let mut matched = dispatcher::select_handlers_for_matcher_inputs(
+    let matched: Vec<_> = dispatcher::matching_handlers_for_matcher_inputs(
         handlers,
         HookEventName::PermissionRequest,
         &matcher_inputs,
-    );
-    matched.retain(|handler| gate.claim(handler));
+    )
+    .filter_map(|handler| gate.claim(handler))
+    .collect();
     if matched.is_empty() {
         return PermissionRequestOutcome {
             hook_events: Vec::new(),
@@ -158,26 +159,24 @@ pub(crate) async fn run(
     }
 }
 
-/// Resolve matching hook decisions conservatively: any deny wins immediately;
-/// otherwise keep the highest-precedence allow so more specific handlers
-/// override broader ones.
+/// A denial wins over any allow. Keep all distinct denial messages in the
+/// configured order supplied by the dispatcher, not command completion order.
 fn resolve_permission_request_decision<'a>(
     decisions: impl IntoIterator<Item = &'a PermissionRequestDecision>,
 ) -> Option<PermissionRequestDecision> {
-    let mut resolved_allow = None;
-    for decision in decisions {
-        match decision {
+    let mut saw_allow = false;
+    let deny_message = common::join_distinct_text_chunks(decisions.into_iter().filter_map(
+        |decision| match decision {
             PermissionRequestDecision::Allow => {
-                resolved_allow = Some(PermissionRequestDecision::Allow);
+                saw_allow = true;
+                None
             }
-            PermissionRequestDecision::Deny { message } => {
-                return Some(PermissionRequestDecision::Deny {
-                    message: message.clone(),
-                });
-            }
-        }
-    }
-    resolved_allow
+            PermissionRequestDecision::Deny { message } => Some(message.as_str()),
+        },
+    ));
+    deny_message
+        .map(|message| PermissionRequestDecision::Deny { message })
+        .or(saw_allow.then_some(PermissionRequestDecision::Allow))
 }
 
 fn build_command_input(request: PermissionRequestRequest) -> PermissionRequestCommandInput {
@@ -208,21 +207,30 @@ fn parse_completed(
     let mut status = HookRunStatus::Completed;
     let mut decision = None;
 
-    match run_result.error.as_deref() {
-        Some(error) => {
+    match (run_result.output_failure, run_result.error.as_deref()) {
+        (Some(failure), _) => {
+            status = HookRunStatus::Blocked;
+            decision = Some(PermissionRequestDecision::Deny {
+                message: format!(
+                    "PermissionRequest hook denied execution because its output could not be used: {}",
+                    failure.message()
+                ),
+            });
+            entries.push(HookOutputEntry {
+                kind: HookOutputEntryKind::Error,
+                text: common::command_failure_message(failure.message(), &run_result.stderr),
+            });
+        }
+        (_, Some(error)) => {
             status = HookRunStatus::Failed;
             entries.push(HookOutputEntry {
                 kind: HookOutputEntryKind::Error,
-                text: error.to_string(),
+                text: common::command_failure_message(error, &run_result.stderr),
             });
         }
-        None => match run_result.exit_code {
-            Some(0) => {
-                let trimmed_stdout = run_result.stdout.trim();
-                if trimmed_stdout.is_empty() {
-                } else if let Some(parsed) =
-                    output_parser::parse_permission_request(&run_result.stdout)
-                {
+        (_, None) => match run_result.exit_code {
+            Some(0) => match output_parser::parse_permission_request(&run_result.stdout) {
+                Ok(parsed) => {
                     if let Some(system_message) = parsed.universal.system_message {
                         entries.push(HookOutputEntry {
                             kind: HookOutputEntryKind::Warning,
@@ -250,14 +258,16 @@ fn parse_completed(
                             }
                         }
                     }
-                } else if output_parser::looks_like_json(&run_result.stdout) {
+                }
+                Err(OutputParseError::Empty | OutputParseError::NonJson) => {}
+                Err(error) => {
                     status = HookRunStatus::Failed;
                     entries.push(HookOutputEntry {
                         kind: HookOutputEntryKind::Error,
-                        text: "hook returned invalid permission-request JSON output".to_string(),
+                        text: common::output_parse_error_message("PermissionRequest", &error),
                     });
                 }
-            }
+            },
             Some(2) => {
                 if let Some(message) = common::trimmed_non_empty(&run_result.stderr) {
                     status = HookRunStatus::Blocked;
@@ -283,14 +293,14 @@ fn parse_completed(
                 status = HookRunStatus::Failed;
                 entries.push(HookOutputEntry {
                     kind: HookOutputEntryKind::Error,
-                    text: format!("hook exited with code {exit_code}"),
+                    text: common::exit_error_message(Some(exit_code), &run_result.stderr),
                 });
             }
             None => {
                 status = HookRunStatus::Failed;
                 entries.push(HookOutputEntry {
                     kind: HookOutputEntryKind::Error,
-                    text: "hook exited without a status code".to_string(),
+                    text: common::exit_error_message(None, &run_result.stderr),
                 });
             }
         },

@@ -1,4 +1,6 @@
+use std::io;
 use std::io::IsTerminal;
+use std::io::Write;
 use std::num::NonZero;
 use std::path::Path;
 use std::path::PathBuf;
@@ -6,10 +8,14 @@ use std::path::PathBuf;
 use clap::ArgAction;
 use clap::Parser;
 use codex_file_search::FileMatch;
+use codex_file_search::FileSearchIncompletenessDetail;
+use codex_file_search::FileSearchIncompletenessReason;
 use codex_file_search::FileSearchOptions;
 use codex_file_search::FileSearchResults;
 use codex_file_search::run;
 use serde_json::json;
+
+const MAX_LISTING_BYTES: usize = 64 * 1024;
 
 /// Fuzzy matches filenames under a directory.
 #[derive(Parser)]
@@ -19,8 +25,8 @@ struct Cli {
     #[clap(long, default_value = "false", requires = "pattern")]
     json: bool,
 
-    /// Maximum number of search results to return (requires a pattern).
-    #[clap(long, short = 'l', default_value = "64", requires = "pattern")]
+    /// Maximum number of results or, without a pattern, immediate directory entries.
+    #[clap(long, short = 'l', default_value = "64")]
     limit: NonZero<usize>,
 
     /// Directory to search.
@@ -74,10 +80,7 @@ fn run_main(
         None => {
             reporter.warn_no_search_pattern(&search_directory);
 
-            for entry in std::fs::read_dir(search_directory)? {
-                let entry = entry?;
-                println!("{}", entry.file_name().to_string_lossy());
-            }
+            list_directory(&search_directory, limit.get(), reporter)?;
             return Ok(());
         }
     };
@@ -86,6 +89,8 @@ fn run_main(
         total_match_count,
         matches,
         walk_complete,
+        incompleteness_reasons,
+        incompleteness_details,
         ..
     } = run(
         &pattern_text,
@@ -108,9 +113,31 @@ fn run_main(
         reporter.warn_matches_truncated(total_match_count, match_count);
     }
     if !walk_complete {
-        reporter.warn_walk_incomplete();
+        reporter.warn_walk_incomplete(&incompleteness_reasons, &incompleteness_details);
     }
 
+    Ok(())
+}
+
+fn list_directory(
+    search_directory: &Path,
+    limit: usize,
+    reporter: &StdioReporter,
+) -> io::Result<()> {
+    let mut output = io::stdout().lock();
+    let mut total_bytes = 0;
+    for (shown_entries, entry) in std::fs::read_dir(search_directory)?.enumerate() {
+        let name = entry?.file_name();
+        let name = name.to_string_lossy();
+        let line_bytes = name.len() + 1;
+        if shown_entries == limit || total_bytes + line_bytes > MAX_LISTING_BYTES {
+            output.flush()?;
+            reporter.warn_listing_truncated(shown_entries);
+            break;
+        }
+        writeln!(output, "{name}")?;
+        total_bytes += line_bytes;
+    }
     Ok(())
 }
 
@@ -179,13 +206,44 @@ impl StdioReporter {
         );
     }
 
-    fn warn_walk_incomplete(&self) {
+    fn warn_listing_truncated(&self, shown_entries: usize) {
+        eprintln!(
+            "Warning: directory listing truncated after {shown_entries} entries. Provide a search pattern or increase --limit (listing output is capped at {MAX_LISTING_BYTES} bytes)."
+        );
+    }
+
+    fn warn_walk_incomplete(
+        &self,
+        reasons: &[FileSearchIncompletenessReason],
+        details: &[FileSearchIncompletenessDetail],
+    ) {
         if self.write_output_as_json {
-            println!("{}", json!({"walk_incomplete": true}));
+            println!(
+                "{}",
+                json!({
+                    "walk_incomplete": true,
+                    "incompleteness_reasons": reasons,
+                    "incompleteness_details": details,
+                })
+            );
         } else {
             eprintln!(
                 "Warning: the directory walk was incomplete; matching files may be missing. Narrow the search directory or check for inaccessible paths."
             );
+            for detail in details {
+                let FileSearchIncompletenessDetail {
+                    reason,
+                    occurrences,
+                    path,
+                    message,
+                    ..
+                } = detail;
+                if let Some(path) = path {
+                    eprintln!("  {reason:?} ({occurrences}) at {path:?}: {message:?}");
+                } else {
+                    eprintln!("  {reason:?} ({occurrences}): {message:?}");
+                }
+            }
         }
     }
 }

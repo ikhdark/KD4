@@ -12,6 +12,7 @@ use chrono::SecondsFormat;
 use chrono::Utc;
 use codex_http_client::HttpClient;
 use codex_http_client::HttpError;
+use codex_http_client::RetryAfter;
 use codex_protocol::auth::PlanType as AuthPlanType;
 use codex_protocol::protocol::SessionSource;
 use crypto_box::SecretKey as Curve25519SecretKey;
@@ -188,11 +189,16 @@ struct RegisterAgentResponse {
 pub struct AgentIdentityRegistrationHttpError {
     operation: &'static str,
     status: StatusCode,
+    retry_after: Option<RetryAfter>,
 }
 
 impl AgentIdentityRegistrationHttpError {
-    fn new(operation: &'static str, status: StatusCode) -> Self {
-        Self { operation, status }
+    fn new(operation: &'static str, status: StatusCode, headers: &http::HeaderMap) -> Self {
+        Self {
+            operation,
+            status,
+            retry_after: RetryAfter::from_headers(headers),
+        }
     }
 
     /// HTTP status returned by the registration endpoint.
@@ -212,6 +218,16 @@ impl StdError for AgentIdentityRegistrationHttpError {}
 /// Returns whether an Agent Identity registration error is safe to retry.
 pub fn is_retryable_registration_error(error: &anyhow::Error) -> bool {
     error.chain().any(is_retryable_registration_cause)
+}
+
+/// Returns the remaining server-advised delay associated with a registration failure.
+pub fn registration_retry_after(error: &anyhow::Error) -> Option<Duration> {
+    error.chain().find_map(|cause| {
+        cause
+            .downcast_ref::<AgentIdentityRegistrationHttpError>()?
+            .retry_after
+            .map(RetryAfter::remaining_delay)
+    })
 }
 
 fn is_retryable_registration_cause(cause: &(dyn StdError + 'static)) -> bool {
@@ -340,6 +356,7 @@ pub async fn register_agent_task(
         return Err(AgentIdentityRegistrationHttpError::new(
             "agent task registration",
             response.status(),
+            response.headers(),
         )
         .into());
     }
@@ -381,9 +398,16 @@ pub async fn register_agent_identity(
     let response = request_builder
         .send()
         .await
-        .with_context(|| format!("failed to send agent identity registration request to {url}"))?
-        .error_for_status()
-        .with_context(|| format!("agent identity registration failed for {url}"))?
+        .with_context(|| format!("failed to send agent identity registration request to {url}"))?;
+    if response.status().is_client_error() || response.status().is_server_error() {
+        return Err(AgentIdentityRegistrationHttpError::new(
+            "agent identity registration",
+            response.status(),
+            response.headers(),
+        ))
+        .with_context(|| format!("agent identity registration failed for {url}"));
+    }
+    let response = response
         .json::<RegisterAgentResponse>()
         .await
         .with_context(|| format!("failed to parse agent identity response from {url}"))?;

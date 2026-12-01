@@ -1,4 +1,5 @@
 use crate::unified_exec::UNIFIED_EXEC_OUTPUT_MAX_BYTES;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 
 /// Absolute byte coordinates in the process-owned cumulative output artifact.
@@ -73,7 +74,7 @@ pub(crate) struct HeadTailBuffer {
     unreported_lagged_chunks: u64,
     capture_incomplete: bool,
     unreported_capture_incomplete: bool,
-    /// Ascending producer positions (retained plus omitted bytes) of lag
+    /// Ascending producer positions (retained plus omitted bytes) of output-loss
     /// seams, excluding seams inside the omitted middle. Once full, later
     /// seams share `lag_overflow`, whose inner positions are unknown.
     lag_seams: Vec<usize>,
@@ -139,29 +140,44 @@ impl HeadTailBuffer {
 
     pub(crate) fn record_lagged_chunks(&mut self, skipped: u64) {
         if skipped > 0 {
-            self.stream_ranges = None;
-            // A chunk count does not establish the missing byte count.
-            self.start_offset = None;
-            let at = self.retained_bytes().saturating_add(self.omitted_bytes);
-            // An omission already reports loss inside the omitted middle.
-            let (head, tail_start) = (self.head.len(), self.tail_start());
-            self.lag_seams.retain(|&seam| seam < head || seam >= tail_start);
-            if self
-                .lag_overflow
-                .is_some_and(|(first, last)| first >= head && last < tail_start)
-            {
-                self.lag_overflow = None;
-            }
-            if let Some((_, last)) = self.lag_overflow.as_mut() {
-                *last = at;
-            } else if self.lag_seams.last() != Some(&at) {
-                if self.lag_seams.len() < MAX_LAG_SEAMS {
-                    self.lag_seams.push(at);
-                } else {
-                    self.lag_overflow = Some((at, at));
-                }
+            self.record_output_seam();
+        }
+        self.add_lagged_count(skipped);
+    }
+
+    /// A discontinuity has no byte width in retained coordinates.
+    pub(crate) fn record_output_seam(&mut self) {
+        self.stream_ranges = None;
+        self.start_offset = None;
+        self.add_loss_seam(self.retained_bytes().saturating_add(self.omitted_bytes));
+    }
+
+    fn add_loss_seam(&mut self, at: usize) {
+        // The omission marker already separates decoder state across the middle.
+        let (head, tail_start) = (self.head.len(), self.tail_start());
+        if at >= head && at < tail_start {
+            return;
+        }
+        self.lag_seams
+            .retain(|&seam| seam < head || seam >= tail_start);
+        if self
+            .lag_overflow
+            .is_some_and(|(first, last)| first >= head && last < tail_start)
+        {
+            self.lag_overflow = None;
+        }
+        if let Some((_, last)) = self.lag_overflow.as_mut() {
+            *last = at;
+        } else if self.lag_seams.last() != Some(&at) {
+            if self.lag_seams.len() < MAX_LAG_SEAMS {
+                self.lag_seams.push(at);
+            } else {
+                self.lag_overflow = Some((at, at));
             }
         }
+    }
+
+    fn add_lagged_count(&mut self, skipped: u64) {
         self.lagged_chunks = self.lagged_chunks.saturating_add(skipped);
         self.unreported_lagged_chunks = self.unreported_lagged_chunks.saturating_add(skipped);
     }
@@ -315,7 +331,11 @@ impl HeadTailBuffer {
         let Some(report) = self.pending_report.as_mut() else {
             return (Vec::new(), None);
         };
-        let mut output = report.to_bytes_with_loss_notice(suffix);
+        let raw = report.to_bytes_with_loss_notice(suffix);
+        let mut output = match report.display_bytes(&raw) {
+            Cow::Borrowed(_) => raw,
+            Cow::Owned(projected) => projected,
+        };
         let mut ranges = report.output_ranges();
         report.utf8_tail.clear();
         if !closed && suffix.is_empty() {
@@ -396,6 +416,7 @@ impl HeadTailBuffer {
             }
             _ => target.stream_ranges = None,
         }
+        let target_start = target.retained_bytes().saturating_add(target.omitted_bytes);
         let omitted = self.take_unreported_omitted_bytes();
         let lagged = self.take_unreported_lagged_chunks();
         let capture_incomplete = std::mem::take(&mut self.unreported_capture_incomplete);
@@ -426,7 +447,17 @@ impl HeadTailBuffer {
         let (front, back) = self.tail.as_slices();
         target.push_chunk(front);
         target.push_chunk(back);
-        target.record_lagged_chunks(lagged);
+        for seam in self.lag_seams.drain(..) {
+            target.add_loss_seam(target_start.saturating_add(seam));
+        }
+        if let Some((first, last)) = self.lag_overflow.take() {
+            // Once inner seam positions are lost, a larger target must not
+            // accidentally claim that this span is contiguous.
+            let first = target_start.saturating_add(first);
+            let last = target_start.saturating_add(last);
+            target.lag_overflow = Some((target.lag_overflow.map_or(first, |(at, _)| at), last));
+        }
+        target.add_lagged_count(lagged);
         if capture_incomplete {
             target.record_incomplete_capture();
         }
@@ -451,6 +482,16 @@ impl HeadTailBuffer {
             output.extend_from_slice(INCOMPLETE_CAPTURE_MARKER);
         }
         output
+    }
+
+    pub(crate) fn display_bytes<'a>(&self, snapshot: &'a [u8]) -> Cow<'a, [u8]> {
+        display_bytes(
+            snapshot,
+            self.head.len(),
+            self.omitted_bytes,
+            &self.lag_seams,
+            self.lag_overflow,
+        )
     }
 
     fn to_bytes_with_markers(&self, omission_marker: &[u8], suffix: &[u8]) -> Vec<u8> {
@@ -523,6 +564,84 @@ pub(crate) struct StreamLayout {
     omitted: usize,
     lag_seams: Vec<usize>,
     lag_overflow: Option<(usize, usize)>,
+}
+
+impl StreamLayout {
+    pub(super) fn display_bytes<'a>(&self, snapshot: &'a [u8]) -> Cow<'a, [u8]> {
+        display_bytes(
+            snapshot,
+            self.head,
+            self.omitted,
+            &self.lag_seams,
+            self.lag_overflow,
+        )
+    }
+}
+
+/// Keep the raw snapshot and its coordinates unchanged. At a loss seam,
+/// finalize an incomplete prefix independently of any later continuation.
+fn display_bytes<'a>(
+    snapshot: &'a [u8],
+    head: usize,
+    omitted: usize,
+    seams: &[usize],
+    overflow: Option<(usize, usize)>,
+) -> Cow<'a, [u8]> {
+    if seams.is_empty() && overflow.is_none() {
+        return Cow::Borrowed(snapshot);
+    }
+    let tail_start = head.saturating_add(omitted);
+    let marker = (omitted != 0)
+        .then(|| omitted_output_marker(omitted).len())
+        .unwrap_or(0);
+    let seam_offset = |seam: usize| {
+        if seam < head {
+            seam
+        } else if seam <= tail_start {
+            head + marker
+        } else {
+            seam - omitted + marker
+        }
+        .min(snapshot.len())
+    };
+    let mut projected = Vec::new();
+    let mut start = 0;
+    for end in seams
+        .iter()
+        .copied()
+        .chain(overflow.map(|(first, _)| first))
+        .map(seam_offset)
+    {
+        if end <= start || !snapshot.get(end).is_some_and(|byte| byte & 0xc0 == 0x80) {
+            continue;
+        }
+        projected.extend_from_slice(String::from_utf8_lossy(&snapshot[start..end]).as_bytes());
+        start = end;
+    }
+    if let Some((first, last)) = overflow {
+        // Intermediate seam positions have been coalesced. Preserve ASCII but
+        // don't allow any multibyte scalar to span an unknown boundary.
+        let first = seam_offset(first).max(start);
+        let last = seam_offset(last);
+        if first < last {
+            projected
+                .extend_from_slice(String::from_utf8_lossy(&snapshot[start..first]).as_bytes());
+            for byte in &snapshot[first..last] {
+                if byte.is_ascii() {
+                    projected.push(*byte);
+                } else {
+                    projected.extend_from_slice("�".as_bytes());
+                }
+            }
+            start = last;
+        }
+    }
+    if start == 0 {
+        Cow::Borrowed(snapshot)
+    } else {
+        projected.extend_from_slice(&snapshot[start..]);
+        Cow::Owned(projected)
+    }
 }
 
 /// Retained bytes of a cumulative stream in producer coordinates.

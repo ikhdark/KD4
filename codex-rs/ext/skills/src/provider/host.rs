@@ -132,6 +132,7 @@ fn catalog_from_outcome(outcome: &SkillLoadOutcome) -> SkillCatalog {
     let mut catalog = SkillCatalog {
         continuation: None,
         entries: Vec::new(),
+        discovery_incomplete: outcome.errors.iter().any(|error| !error.is_warning),
         // Optional-metadata warnings describe skills that loaded and are already
         // logged at session init; they are not per-turn model/user diagnostics.
         warnings: outcome
@@ -159,7 +160,9 @@ fn catalog_entry_from_skill(skill: &SkillMetadata, enabled: bool) -> SkillCatalo
         SkillAuthority::new(SkillSourceKind::Host, HOST_AUTHORITY_ID),
         skill.name.clone(),
         skill.description.clone(),
-        SkillResourceId::new(skill_path),
+        SkillResourceId::new(skill_path).with_host_catalog_locator(format!(
+            "skill:{}", codex_core_skills::skill_catalog_id(skill),
+        )),
     )
     .with_short_description(skill.short_description.clone())
     .with_display_path(display_path)

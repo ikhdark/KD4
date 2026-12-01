@@ -43,6 +43,12 @@ impl Error {
         }
     }
 
+    /// Creates a request timeout for a cutoff enforced before execution.
+    #[doc(hidden)]
+    pub fn request_timeout() -> Self {
+        request(TimedOut)
+    }
+
     /// Returns a possible URL related to this error.
     ///
     /// # Examples

@@ -18,6 +18,7 @@ use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ServiceTier;
 use codex_protocol::config_types::TrustLevel;
 use codex_protocol::openai_models::ReasoningEffort;
+use codex_utils_absolute_path::AbsolutePathBuf;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::Path;
@@ -217,8 +218,9 @@ pub fn model_availability_nux_count_edits(shown_count: &HashMap<String, u32>) ->
     edits
 }
 
-struct ConfigDocument {
+struct ConfigDocument<'a> {
     doc: DocumentMut,
+    skill_paths: SkillConfigPaths<'a>,
 }
 
 #[derive(Copy, Clone)]
@@ -227,9 +229,16 @@ enum TraversalMode {
     Existing,
 }
 
-impl ConfigDocument {
-    fn new(doc: DocumentMut) -> Self {
-        Self { doc }
+impl<'a> ConfigDocument<'a> {
+    fn new(doc: DocumentMut, config_path: &'a Path) -> Self {
+        Self {
+            doc,
+            skill_paths: SkillConfigPaths {
+                config_path,
+                base_dir: None,
+                normalized: HashMap::new(),
+            },
+        }
     }
 
     fn apply(&mut self, edit: &ConfigEdit) -> anyhow::Result<bool> {
@@ -281,10 +290,10 @@ impl ConfigDocument {
                 Ok(self.add_tool_suggest_disabled_tool(disabled_tool))
             }
             ConfigEdit::SetSkillConfig { path, enabled } => {
-                Ok(self.set_skill_config(SkillConfigSelector::Path(path.clone()), *enabled))
+                self.set_skill_config(SkillConfigSelector::Path(path.clone()), *enabled)
             }
             ConfigEdit::SetSkillConfigByName { name, enabled } => {
-                Ok(self.set_skill_config(SkillConfigSelector::Name(name.clone()), *enabled))
+                self.set_skill_config(SkillConfigSelector::Name(name.clone()), *enabled)
             }
             ConfigEdit::SetFeatureEnabled { key, enabled } => {
                 let mut segments = vec!["features".to_string(), key.clone()];
@@ -501,15 +510,19 @@ impl ConfigDocument {
         true
     }
 
-    fn set_skill_config(&mut self, selector: SkillConfigSelector, enabled: bool) -> bool {
+    fn set_skill_config(
+        &mut self,
+        selector: SkillConfigSelector,
+        enabled: bool,
+    ) -> anyhow::Result<bool> {
         let selector = match selector {
             SkillConfigSelector::Name(name) => SkillConfigSelector::Name(name.trim().to_string()),
             SkillConfigSelector::Path(path) => {
-                SkillConfigSelector::Path(PathBuf::from(normalize_skill_config_path(&path)))
+                SkillConfigSelector::Path(self.skill_paths.normalize(&path)?.to_path_buf())
             }
         };
         if matches!(&selector, SkillConfigSelector::Name(name) if name.is_empty()) {
-            return false;
+            return Ok(false);
         }
         let mut remove_skills_table = false;
         let mut mutated = false;
@@ -520,14 +533,14 @@ impl ConfigDocument {
                 Some(item) => item,
                 None => {
                     if enabled {
-                        return false;
+                        return Ok(false);
                     }
                     root.insert(
                         "skills",
                         TomlItem::Table(document_helpers::new_implicit_table()),
                     );
                     let Some(item) = root.get_mut("skills") else {
-                        return false;
+                        return Ok(false);
                     };
                     item
                 }
@@ -535,23 +548,23 @@ impl ConfigDocument {
 
             if document_helpers::ensure_table_for_write(skills_item).is_none() {
                 if enabled {
-                    return false;
+                    return Ok(false);
                 }
                 *skills_item = TomlItem::Table(document_helpers::new_implicit_table());
             }
             let Some(skills_table) = skills_item.as_table_mut() else {
-                return false;
+                return Ok(false);
             };
 
             let config_item = match skills_table.get_mut("config") {
                 Some(item) => item,
                 None => {
                     if enabled {
-                        return false;
+                        return Ok(false);
                     }
                     skills_table.insert("config", TomlItem::ArrayOfTables(ArrayOfTables::new()));
                     let Some(item) = skills_table.get_mut("config") else {
-                        return false;
+                        return Ok(false);
                     };
                     item
                 }
@@ -561,12 +574,12 @@ impl ConfigDocument {
                 // TOML also permits arrays of inline tables. Normalize that
                 // representation without discarding unrelated skill entries.
                 let Some(array) = config_item.as_array() else {
-                    return false;
+                    return Ok(false);
                 };
                 let mut tables = ArrayOfTables::new();
                 for entry in array.iter() {
                     let Some(table) = entry.as_inline_table() else {
-                        return false;
+                        return Ok(false);
                     };
                     tables.push(table.clone().into_table());
                 }
@@ -574,18 +587,15 @@ impl ConfigDocument {
             }
 
             let TomlItem::ArrayOfTables(overrides) = config_item else {
-                return false;
+                return Ok(false);
             };
 
-            let existing_indices: Vec<_> = overrides
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, table)| {
-                    skill_config_selector_from_table(table)
-                        .filter(|value| value == &selector)
-                        .map(|_| idx)
-                })
-                .collect();
+            let mut existing_indices = Vec::new();
+            for (index, table) in overrides.iter().enumerate() {
+                if skill_config_selector_matches(table, &selector, &mut self.skill_paths)? {
+                    existing_indices.push(index);
+                }
+            }
 
             if enabled {
                 if !existing_indices.is_empty() {
@@ -610,8 +620,8 @@ impl ConfigDocument {
                     }
                 }
             } else if !existing_indices.is_empty() {
-                for table in overrides.iter_mut() {
-                    if skill_config_selector_from_table(table).as_ref() == Some(&selector) {
+                for index in existing_indices {
+                    if let Some(table) = overrides.get_mut(index) {
                         write_skill_config_selector(table, &selector);
                         table["enabled"] = value(false);
                         mutated = true;
@@ -632,7 +642,7 @@ impl ConfigDocument {
             root.remove("skills");
         }
 
-        mutated
+        Ok(mutated)
     }
 
     fn insert(&mut self, segments: &[String], value: TomlItem) -> bool {
@@ -741,29 +751,56 @@ impl ConfigDocument {
     }
 }
 
-fn normalize_skill_config_path(path: &Path) -> String {
-    dunce::canonicalize(path)
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .to_string()
+fn config_base_dir(config_path: &Path) -> anyhow::Result<AbsolutePathBuf> {
+    AbsolutePathBuf::relative_to_current_dir(config_path)?
+        .parent()
+        .context("config path has no parent")
 }
 
-fn skill_config_selector_from_table(table: &TomlTable) -> Option<SkillConfigSelector> {
-    let path = table
-        .get("path")
-        .and_then(|item| item.as_str())
-        .map(Path::new)
-        .map(|path| SkillConfigSelector::Path(PathBuf::from(normalize_skill_config_path(path))));
+// A write batch may edit several skills. Cache filesystem normalization by
+// spelling for the lifetime of this locked edit, never across writes.
+struct SkillConfigPaths<'a> {
+    config_path: &'a Path,
+    base_dir: Option<AbsolutePathBuf>,
+    normalized: HashMap<PathBuf, PathBuf>,
+}
+
+impl SkillConfigPaths<'_> {
+    fn normalize(&mut self, path: &Path) -> anyhow::Result<&Path> {
+        if !self.normalized.contains_key(path) {
+            // Use the path by which the loader sees the config, not the writer's
+            // symlink-resolved target. This also handles missing skill files.
+            let base_dir = match &self.base_dir {
+                Some(base_dir) => base_dir,
+                None => self.base_dir.insert(config_base_dir(self.config_path)?),
+            };
+            let resolved = AbsolutePathBuf::resolve_path_against_base(path, base_dir);
+            let normalized =
+                dunce::canonicalize(resolved.as_path()).unwrap_or_else(|_| resolved.into_path_buf());
+            self.normalized.insert(path.to_path_buf(), normalized);
+        }
+        Ok(&self.normalized[path])
+    }
+}
+
+fn skill_config_selector_matches(
+    table: &TomlTable,
+    selector: &SkillConfigSelector,
+    paths: &mut SkillConfigPaths<'_>,
+) -> anyhow::Result<bool> {
+    let path = table.get("path").and_then(TomlItem::as_str);
     let name = table
         .get("name")
-        .and_then(|item| item.as_str())
+        .and_then(TomlItem::as_str)
         .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(|name| SkillConfigSelector::Name(name.to_string()));
+        .filter(|name| !name.is_empty());
 
-    match (path, name) {
-        (Some(selector), None) | (None, Some(selector)) => Some(selector),
-        _ => None,
+    match (path, name, selector) {
+        (Some(path), None, SkillConfigSelector::Path(selected)) => {
+            Ok(paths.normalize(Path::new(path))? == selected.as_path())
+        }
+        (None, Some(name), SkillConfigSelector::Name(selected)) => Ok(name == selected.as_str()),
+        _ => Ok(false),
     }
 }
 
@@ -775,7 +812,14 @@ fn write_skill_config_selector(table: &mut TomlTable, selector: &SkillConfigSele
         }
         SkillConfigSelector::Path(path) => {
             table.remove("name");
-            table["path"] = value(path.to_string_lossy().into_owned());
+            // Keep existing relative selectors portable with the config file.
+            if !table
+                .get("path")
+                .and_then(TomlItem::as_str)
+                .is_some_and(|stored| Path::new(stored).is_relative())
+            {
+                table["path"] = value(path.to_string_lossy().into_owned());
+            }
         }
     }
 }
@@ -792,13 +836,26 @@ pub enum ConfigApplyOutcome {
     VersionConflict,
 }
 
+impl ConfigApplyOutcome {
+    fn require_applied(self) -> anyhow::Result<()> {
+        match self {
+            Self::Applied => Ok(()),
+            Self::VersionConflict => {
+                anyhow::bail!(
+                    "configuration was modified since last read; fetch the latest version and retry"
+                )
+            }
+        }
+    }
+}
+
 fn apply_blocking_to_resolved_file(
     resolved_config_file: &Path,
     edits: &[ConfigEdit],
     expected_version: Option<&str>,
 ) -> anyhow::Result<ConfigApplyOutcome> {
     prepare_blocking_to_resolved_file_with_snapshot(
-        resolved_config_file, edits, expected_version, |_| Ok(()),
+        resolved_config_file, edits, expected_version, |_, _| Ok(()),
     )?.commit().map(|receipt| match receipt {
         Some(()) => ConfigApplyOutcome::Applied,
         None => ConfigApplyOutcome::VersionConflict,
@@ -827,7 +884,7 @@ fn prepare_blocking_to_resolved_file_with_snapshot<T>(
     resolved_config_file: &Path,
     edits: &[ConfigEdit],
     expected_version: Option<&str>,
-    snapshot: impl FnOnce(&str) -> anyhow::Result<T>,
+    snapshot: impl FnOnce(&str, Option<toml::Value>) -> anyhow::Result<T>,
 ) -> anyhow::Result<PreparedConfigWrite<T>> {
     let (write_paths, lock) = acquire_resolved_atomic_write_lock(resolved_config_file)
         .with_context(|| {
@@ -852,19 +909,18 @@ fn prepare_blocking_to_resolved_file_with_snapshot<T>(
         None => String::new(),
     };
 
-    if let Some(expected_version) = expected_version {
-        let value = toml::from_str(if serialized.is_empty() {
-            ""
-        } else {
-            &serialized
-        })?;
+    let versioned_value = if let Some(expected_version) = expected_version {
+        let value = toml::from_str(&serialized)?;
         if version_for_toml(&value) != expected_version {
             return Ok(prepare(None, None));
         }
-    }
+        Some(value)
+    } else {
+        None
+    };
 
     if edits.is_empty() {
-        return Ok(prepare(Some(snapshot(&serialized)?), None));
+        return Ok(prepare(Some(snapshot(&serialized, versioned_value)?), None));
     }
 
     let mut doc = if serialized.is_empty() {
@@ -875,8 +931,17 @@ fn prepare_blocking_to_resolved_file_with_snapshot<T>(
 
     // The semantic paths above refer to migrated configuration. Canonicalize
     // under this same writer lock so clearing one cannot resurrect a raw alias.
-    let migrated = codex_config::loader::migrate_config_document(&mut doc, resolved_config_file)?;
-    let mut document = ConfigDocument::new(doc);
+    let original = match versioned_value {
+        Some(value) => value,
+        None => toml::from_str(&serialized)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?,
+    };
+    let migrated = codex_config::loader::migrate_config_document_from_value(
+        &mut doc,
+        &original,
+        resolved_config_file,
+    )?;
+    let mut document = ConfigDocument::new(doc, resolved_config_file);
     let mut mutated = false;
 
     for edit in edits {
@@ -894,14 +959,17 @@ fn prepare_blocking_to_resolved_file_with_snapshot<T>(
                 _ => false,
             }))
     {
-        return Ok(prepare(Some(snapshot(&serialized)?), None));
+        return Ok(prepare(Some(snapshot(&serialized, Some(original))?), None));
     }
 
-    let serialized = document.doc.to_string();
+    let updated = document.doc.to_string();
+    // The edit steps can report a change even when the final bytes are identical.
+    if updated == serialized {
+        return Ok(prepare(Some(snapshot(&serialized, Some(original))?), None));
+    }
     // Construct any fallible receipt from the exact buffer before committing,
     // while the same lock still excludes independent writers.
-    let receipt = snapshot(&serialized)?;
-    Ok(prepare(Some(receipt), Some(serialized)))
+    Ok(prepare(Some(snapshot(&updated, None)?), Some(updated)))
 }
 
 /// Persist edits asynchronously by offloading the blocking writer.
@@ -1062,9 +1130,9 @@ impl ConfigEditsBuilder {
         self
     }
 
-    /// Apply edits on a blocking thread.
+    /// Apply edits on a blocking thread, returning an error on version conflict.
     pub fn apply_blocking(self) -> anyhow::Result<()> {
-        self.apply_blocking_with_outcome().map(|_| ())
+        self.apply_blocking_with_outcome()?.require_applied()
     }
 
     pub fn apply_blocking_with_outcome(self) -> anyhow::Result<ConfigApplyOutcome> {
@@ -1092,22 +1160,26 @@ impl ConfigEditsBuilder {
             &self.config_path,
             &self.edits,
             self.expected_version.as_deref(),
-            |serialized| {
-                let mut doc = serialized.parse::<DocumentMut>()?;
-                codex_config::loader::migrate_config_document(&mut doc, &self.config_path)?;
-                let config = toml::from_str(&doc.to_string())?;
-                let base_dir = self.config_path.parent().context("config path has no parent")?;
+            |serialized, parsed| {
+                let value = match parsed {
+                    Some(value) => value,
+                    None => toml::from_str(serialized)?,
+                };
+                // A generic edit can reintroduce an old field or change
+                // config_version; the receipt should still match loader semantics.
+                let config = codex_config::loader::migrate_config_toml(value, &self.config_path)?;
+                let base_dir = config_base_dir(&self.config_path)?;
                 Ok(codex_config::loader::resolve_relative_paths_in_config_toml(
-                    config, base_dir,
+                    config, base_dir.as_path(),
                 )?)
             },
         )?;
         Ok(move || prepared.commit())
     }
 
-    /// Apply edits asynchronously via a blocking offload.
+    /// Apply edits asynchronously via a blocking offload, returning an error on version conflict.
     pub async fn apply(self) -> anyhow::Result<()> {
-        self.apply_with_outcome().await.map(|_| ())
+        self.apply_with_outcome().await?.require_applied()
     }
 
     pub async fn apply_with_outcome(self) -> anyhow::Result<ConfigApplyOutcome> {

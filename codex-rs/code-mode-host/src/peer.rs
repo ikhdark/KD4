@@ -42,6 +42,7 @@ pub(super) struct OutgoingFrame {
 
 pub(super) struct HostPeer {
     pub(super) causal_inputs: bool,
+    pub(super) nested_parent_join: bool,
     outgoing_tx: mpsc::Sender<OutgoingFrame>,
     outgoing_bytes: Arc<Semaphore>,
     failure_bytes: Arc<Semaphore>,
@@ -126,9 +127,14 @@ enum CellMessage {
 }
 
 impl HostPeer {
-    pub(super) fn new(outgoing_tx: mpsc::Sender<OutgoingFrame>, causal_inputs: bool) -> Self {
+    pub(super) fn new(
+        outgoing_tx: mpsc::Sender<OutgoingFrame>,
+        causal_inputs: bool,
+        nested_parent_join: bool,
+    ) -> Self {
         Self {
             causal_inputs,
+            nested_parent_join,
             outgoing_tx,
             outgoing_bytes: Arc::new(Semaphore::new(OUTGOING_DATA_BYTES)),
             failure_bytes: Arc::new(Semaphore::new(OUTGOING_FAILURE_BYTES)),
@@ -152,6 +158,14 @@ impl HostPeer {
     pub(super) fn send(&self, message: HostToClient) -> Result<(), PeerSendError> {
         let frame = self.prepare_frame(&message)?;
         self.send_frame(frame)
+    }
+
+    /// Timing evidence can be dropped under pressure; it cannot close the
+    /// connection, consume mandatory-control reserves, or stall a cell.
+    pub(super) fn send_optional_observation(&self, message: HostToClient) {
+        if let Ok(frame) = self.prepare_frame(&message) {
+            let _ = self.outgoing_tx.try_send(frame);
+        }
     }
 
     fn send_mandatory_control(&self, message: HostToClient, reservation: OwnedSemaphorePermit) {

@@ -298,10 +298,8 @@ pub(crate) async fn handle_retryable_response_stream_error(
         retry_state.retries += 1;
         retry_state.reconnected_after_close = true;
         retry_state.emit_budget(turn_context, request);
-        let delay = reconnect_after_close_delay(&err, retry_state.retries);
-        let retry_at = retry_after
-            .map(RetryAfter::deadline)
-            .unwrap_or_else(|| tokio::time::Instant::now() + delay);
+        let local_delay = reconnect_after_close_delay(&err, retry_state.retries);
+        let (retry_at, delay) = response_replay_deadline(local_delay, retry_after, wait_deadline);
         record_decision(&err, RetryAction::Reconnect, Some(delay));
         warn!(
             turn_id = %turn_context.sub_id,
@@ -492,10 +490,8 @@ pub(crate) async fn handle_retryable_response_stream_error(
         *retries += 1;
         let retry_count = *retries;
         retry_state.emit_budget(turn_context, request);
-        let delay = response_stream_retry_delay(&err, retry_count);
-        let retry_at = retry_after
-            .map(RetryAfter::deadline)
-            .unwrap_or_else(|| tokio::time::Instant::now() + delay);
+        let local_delay = response_stream_retry_delay(&err, retry_count);
+        let (retry_at, delay) = response_replay_deadline(local_delay, retry_after, wait_deadline);
         record_decision(&err, RetryAction::Replay, Some(delay));
         log_retry(request, turn_context, &err, retry_count, max_retries, delay);
 
@@ -971,12 +967,26 @@ fn is_server_busy(err: &CodexErr) -> bool {
         )
 }
 
+fn response_replay_deadline(
+    local_delay: Duration,
+    retry_after: Option<RetryAfter>,
+    wait_limit: Option<tokio::time::Instant>,
+) -> (tokio::time::Instant, Duration) {
+    let now = tokio::time::Instant::now();
+    let retry_at = codex_client::paced_retry_deadline(
+        now,
+        local_delay,
+        retry_after.map(RetryAfter::deadline),
+        wait_limit,
+    );
+    // The provider floor was checked separately before this path. If only
+    // local pacing exhausts the window, stop at the local budget rather than
+    // attributing the longer wait to the provider.
+    let retry_at = wait_limit.map_or(retry_at, |limit| retry_at.min(limit));
+    (retry_at, retry_at.saturating_duration_since(now))
+}
+
 fn response_stream_retry_delay(err: &CodexErr, retry_count: u64) -> Duration {
-    // Server delays are a minimum wait, not a suggestion to retry sooner.
-    // Only our own exponential backoff is capped; all waits remain cancellable.
-    if let Some(advice) = err.retry_after() {
-        return advice.remaining_delay();
-    }
     if is_server_busy(err)
         || matches!(err, CodexErr::ResponseStreamFailed(failed) if failed.reconnectable_close)
     {
@@ -997,16 +1007,14 @@ fn response_stream_retry_delay(err: &CodexErr, retry_count: u64) -> Duration {
 /// connection. A normal (1000) or going-away (1001) close ends one socket,
 /// not the service, so the new socket is dialed on the jittered connection
 /// cadence instead of the capacity backoff. Restart and try-again-later closes
-/// (1012/1013) keep the capacity backoff, and server Retry-After advice still
-/// wins through [`response_stream_retry_delay`].
+/// (1012/1013) keep the capacity backoff. Server advice is applied afterward
+/// as a minimum wait.
 fn reconnect_after_close_delay(err: &CodexErr, retry_count: u64) -> Duration {
-    if err.retry_after().is_none()
-        && matches!(
-            err,
-            CodexErr::ResponseStreamFailed(failed)
-                if failed.reconnectable_close && matches!(failed.close_code, Some(1000 | 1001))
-        )
-    {
+    if matches!(
+        err,
+        CodexErr::ResponseStreamFailed(failed)
+            if failed.reconnectable_close && matches!(failed.close_code, Some(1000 | 1001))
+    ) {
         return codex_client::capped_backoff(
             INITIAL_CONNECTION_RETRY_DELAY,
             1,

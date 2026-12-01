@@ -1,4 +1,6 @@
 use schemars::JsonSchema;
+use schemars::r#gen::SchemaGenerator;
+use schemars::schema::Schema;
 use serde::Deserialize;
 use serde::Serialize;
 use ts_rs::TS;
@@ -14,11 +16,56 @@ pub enum ValidationMode {
     FullHalf,
 }
 
+// Match Rust's char::is_whitespace without relying on JSON Schema engines'
+// differing interpretations of \s (notably U+0085 and U+FEFF).
+const SCHEMA_WHITESPACE: &str =
+    r"\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000";
+
+/// JSON Schema pattern for values that must not be blank after str::trim.
+pub fn nonblank_text_schema_pattern() -> String {
+    format!("[^{SCHEMA_WHITESPACE}]")
+}
+
+pub(crate) fn nonblank_text_schema(generator: &mut SchemaGenerator) -> Schema {
+    let mut schema = String::json_schema(generator).into_object();
+    schema.string().pattern = Some(nonblank_text_schema_pattern());
+    schema.into()
+}
+
+fn covered_paths_schema(generator: &mut SchemaGenerator) -> Schema {
+    let mut path = String::json_schema(generator).into_object();
+    // A lone dot is the repository root. Otherwise allow only normalized
+    // slash-delimited components, rejecting a colon in the second UTF-8 byte.
+    path.string().pattern = Some(format!(
+        r"^(?:\.|(?![~/{SCHEMA_WHITESPACE}]|[\u0000-\u007F]:)(?![\s\S]*[{SCHEMA_WHITESPACE}]$)(?![\s\S]*(?:^|/)\.{{1,2}}(?:/|$))[^\\/\u0000]+(?:/[^\\/\u0000]+)*)$"
+    ));
+
+    let mut paths = Vec::<String>::json_schema(generator).into_object();
+    let array = paths.array();
+    array.items = Some(Schema::from(path).into());
+    array.min_items = Some(1);
+    array.unique_items = Some(true);
+    paths.into()
+}
+
+fn validation_argv_schema(generator: &mut SchemaGenerator) -> Schema {
+    let mut argv = Vec::<String>::json_schema(generator).into_object();
+    let array = argv.array();
+    array.min_items = Some(1);
+    // Schemars draft-07/2019-09 tuple syntax. Only the executable is required
+    // to be nonblank; preserve empty positional arguments.
+    array.items = Some(vec![nonblank_text_schema(generator)].into());
+    array.additional_items = Some(Box::new(String::json_schema(generator)));
+    argv.into()
+}
+
 /// Repository-relative paths whose current contents are checked by a direct
 /// validation command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 pub struct ValidationCommandContext {
+    /// Nonempty, normalized scope spellings, unique by exact text.
+    #[schemars(schema_with = "covered_paths_schema")]
     pub covered_paths: Vec<String>,
 }
 
@@ -62,8 +109,13 @@ impl ValidationTerminalStatus {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export_to = "v2/")]
 pub struct ValidationResult {
+    /// The first entry must be a nonblank executable name.
+    #[schemars(schema_with = "validation_argv_schema")]
     pub argv: Vec<String>,
+    /// Nonempty, normalized scope spellings, unique by exact text.
+    #[schemars(schema_with = "covered_paths_schema")]
     pub covered_paths: Vec<String>,
+    #[schemars(schema_with = "nonblank_text_schema")]
     pub call_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -153,8 +205,9 @@ fn validate_covered_paths(covered_paths: &[String]) -> Result<(), String> {
                 "validation covered path `{path}` must be a normalized repository-relative scope"
             ));
         }
-        let identity = path.to_ascii_lowercase();
-        if !seen.insert(identity) {
+        // Wire scopes have no backing filesystem identity. Reject repeated
+        // spellings without conflating distinct paths in remote repositories.
+        if !seen.insert(path.as_str()) {
             return Err(format!(
                 "validation covered path `{path}` must not be duplicated"
             ));

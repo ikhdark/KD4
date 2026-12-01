@@ -67,6 +67,8 @@ pub(crate) struct InterruptOutput {
     pub system_message: Option<String>,
 }
 
+use std::fmt;
+
 use crate::schema::BlockDecisionWire;
 use crate::schema::HookEventNameWire;
 use crate::schema::HookUniversalOutputWire;
@@ -86,32 +88,58 @@ use crate::schema::SubagentStartCommandOutputWire;
 use crate::schema::SubagentStopCommandOutputWire;
 use crate::schema::UserPromptSubmitCommandOutputWire;
 
-pub(crate) fn parse_session_start(stdout: &str) -> Option<SessionStartOutput> {
-    let wire: SessionStartCommandOutputWire = parse_json(stdout)?;
-    if wire
-        .hook_specific_output
-        .as_ref()
-        .is_some_and(|output| output.hook_event_name != HookEventNameWire::SessionStart)
-    {
-        return None;
+#[derive(Debug)]
+pub(crate) enum OutputParseError {
+    Empty,
+    NonJson,
+    ExpectedObject,
+    Json(serde_json::Error),
+    EventMismatch {
+        expected: HookEventNameWire,
+        actual: HookEventNameWire,
+    },
+}
+
+impl fmt::Display for OutputParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("received empty stdout"),
+            Self::NonJson | Self::ExpectedObject => f.write_str("expected a JSON object"),
+            Self::Json(error) => write!(f, "{error}"),
+            Self::EventMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "hookSpecificOutput.hookEventName is {actual:?}; expected {expected:?}"
+                )
+            }
+        }
     }
-    Some(session_start_output(
+}
+
+pub(crate) fn parse_session_start(stdout: &str) -> Result<SessionStartOutput, OutputParseError> {
+    let wire: SessionStartCommandOutputWire = parse_json(stdout)?;
+    check_event_name(
+        wire.hook_specific_output
+            .as_ref()
+            .map(|output| &output.hook_event_name),
+        HookEventNameWire::SessionStart,
+    )?;
+    Ok(session_start_output(
         wire.universal,
         wire.hook_specific_output
             .and_then(|output| output.additional_context),
     ))
 }
 
-pub(crate) fn parse_subagent_start(stdout: &str) -> Option<SessionStartOutput> {
+pub(crate) fn parse_subagent_start(stdout: &str) -> Result<SessionStartOutput, OutputParseError> {
     let wire: SubagentStartCommandOutputWire = parse_json(stdout)?;
-    if wire
-        .hook_specific_output
-        .as_ref()
-        .is_some_and(|output| output.hook_event_name != HookEventNameWire::SubagentStart)
-    {
-        return None;
-    }
-    Some(session_start_output(
+    check_event_name(
+        wire.hook_specific_output
+            .as_ref()
+            .map(|output| &output.hook_event_name),
+        HookEventNameWire::SubagentStart,
+    )?;
+    Ok(session_start_output(
         wire.universal,
         wire.hook_specific_output
             .and_then(|output| output.additional_context),
@@ -128,21 +156,27 @@ fn session_start_output(
     }
 }
 
-pub(crate) fn parse_pre_tool_use(stdout: &str) -> Option<PreToolUseOutput> {
+pub(crate) fn parse_pre_tool_use(stdout: &str) -> Result<PreToolUseOutput, OutputParseError> {
     let PreToolUseCommandOutputWire {
         universal: universal_wire,
         decision,
         reason,
         hook_specific_output,
-    } = parse_json(stdout)?;
-    if hook_specific_output
-        .as_ref()
-        .is_some_and(|output| output.hook_event_name != HookEventNameWire::PreToolUse)
-    {
-        return None;
+    } = match parse_json(stdout) {
+        Ok(wire) => wire,
+        Err(error @ OutputParseError::Json(_)) => {
+            return keep_legacy_block(stdout, error);
+        }
+        Err(error) => return Err(error),
+    };
+    let hook_specific_output = hook_specific_output.as_ref();
+    if let Err(error) = check_event_name(
+        hook_specific_output.map(|output| &output.hook_event_name),
+        HookEventNameWire::PreToolUse,
+    ) {
+        return keep_legacy_block(stdout, error);
     }
     let universal = UniversalOutput::from(universal_wire);
-    let hook_specific_output = hook_specific_output.as_ref();
     let additional_context =
         hook_specific_output.and_then(|output| output.additional_context.clone());
     let use_hook_specific_decision = hook_specific_output.is_some_and(|output| {
@@ -150,37 +184,41 @@ pub(crate) fn parse_pre_tool_use(stdout: &str) -> Option<PreToolUseOutput> {
             || output.permission_decision_reason.is_some()
             || output.updated_input.is_some()
     });
+    let legacy_block = matches!(decision, Some(PreToolUseDecisionWire::Block));
+    let legacy_reason = reason
+        .as_deref()
+        .filter(|reason| legacy_block && !reason.trim().is_empty());
+    let modern_invalid_reason =
+        hook_specific_output.and_then(unsupported_pre_tool_use_hook_specific_output);
+    // A valid modern decision takes precedence, but a rejected override must not
+    // discard a valid legacy block. Never accept a rewrite from a rejected override.
+    let use_legacy_block =
+        use_hook_specific_decision && modern_invalid_reason.is_some() && legacy_reason.is_some();
+    let modern_decision =
+        hook_specific_output.and_then(|output| output.permission_decision.as_ref());
     let should_block = if use_hook_specific_decision {
-        hook_specific_output.is_some_and(|output| {
-            matches!(
-                output.permission_decision,
-                Some(PreToolUsePermissionDecisionWire::Deny)
-            )
-        })
+        use_legacy_block || matches!(modern_decision, Some(PreToolUsePermissionDecisionWire::Deny))
     } else {
-        matches!(decision, Some(PreToolUseDecisionWire::Block))
+        legacy_block
     };
     let invalid_reason = unsupported_pre_tool_use_universal(&universal).or_else(|| {
         if use_hook_specific_decision {
-            hook_specific_output.and_then(unsupported_pre_tool_use_hook_specific_output)
+            modern_invalid_reason
         } else {
             unsupported_pre_tool_use_legacy_decision(decision.as_ref(), reason.as_deref())
         }
     });
-    let block_reason = if invalid_reason.is_none() {
-        if use_hook_specific_decision {
-            hook_specific_output.and_then(|output| match output.permission_decision {
-                Some(PreToolUsePermissionDecisionWire::Deny) => output
-                    .permission_decision_reason
-                    .as_deref()
-                    .and_then(trimmed_reason),
-                _ => None,
-            })
+    let block_reason = if use_legacy_block {
+        legacy_reason.and_then(trimmed_reason)
+    } else if invalid_reason.is_none() {
+        if use_hook_specific_decision && should_block {
+            hook_specific_output
+                .and_then(|output| output.permission_decision_reason.as_deref())
+                .and_then(trimmed_reason)
+        } else if !use_hook_specific_decision {
+            legacy_reason.and_then(trimmed_reason)
         } else {
-            match decision.as_ref() {
-                Some(PreToolUseDecisionWire::Block) => reason.as_deref().and_then(trimmed_reason),
-                Some(PreToolUseDecisionWire::Approve) | None => None,
-            }
+            None
         }
     } else {
         None
@@ -198,7 +236,7 @@ pub(crate) fn parse_pre_tool_use(stdout: &str) -> Option<PreToolUseOutput> {
         None
     };
 
-    Some(PreToolUseOutput {
+    Ok(PreToolUseOutput {
         universal,
         should_block,
         block_reason,
@@ -208,15 +246,54 @@ pub(crate) fn parse_pre_tool_use(stdout: &str) -> Option<PreToolUseOutput> {
     })
 }
 
-pub(crate) fn parse_permission_request(stdout: &str) -> Option<PermissionRequestOutput> {
-    let wire: PermissionRequestCommandOutputWire = parse_json(stdout)?;
-    if wire
-        .hook_specific_output
-        .as_ref()
-        .is_some_and(|output| output.hook_event_name != HookEventNameWire::PermissionRequest)
-    {
-        return None;
+/// Only a complete, independently valid legacy block survives a rejected
+/// modern override. Do not recover its rewrite, context, or universal fields.
+fn keep_legacy_block(
+    stdout: &str,
+    error: OutputParseError,
+) -> Result<PreToolUseOutput, OutputParseError> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct LegacyBlock {
+        decision: PreToolUseDecisionWire,
+        reason: String,
+        hook_specific_output: Option<serde::de::IgnoredAny>,
     }
+
+    if let Ok(legacy) = serde_json::from_str::<LegacyBlock>(stdout)
+        && matches!(legacy.decision, PreToolUseDecisionWire::Block)
+        && legacy.hook_specific_output.is_some()
+        && let Some(reason) = trimmed_reason(&legacy.reason)
+    {
+        return Ok(PreToolUseOutput {
+            universal: UniversalOutput {
+                continue_processing: true,
+                stop_reason: None,
+                suppress_output: false,
+                system_message: None,
+            },
+            should_block: true,
+            block_reason: Some(reason),
+            additional_context: None,
+            updated_input: None,
+            invalid_reason: Some(crate::events::common::output_parse_error_message(
+                "PreToolUse", &error,
+            )),
+        });
+    }
+    Err(error)
+}
+
+pub(crate) fn parse_permission_request(
+    stdout: &str,
+) -> Result<PermissionRequestOutput, OutputParseError> {
+    let wire: PermissionRequestCommandOutputWire = parse_json(stdout)?;
+    check_event_name(
+        wire.hook_specific_output
+            .as_ref()
+            .map(|output| &output.hook_event_name),
+        HookEventNameWire::PermissionRequest,
+    )?;
     let universal = UniversalOutput::from(wire.universal);
     let hook_specific_output = wire.hook_specific_output.as_ref();
     let decision = hook_specific_output.and_then(|output| output.decision.as_ref());
@@ -231,22 +308,21 @@ pub(crate) fn parse_permission_request(stdout: &str) -> Option<PermissionRequest
         None
     };
 
-    Some(PermissionRequestOutput {
+    Ok(PermissionRequestOutput {
         universal,
         decision,
         invalid_reason,
     })
 }
 
-pub(crate) fn parse_post_tool_use(stdout: &str) -> Option<PostToolUseOutput> {
+pub(crate) fn parse_post_tool_use(stdout: &str) -> Result<PostToolUseOutput, OutputParseError> {
     let wire: PostToolUseCommandOutputWire = parse_json(stdout)?;
-    if wire
-        .hook_specific_output
-        .as_ref()
-        .is_some_and(|output| output.hook_event_name != HookEventNameWire::PostToolUse)
-    {
-        return None;
-    }
+    check_event_name(
+        wire.hook_specific_output
+            .as_ref()
+            .map(|output| &output.hook_event_name),
+        HookEventNameWire::PostToolUse,
+    )?;
     let universal = UniversalOutput::from(wire.universal);
     let invalid_reason = unsupported_post_tool_use_universal(&universal).or_else(|| {
         wire.hook_specific_output
@@ -269,7 +345,7 @@ pub(crate) fn parse_post_tool_use(stdout: &str) -> Option<PostToolUseOutput> {
         .hook_specific_output
         .and_then(|output| output.additional_context);
 
-    Some(PostToolUseOutput {
+    Ok(PostToolUseOutput {
         universal,
         should_block: should_block && invalid_reason.is_none() && invalid_block_reason.is_none(),
         reason: wire.reason,
@@ -279,32 +355,33 @@ pub(crate) fn parse_post_tool_use(stdout: &str) -> Option<PostToolUseOutput> {
     })
 }
 
-pub(crate) fn parse_pre_compact(stdout: &str) -> Option<UniversalOutput> {
+pub(crate) fn parse_pre_compact(stdout: &str) -> Result<UniversalOutput, OutputParseError> {
     let wire: PreCompactCommandOutputWire = parse_json(stdout)?;
-    Some(UniversalOutput::from(wire.universal))
+    Ok(UniversalOutput::from(wire.universal))
 }
 
-pub(crate) fn parse_post_compact(stdout: &str) -> Option<UniversalOutput> {
+pub(crate) fn parse_post_compact(stdout: &str) -> Result<UniversalOutput, OutputParseError> {
     let wire: PostCompactCommandOutputWire = parse_json(stdout)?;
-    Some(UniversalOutput::from(wire.universal))
+    Ok(UniversalOutput::from(wire.universal))
 }
 
-pub(crate) fn parse_interrupt(stdout: &str) -> Option<InterruptOutput> {
+pub(crate) fn parse_interrupt(stdout: &str) -> Result<InterruptOutput, OutputParseError> {
     let wire: InterruptCommandOutputWire = parse_json(stdout)?;
-    Some(InterruptOutput {
+    Ok(InterruptOutput {
         system_message: wire.system_message,
     })
 }
 
-pub(crate) fn parse_user_prompt_submit(stdout: &str) -> Option<UserPromptSubmitOutput> {
+pub(crate) fn parse_user_prompt_submit(
+    stdout: &str,
+) -> Result<UserPromptSubmitOutput, OutputParseError> {
     let wire: UserPromptSubmitCommandOutputWire = parse_json(stdout)?;
-    if wire
-        .hook_specific_output
-        .as_ref()
-        .is_some_and(|output| output.hook_event_name != HookEventNameWire::UserPromptSubmit)
-    {
-        return None;
-    }
+    check_event_name(
+        wire.hook_specific_output
+            .as_ref()
+            .map(|output| &output.hook_event_name),
+        HookEventNameWire::UserPromptSubmit,
+    )?;
     let should_block = matches!(wire.decision, Some(BlockDecisionWire::Block));
     let invalid_block_reason = if should_block
         && match wire.reason.as_deref() {
@@ -318,7 +395,7 @@ pub(crate) fn parse_user_prompt_submit(stdout: &str) -> Option<UserPromptSubmitO
     let additional_context = wire
         .hook_specific_output
         .and_then(|output| output.additional_context);
-    Some(UserPromptSubmitOutput {
+    Ok(UserPromptSubmitOutput {
         universal: UniversalOutput::from(wire.universal),
         should_block: should_block && invalid_block_reason.is_none(),
         reason: wire.reason,
@@ -327,9 +404,9 @@ pub(crate) fn parse_user_prompt_submit(stdout: &str) -> Option<UserPromptSubmitO
     })
 }
 
-pub(crate) fn parse_stop(stdout: &str) -> Option<StopOutput> {
+pub(crate) fn parse_stop(stdout: &str) -> Result<StopOutput, OutputParseError> {
     let wire: StopCommandOutputWire = parse_json(stdout)?;
-    Some(stop_output(
+    Ok(stop_output(
         wire.universal,
         wire.decision,
         wire.reason,
@@ -337,9 +414,9 @@ pub(crate) fn parse_stop(stdout: &str) -> Option<StopOutput> {
     ))
 }
 
-pub(crate) fn parse_subagent_stop(stdout: &str) -> Option<StopOutput> {
+pub(crate) fn parse_subagent_stop(stdout: &str) -> Result<StopOutput, OutputParseError> {
     let wire: SubagentStopCommandOutputWire = parse_json(stdout)?;
-    Some(stop_output(
+    Ok(stop_output(
         wire.universal,
         wire.decision,
         wire.reason,
@@ -382,20 +459,32 @@ impl From<HookUniversalOutputWire> for UniversalOutput {
     }
 }
 
-fn parse_json<T>(stdout: &str) -> Option<T>
+fn parse_json<T>(stdout: &str) -> Result<T, OutputParseError>
 where
     T: for<'de> serde::Deserialize<'de>,
 {
     let trimmed = stdout.trim();
-    if !trimmed.starts_with('{') {
-        return None;
+    match trimmed.as_bytes().first() {
+        None => Err(OutputParseError::Empty),
+        Some(b'{') => serde_json::from_str(trimmed).map_err(OutputParseError::Json),
+        Some(b'[') => Err(OutputParseError::ExpectedObject),
+        Some(_) => Err(OutputParseError::NonJson),
     }
-    serde_json::from_str(trimmed).ok()
 }
 
-pub(crate) fn looks_like_json(stdout: &str) -> bool {
-    let trimmed = stdout.trim_start();
-    trimmed.starts_with('{') || trimmed.starts_with('[')
+fn check_event_name(
+    actual: Option<&HookEventNameWire>,
+    expected: HookEventNameWire,
+) -> Result<(), OutputParseError> {
+    if let Some(actual) = actual
+        && *actual != expected
+    {
+        return Err(OutputParseError::EventMismatch {
+            expected,
+            actual: actual.clone(),
+        });
+    }
+    Ok(())
 }
 
 fn invalid_block_message(event_name: &str) -> String {

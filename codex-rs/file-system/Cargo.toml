@@ -17,6 +17,7 @@ ignore = { workspace = true }
 fs2 = { workspace = true }
 tempfile = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
 
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
@@ -24,6 +25,9 @@ windows-sys = { workspace = true, features = [
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
 ] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
 
 [lib]
 test = false

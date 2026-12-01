@@ -144,6 +144,10 @@ impl CodeModePacketAdmission {
         }
     }
 
+    fn metrics(&self, cell_id: &str) -> Option<&CodeModePacketMetrics> {
+        self.cells.get(cell_id).or_else(|| self.terminal_cells.get(cell_id))
+    }
+
     fn metrics_mut(&mut self, cell_id: &str) -> Option<&mut CodeModePacketMetrics> {
         if self.cells.contains_key(cell_id) {
             self.cells.get_mut(cell_id)
@@ -162,17 +166,33 @@ struct RetainedDeliveryAnswer {
     input_activity: tokio::sync::watch::Receiver<crate::session::InputQueueActivity>,
 }
 
+type PacketRetentionTail = futures::future::Shared<futures::future::BoxFuture<'static, ()>>;
+
+struct PacketArchiveReservation {
+    pending: Arc<std::sync::atomic::AtomicUsize>,
+    _cell_permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+}
+
+impl Drop for PacketArchiveReservation {
+    fn drop(&mut self) {
+        self.pending.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 #[derive(Default)]
 struct CodeModePacketMetrics {
-    receipt_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    receipt_permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    archive_tail: Option<PacketRetentionTail>,
+    archive_pending: Option<Arc<std::sync::atomic::AtomicUsize>>,
     terminal_parent_call_id: Option<String>,
-    retention_tail: Option<futures::future::Shared<futures::future::BoxFuture<'static, ()>>>,
+    retention_tail: Option<PacketRetentionTail>,
     turn_id: Option<String>,
     delivery_retired: bool,
     output_budget: Option<usize>,
     output_budget_explicit: bool,
     delivery_intent: Option<CodeModeDeliveryIntent>,
     delivery_blocked: bool,
+    pending_delivery_observations: std::collections::HashSet<(u32, uuid::Uuid)>,
     delivery_recovery: HashMap<String, DeliveryArtifactCoverage>,
     command_states: Vec<JsonValue>,
     next_nested_ordinal: usize,
@@ -235,6 +255,8 @@ struct CodeModeNestedResultEvidence {
     #[serde(skip)]
     failure_identity: Option<JsonValue>,
     #[serde(skip)]
+    delivery_observation: Option<DeliveryObservation>,
+    #[serde(skip)]
     ordinal: usize,
     call_id: String,
     parent_call_id: Option<String>,
@@ -243,6 +265,12 @@ struct CodeModeNestedResultEvidence {
     tool_name: String,
     output: String,
     output_truncated: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DeliveryObservation {
+    CancelledPassiveWait((u32, uuid::Uuid)),
+    CollectedTerminalStreams((u32, uuid::Uuid)),
 }
 
 struct CodeModePacketReceipt {
@@ -266,16 +294,20 @@ struct CodeModePacketReceipt {
 
 struct BoundedJsonWriter {
     bytes: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
     total_bytes: usize,
     limit: usize,
+    tail_limit: usize,
 }
 
 impl BoundedJsonWriter {
     fn new(limit: usize) -> Self {
         Self {
             bytes: Vec::with_capacity(limit.min(128)),
+            tail: std::collections::VecDeque::new(),
             total_bytes: 0,
             limit,
+            tail_limit: 0,
         }
     }
 
@@ -304,6 +336,12 @@ impl std::io::Write for BoundedJsonWriter {
         let remaining = self.limit.saturating_sub(self.bytes.len());
         self.bytes
             .extend_from_slice(&buffer[..buffer.len().min(remaining)]);
+        if self.tail_limit != 0 {
+            let buffer = &buffer[buffer.len().saturating_sub(self.tail_limit)..];
+            let discard = (self.tail.len() + buffer.len()).saturating_sub(self.tail_limit);
+            self.tail.drain(..discard);
+            self.tail.extend(buffer);
+        }
         Ok(buffer.len())
     }
 
@@ -341,14 +379,28 @@ fn bounded_serialized_json(value: &JsonValue) -> (String, bool, usize) {
 /// The budget is unchanged. Successful results keep the existing head-only
 /// behaviour: their tail is ordinary payload, not guidance.
 fn bounded_failed_nested_json(value: &JsonValue) -> (String, bool, usize) {
-    let (head, truncated, total) = bounded_serialized_json(value);
-    if !truncated {
-        return (head, truncated, total);
+    let budget = failure_excerpt_budget(MAX_RETAINED_NESTED_RESULT_BYTES);
+    let mut writer = BoundedJsonWriter::new(MAX_RETAINED_NESTED_RESULT_BYTES);
+    writer.tail_limit = budget.1;
+    if serde_json::to_writer(&mut writer, value).is_err() {
+        return (
+            "<nested result could not be serialized>".to_string(),
+            false,
+            0,
+        );
     }
-    let Ok(full) = serde_json::to_string(value) else {
-        return (head, truncated, total);
-    };
-    bounded_failed_nested_text(&full)
+    if writer.total_bytes <= writer.limit {
+        return writer.finish();
+    }
+    let mut tail = std::mem::take(&mut writer.tail);
+    // The tail may start in the middle of a UTF-8 byte sequence. The
+    // serializer's complete stream is UTF-8, so only that prefix can be invalid.
+    let bytes = tail.make_contiguous();
+    let start = bytes.iter().take_while(|byte| (**byte & 0b1100_0000) == 0b1000_0000).count();
+    let tail = std::str::from_utf8(&bytes[start..]).unwrap_or_default();
+    let (head, _, total) = writer.finish();
+    let head_end = floor_char_boundary(&head, budget.0);
+    (format!("{}{ELISION}{tail}", &head[..head_end]), true, total)
 }
 
 fn bounded_failed_nested_text(full: &str) -> (String, bool, usize) {
@@ -358,9 +410,7 @@ fn bounded_failed_nested_text(full: &str) -> (String, bool, usize) {
     // Spend the budget on a head and a tail with an explicit elision between
     // them. The result is deliberately not valid JSON: it is a diagnostic
     // projection, and the recovery directory remains the structured route.
-    let budget = MAX_RETAINED_NESTED_RESULT_BYTES.saturating_sub(ELISION.len());
-    let head_budget = budget / 2;
-    let tail_budget = budget.saturating_sub(head_budget);
+    let (head_budget, tail_budget) = failure_excerpt_budget(MAX_RETAINED_NESTED_RESULT_BYTES);
     let head_end = floor_char_boundary(full, head_budget);
     let tail_start = ceil_char_boundary(full, full.len().saturating_sub(tail_budget));
     if tail_start <= head_end {
@@ -375,6 +425,11 @@ fn bounded_failed_nested_text(full: &str) -> (String, bool, usize) {
         true,
         full.len(),
     )
+}
+
+fn failure_excerpt_budget(limit: usize) -> (usize, usize) {
+    let budget = limit.saturating_sub(ELISION.len());
+    (budget / 2, budget - budget / 2)
 }
 
 /// Marks where the middle of a bounded failure message was removed.
@@ -508,7 +563,7 @@ impl CodeModeService {
         }
         if let Ok(started) = &result {
             self.packet_admission.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                .cells.entry(started.cell_id.to_string()).or_default().receipt_permit = Some(permit);
+                .cells.entry(started.cell_id.to_string()).or_default().receipt_permit = Some(Arc::new(permit));
         }
         result
     }
@@ -904,7 +959,7 @@ impl CodeModeService {
             Some("schema_changed")
         } else if intent.input_activity.has_changed().unwrap_or(true) {
             Some("input_changed")
-        } else if metrics.delivery_blocked {
+        } else if metrics.delivery_blocked || !metrics.pending_delivery_observations.is_empty() {
             Some("nested_work_failed_or_incomplete")
         } else if !metrics.pending_recovery_metadata.is_empty() {
             // An admitted call whose script-side wait ended (deadline or
@@ -1075,39 +1130,38 @@ impl CodeModeService {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let metrics = admission.metrics_mut(cell_id.as_str())?;
-        let mut recovery = None;
-        if artifact_required {
+        // An originating producer obligation is explicitly full coverage.
+        // Only the bounded selector branch below records selector-scoped debt.
+        let originating_artifact_id = if artifact_required {
             if let Some((id, sha256, bytes)) = artifact {
                 let coverage = metrics
                     .delivery_recovery
                     .entry(id.clone())
                     .or_insert_with(|| DeliveryArtifactCoverage {
-                        sha256,
+                        sha256: sha256.clone(),
                         bytes,
                         ranges: Vec::new(),
                         required_ranges: Vec::new(),
                     });
-                // An originating canonical-output obligation covers the whole
-                // artifact, even if earlier calls requested only a subset.
-                coverage.required_ranges.clear();
-                if exact {
-                    coverage.ranges = vec![(0, coverage.bytes)];
-                }
-                if !coverage.recovered() {
-                    recovery = Some(serde_json::json!({
-                        "artifact_id": id, "canonical_sha256": coverage.sha256,
-                        "canonical_bytes": coverage.bytes, "tool": "read_tool_output",
-                        "arguments": {"artifact_id": id, "selectors": [
-                            {"kind": "bytes", "start": 0, "end": coverage.bytes}
-                        ]},
-                    }));
+                if coverage.sha256 == sha256 && coverage.bytes == bytes {
+                    coverage.required_ranges.clear();
+                    if exact {
+                        coverage.cover([(0, bytes)]);
+                    }
+                    Some(id)
+                } else {
+                    metrics.delivery_blocked = true;
+                    None
                 }
             } else {
                 // Without authenticated identity, a later arbitrary read cannot
                 // prove this missing canonical output was recovered.
                 metrics.delivery_blocked = true;
+                None
             }
-        }
+        } else {
+            None
+        };
         if value["complete"] == false
             && let (Some(id), Some(sha256), Some(bytes), Some(results)) = (
                 value["artifact_id"].as_str(),
@@ -1171,13 +1225,16 @@ impl CodeModeService {
                     }
                     std::collections::hash_map::Entry::Occupied(entry) => {
                         let coverage = entry.into_mut();
-                        if !coverage.required_ranges.is_empty() {
+                        if coverage.sha256 != sha256 || coverage.bytes != bytes {
+                            // Never merge selections from inconsistent coordinate spaces.
+                            metrics.delivery_blocked = true;
+                        } else if !coverage.required_ranges.is_empty() {
                             coverage.required_ranges.extend(required_ranges);
                         }
                         coverage
                     }
                 };
-                if coverage.sha256 == sha256 {
+                if coverage.sha256 == sha256 && coverage.bytes == bytes {
                     coverage.cover(delivered_ranges);
                 }
             }
@@ -1189,6 +1246,13 @@ impl CodeModeService {
         {
             coverage.observe(evidence);
         }
+        // Reuse the scoped missing-range planner after crediting exact bytes.
+        // Even a whole-artifact obligation only needs its remaining gaps.
+        let recovery = originating_artifact_id.and_then(|id| {
+            let coverage = metrics.delivery_recovery.get(&id)?;
+            let refusal = delivery_recovery_refusal(std::iter::once((&id, coverage)));
+            refusal["recovery"].as_array()?.first().cloned()
+        });
         // Keep only unresolved ownership. Exact data and resolved recovery stay
         // in the existing evidence/history owners, not a growing cell ledger.
         metrics
@@ -1202,8 +1266,7 @@ impl CodeModeService {
             // cell that happened to perform the read. Reconcile live siblings
             // under the same owner/lock as closed obligations.
             let turn_id = admission
-                .cells
-                .get(cell_id.as_str())
+                .metrics(cell_id.as_str())
                 .and_then(|cell| cell.turn_id.clone());
             if let Some(turn_id) = turn_id {
                 for cell in admission
@@ -1315,6 +1378,25 @@ impl CodeModeService {
         result_bytes: usize,
         recovery: impl FnOnce() -> JsonValue,
     ) -> bool {
+        let fits = |metrics: &CodeModePacketMetrics, bytes| {
+            bytes <= MAX_INLINE_PACKET_RECOVERY_BYTES.saturating_sub(metrics.inline_recovery_bytes)
+        };
+        if !self
+            .packet_admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .metrics(cell_id.as_str())
+            .is_some_and(|metrics| fits(metrics, result_bytes))
+        {
+            return false;
+        }
+        // A result can be close to 1 MiB. Construct and charge the complete
+        // candidate without holding the shared admission mutex.
+        let recovery = recovery();
+        let mut counter = BoundedJsonWriter::new(0);
+        if serde_json::to_writer(&mut counter, &recovery).is_err() {
+            return false;
+        }
         let mut admission = self
             .packet_admission
             .lock()
@@ -1322,19 +1404,8 @@ impl CodeModeService {
         let Some(metrics) = admission.metrics_mut(cell_id.as_str()) else {
             return false;
         };
-        if result_bytes
-            > MAX_INLINE_PACKET_RECOVERY_BYTES.saturating_sub(metrics.inline_recovery_bytes)
-        {
-            return false;
-        }
-        let recovery = recovery();
-        // Charge the complete envelope, not just its result. The fast check
-        // above avoids cloning an already-oversized result into the envelope.
-        let mut counter = BoundedJsonWriter::new(0);
-        if serde_json::to_writer(&mut counter, &recovery).is_err()
-            || counter.total_bytes
-                > MAX_INLINE_PACKET_RECOVERY_BYTES.saturating_sub(metrics.inline_recovery_bytes)
-        {
+        // A sibling can consume the space while the candidate is built.
+        if !fits(metrics, counter.total_bytes) {
             return false;
         }
         metrics.inline_recovery_bytes += counter.total_bytes;
@@ -1346,37 +1417,50 @@ impl CodeModeService {
         &self,
         session: &Session,
         cell_id: &CellId,
+        passive: bool,
         retention: impl std::future::Future<Output = ()> + Send + 'static,
-    ) -> Option<futures::future::Shared<futures::future::BoxFuture<'static, ()>>> {
+    ) -> (Option<PacketRetentionTail>, PacketRetentionTail) {
         let (done, receiver) = tokio::sync::oneshot::channel();
         let tail = async move {
             let _ = receiver.await;
         }
         .boxed()
         .shared();
-        let previous = self
+        let mut admission = self
             .packet_admission
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .cells
-            .get_mut(cell_id.as_str())
-            .and_then(|metrics| metrics.retention_tail.replace(tail));
-        // Session shutdown owns accepted writes, even if a caller is cancelled.
-        // A closed packet is never recreated by late persistence completion.
-        let backpressure = previous.clone();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut reservation = None;
+        let mut saturated = false;
+        let previous = admission.metrics_mut(cell_id.as_str()).and_then(|metrics| {
+            if passive {
+                let pending = Arc::clone(metrics.archive_pending.get_or_insert_with(Default::default));
+                // Bound accepted work per cell; excess is bounded by the
+                // runtime's outstanding callbacks. The permit also bounds
+                // outstanding archives from cells that have already ended.
+                saturated = pending.fetch_add(1, Ordering::Relaxed) >= 4;
+                reservation = Some(PacketArchiveReservation {
+                    pending,
+                    _cell_permit: metrics.receipt_permit.clone(),
+                });
+                metrics.archive_tail.replace(tail.clone())
+            } else {
+                metrics.retention_tail.replace(tail.clone())
+            }
+        });
+        drop(admission);
+        let backpressure = if !passive || saturated { previous.clone() } else { None };
+        // Accepted work belongs to the session, not its observer. Passive
+        // archival is ordered independently of required packet durability.
         session.terminal_tasks.spawn(async move {
             if let Some(previous) = previous {
                 previous.await;
             }
             retention.await;
+            drop(reservation);
             let _ = done.send(());
         });
-        // Do not let a sequential producer accumulate full results behind slow
-        // storage. Wait for its predecessor, not this write: the next tool can
-        // still overlap persistence. Concurrent producers remain bounded by the
-        // runtime's outstanding-callback limit. Enqueue before exposing the wait
-        // so cancelling the observer never discards an accepted result.
-        backpressure
+        (backpressure, tail)
     }
 
     async fn flush_packet_retention(&self, cell_id: &CellId) {
@@ -1386,8 +1470,7 @@ impl CodeModeService {
             .packet_admission
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .cells
-            .get(cell_id.as_str())
+            .metrics(cell_id.as_str())
             .and_then(|metrics| metrics.retention_tail.clone());
         if let Some(tail) = tail {
             tail.await;
@@ -1415,11 +1498,7 @@ impl CodeModeService {
 
     fn record_packet_recovery(&self, cell_id: &CellId, ordinal: usize, recovery: JsonValue) -> bool {
         let mut admission = self.packet_admission.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let metrics = if admission.cells.contains_key(cell_id.as_str()) {
-            admission.cells.get_mut(cell_id.as_str())
-        } else { admission.terminal_cells.get_mut(cell_id.as_str()) };
-        if let Some(metrics) = metrics
-        {
+        if let Some(metrics) = admission.metrics_mut(cell_id.as_str()) {
             metrics.nested_recovery.insert(ordinal, recovery);
             return true;
         }
@@ -1480,9 +1559,23 @@ impl CodeModeService {
                 metrics.settled_call_transitions.push(entry);
             }
         }
-        metrics.delivery_blocked |= required_terminal.is_some()
-            || nested_result.as_ref().is_some_and(|result| result.failed)
-            || !post_tool_use_feedback.is_empty();
+        metrics.delivery_blocked |= required_terminal.is_some() || !post_tool_use_feedback.is_empty();
+        if let Some(result) = &nested_result {
+            match result.delivery_observation {
+                Some(DeliveryObservation::CancelledPassiveWait(handle)) if result.failed => {
+                    // Bound debt across repeated yields and fail closed on overflow.
+                    if metrics.pending_delivery_observations.len() < MAX_LISTED_UNSETTLED_NESTED_CALLS {
+                        metrics.pending_delivery_observations.insert(handle);
+                    } else if !metrics.pending_delivery_observations.contains(&handle) {
+                        metrics.delivery_blocked = true;
+                    }
+                }
+                Some(DeliveryObservation::CollectedTerminalStreams(handle)) if !result.failed => {
+                    metrics.pending_delivery_observations.remove(&handle);
+                }
+                _ => metrics.delivery_blocked |= result.failed,
+            }
+        }
         metrics
             .post_tool_use_feedback
             .extend(post_tool_use_feedback);
@@ -1588,6 +1681,8 @@ impl CodeModeService {
                 // keeps a snapshot for a terminal response to report.
                 metrics.pending_call_identities = packet.pending_call_identities.clone();
                 metrics.retention_tail = packet.retention_tail.take();
+                metrics.archive_tail = packet.archive_tail.take();
+                metrics.archive_pending = packet.archive_pending.take();
                 // Live output and steering can cross outstanding child calls.
                 // Drain response data, but keep registration order for the cell.
                 metrics.next_nested_ordinal = next_nested_ordinal;
@@ -1598,6 +1693,8 @@ impl CodeModeService {
                 metrics.delivery_retired = packet.delivery_retired;
                 metrics.delivery_intent = packet.delivery_intent.take();
                 metrics.delivery_blocked = packet.delivery_blocked;
+                metrics.pending_delivery_observations =
+                    std::mem::take(&mut packet.pending_delivery_observations);
                 metrics.delivery_recovery = std::mem::take(&mut packet.delivery_recovery);
                 if metrics.delivery_intent.is_some() {
                     metrics.command_states = packet.command_states.clone();
@@ -2006,6 +2103,9 @@ async fn handle_runtime_response(
             let mut compacted = false;
             if let Some(entries) = directory["nested_result_recovery_directory"].as_array_mut() {
                 for entry in entries {
+                    let compacted_escaped = compact_escaped_command_display(entry, &emitted);
+                    preserve_emitted_prefix_offsets |= compacted_escaped;
+                    compacted |= compacted_escaped;
                     compacted |= compact_exact_failed_command_streams(entry);
                 }
             }
@@ -2096,38 +2196,15 @@ async fn handle_runtime_response(
             });
         }
     }
-    // Reserve the controls before admitting ordinary text to the shared budget.
-    // Controls and the failure itself remain visible even at a zero text budget.
-    let control_text = code_mode_text_content(
-        &command_control_receipts(&canonical_states, "", completed_cleanly),
-    );
-    // Most cells have no command controls. Counting an empty string must not
-    // initialize the vocabulary before the byte-short-circuiting projection.
-    let control_tokens = if control_text.is_empty() {
-        0
-    } else {
-        codex_utils_output_truncation::model_token_count(&control_text)
-    };
-    let diagnostic_tokens = match &response {
-        RuntimeResponse::Result {
-            error_text: Some(error),
-            ..
-        } => codex_utils_output_truncation::model_token_count(&format!("Script error:\n{error}")),
-        _ => 0,
-    };
     // A `cell_recovery` read may have raised the cell's recorded budget.
     let requested = max_output_tokens
         .unwrap_or(codex_code_mode::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL)
         .max(packet.output_budget.unwrap_or_default())
         .min(hard_limit);
-    let text_budget = requested
-        .saturating_sub(control_tokens)
-        .max(diagnostic_tokens.min(requested))
-        .max(usize::from(requested > 0)); // Preserve an omission marker beside mandatory controls.
     let completed_cell_id = cell_id.to_string();
     let mut output = format_runtime_response(
         response,
-        Some(text_budget),
+        requested,
         hard_limit,
         original_image_detail_supported,
         started_at,
@@ -2138,7 +2215,9 @@ async fn handle_runtime_response(
         preserve_emitted_prefix_offsets,
         packet.first_required_terminal,
         (packet.tool_output_recovery_count > 0 && !packet.output_budget_explicit)
-            .then_some(hard_limit.saturating_sub(control_tokens)),
+            .then_some(hard_limit),
+        &canonical_states,
+        completed_cleanly,
         packet.nested_calls_admitted == 0,
         !pending_effects_possible && canonical_states.is_empty()
             && packet.settled_no_effect_calls + packet.unsettled_nested_calls.len() == packet.nested_calls_admitted,
@@ -2167,11 +2246,6 @@ async fn handle_runtime_response(
             .collect::<Vec<_>>();
         output.deterministic_continuation_receipts.extend(receipts);
     }
-    output.body.extend(command_control_receipts(
-        &canonical_states,
-        &code_mode_text_content(&output.body),
-        completed_cleanly,
-    ));
     output.essential_inline.insert(
         "nested_commands".into(),
         JsonValue::Array(canonical_states.clone()),
@@ -2639,30 +2713,18 @@ fn compact_emitted_packet_recovery(mut entry: JsonValue, emitted: &str) -> JsonV
         && result["exit_code"] == 0
         && result.get("session_id").is_none_or(JsonValue::is_null)
     {
-        // Presentation only: keep the unique suffix and every process/recovery
-        // field. Offsets address the exact earlier UTF-8 cell text, not escaped JSON.
+        // Preserve the existing native recovery representation: exact raw
+        // prefixes and a lossless suffix, with every control field unchanged.
         let mut presentation = result.clone();
         for field in ["stdout", "stderr", "output"] {
             let Some(body) = presentation[field].as_str() else { continue; };
             if body.len() < 512 { continue; }
-            let mut probe_end = 256;
-            while !body.is_char_boundary(probe_end) { probe_end += 1; }
+            let probe_end = ceil_char_boundary(body, 256);
             let Some(start) = emitted.find(&body[..probe_end]) else { continue; };
             let available = &emitted[start..];
-            let mut length = body.bytes().zip(available.bytes())
-                .take_while(|(left, right)| left == right).count();
-            while !body.is_char_boundary(length) { length -= 1; }
-            let prefix = &body[..length];
-            let projected = serde_json::json!({
-                "emitted_prefix": {
-                    "source": "earlier_cell_output_utf8",
-                    "source_definition": "UTF-8 input_text cell content items joined with LF; omit non-text items, Script failed wrapper header, and this recovery directory. Slice start_byte..start_byte+canonical_bytes, verify SHA-256, then append suffix.",
-                    "start_byte": start,
-                    "canonical_bytes": length,
-                    "canonical_sha256": hex::encode(Sha256::digest(prefix.as_bytes())),
-                },
-                "suffix": &body[length..],
-            });
+            let length = floor_char_boundary(body, body.bytes().zip(available.bytes())
+                .take_while(|(left, right)| left == right).count());
+            let projected = emitted_command_prefix(start, &body[..length], &body[length..]);
             if projected.to_string().len() < serde_json::to_string(body).map_or(0, |s| s.len()) {
                 presentation[field] = projected;
             }
@@ -2670,6 +2732,71 @@ fn compact_emitted_packet_recovery(mut entry: JsonValue, emitted: &str) -> JsonV
         entry["outcome"]["result"] = presentation;
     }
     entry
+}
+
+/// JSON escaping is a display concern. The canonical directory keeps its
+/// native strings/raw-prefix protocol for existing artifact consumers.
+fn compact_escaped_command_display(entry: &mut JsonValue, emitted: &str) -> bool {
+    if emitted.is_empty()
+        || entry["failed"] != false
+        || !matches!(entry["tool_name"].as_str(), Some("exec_command" | "write_stdin"))
+    {
+        return false;
+    }
+    let Some(result) = entry.pointer_mut("/outcome/result") else { return false; };
+    let mut compacted = false;
+    for field in ["stdout", "stderr", "output"] {
+        let Some(body) = result[field].as_str().filter(|body| body.len() >= 512) else {
+            continue;
+        };
+        let Ok(escaped) = serde_json::to_string(body) else { continue };
+        let projected = if let Some(start) = exact_emitted_offset(body, emitted) {
+            emitted_command_prefix(start, body, "")
+        } else if let Some(start) = exact_emitted_offset(&escaped, emitted) {
+            // Include the quotes. Decode before checking the original body.
+            serde_json::json!({
+                "emitted_json_string": {
+                    "source": "earlier_cell_output_utf8",
+                    "source_definition": "UTF-8 input_text cell content items joined with LF; omit non-text items, the script wrapper header, and this recovery directory. Slice start_byte..start_byte+encoded_bytes and JSON-decode the string.",
+                    "start_byte": start,
+                    "encoded_bytes": escaped.len(),
+                    "canonical_bytes": body.len(),
+                    "canonical_sha256": hex::encode(Sha256::digest(body.as_bytes())),
+                },
+            })
+        } else {
+            continue;
+        };
+        if projected.to_string().len() < escaped.len() {
+            result[field] = projected;
+            compacted = true;
+        }
+    }
+    compacted
+}
+
+fn emitted_command_prefix(start: usize, prefix: &str, suffix: &str) -> JsonValue {
+    serde_json::json!({
+        "emitted_prefix": {
+            "source": "earlier_cell_output_utf8",
+            "source_definition": "UTF-8 input_text cell content items joined with LF; omit non-text items, Script failed wrapper header, and this recovery directory. Slice start_byte..start_byte+canonical_bytes, verify SHA-256, then append suffix.",
+            "start_byte": start,
+            "canonical_bytes": prefix.len(),
+            "canonical_sha256": hex::encode(Sha256::digest(prefix.as_bytes())),
+        },
+        "suffix": suffix,
+    })
+}
+
+fn exact_emitted_offset(expected: &str, emitted: &str) -> Option<usize> {
+    if expected.len() < 32 {
+        return None;
+    }
+    let probe = &expected[..floor_char_boundary(expected, 32)];
+    emitted.match_indices(probe).take(32).find_map(|(start, _)| {
+        (emitted.as_bytes().get(start..start.saturating_add(expected.len()))
+            == Some(expected.as_bytes())).then_some(start)
+    })
 }
 
 /// Fold exact stream copies only in a completed failed command's display.
@@ -2939,7 +3066,7 @@ fn retained_artifact_reference(result: &JsonValue) -> Option<JsonValue> {
 )]
 fn format_runtime_response(
     response: RuntimeResponse,
-    max_output_tokens: Option<usize>,
+    requested_tokens: usize,
     hard_limit: usize,
     original_image_detail_supported: bool,
     started_at: std::time::Instant,
@@ -2950,6 +3077,8 @@ fn format_runtime_response(
     preserve_emitted_prefix_offsets: bool,
     required_terminal: Option<CodeModeNestedTerminal>,
     recovery_whole_limit: Option<usize>,
+    command_states: &[JsonValue],
+    completed_cleanly: bool,
     no_nested_calls: bool,
     all_nested_calls_without_effects: bool,
 ) -> FunctionToolOutput {
@@ -3235,16 +3364,80 @@ fn format_runtime_response(
         + code_mode_text_content(&canonical_content_items)
             .lines()
             .count();
-    let (mut content_items, visible_output_truncated, omitted_lines) =
-        truncate_code_mode_result_at_lines(
-            content_items,
-            max_output_tokens,
-            outcome,
-            hard_limit,
-            diagnostic_index,
-            Some((line_offset, total_lines)),
-            recovery_whole_limit.filter(|_| success && !yielded),
-        );
+    let output_loss_item = output_loss.as_ref().map(|loss| {
+        FunctionCallOutputContentItem::InputText {
+            text: serde_json::json!({
+                "output_complete": false,
+                "output_loss": loss,
+                "discarded_output_recoverable": false,
+            }).to_string(),
+        }
+    });
+    let status_item = (yielded || !success).then(|| FunctionCallOutputContentItem::InputText {
+        text: script_status.clone(),
+    });
+    let whole_limit = recovery_whole_limit.filter(|_| success && !yielded);
+    let truncate = |items, budget, hard, whole| truncate_code_mode_result_at_lines(
+        items, Some(budget), outcome, hard, diagnostic_index,
+        Some((line_offset, total_lines)), whole,
+    );
+    let missing_controls = |items: &[FunctionCallOutputContentItem]| {
+        if command_states.is_empty() {
+            return Vec::new();
+        }
+        command_control_receipts(command_states, &code_mode_text_content(items), completed_cleanly)
+    };
+    let packet_token_limit = requested_tokens.min(hard_limit);
+    let fit = |items: Vec<FunctionCallOutputContentItem>, limit, hard, whole, has_recovery| {
+        let initial_controls = missing_controls(&items);
+        if has_recovery {
+            // The final admission notice is attached after rendering. Charge
+            // status, loss and command controls before fitting discretionary
+            // text into the remaining space; never cut an owned handle.
+            fit_code_mode_controls(items, status_item.as_ref(), output_loss_item.as_ref(),
+                limit, initial_controls, truncate, missing_controls)
+        } else if command_states.is_empty() {
+            (truncate(items, limit, hard, whole), Vec::new())
+        } else if initial_controls.is_empty() {
+            let candidate = truncate(items.clone(), limit, hard, whole);
+            let missing = missing_controls(&candidate.0);
+            if missing.is_empty() {
+                (candidate, missing)
+            } else {
+                fit_code_mode_controls(items, status_item.as_ref(), output_loss_item.as_ref(),
+                    limit, missing, truncate, missing_controls)
+            }
+        } else {
+            fit_code_mode_controls(items, status_item.as_ref(), output_loss_item.as_ref(),
+                limit, initial_controls, truncate, missing_controls)
+        }
+    };
+    let fit_with_recovery = |items| {
+        const CELL_RECOVERY_NOTICE_RESERVE_TOKENS: usize = 192;
+        let limit = packet_token_limit.saturating_sub(CELL_RECOVERY_NOTICE_RESERVE_TOKENS);
+        fit(items, limit, limit, Some(limit), true)
+    };
+    let fits_by_bytes = command_states.is_empty()
+        && packet_token_limit > 0
+        && content_items.iter().try_fold(0usize, |size, item| {
+            let bytes = match item {
+                FunctionCallOutputContentItem::InputText { text } => text.len().saturating_add(1),
+                _ => 0,
+            };
+            let size = size.saturating_add(bytes);
+            (size <= packet_token_limit).then_some(size)
+        }).is_some();
+    let ((mut content_items, visible_output_truncated, omitted_lines), command_controls) =
+        if helper_recovery_selector.is_some() {
+            fit_with_recovery(content_items)
+        } else if fits_by_bytes {
+            ((content_items, false, Vec::new()), Vec::new())
+        } else {
+            // Preserve the existing whole-fit allowance before reserving
+            // space for a notice that is needed only on the clipped path.
+            let candidate = fit(content_items.clone(), requested_tokens, hard_limit, whole_limit, false);
+            if (candidate.0).1 { fit_with_recovery(content_items) } else { candidate }
+        };
     // Check the final delivered items, not the pre-truncation script output.
     // A cut or modified print cannot prove that the entire projection arrived.
     for (projection, diagnostic) in printed_read_duplicates {
@@ -3261,27 +3454,15 @@ fn format_runtime_response(
         "content_items": &content_items,
         "output_loss": &output_loss,
     });
-    if let Some(output_loss) = output_loss {
-        let metadata = FunctionCallOutputContentItem::InputText {
-            text: serde_json::json!({
-                "output_complete": false,
-                "output_loss": output_loss,
-                "discarded_output_recoverable": false,
-            })
-            .to_string(),
-        };
+    if let Some(metadata) = output_loss_item {
         content_items.insert(0, metadata.clone());
         canonical_content_items.insert(0, metadata);
     }
     let elapsed = started_at.elapsed();
-    if yielded || !success {
-        content_items.insert(
-            0,
-            FunctionCallOutputContentItem::InputText {
-                text: script_status.clone(),
-            },
-        );
+    if let Some(status) = status_item {
+        content_items.insert(0, status);
     }
+    content_items.extend(command_controls);
     prepend_script_status(&mut canonical_content_items, &script_status, elapsed);
     let typed_outcome = match (yielded, outcome) {
         (true, _) => codex_tools::ToolOutputOutcome::Yielded,
@@ -3320,6 +3501,10 @@ fn format_runtime_response(
     }
     if visible_output_truncated || helper_recovery_selector.is_some() {
         output.essential_inline.insert(
+            "cell_output_packet_token_limit".into(),
+            packet_token_limit.into(),
+        );
+        output.essential_inline.insert(
             VISIBLE_OUTPUT_TRUNCATED_KEY.to_string(),
             JsonValue::Bool(true),
         );
@@ -3346,6 +3531,47 @@ fn format_runtime_response(
         Some(terminal) => fold_nested_required_terminal(output, terminal),
         None => output,
     }
+}
+
+type ProjectedPacket = (Vec<FunctionCallOutputContentItem>, bool, Vec<(usize, usize)>);
+
+fn fit_code_mode_controls(
+    items: Vec<FunctionCallOutputContentItem>,
+    status: Option<&FunctionCallOutputContentItem>,
+    output_loss: Option<&FunctionCallOutputContentItem>,
+    requested: usize,
+    initial_controls: Vec<FunctionCallOutputContentItem>,
+    truncate: impl Fn(Vec<FunctionCallOutputContentItem>, usize, usize, Option<usize>) -> ProjectedPacket,
+    missing_controls: impl Fn(&[FunctionCallOutputContentItem]) -> Vec<FunctionCallOutputContentItem>,
+) -> (ProjectedPacket, Vec<FunctionCallOutputContentItem>) {
+    let measure = |body: &[FunctionCallOutputContentItem], controls: &[FunctionCallOutputContentItem]| {
+        let text = code_mode_text_content_iter(
+            status.into_iter().chain(output_loss).chain(body).chain(controls),
+        );
+        codex_utils_output_truncation::model_token_count(&text)
+    };
+    let initial_budget = requested
+        .saturating_sub(measure(&[], &initial_controls))
+        .saturating_sub(1);
+    let candidate = truncate(items.clone(), initial_budget, initial_budget, Some(initial_budget));
+    let controls = missing_controls(&candidate.0);
+    if measure(&candidate.0, &controls) <= requested {
+        return (candidate, controls);
+    }
+    // A cut can remove a handle or change tokenization at a section join.
+    // Refit once using every possible control. If mandatory facts alone
+    // exceed the soft budget, omit all discretionary text, not the handles.
+    let all_controls = missing_controls(&[]);
+    let reserved = measure(&[], &all_controls);
+    let budget = requested.saturating_sub(reserved).saturating_sub(1);
+    let candidate = truncate(items.clone(), budget, budget, Some(budget));
+    let controls = missing_controls(&candidate.0);
+    if measure(&candidate.0, &controls) <= requested {
+        return (candidate, controls);
+    }
+    let (mut body, truncated, omitted) = truncate(items, 0, 0, Some(0));
+    body.retain(|item| !matches!(item, FunctionCallOutputContentItem::InputText { text } if text.is_empty()));
+    ((body, truncated, omitted), all_controls)
 }
 
 fn format_script_status(response: &RuntimeResponse) -> String {
@@ -3666,8 +3892,13 @@ fn visible_json_contains(visible: &str, mut matches: impl FnMut(&JsonValue) -> b
 }
 
 fn code_mode_text_content(items: &[FunctionCallOutputContentItem]) -> String {
+    code_mode_text_content_iter(items.iter())
+}
+
+fn code_mode_text_content_iter<'a>(
+    items: impl Iterator<Item = &'a FunctionCallOutputContentItem>,
+) -> String {
     items
-        .iter()
         .filter_map(|item| match item {
             FunctionCallOutputContentItem::InputText { text } => Some(text.as_str()),
             FunctionCallOutputContentItem::InputImage { .. }
@@ -3913,6 +4144,7 @@ async fn call_nested_tool(
                         output_fingerprints: Vec::new(),
                         printed_read_projection: None,
                         failure_identity: None,
+                        delivery_observation: None,
                         ordinal: packet_ordinal,
                         call_id: nested_call_id,
                         parent_call_id: parent_tool_call_id,
@@ -4043,6 +4275,7 @@ async fn call_nested_tool(
                 &failure_result,
                 true,
                 dispatch_started_at.elapsed(),
+                None,
                 retention,
             );
             if let Some(previous) = previous {
@@ -4086,6 +4319,9 @@ async fn call_nested_tool(
                         output_fingerprints: Vec::new(),
                         printed_read_projection: None,
                         failure_identity,
+                        delivery_observation: no_dispatch_hooks
+                            .then(|| cancelled_passive_delivery_wait(&tool_name, &payload, &owner_failure))
+                            .flatten(),
                         ordinal: packet_ordinal,
                         call_id: nested_call_id,
                         parent_call_id: parent_tool_call_id,
@@ -4220,6 +4456,22 @@ async fn call_nested_tool(
     } else {
         bounded_serialized_json(&result_value)
     };
+    // The raw value is still the programmatic packet and its byte count is
+    // still used for transport and custody. A fallback delivered to the
+    // model must not expose a prefix of the raw MCP resource body.
+    let (retained_output, output_truncated) = if result_value.get("mcp_resource_preview").is_some()
+        && let Some(preview) = codex_code_mode::model_visible_tool_result(&tool_name, &result_value)
+    {
+        let (output, _, _) = if nested_failed {
+            bounded_failed_nested_json(&preview)
+        } else {
+            bounded_serialized_json(&preview)
+        };
+        // A preview is not exact recovery even when it fits in the excerpt.
+        (output, true)
+    } else {
+        (retained_output, output_truncated)
+    };
     exec.turn.turn_timing_state.record_native_nested_result(
         &nested_call_id, cell_id.as_str(), &runtime_tool_call_id,
         parent_tool_call_id.as_deref(), result_bytes,
@@ -4247,6 +4499,13 @@ async fn call_nested_tool(
     // Publish the capability before handing storage to an independent owner.
     // It remains usable after the runtime cell and packet state are retired.
     let retention_id = defer_retention.then(crate::tools::command_output_artifact::ToolOutputArtifactId::new);
+    // Only the exact post-wrapper JSON persisted by this call may be shared
+    // with the operation archive. Producer artifacts may contain a different
+    // projection or raw stdout despite being valid script recovery sources.
+    let exact_operation_result: Option<operation_evidence::ExactResultArtifact> =
+        (defer_retention && !nested_failed
+            && result_bytes >= operation_evidence::MAX_INLINE_RECEIPT_BYTES)
+            .then(|| Arc::new(std::sync::OnceLock::new()));
     let retention_owner = retention_id.map(|id| {
         crate::tools::command_output_artifact::reserve_canonical_retention(
             &exec.turn.config.codex_home, &exec.session.thread_id.to_string(), id,
@@ -4279,7 +4538,10 @@ async fn call_nested_tool(
                     "retry_safe":false,"recovery":{"tool":"read_tool_output","arguments":{
                         "artifact_id":id.to_string(),"selectors":[{"kind":"bytes","start":0,"end":result_bytes}]}}}}));
     }
-    let retention = {
+    let has_source_dependencies = source_dependencies
+        .as_ref()
+        .is_some_and(|dependencies| !dependencies.is_empty());
+    let retention = (!inline_recovery || (parent_tool_call_id.is_some() && has_source_dependencies)).then(|| {
         let exec = exec.clone();
         let cell_id = cell_id.clone();
         let nested_call_id = nested_call_id.clone();
@@ -4287,9 +4549,7 @@ async fn call_nested_tool(
         let tool_name = tool_name.clone();
         let result_value = result_value.clone();
         let retained_output = retained_output.clone();
-        let has_source_dependencies = source_dependencies
-            .as_ref()
-            .is_some_and(|dependencies| !dependencies.is_empty());
+        let exact_operation_result = exact_operation_result.clone();
         let failed = !matches!(
             outcome_context.outcome,
             ToolOutputOutcome::Success | ToolOutputOutcome::Yielded
@@ -4319,7 +4579,11 @@ async fn call_nested_tool(
                             canonical.sha256.clone(),
                         )
                         .await;
-                    recovery_artifact = Some((id, canonical.sha256, canonical.exact_bytes));
+                    let exact = (id, canonical.sha256, canonical.exact_bytes);
+                    if let Some(slot) = exact_operation_result {
+                        let _ = slot.set(exact.clone());
+                    }
+                    recovery_artifact = Some(exact);
                 }
             }
             if !inline_recovery {
@@ -4374,11 +4638,13 @@ async fn call_nested_tool(
                 }
             }
         }
-    };
+    });
     let preceding = if defer_retention {
-        Some(retention.boxed())
+        retention.map(|retention| retention.boxed())
     } else {
-        retention.await;
+        if let Some(retention) = retention {
+            retention.await;
+        }
         None
     };
     let previous_publication = operation_evidence::publish(
@@ -4392,6 +4658,7 @@ async fn call_nested_tool(
         &result_value,
         nested_failed,
         dispatch_started_at.elapsed(),
+        exact_operation_result,
         preceding,
     );
     if let Some(previous) = previous_publication {
@@ -4409,6 +4676,8 @@ async fn call_nested_tool(
             packet_ordinal,
         )
     });
+    let (retained_output, preview_truncated, overflow_controls) =
+        retained_nested_output(&tool_name, &result_value, retained_output);
     let nested_result = CodeModeNestedResultEvidence {
         failed: !matches!(
             outcome_context.outcome,
@@ -4430,14 +4699,18 @@ async fn call_nested_tool(
             .flatten()
             .map(|projection| projection.to_string()),
         failure_identity: None,
+        delivery_observation: (no_dispatch_hooks && !nested_failed
+            && !cancellation.token().is_cancelled())
+            .then(|| collected_delivery_streams(&tool_name, &payload, &script_result))
+            .flatten(),
         ordinal: packet_ordinal,
         call_id: nested_call_id.clone(),
         parent_call_id: parent_tool_call_id,
         parent_cell_id: cell_id.to_string(),
         runtime_tool_call_id,
         tool_name: tool_name.to_string(),
-        output: retained_nested_output(&tool_name, &result_value, retained_output),
-        output_truncated,
+        output: retained_output,
+        output_truncated: output_truncated || preview_truncated,
     };
     let post_context_failure = signal
         .as_ref()
@@ -4462,21 +4735,22 @@ async fn call_nested_tool(
         // The script's wait for this call ended first (wrapper deadline, cell
         // end or termination), so it observed only an error. Keep the owner's
         // settled outcome model-visible even when the script completes.
+        let mut settlement = serde_json::json!({"unobserved_nested_settlement": {
+            "call_id": nested_result.call_id,
+            "tool_name": nested_result.tool_name,
+            "failed": nested_result.failed,
+            "output": nested_result.output,
+            "output_truncated": nested_result.output_truncated,
+            "retry_safe": false,
+            "notice": "The script's wait for this call was cancelled, so it saw only an error. This is the owner's settled outcome: inspect it before retrying, and do not replay effects it reports.",
+        }});
+        if let Some(controls) = overflow_controls {
+            settlement["unobserved_nested_settlement"]["controls"] = controls;
+        }
         exec.session
             .services
             .code_mode_service
-            .record_unobserved_settlement(
-                &cell_id,
-                serde_json::json!({"unobserved_nested_settlement": {
-                    "call_id": nested_result.call_id,
-                    "tool_name": nested_result.tool_name,
-                    "failed": nested_result.failed,
-                    "output": nested_result.output,
-                    "output_truncated": nested_result.output_truncated,
-                    "retry_safe": false,
-                    "notice": "The script's wait for this call was cancelled, so it saw only an error. This is the owner's settled outcome: inspect it before retrying, and do not replay effects it reports.",
-                }}),
-            );
+            .record_unobserved_settlement(&cell_id, settlement);
     }
     exec.session
         .services
@@ -4609,42 +4883,91 @@ fn retained_nested_output(
     tool_name: &ToolName,
     result_value: &JsonValue,
     retained_json: String,
-) -> String {
-    if let Some(reference) = result_value.get("tool_failure")
-        .and_then(|failure| failure.get("details"))
-        .and_then(|details| details.get("output_reference"))
-        .filter(|reference| reference.is_object())
-    {
-        // The full cancellation envelope can exceed the nested excerpt cap.
-        // Keep an independently parseable control line outside that excerpt.
-        let controls = serde_json::json!({"output_reference":reference,
-            "live_operations":result_value["tool_failure"]["live_operations"]}).to_string();
-        let budget = MAX_RETAINED_NESTED_RESULT_BYTES.saturating_sub(controls.len() + 129);
-        return format!("{controls}\n{}", codex_utils_string::truncate_middle_chars(&retained_json, budget));
+) -> (String, bool, Option<JsonValue>) {
+    let failure = &result_value["tool_failure"];
+    let failure_reference = failure.pointer("/details/output_reference")
+        .filter(|reference| reference.is_object());
+    let command_text = (tool_name.namespace.is_none()
+        && matches!(tool_name.name.as_str(), "exec_command" | "write_stdin"))
+        .then(|| result_value["output"].as_str())
+        .flatten();
+    if failure_reference.is_none() && command_text.is_none() {
+        return (retained_json, false, None);
     }
-    if tool_name.namespace.is_none()
-        && matches!(tool_name.name.as_str(), "exec_command" | "write_stdin")
-        && let Some(text) = result_value["output"].as_str()
-    {
-        let mut controls = serde_json::Map::new();
-        for key in ["exit_code", "execution_state", "process_exited", "session_id", "session_capabilities", "output_reference", "error", "tool_failure"] {
+
+    let mut controls = serde_json::Map::new();
+    if let Some(reference) = failure_reference {
+        // This cancellation can be the only visible observation. Keep the
+        // owner's exact continuation and output reference independently parseable.
+        controls.insert("output_reference".into(), reference.clone());
+        controls.insert("live_operations".into(), failure["live_operations"].clone());
+    } else {
+        for key in ["exit_code", "execution_state", "process_exited", "session_id",
+                    "session_capabilities", "output_reference"] {
             if let Some(value) = result_value.get(key) {
                 controls.insert(key.into(), value.clone());
             }
         }
-        let controls = JsonValue::Object(controls).to_string();
-        let mut rendered = format!("exit_code: {}\n{}", result_value["exit_code"], text);
-        if let Some(repair) = result_value["repair"].as_str() {
-            rendered.push('\n');
-            rendered.push_str(repair);
+        if failure.is_object() {
+            let mut compact = serde_json::Map::new();
+            for key in ["code", "execution_state", "dispatch_state", "effects", "retry_safe",
+                        "live_operations"] {
+                if let Some(value) = failure.get(key) {
+                    compact.insert(key.into(), value.clone());
+                }
+            }
+            controls.insert("tool_failure".into(), JsonValue::Object(compact));
         }
-        // Control/recovery facts are not spillable command text. In particular
-        // a cancelled cell may see only this settlement, not the original result.
-        let budget = MAX_RETAINED_NESTED_RESULT_BYTES.saturating_sub(controls.len() + 129);
-        format!("{controls}\n{}", codex_utils_string::truncate_middle_chars(&rendered, budget))
-    } else {
-        retained_json
     }
+    let controls = JsonValue::Object(controls);
+    let (compact_controls, overflow, _) = bounded_serialized_json(&controls);
+    let rendered = match (command_text, failure_reference) {
+        (Some(text), None) => {
+            let mut rendered = format!("exit_code: {}\n", result_value["exit_code"]);
+            if let Some(error) = result_value["error"].as_str()
+                .or_else(|| failure["message"].as_str())
+            {
+                rendered.push_str(error);
+                rendered.push('\n');
+            }
+            rendered.push_str(text);
+            if let Some(repair) = result_value["repair"].as_str() {
+                rendered.push('\n');
+                rendered.push_str(repair);
+            } else if let Some(action) = failure["safe_next_actions"].as_array()
+                .and_then(|actions| actions.last())
+                .and_then(JsonValue::as_str)
+            {
+                rendered.push('\n');
+                rendered.push_str(action);
+            }
+            rendered
+        }
+        _ => retained_json,
+    };
+    if overflow || compact_controls.len() == MAX_RETAINED_NESTED_RESULT_BYTES {
+        // Do not cut a tool-issued handle in half. Route unusual large controls
+        // through the settlement's own structured field and exact packet custody,
+        // not the nominally bounded diagnostic preview.
+        return (bounded_nested_preview(&rendered, MAX_RETAINED_NESTED_RESULT_BYTES), true, Some(controls));
+    }
+    let budget = MAX_RETAINED_NESTED_RESULT_BYTES.saturating_sub(compact_controls.len() + 1);
+    let body = bounded_nested_preview(&rendered, budget);
+    let truncated = body.len() < rendered.len();
+    (format!("{compact_controls}\n{body}"), truncated, None)
+}
+
+fn bounded_nested_preview(text: &str, budget: usize) -> String {
+    if text.len() <= budget {
+        return text.to_owned();
+    }
+    if budget < ELISION.len() {
+        return text[..floor_char_boundary(text, budget)].to_owned();
+    }
+    let (head_budget, tail_budget) = failure_excerpt_budget(budget);
+    let head = floor_char_boundary(text, head_budget);
+    let tail = ceil_char_boundary(text, text.len() - tail_budget);
+    format!("{}{ELISION}{}", &text[..head], &text[tail..])
 }
 
 /// Exact identities let bounded fallback diagnostics recognize already printed commands.
@@ -4929,6 +5252,73 @@ fn is_native_apply_patch_invocation(command: &[String]) -> bool {
         }
         _ => false,
     }
+}
+
+// These checks apply only to native write_stdin, never to a script-provided
+// status object, another tool's success, or a replay of stdin.
+fn passive_delivery_args(tool: &ToolName, payload: &ToolPayload) -> Option<JsonValue> {
+    if tool != &ToolName::plain("write_stdin") {
+        return None;
+    }
+    let ToolPayload::Function { arguments } = payload else { return None };
+    let args: JsonValue = serde_json::from_str(arguments).ok()?;
+    (args["chars"].as_str().is_none_or(str::is_empty)
+        && args["terminate"] != true
+        && args["close_stdin"] != true
+        && args["status_only"] != true
+        && args["event_filter"].is_null()).then_some(args)
+}
+
+fn delivery_process_handle(args: &JsonValue) -> Option<(u32, uuid::Uuid)> {
+    Some((u32::try_from(args["session_id"].as_u64()?).ok()?,
+        uuid::Uuid::parse_str(args["incarnation"].as_str()?).ok()?))
+}
+
+fn cancelled_passive_delivery_wait(
+    tool: &ToolName,
+    payload: &ToolPayload,
+    failure: &codex_protocol::tool_failure::ToolFailure,
+) -> Option<DeliveryObservation> {
+    use codex_protocol::tool_failure::{ToolEffectsState, ToolFailureCode};
+    let args = passive_delivery_args(tool, payload)?;
+    if failure.code != ToolFailureCode::Cancelled
+        || failure.effects == ToolEffectsState::Reported
+        || !args["wait_for_output"].as_bool().unwrap_or_else(|| args["yield_time_ms"].is_null())
+    {
+        return None;
+    }
+    let [operation] = failure.live_operations.as_slice() else { return None };
+    if operation.tool != "write_stdin" || operation.arguments["chars"] != "" {
+        return None;
+    }
+    let handle = delivery_process_handle(&args)?;
+    (delivery_process_handle(&operation.arguments) == Some(handle))
+        .then_some(DeliveryObservation::CancelledPassiveWait(handle))
+}
+
+fn collected_delivery_streams(
+    tool: &ToolName,
+    payload: &ToolPayload,
+    result: &JsonValue,
+) -> Option<DeliveryObservation> {
+    let args = passive_delivery_args(tool, payload)?;
+    // recover_streams asks for the closed owner's cumulative snapshot, not
+    // just a later poll's delta. A status, cap-reduced, or still-draining
+    // result cannot prove that the original observation debt is gone.
+    if args["recover_streams"] != true
+        || result["execution_state"] != "exited"
+        || result["process_exited"] != true
+        || !result["session_id"].is_null()
+        || result["exit_code"] != 0
+        || !result["error"].is_null()
+        || result["output_reduced"] == true
+        || result["streams_complete"] != true
+        || !result["stdout"].is_string()
+        || !result["stderr"].is_string()
+    {
+        return None;
+    }
+    Some(DeliveryObservation::CollectedTerminalStreams(delivery_process_handle(&args)?))
 }
 
 fn nested_command_state(

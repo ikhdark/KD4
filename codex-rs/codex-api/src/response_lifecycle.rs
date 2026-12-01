@@ -150,6 +150,31 @@ impl ResponseLifecycle {
         })
     }
 
+    pub(super) fn scoped_progress_owner<'a>(
+        &self,
+        event: &'a ResponsesStreamEvent<'_>,
+    ) -> Option<&'a str> {
+        if event.kind != "response.in_progress" {
+            return None;
+        }
+        let nested = event
+            .response
+            .as_ref()
+            .and_then(|response| response.id.as_ref());
+        if nested.is_some_and(|id| !id.is_string()) {
+            return None;
+        }
+        let nested = nested.and_then(Value::as_str);
+        let outer = event.response_id.as_deref();
+        let id = nested.or(outer)?;
+        let has_conflicting_ids = matches!((nested, outer), (Some(a), Some(b)) if a != b);
+        (!has_conflicting_ids
+            && !id.is_empty()
+            && self.response_id.as_deref() == Some(id)
+            && self.owns_terminal_observation(Some(id)))
+        .then_some(id)
+    }
+
     fn append_fragment(&mut self, key: (FragmentKind, u64), text: &str) -> Result<(), ResponsesEventError> {
         if text.is_empty() {
             return Ok(());
@@ -338,11 +363,16 @@ impl ResponseLifecycle {
                             return Err(invalid("terminal output does not match finalized items"));
                         }
                         for (item, admitted) in snapshot.into_iter().zip(&self.admitted) {
-                            if parse_required_response_item(
+                            let mut item = parse_required_response_item(
                                 "response.output_item.done",
                                 Some(item),
-                            )? != *admitted
-                            {
+                            )?;
+                            // An omitted/null ID is compatible only in this ordered
+                            // slot and only if every other finalized field agrees.
+                            if item.id().is_none() {
+                                item.set_id(admitted.id().cloned());
+                            }
+                            if item != *admitted {
                                 return Err(invalid(
                                     "terminal output conflicts with finalized items",
                                 ));
@@ -438,6 +468,7 @@ impl ResponseLifecycle {
         if event.kind == "response.output_item.done"
             && let (Some(active), Some(done)) = (&self.active, identity.as_mut())
             && active.matches(done)
+            && !done.keys().any(|key| self.identities.contains_key(&key))
         {
             // Core used to fill an omitted done ID after client history had
             // already captured it. Null is also an absent optional ID in the
@@ -452,8 +483,8 @@ impl ResponseLifecycle {
             }
             done.output_index = done.output_index.or(active.output_index);
         }
-        let result = super::process_responses_event(event, completion_usage)?;
-        match &result {
+        let mut result = super::process_responses_event(event, completion_usage)?;
+        match &mut result {
             Some(ResponseEvent::OutputItemAdded(item)) => {
                 self.finalized_summaries.clear();
                 self.finalized_summary_bytes = 0;
@@ -464,6 +495,56 @@ impl ResponseLifecycle {
                 self.seed_fragments(item)?;
             }
             Some(ResponseEvent::OutputItemDone(item)) => {
+                let keys = identity
+                    .as_ref()
+                    .map(|item| item.keys().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                let mut replay = None;
+                for key in &keys {
+                    if let Some(index) = self.identities.get(key) {
+                        if matches!((self.admitted_output_indices[*index], identity.as_ref().and_then(|item| item.output_index)),
+                            (Some(previous), Some(current)) if previous != current)
+                        {
+                            return Err(invalid("finalized output item changed output index"));
+                        }
+                        if replay.is_some_and(|previous| previous != *index) {
+                            return Err(invalid("conflicting finalized output item aliases"));
+                        }
+                        replay = Some(*index);
+                    }
+                }
+                let new_keys = keys.iter().filter(|key| !self.identities.contains_key(*key));
+                let (new_count, new_bytes) = new_keys.fold((0usize, 0usize), |(count, bytes), key| {
+                    (count.saturating_add(1), bytes.saturating_add(key.len()))
+                });
+                if self.identities.len().saturating_add(new_count) > MAX_ITEMS * 3
+                    || new_bytes > MAX_RETAINED_WIRE_BYTES.saturating_sub(self.retained_wire_bytes)
+                {
+                    return Err(invalid("response item identity budget exceeded"));
+                }
+                if let Some(index) = replay {
+                    let admitted = &self.admitted[index];
+                    if item.id().is_none() {
+                        item.set_id(admitted.id().cloned());
+                    }
+                    if *admitted != *item {
+                        return Err(invalid("conflicting finalized output item identity"));
+                    }
+                    self.admitted_output_indices[index] = self.admitted_output_indices[index]
+                        .or(identity.as_ref().and_then(|item| item.output_index));
+                    for key in keys {
+                        self.identities.insert(key, index);
+                    }
+                    self.retained_wire_bytes += new_bytes;
+                    return Ok(None);
+                }
+                if let (Some(active), Some(done)) = (&self.active, &identity)
+                    && !active.matches(done)
+                {
+                    return Err(invalid(
+                        "finalized item does not match the active output item",
+                    ));
+                }
                 // Final executable arguments and persisted text must be exactly
                 // what the admitted seed/delta stream previewed. Final-only
                 // fields remain compatible when no fragment was observed.
@@ -494,52 +575,6 @@ impl ResponseLifecycle {
                             return Err(invalid("final reasoning item conflicts with a finalized summary"));
                         }
                     }
-                }
-                let keys = identity
-                    .as_ref()
-                    .map(|item| item.keys().collect::<Vec<_>>())
-                    .unwrap_or_default();
-                let mut replay = None;
-                for key in &keys {
-                    if let Some(index) = self.identities.get(key) {
-                        if self.admitted[*index] != *item {
-                            return Err(invalid("conflicting finalized output item identity"));
-                        }
-                        if matches!((self.admitted_output_indices[*index], identity.as_ref().and_then(|item| item.output_index)),
-                            (Some(previous), Some(current)) if previous != current)
-                        {
-                            return Err(invalid("finalized output item changed output index"));
-                        }
-                        if replay.is_some_and(|previous| previous != *index) {
-                            return Err(invalid("conflicting finalized output item aliases"));
-                        }
-                        replay = Some(*index);
-                    }
-                }
-                let new_keys = keys.iter().filter(|key| !self.identities.contains_key(*key));
-                let (new_count, new_bytes) = new_keys.fold((0usize, 0usize), |(count, bytes), key| {
-                    (count.saturating_add(1), bytes.saturating_add(key.len()))
-                });
-                if self.identities.len().saturating_add(new_count) > MAX_ITEMS * 3
-                    || new_bytes > MAX_RETAINED_WIRE_BYTES.saturating_sub(self.retained_wire_bytes)
-                {
-                    return Err(invalid("response item identity budget exceeded"));
-                }
-                if let Some(index) = replay {
-                    self.admitted_output_indices[index] = self.admitted_output_indices[index]
-                        .or(identity.as_ref().and_then(|item| item.output_index));
-                    for key in keys {
-                        self.identities.insert(key, index);
-                    }
-                    self.retained_wire_bytes += new_bytes;
-                    return Ok(None);
-                }
-                if let (Some(active), Some(done)) = (&self.active, &identity)
-                    && !active.matches(done)
-                {
-                    return Err(invalid(
-                        "finalized item does not match the active output item",
-                    ));
                 }
                 let charged_bytes = wire_bytes.saturating_add(self.active_wire_bytes).saturating_add(new_bytes);
                 if self.admitted.len() >= MAX_ITEMS

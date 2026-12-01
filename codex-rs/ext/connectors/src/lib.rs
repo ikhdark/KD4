@@ -6,7 +6,14 @@ use codex_plugin::AppDeclaration;
 use codex_plugin::PluginResourceLocator;
 use codex_utils_path_uri::PathUri;
 use std::io;
+use std::time::Duration;
 use thiserror::Error;
+
+// Connector declarations are metadata, not bulk file payloads.
+const MAX_APP_CONFIG_BYTES: usize = 1024 * 1024;
+// This outer deadline also covers local I/O, connection readiness, and legacy
+// remote peers that need two streams with separate deadlines for each RPC.
+const APP_CONFIG_READ_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// Failure to load connector declarations from an executor plugin.
 #[derive(Debug, Error)]
@@ -39,9 +46,7 @@ pub async fn load_executor_plugin_connectors(
     else {
         return Ok(Vec::new());
     };
-    let contents = plugin
-        .file_system()
-        .read_file_text(config_path, /*sandbox*/ None)
+    let contents = read_app_config(plugin, config_path)
         .await
         .map_err(|source| LoadExecutorPluginConnectorsError::ReadConfig {
             plugin_id: plugin_id.to_string(),
@@ -56,4 +61,25 @@ pub async fn load_executor_plugin_connectors(
             source,
         }
     })
+}
+
+async fn read_app_config(
+    plugin: &ResolvedExecutorPlugin,
+    config_path: &PathUri,
+) -> io::Result<String> {
+    let read = plugin.file_system().read_file_bounded(
+        config_path,
+        MAX_APP_CONFIG_BYTES,
+        /*sandbox*/ None,
+    );
+    let bytes = tokio::time::timeout(APP_CONFIG_READ_TIMEOUT, read)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "app config read timed out"))??
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("app config exceeds {MAX_APP_CONFIG_BYTES} bytes or changed during the read"),
+            )
+        })?;
+    String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }

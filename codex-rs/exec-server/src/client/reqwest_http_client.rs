@@ -7,8 +7,8 @@
 
 use std::error::Error as StdError;
 use std::sync::Arc;
-use std::sync::LazyLock;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use codex_exec_server_protocol::JSONRPCErrorError;
@@ -24,9 +24,11 @@ use http::HeaderName;
 use http::HeaderValue;
 use http::Method;
 use http::Uri;
+use tokio::sync::watch;
 use tracing::Instrument;
 
 use super::HttpResponseBodyStream;
+use super::response_body_stream::HTTP_BODY_FRAGMENT_BYTES;
 use super::response_body_stream::send_body_delta;
 use crate::HttpClient;
 use crate::client::ExecServerError;
@@ -58,28 +60,77 @@ pub(crate) struct ReqwestHttpRequestRunner {
     timeout: Option<Duration>,
 }
 
-#[derive(Default)]
-struct ReqwestHttpClients {
-    follow_redirects: Option<Arc<SharedHttpClient>>,
-    stop_redirects: Option<Arc<SharedHttpClient>>,
+type ClientPreparation = Result<Arc<SharedHttpClient>, String>;
+
+struct ReqwestHttpClientSlot {
+    ready: OnceLock<Arc<SharedHttpClient>>,
+    // Protect only publication of one blocking job, not certificate or client construction.
+    preparing: Mutex<Option<watch::Receiver<Option<ClientPreparation>>>>,
 }
 
-static HTTP_CLIENTS: LazyLock<Mutex<ReqwestHttpClients>> =
-    LazyLock::new(|| Mutex::new(ReqwestHttpClients::default()));
-
-
-impl ReqwestHttpClient {
-
-    fn cached_client(redirect_policy: HttpRedirectPolicy) -> Option<Arc<SharedHttpClient>> {
-        // Cold construction holds this mutex while loading certificates. Never wait
-        // for it on an async worker.
-        let clients = HTTP_CLIENTS.try_lock().ok()?;
-        match redirect_policy {
-            HttpRedirectPolicy::Follow => clients.follow_redirects.clone(),
-            HttpRedirectPolicy::Stop => clients.stop_redirects.clone(),
+impl ReqwestHttpClientSlot {
+    const fn new() -> Self {
+        Self {
+            ready: OnceLock::new(),
+            preparing: Mutex::new(None),
         }
     }
 
+    fn for_policy(redirect_policy: HttpRedirectPolicy) -> &'static Self {
+        match redirect_policy {
+            HttpRedirectPolicy::Follow => &FOLLOW_REDIRECTS_CLIENT,
+            HttpRedirectPolicy::Stop => &STOP_REDIRECTS_CLIENT,
+        }
+    }
+
+    async fn get_or_prepare(
+        &'static self,
+        redirect_policy: HttpRedirectPolicy,
+    ) -> ClientPreparation {
+        if let Some(client) = self.ready.get() {
+            return Ok(Arc::clone(client));
+        }
+        let mut attempt = {
+            let mut preparing = self
+                .preparing
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(receive) = preparing.as_ref().filter(|rx| rx.has_changed().is_ok()) {
+                receive.clone()
+            } else {
+                // A finished attempt publishes success before dropping its sender.
+                if let Some(client) = self.ready.get() {
+                    return Ok(Arc::clone(client));
+                }
+                let (publish, receive) = watch::channel(None);
+                *preparing = Some(receive.clone());
+                // The worker, not a request, owns publication. A caller's cancellation or
+                // deadline drops only its wait; a failed/aborted worker does not cache failure.
+                tokio::task::spawn_blocking(move || {
+                    let result = ReqwestHttpClient::build_client(redirect_policy)
+                        .map(Arc::new)
+                        .map_err(|error| error.to_string());
+                    if let Ok(client) = &result {
+                        let _ = self.ready.set(Arc::clone(client));
+                    }
+                    publish.send_replace(Some(result));
+                });
+                receive
+            }
+        };
+        let result = attempt
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| "http client preparation failed: worker stopped without a result".to_string())?
+            .clone();
+        result.unwrap_or_else(|| Err("http client preparation result is missing".into()))
+    }
+}
+
+static FOLLOW_REDIRECTS_CLIENT: ReqwestHttpClientSlot = ReqwestHttpClientSlot::new();
+static STOP_REDIRECTS_CLIENT: ReqwestHttpClientSlot = ReqwestHttpClientSlot::new();
+
+impl ReqwestHttpClient {
     fn build_client(
         redirect_policy: HttpRedirectPolicy,
     ) -> Result<SharedHttpClient, ExecServerError> {
@@ -91,25 +142,6 @@ impl ReqwestHttpClient {
         builder
             .build_with_transport_default_proxy()
             .map_err(|error| ExecServerError::HttpRequest(error.to_string()))
-    }
-
-    fn shared_client(
-        redirect_policy: HttpRedirectPolicy,
-    ) -> Result<Arc<SharedHttpClient>, ExecServerError> {
-        let mut clients = HTTP_CLIENTS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let slot = match redirect_policy {
-            HttpRedirectPolicy::Follow => &mut clients.follow_redirects,
-            HttpRedirectPolicy::Stop => &mut clients.stop_redirects,
-        };
-        if let Some(client) = slot.as_ref() {
-            return Ok(client.clone());
-        }
-
-        let client = Arc::new(Self::build_client(redirect_policy)?);
-        *slot = Some(client.clone());
-        Ok(client)
     }
 }
 
@@ -217,26 +249,17 @@ impl ReqwestHttpRequestRunner {
         codex_otel::inject_span_w3c_trace_headers(&request_span, &mut headers);
         // Client construction can read custom certificates and platform roots. Keep it off the
         // async worker and inside the same deadline as the request; this worker never sends HTTP.
-        let redirect_policy = self.redirect_policy;
-        let client = if let Some(client) = ReqwestHttpClient::cached_client(redirect_policy) {
-            client
-        } else {
-            let prepare = tokio::task::spawn_blocking(move || {
-                ReqwestHttpClient::shared_client(redirect_policy)
-            });
-            match deadline {
-                Some(deadline) => {
-                    tokio::time::timeout_at(deadline, prepare)
-                        .await
-                        .map_err(|_| {
-                            internal_error("http/request timed out preparing HTTP client".into())
-                        })?
-                }
-                None => prepare.await,
-            }
-            .map_err(|error| internal_error(format!("http client preparation failed: {error}")))?
-            .map_err(|error| internal_error(error.to_string()))?
-        };
+        let prepare = ReqwestHttpClientSlot::for_policy(self.redirect_policy)
+            .get_or_prepare(self.redirect_policy);
+        let client = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, prepare)
+                .await
+                .map_err(|_| {
+                    internal_error("http/request timed out preparing HTTP client".into())
+                })?,
+            None => prepare.await,
+        }
+        .map_err(internal_error)?;
         let mut request = client
             .request(method.clone(), params.url.clone())
             .headers(headers);
@@ -325,13 +348,20 @@ impl ReqwestHttpRequestRunner {
         let mut body = response.bytes_stream();
         while let Some(chunk) = body.next().await {
             match chunk {
-                Ok(bytes) => {
+                Ok(mut bytes) => loop {
+                    // HTTP body frames are not a JSON-RPC size contract. Bound the base64
+                    // expansion of each fragment well below the transport message limit.
+                    let fragment = if bytes.len() > HTTP_BODY_FRAGMENT_BYTES {
+                        bytes.split_to(HTTP_BODY_FRAGMENT_BYTES)
+                    } else {
+                        std::mem::take(&mut bytes)
+                    };
                     if !send_body_delta(
                         &notifications,
                         HttpRequestBodyDeltaNotification {
                             request_id: request_id.clone(),
                             seq,
-                            delta: bytes.to_vec().into(),
+                            delta: Vec::from(fragment).into(),
                             done: false,
                             error: None,
                         },
@@ -341,7 +371,10 @@ impl ReqwestHttpRequestRunner {
                         return;
                     }
                     seq += 1;
-                }
+                    if bytes.is_empty() {
+                        break;
+                    }
+                },
                 Err(error) => {
                     let _ = send_body_delta(
                         &notifications,

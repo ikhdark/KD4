@@ -2,6 +2,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -122,6 +123,19 @@ pub trait CodeModeSessionDelegate: Send + Sync {
         text: String,
         cancellation_token: CancellationToken,
     ) -> NotificationFuture<'a>;
+
+    /// Reports a local nested response that settled the waiting module promise.
+    ///
+    /// The instants are process-local. Remote or unsupported delegates can
+    /// leave this as a no-op; this callback is not part of the wire protocol.
+    fn nested_parent_joined(
+        &self,
+        _cell_id: &CellId,
+        _runtime_tool_call_id: &str,
+        _suspended_at: Instant,
+        _resumed_at: Instant,
+    ) {
+    }
 
     /// Releases delegate state associated with a cell after it reaches a terminal state.
     ///

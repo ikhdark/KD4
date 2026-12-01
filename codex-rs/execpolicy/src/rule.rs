@@ -6,13 +6,12 @@ use crate::policy::Policy;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use serde::Deserialize;
 use serde::Serialize;
-use shlex::try_join;
 use std::net::IpAddr;
 use std::net::Ipv6Addr;
 use std::sync::Arc;
 
 /// Matches a single command token, either a fixed string or one of several allowed alternatives.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum PatternToken {
     Single(String),
     Alts(Vec<String>),
@@ -63,7 +62,7 @@ impl PatternToken {
 
 /// Prefix matcher for commands with support for alternative match tokens.
 /// First token is fixed since we key by the first token in policy.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct PrefixPattern {
     pub first: Arc<str>,
     pub rest: Arc<[PatternToken]>,
@@ -143,7 +142,7 @@ impl RuleMatch {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct PrefixRule {
     pub pattern: PrefixPattern,
     pub decision: Decision,
@@ -320,64 +319,93 @@ pub(crate) fn normalize_network_rule_host(raw: &str) -> Result<String> {
 
 pub type RuleRef = Arc<PrefixRule>;
 
-/// Count how many rules match each provided example and error if any example is unmatched.
+/// Ensure that every positive example matches at least one rule in this declaration.
 pub(crate) fn validate_match_examples(
     policy: &Policy,
     rules: &[RuleRef],
     matches: &[Vec<String>],
 ) -> Result<()> {
-    let mut unmatched_examples = Vec::new();
     let options = MatchOptions {
         resolve_host_executables: true,
     };
-
     for example in matches {
-        if policy.visit_matches(example, &options, |_, _| true) {
-            continue;
+        if !policy.visit_matches(example, &options, |_, _| true) {
+            return Err(Error::ExampleDidNotMatch {
+                rules: vec![describe_pattern(rules)],
+                examples: vec![describe_list(example, |token| describe_text(token))],
+                location: None,
+            });
         }
-
-        unmatched_examples.push(
-            try_join(example.iter().map(String::as_str))
-                .unwrap_or_else(|_| "unable to render example".to_string()),
-        );
     }
-
-    if unmatched_examples.is_empty() {
-        Ok(())
-    } else {
-        Err(Error::ExampleDidNotMatch {
-            rules: rules.iter().map(|rule| format!("{rule:?}")).collect(),
-            examples: unmatched_examples,
-            location: None,
-        })
-    }
+    Ok(())
 }
 
 /// Ensure that no rule matches any provided negative example.
-pub(crate) fn validate_not_match_examples(
-    policy: &Policy,
-    not_matches: &[Vec<String>],
-) -> Result<()> {
+pub(crate) fn validate_not_match_examples(policy: &Policy, not_matches: &[Vec<String>]) -> Result<()> {
     let options = MatchOptions {
         resolve_host_executables: true,
     };
 
     for example in not_matches {
-        let mut first = None;
-        policy.visit_matches(example, &options, |rule, resolved| {
-            first = Some(rule.materialize_match(example, resolved));
+        let mut first_pattern = None;
+        policy.visit_matches(example, &options, |rule, _| {
+            first_pattern = Some(describe_rule_pattern(rule));
             true
         });
-        if let Some(rule) = first {
+        if let Some(rule) = first_pattern {
             return Err(Error::ExampleDidMatch {
-                rule: format!("{rule:?}"),
-                example: try_join(example.iter().map(String::as_str))
-                    .unwrap_or_else(|_| "unable to render example".to_string()),
+                rule,
+                example: describe_list(example, |token| describe_text(token)),
                 location: None,
             });
         }
     }
 
     Ok(())
+}
+
+// Bound both per-token render work and the number of program/argument alternatives shown.
+const MAX_DIAGNOSTIC_ITEMS: usize = 4;
+const MAX_DIAGNOSTIC_TOKEN_CHARS: usize = 40;
+
+fn describe_text(text: &str) -> String {
+    match text.char_indices().nth(MAX_DIAGNOSTIC_TOKEN_CHARS) {
+        Some((end, _)) => format!("{:?}…", &text[..end]),
+        None => format!("{text:?}"),
+    }
+}
+
+fn describe_list<T>(items: &[T], describe: impl FnMut(&T) -> String) -> String {
+    let mut output = items
+        .iter()
+        .take(MAX_DIAGNOSTIC_ITEMS)
+        .map(describe)
+        .collect::<Vec<_>>();
+    if items.len() > MAX_DIAGNOSTIC_ITEMS {
+        let omitted = items.len() - MAX_DIAGNOSTIC_ITEMS;
+        output.push(format!("… (+{omitted} more)"));
+    }
+    format!("[{}]", output.join(", "))
+}
+
+fn describe_args(args: &[PatternToken]) -> String {
+    describe_list(args, |token| match token {
+        PatternToken::Single(value) => describe_text(value),
+        PatternToken::Alts(alternatives) => describe_list(alternatives, |value| describe_text(value)),
+    })
+}
+
+fn describe_pattern(rules: &[RuleRef]) -> String {
+    let programs = describe_list(rules, |rule| describe_text(rule.program()));
+    let args = rules.first().map_or(&[][..], |rule| &rule.pattern.rest);
+    format!("programs {programs}; arguments {}", describe_args(args))
+}
+
+fn describe_rule_pattern(rule: &PrefixRule) -> String {
+    format!(
+        "program {}; arguments {}",
+        describe_text(rule.program()),
+        describe_args(&rule.pattern.rest)
+    )
 }
 

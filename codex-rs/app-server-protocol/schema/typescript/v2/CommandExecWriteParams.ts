@@ -17,8 +17,8 @@ processId: string,
  */
 deltaBase64?: string | null,
 /**
- * Close input after queued bytes. Unix PTYs drain accepted input and return
- * an error because terminal input cannot be half-closed reliably. No
- * terminal-control bytes are synthesized; use pipe stdin for EOF.
+ * Close pipe stdin after queued bytes. PTYs reject requests with this
+ * flag before accepting any bytes from the same request, even when
+ * `deltaBase64` is set. No terminal-control bytes are synthesized.
  */
 closeStdin?: boolean, };

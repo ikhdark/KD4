@@ -108,24 +108,34 @@ function Get-SafeTrashDirectory {
             Write-CleanupLog ("skipped trash directory outside lanes root: {0}" -f $item.FullName)
             return $null
         }
-        foreach ($name in @(".lane-active.lock", ".cargo-lock")) {
+        $cargoLockNames = @(".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock")
+        foreach ($name in (@(".lane-active.lock", ".rust-test-runner.lock") + $cargoLockNames)) {
             $activeLock = Join-Path $item.FullName $name
             if (Test-Path -LiteralPath $activeLock) {
                 $probe = [IO.File]::Open($activeLock, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
                 $probe.Dispose()
             }
         }
-        # Cargo holds profile/.cargo-lock or target/profile/.cargo-lock.
+        # Match Python's deferred trash exclusions: old trash may still
+        # contain published evidence or a marker for unconfirmed lane cleanup.
+        $children = @(Get-ChildItem -LiteralPath $item.FullName -Force -ErrorAction Stop)
+        foreach ($child in $children) {
+            if ($child.Name -in @("test-runner-logs", ".lane-cleanup-unconfirmed")) { return $null }
+        }
+        # Cargo holds locks under a profile or a target/profile directory.
         # Keep this bounded to two levels and never traverse junctions.
-        foreach ($child in Get-ChildItem -LiteralPath $item.FullName -Directory -Force -ErrorAction Stop) {
+        foreach ($child in $children) {
+            if (-not $child.PSIsContainer) { continue }
             if (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $null }
             $profiles = @($child) + @(Get-ChildItem -LiteralPath $child.FullName -Directory -Force -ErrorAction Stop)
             foreach ($profile in $profiles) {
                 if (($profile.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $null }
-                $cargoLock = Join-Path $profile.FullName ".cargo-lock"
-                if (Test-Path -LiteralPath $cargoLock) {
-                    $probe = [IO.File]::Open($cargoLock, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-                    $probe.Dispose()
+                foreach ($name in $cargoLockNames) {
+                    $cargoLock = Join-Path $profile.FullName $name
+                    if (Test-Path -LiteralPath $cargoLock) {
+                        $probe = [IO.File]::Open($cargoLock, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+                        $probe.Dispose()
+                    }
                 }
             }
         }
@@ -173,7 +183,12 @@ try {
 
     if ($LaunchToken) {
         . (Join-Path $PSScriptRoot "cargo-lane-launch-lease.ps1")
-        if (-not (Invoke-CargoMaintenanceLaunchLease -LanesRoot $root -ReleaseToken $LaunchToken)) { exit 0 }
+        $accepted = Invoke-CargoMaintenanceLaunchLease -LanesRoot $root -ReleaseToken $LaunchToken -WaitForGuard
+        if ($null -eq $accepted) {
+            Write-CleanupLog "could not validate the maintenance launch lease; leaving trash untouched"
+            exit 0
+        }
+        if (-not $accepted) { exit 0 }
     }
 
     if ($Prune) {

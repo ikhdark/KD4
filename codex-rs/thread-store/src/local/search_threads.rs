@@ -1,13 +1,17 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::hash::Hash;
+use std::hash::Hasher;
 use std::time::Instant;
 
 use codex_install_context::InstallContext;
 use codex_protocol::ThreadId;
 use codex_rollout::RolloutConfig;
+use codex_rollout::RolloutRecorder;
 use codex_rollout::RolloutSearchQuery;
 use codex_rollout::find_thread_names_by_ids;
 use codex_rollout::parse_cursor;
+use tokio::task::JoinSet;
 
 use super::LocalThreadStore;
 use super::helpers::distinct_thread_title;
@@ -16,8 +20,6 @@ use super::helpers::thread_item_titles;
 use super::list_threads::BoundThreadListCursor;
 use super::list_threads::encode_rollout_cursor;
 use super::list_threads::parse_bound_cursor;
-use super::list_threads::select_rollout_threads;
-use crate::ListThreadsParams;
 use crate::SearchThreadsParams;
 use crate::StoredThreadSearchResult;
 use crate::ThreadSearchPage;
@@ -25,6 +27,9 @@ use crate::ThreadSortKey;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 
+
+const SEARCH_RECONCILIATION_CONCURRENCY: usize = 8;
+const SEARCH_HYDRATION_CONCURRENCY: usize = 8;
 
 struct ThreadSearchItem {
     item: codex_rollout::ThreadItem,
@@ -149,17 +154,13 @@ async fn search_threads_inner(
     if let Some(observation) = observation.as_mut() {
         observation.matched_rollouts = matching_rollouts.len() as u64;
     }
-    if matching_rollouts.is_empty() {
-        return Ok(ThreadSearchPage {
-            items: Vec::new(),
-            next_cursor: None,
-        });
-    }
+    // Raw hits can come from metadata, command output, or another record
+    // without a returnable conversation excerpt. Do not reconcile them.
+    matching_rollouts.retain(|_, snippet| snippet.is_some());
+    let mut source_excluded = HashSet::new();
+    let mut candidate_ids = HashSet::new();
     if state_db.is_none() {
-        // Validate in place rather than clone every path before the async reads.
-        // The producer only emits nonempty snippets, so an empty snippet marks
-        // source exclusions without conflating them with metadata-only hits.
-        for (path, snippet) in &mut matching_rollouts {
+        for path in matching_rollouts.keys() {
             if let Some(item) = codex_rollout::read_thread_item_from_rollout(path.clone()).await {
                 if !params.allowed_sources.is_empty()
                     && item
@@ -167,19 +168,18 @@ async fn search_threads_inner(
                         .as_ref()
                         .is_none_or(|source| !params.allowed_sources.contains(source))
                 {
-                    *snippet = Some(String::new());
+                    source_excluded.insert(path.clone());
                 }
             } else {
                 if let Ok(header) = codex_rollout::read_session_meta_line(path).await {
                     if !params.allowed_sources.is_empty()
                         && !params.allowed_sources.contains(&header.meta.source)
                     {
-                        *snippet = Some(String::new());
+                        source_excluded.insert(path.clone());
                         continue;
                     }
-                    // Valid empty-preview archives are listable; snippetless hits
-                    // have no visible result for either discovery policy.
-                    if params.archived || snippet.is_none() {
+                    // Valid empty-preview archives remain listable.
+                    if params.archived {
                         continue;
                     }
                 }
@@ -191,99 +191,114 @@ async fn search_threads_inner(
                 });
             }
         }
-        if !params.allowed_sources.is_empty() {
-            matching_rollouts.retain(|_, snippet| snippet.as_deref() != Some(""));
-        }
     }
-    if let Some(runtime) = state_db.as_deref() {
+    if let Some(runtime) = state_db.as_ref() {
         // These paths were already discovered by content search. Missing or
         // stale index rows must not silently exclude canonical matches.
-        for (path, snippet) in &matching_rollouts {
-            if let Some(observation) = observation.as_mut() {
-                observation.reconciled_rollouts += 1;
-            }
-            let (reconciled, row_observation) = codex_rollout::state_integration::reconcile_search_rollout(
-                runtime,
-                path,
-                &store.config.default_model_provider_id,
-                params.archived,
-                observation.is_some(),
-            )
-            .await;
-            if !reconciled {
-                if let Some(row_observation) = row_observation {
-                    row_observation.emit(false, /*thread_id*/ None);
-                }
-                return Err(ThreadStoreError::Internal {
-                    message: format!(
-                        "search index reconciliation is incomplete for {}; retry after storage recovers",
-                        path.display()
-                    ),
-                });
-            }
-            let identity = codex_rollout::verified_rollout_thread_id(path).await;
-            if let Some(row_observation) = row_observation {
-                row_observation.emit(true, identity.as_ref().ok().copied());
-            }
-            let id = identity.map_err(|error| ThreadStoreError::Internal {
-                    message: error.to_string(),
-                })?;
-            let row = runtime
-                .get_thread(id)
-                .await
-                .map_err(|error| ThreadStoreError::Internal {
-                    message: error.to_string(),
-                })?;
-            let eligible = row.as_ref().is_none_or(|row| {
-                params.allowed_sources.is_empty()
-                    || serde_json::from_value::<codex_protocol::protocol::SessionSource>(
-                        serde_json::Value::String(row.source.clone()),
-                    )
-                    .is_ok_and(|source| params.allowed_sources.contains(&source))
-            });
-            // Archived discovery accepts empty previews. A hit without a
-            // conversation snippet has no visible result to represent.
-            if eligible
-                && !params.archived
-                && snippet.is_some()
-                && row.as_ref().is_none_or(|row| {
-                    row.preview
-                        .as_ref()
-                        .or(row.first_user_message.as_ref())
-                        .is_none_or(std::string::String::is_empty)
-                })
+        let state_sources: HashSet<_> = params
+            .allowed_sources
+            .iter()
+            .map(|source| match serde_json::to_value(source) {
+                Ok(serde_json::Value::String(source)) => source,
+                Ok(source) => source.to_string(),
+                Err(_) => String::new(),
+            })
+            .collect();
+        let candidate_lanes = std::sync::Arc::new(std::array::from_fn::<_, SEARCH_RECONCILIATION_CONCURRENCY, _>(
+            |_| tokio::sync::Mutex::new(()),
+        ));
+        let mut paths = matching_rollouts.keys();
+        loop {
+            let mut pending = JoinSet::new();
+            for (position, path) in paths
+                .by_ref()
+                .take(SEARCH_RECONCILIATION_CONCURRENCY)
+                .enumerate()
             {
-                return Err(ThreadStoreError::Internal {
-                    message: format!(
-                        "search index cannot represent a confirmed visible match at {}",
-                        path.display()
-                    ),
+                let path = path.clone();
+                let runtime = std::sync::Arc::clone(runtime);
+                let candidate_lanes = std::sync::Arc::clone(&candidate_lanes);
+                let provider = store.config.default_model_provider_id.clone();
+                let observe = observation.is_some();
+                let archived = params.archived;
+                pending.spawn(async move {
+                    let result = reconcile_search_candidate(
+                        &runtime,
+                        &path,
+                        &provider,
+                        archived,
+                        observe,
+                        &candidate_lanes,
+                    )
+                    .await;
+                    (position, path, result)
                 });
+            }
+            if pending.is_empty() {
+                break;
+            }
+            if let Some(observation) = observation.as_mut() {
+                observation.reconciled_rollouts += pending.len() as u64;
+            }
+            let mut batch = Vec::with_capacity(pending.len());
+            while let Some(result) = pending.join_next().await {
+                batch.push(result.map_err(|error| ThreadStoreError::Internal {
+                    message: format!("thread search reconciliation task failed: {error}"),
+                })?);
+            }
+            batch.sort_unstable_by_key(|(position, _, _)| *position);
+            for (_, path, result) in batch {
+                let (id, row) = result?;
+                let eligible = row.as_ref().is_none_or(|row| {
+                    params.allowed_sources.is_empty()
+                        || serde_json::from_str(&row.source)
+                            .or_else(|_| {
+                                serde_json::from_value(serde_json::Value::String(row.source.clone()))
+                            })
+                            .is_ok_and(|source| params.allowed_sources.contains(&source))
+                });
+                if let Some(row) = row.as_ref()
+                    && storage_path == crate::types::ThreadListStoragePath::StateDb
+                    && !state_sources.is_empty()
+                    && !state_sources.contains(&row.source)
+                    && codex_rollout::plain_rollout_path(&row.rollout_path) == path
+                {
+                    source_excluded.insert(path);
+                    continue;
+                }
+                candidate_ids.insert(id);
+                // Archived discovery accepts empty previews.
+                if eligible
+                    && !params.archived
+                    && row.as_ref().is_none_or(|row| {
+                        row.preview
+                            .as_ref()
+                            .or(row.first_user_message.as_ref())
+                            .is_none_or(std::string::String::is_empty)
+                    })
+                {
+                    return Err(ThreadStoreError::Internal {
+                        message: format!(
+                            "search index cannot represent a confirmed visible match at {}",
+                            path.display()
+                        ),
+                    });
+                }
             }
         }
     }
+    matching_rollouts.retain(|path, _| !source_excluded.contains(path));
     SearchObservation::advance(observation, Some(1));
+    if matching_rollouts.is_empty() {
+        return Ok(ThreadSearchPage {
+            items: Vec::new(),
+            next_cursor: None,
+        });
+    }
     let mut matching_items = Vec::new();
     let mut page_cursor = cursor;
-    let scan_page_size = params.page_size.saturating_mul(8).clamp(256, 2048);
-    let scan_params = ListThreadsParams {
-        project_id: None,
-        page_size: scan_page_size,
-        cursor: None,
-        sort_key: params.sort_key,
-        sort_direction: params.sort_direction,
-        allowed_sources: params.allowed_sources.clone(),
-        model_providers: None,
-        cwd_filters: None,
-        archived: params.archived,
-        search_term: None,
-        relation_filter: None,
-        storage_mode: if storage_path == crate::types::ThreadListStoragePath::StateDb {
-            crate::ThreadListStorageMode::StateDbOnly
-        } else {
-            crate::ThreadListStorageMode::ScanAndRepair
-        },
-    };
+    let candidate_ids = candidate_ids.into_iter().collect::<Vec<_>>();
+    let scan_page_size = params.page_size.saturating_add(1).min(2048);
     let mut remaining_rollouts = matching_rollouts;
 
     loop {
@@ -291,15 +306,56 @@ async fn search_threads_inner(
             storage_path,
             position,
         });
-        let mut selected = select_rollout_threads(
-            state_db.clone(),
-            &rollout_config,
-            store.config.default_model_provider_id.as_str(),
-            &scan_params,
-            bound_cursor.as_ref(),
-        )
-        .await?;
-        let page = selected.page;
+        let (page, mut state_metadata) =
+            if storage_path == crate::types::ThreadListStoragePath::ScanAndRepair {
+                let matches_path = |path: &std::path::Path| {
+                    remaining_rollouts.contains_key(path)
+                        || (path.extension().is_some_and(|extension| extension == "zst")
+                            && remaining_rollouts
+                                .contains_key(&codex_rollout::plain_rollout_path(path)))
+                };
+                let page = RolloutRecorder::list_matching_rollouts(
+                    state_db.clone(),
+                    &rollout_config,
+                    params.page_size.saturating_add(1),
+                    bound_cursor.as_ref().map(|cursor| &cursor.position),
+                    params.sort_key,
+                    params.sort_direction,
+                    &params.allowed_sources,
+                    &store.config.default_model_provider_id,
+                    params.archived,
+                    &matches_path,
+                )
+                .await
+                .map_err(|error| ThreadStoreError::Internal {
+                    message: format!("failed to list threads: {error}"),
+                })?;
+                (page, HashMap::new())
+            } else {
+                let state_page = codex_rollout::state_integration::list_search_threads_db(
+                    state_db.as_deref(),
+                    &store.config.codex_home,
+                    scan_page_size,
+                    bound_cursor.as_ref().map(|cursor| &cursor.position),
+                    params.sort_key,
+                    params.sort_direction,
+                    &params.allowed_sources,
+                    params.archived,
+                    &candidate_ids,
+                )
+                .await
+                .ok_or_else(|| ThreadStoreError::Internal {
+                    message: "state DB unavailable for thread listing".to_string(),
+                })?;
+                let metadata = state_page.items.iter()
+                    .map(|metadata| (metadata.id, metadata.clone()))
+                    .collect();
+                let page: codex_rollout::ThreadsPage =
+                    state_page.try_into().map_err(|error| ThreadStoreError::Internal {
+                        message: format!("failed to build state DB thread-list page: {error}"),
+                    })?;
+                (page, metadata)
+            };
         for item in page.items {
             let logical_path = codex_rollout::plain_rollout_path(item.path.as_path());
             // A raw rollout match may be outside user or assistant message text.
@@ -312,7 +368,7 @@ async fn search_threads_inner(
             };
             let metadata = item
                 .thread_id
-                .and_then(|id| selected.state_metadata.remove(&id));
+                .and_then(|id| state_metadata.remove(&id));
             matching_items.push(ThreadSearchItem {
                 item,
                 snippet,
@@ -358,31 +414,114 @@ async fn search_threads_inner(
     let (names, resolved_title_ids) =
         thread_item_titles(matching_items.iter().map(|item| &item.item));
     let mut items = Vec::with_capacity(matching_items.len());
-    for item in matching_items {
-        let backwards_cursor = cursor_from_thread_search_item(&item, params.sort_key, storage_path)
-            .and_then(|cursor| serde_json::to_value(cursor).ok())
-            .and_then(|value| value.as_str().map(str::to_owned))
-            .and_then(|position| chrono::DateTime::parse_from_rfc3339(position.split('|').next()?).ok())
-            .and_then(|timestamp| super::list_threads::backwards_cursor_position(
-                timestamp.with_timezone(&chrono::Utc), params.sort_direction))
-            .map(|position| super::list_threads::bind_cursor(storage_path, &position));
-        let thread = if let Some(metadata) = item.metadata {
-            super::read_thread::stored_thread_from_sqlite_metadata_with_name(store, metadata, None)
-                .await?
-        } else {
-            super::read_thread::read_thread_by_rollout_path(store, item.item.path, true, false)
-                .await?
-        };
-        items.push(StoredThreadSearchResult {
-            thread,
-            snippet: item.snippet,
-            backwards_cursor,
-        });
+    let mut pending_items = matching_items.into_iter();
+    loop {
+        let mut pending = JoinSet::new();
+        for (position, item) in pending_items
+            .by_ref()
+            .take(SEARCH_HYDRATION_CONCURRENCY)
+            .enumerate()
+        {
+            let store = store.clone();
+            let sort_key = params.sort_key;
+            let sort_direction = params.sort_direction;
+            pending.spawn(async move {
+                (
+                    position,
+                    hydrate_search_item(&store, item, sort_key, sort_direction, storage_path).await,
+                )
+            });
+        }
+        let batch_size = pending.len();
+        if batch_size == 0 {
+            break;
+        }
+        let mut batch = Vec::with_capacity(batch_size);
+        while let Some(result) = pending.join_next().await {
+            batch.push(result.map_err(|error| ThreadStoreError::Internal {
+                message: format!("thread search hydration task failed: {error}"),
+            })?);
+        }
+        batch.sort_unstable_by_key(|(position, _)| *position);
+        for (_, result) in batch {
+            items.push(result?);
+        }
     }
     set_thread_search_result_names(store, &mut items, names, resolved_title_ids).await?;
     SearchObservation::advance(observation, Some(3));
 
     Ok(ThreadSearchPage { items, next_cursor })
+}
+
+async fn reconcile_search_candidate(
+    runtime: &codex_state::StateRuntime,
+    path: &std::path::Path,
+    provider: &str,
+    archived: bool,
+    observe: bool,
+    lanes: &[tokio::sync::Mutex<()>; SEARCH_RECONCILIATION_CONCURRENCY],
+) -> ThreadStoreResult<(ThreadId, Option<codex_state::ThreadMetadata>)> {
+    let identity_error = |error: std::io::Error| ThreadStoreError::Internal {
+        message: error.to_string(),
+    };
+    let id = codex_rollout::verified_rollout_thread_id(path)
+        .await
+        .map_err(identity_error)?;
+    // Aliases of a thread must not race to rebind its canonical catalog row.
+    let mut hash = std::hash::DefaultHasher::new();
+    id.hash(&mut hash);
+    let lane = hash.finish() as usize % lanes.len();
+    let _lane = lanes[lane].lock().await;
+    let (reconciled, row_observation) = codex_rollout::state_integration::reconcile_search_rollout_for_id(
+        runtime, path, provider, archived, id, observe,
+    )
+    .await;
+    if let Some(row_observation) = row_observation {
+        row_observation.emit(reconciled, reconciled.then_some(id));
+    }
+    if !reconciled {
+        return Err(ThreadStoreError::Internal {
+            message: format!(
+                "search index reconciliation is incomplete for {}; retry after storage recovers",
+                path.display()
+            ),
+        });
+    }
+    let row = runtime.get_thread(id).await.map_err(|error| ThreadStoreError::Internal {
+        message: error.to_string(),
+    })?;
+    Ok((id, row))
+}
+
+async fn hydrate_search_item(
+    store: &LocalThreadStore,
+    item: ThreadSearchItem,
+    sort_key: ThreadSortKey,
+    sort_direction: crate::SortDirection,
+    storage_path: crate::types::ThreadListStoragePath,
+) -> ThreadStoreResult<StoredThreadSearchResult> {
+    let backwards_cursor = cursor_from_thread_search_item(&item, sort_key, storage_path)
+        .and_then(|cursor| serde_json::to_value(cursor).ok())
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .and_then(|position| chrono::DateTime::parse_from_rfc3339(position.split('|').next()?).ok())
+        .and_then(|timestamp| {
+            super::list_threads::backwards_cursor_position(
+                timestamp.with_timezone(&chrono::Utc),
+                sort_direction,
+            )
+        })
+        .map(|position| super::list_threads::bind_cursor(storage_path, &position));
+    let thread = if let Some(metadata) = item.metadata {
+        super::read_thread::stored_thread_from_sqlite_metadata_with_name(store, metadata, None)
+            .await?
+    } else {
+        super::read_thread::read_thread_by_rollout_path(store, item.item.path, true, false).await?
+    };
+    Ok(StoredThreadSearchResult {
+        thread,
+        snippet: item.snippet,
+        backwards_cursor,
+    })
 }
 
 fn cursor_from_thread_search_item(

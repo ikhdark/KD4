@@ -288,7 +288,26 @@ struct AgentIdentityAuthProvider {
     auth: AgentIdentityAuth,
 }
 
+impl AgentIdentityAuthProvider {
+    fn try_add_account_headers(&self, headers: &mut HeaderMap) -> Result<(), AuthError> {
+        let account = HeaderValue::from_str(self.auth.account_id())
+            .map_err(|_| AuthError::Build("invalid agent account header".into()))?;
+        headers.insert("ChatGPT-Account-ID", account);
+        if self.auth.is_fedramp_account() {
+            headers.insert("X-OpenAI-Fedramp", HeaderValue::from_static("true"));
+        }
+        Ok(())
+    }
+}
+
 impl AuthProvider for AgentIdentityAuthProvider {
+    fn try_add_connection_fingerprint_headers(
+        &self,
+        headers: &mut HeaderMap,
+    ) -> Result<(), AuthError> {
+        self.try_add_account_headers(headers)
+    }
+
     fn auth_header_telemetry(&self) -> codex_api::AuthHeaderTelemetry {
         // AgentIdentityAuth validates its immutable private key in from_record.
         // Assertions serialize to ASCII; the independently parsed account
@@ -326,13 +345,8 @@ impl AuthProvider for AgentIdentityAuthProvider {
         let mut authorization = HeaderValue::from_str(&value)
             .map_err(|_| AuthError::Build("invalid agent authorization header".into()))?;
         authorization.set_sensitive(true);
-        let account = HeaderValue::from_str(self.auth.account_id())
-            .map_err(|_| AuthError::Build("invalid agent account header".into()))?;
+        self.try_add_account_headers(headers)?;
         headers.insert(http::header::AUTHORIZATION, authorization);
-        headers.insert("ChatGPT-Account-ID", account);
-        if self.auth.is_fedramp_account() {
-            headers.insert("X-OpenAI-Fedramp", HeaderValue::from_static("true"));
-        }
         Ok(())
     }
 }
@@ -409,6 +423,17 @@ impl AuthManagerAuthProvider {
 }
 
 impl AuthProvider for AuthManagerAuthProvider {
+    fn try_add_connection_fingerprint_headers(
+        &self,
+        headers: &mut HeaderMap,
+    ) -> Result<(), AuthError> {
+        self.with_projection(|projection, revision| {
+            projection.try_add_connection_fingerprint_headers(headers)?;
+            self.last_request_auth_revision.store(revision, Ordering::Release);
+            Ok(())
+        })
+    }
+
     fn validate_auth_scope(&self) -> Result<(), AuthError> {
         self.current_scope_auth().map(drop)
     }
@@ -489,17 +514,69 @@ pub fn unauthenticated_auth_provider() -> SharedAuthProvider {
     Arc::new(UnauthenticatedAuthProvider)
 }
 
-/// Returns the provider-scoped auth manager when this provider uses command-backed auth.
-///
-/// Providers without custom auth continue using the caller-supplied base manager, when present.
+/// Select the manager that actually owns request credentials. An explicit key
+/// or bearer token never falls back to Codex login, even if the key is missing.
 pub(crate) fn auth_manager_for_provider(
     auth_manager: Option<Arc<AuthManager>>,
     provider: &ModelProviderInfo,
 ) -> Option<Arc<AuthManager>> {
+    if provider.env_key.is_some() || provider.experimental_bearer_token.is_some() {
+        return None;
+    }
     match provider.auth.clone() {
         Some(config) => Some(AuthManager::external_bearer_only(config)),
         None => auth_manager,
     }
+}
+
+/// Resolve auxiliary API credentials once, without task identity bootstrap.
+/// A populated manager must not change account or lifecycle while loading auth.
+pub(crate) async fn resolve_unscoped_provider_auth(
+    provider: &ModelProviderInfo,
+    manager: Option<&Arc<AuthManager>>,
+) -> codex_protocol::error::Result<(Option<CodexAuth>, SharedAuthProvider)> {
+    if let Some(override_auth) = bearer_auth_for_provider(provider)? {
+        return Ok((None, Arc::new(override_auth)));
+    }
+    let Some(manager) = manager else {
+        return Ok((None, resolve_provider_auth(None, provider)?));
+    };
+    let (initial_epoch, initial_auth) = manager.policy_auth_snapshot()?;
+    let auth = manager.auth().await;
+    manager.check_auth_load()?;
+    let (epoch, current_auth) = manager.policy_auth_snapshot()?;
+    if (initial_auth.is_some() && initial_epoch != epoch)
+        || ProviderAccountScope::from_auth(auth.as_ref())
+            != ProviderAccountScope::from_auth(current_auth.as_ref())
+    {
+        return Err(CodexErr::UnsupportedOperation(
+            "authentication changed while preparing request; rebuild request state".into(),
+        ));
+    }
+    let resolved = resolve_provider_auth_for_account(manager, auth.as_ref(), provider, epoch)?;
+    Ok((auth, resolved))
+}
+
+/// An identity-bound command-auth catalog refresh has already loaded the
+/// command credential before it captured its cache scope and ETag.
+pub(crate) async fn resolve_catalog_provider_auth(
+    provider: &ModelProviderInfo,
+    manager: Option<&Arc<AuthManager>>,
+    identity_bound: bool,
+) -> codex_protocol::error::Result<(Option<CodexAuth>, SharedAuthProvider)> {
+    if !identity_bound || !provider.has_command_auth() {
+        return resolve_unscoped_provider_auth(provider, manager).await;
+    }
+    let manager = manager.ok_or_else(|| {
+        std::io::Error::other("command-auth model catalog has no authentication manager")
+    })?;
+    manager.check_auth_load()?;
+    let (epoch, auth) = manager.policy_auth_snapshot()?;
+    let auth = auth.ok_or_else(|| {
+        std::io::Error::other("model provider authentication command did not supply credentials")
+    })?;
+    let resolved = resolve_provider_auth_for_account(manager, Some(&auth), provider, epoch)?;
+    Ok((Some(auth), resolved))
 }
 
 pub(crate) fn resolve_provider_auth(
@@ -508,6 +585,14 @@ pub(crate) fn resolve_provider_auth(
 ) -> codex_protocol::error::Result<SharedAuthProvider> {
     if let Some(auth) = bearer_auth_for_provider(provider)? {
         return Ok(Arc::new(auth));
+    }
+
+    if provider.has_command_auth() && auth.is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            "model provider authentication command did not supply credentials",
+        )
+        .into());
     }
 
     if matches!(auth, Some(CodexAuth::BedrockApiKey(_))) {
@@ -529,11 +614,11 @@ pub(crate) async fn resolve_provider_auth_for_scope(
     scope: ProviderAuthScope,
 ) -> codex_protocol::error::Result<ResolvedProviderAuth> {
     // Provider-owned overrides are independent of the local Codex account.
-    if let Some(manager) = &auth_manager {
-        manager.check_auth_load()?;
-    }
     if let Some(override_auth) = bearer_auth_for_provider(provider)? {
         return Ok(ResolvedProviderAuth::new(Arc::new(override_auth)));
+    }
+    if let Some(manager) = &auth_manager {
+        manager.check_auth_load()?;
     }
     let epoch = auth_manager
         .as_ref()
@@ -565,10 +650,10 @@ pub(crate) fn resolve_provider_auth_for_account(
     provider: &ModelProviderInfo,
     expected_epoch: u64,
 ) -> codex_protocol::error::Result<SharedAuthProvider> {
-    manager.check_auth_load()?;
     if let Some(override_auth) = bearer_auth_for_provider(provider)? {
         return Ok(Arc::new(override_auth));
     }
+    manager.check_auth_load()?;
     if manager.policy_auth_snapshot()?.0 != expected_epoch {
         return Err(CodexErr::UnsupportedOperation(
             "authentication changed while preparing request; rebuild request state".into()));

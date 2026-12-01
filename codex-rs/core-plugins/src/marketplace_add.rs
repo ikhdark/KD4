@@ -1,7 +1,11 @@
+use crate::installed_marketplaces::lock_marketplace_publication;
 use crate::installed_marketplaces::marketplace_install_root;
 use crate::marketplace_policy::validate_marketplace_name_for_add;
 use crate::marketplace_policy::validate_marketplace_source_for_add;
-use crate::marketplace_upgrade::write_added_git_marketplace_metadata;
+use crate::marketplace_upgrade::check_git_marketplace_metadata_size;
+use crate::marketplace_upgrade::git_marketplace_source_identity;
+use crate::marketplace_upgrade::installed_marketplace_source_identity;
+use crate::marketplace_upgrade::write_installed_marketplace_metadata;
 use codex_config::ConfigRequirements;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use std::fs;
@@ -23,6 +27,7 @@ use metadata::installed_marketplace_root_for_source;
 use metadata::record_added_marketplace_entry;
 pub(crate) use source::MarketplaceSource;
 pub(crate) use source::canonicalize_configured_git_source;
+pub(crate) use source::canonicalize_git_sparse_paths;
 pub(crate) use source::normalize_git_url;
 pub(crate) use source::normalize_github_shorthand_url;
 pub(crate) use source::parse_marketplace_source;
@@ -102,6 +107,23 @@ pub fn is_local_marketplace_source(
     ))
 }
 
+fn already_added_outcome(
+    marketplace_name: String,
+    source: &MarketplaceSource,
+    existing_root: PathBuf,
+) -> Result<MarketplaceAddOutcome, MarketplaceAddError> {
+    Ok(MarketplaceAddOutcome {
+        marketplace_name,
+        source_display: source.display(),
+        installed_root: AbsolutePathBuf::try_from(existing_root).map_err(|err| {
+            MarketplaceAddError::Internal(format!(
+                "failed to resolve installed marketplace root: {err}"
+            ))
+        })?,
+        already_added: true,
+    })
+}
+
 fn add_marketplace_sync(
     codex_home: &Path,
     requirements: &ConfigRequirements,
@@ -111,7 +133,7 @@ fn add_marketplace_sync(
     let MarketplaceAddRequest {
         source,
         ref_name,
-        sparse_paths,
+        mut sparse_paths,
     } = request;
     let source = parse_marketplace_source(&source, ref_name)?;
     let managed_marketplace_name =
@@ -123,6 +145,7 @@ fn add_marketplace_sync(
         ));
     }
 
+    canonicalize_git_sparse_paths(&mut sparse_paths);
     let install_root = marketplace_install_root(codex_home);
     fs::create_dir_all(&install_root).map_err(|err| {
         MarketplaceAddError::Internal(format!(
@@ -132,10 +155,10 @@ fn add_marketplace_sync(
     })?;
 
     let install_metadata = MarketplaceInstallMetadata::from_source(&source, &sparse_paths);
-    if let Some((existing_root, _)) =
+    if let Some(existing) =
         installed_marketplace_root_for_source(codex_home, &install_root, &install_metadata)?
     {
-        let marketplace_name = validate_marketplace_source_root(&existing_root)?;
+        let marketplace_name = existing.name;
         validate_marketplace_name_for_add(managed_marketplace_name, &marketplace_name)
             .map_err(MarketplaceAddError::InvalidRequest)?;
         validate_selected_marketplace_name(expected_name, &marketplace_name)?;
@@ -143,27 +166,21 @@ fn add_marketplace_sync(
             .map_err(|err| MarketplaceAddError::Internal(format!("marketplace operation is busy or unavailable: {err}")))?;
         // The optimistic source lookup is not publication authority. Re-read
         // source, root and revision under the same lease used by remove/upgrade.
-        let (existing_root, last_revision) = installed_marketplace_root_for_source(codex_home, &install_root, &install_metadata)?
-            .ok_or_else(|| MarketplaceAddError::InvalidRequest("marketplace changed during add; retry the request".to_string()))?;
-        if validate_marketplace_source_root(&existing_root)? != marketplace_name {
-            return Err(MarketplaceAddError::InvalidRequest("marketplace changed during add; retry the request".to_string()));
-        }
+        let current =
+            installed_marketplace_root_for_source(codex_home, &install_root, &install_metadata)?
+                .filter(|current| current.name == marketplace_name)
+                .ok_or_else(|| {
+                    MarketplaceAddError::InvalidRequest(
+                        "marketplace changed during add; retry the request".to_string(),
+                    )
+                })?;
         record_added_marketplace_entry(
             codex_home,
             &marketplace_name,
             &install_metadata,
-            last_revision.as_deref(),
+            current.last_revision.as_deref(),
         )?;
-        return Ok(MarketplaceAddOutcome {
-            marketplace_name,
-            source_display: source.display(),
-            installed_root: AbsolutePathBuf::try_from(existing_root).map_err(|err| {
-                MarketplaceAddError::Internal(format!(
-                    "failed to resolve installed marketplace root: {err}"
-                ))
-            })?,
-            already_added: true,
-        });
+        return already_added_outcome(marketplace_name, &source, current.root);
     }
 
     if let MarketplaceSource::Local { path } = &source {
@@ -175,6 +192,12 @@ fn add_marketplace_sync(
             .map_err(|err| MarketplaceAddError::Internal(format!("marketplace operation is busy or unavailable: {err}")))?;
         if validate_marketplace_source_root(path)? != marketplace_name {
             return Err(MarketplaceAddError::InvalidRequest("marketplace changed during add; retry the request".to_string()));
+        }
+        if let Some(winner) =
+            installed_marketplace_root_for_source(codex_home, &install_root, &install_metadata)?
+                .filter(|winner| winner.name == marketplace_name)
+        {
+            return already_added_outcome(marketplace_name, &source, winner.root);
         }
         if find_marketplace_root_by_name(codex_home, &install_root, &marketplace_name)?.is_some() {
             return Err(MarketplaceAddError::InvalidRequest(format!(
@@ -199,6 +222,11 @@ fn add_marketplace_sync(
         });
     }
 
+    let MarketplaceSource::Git { url, ref_name } = &source else {
+        unreachable!("local marketplaces are handled without staging");
+    };
+    check_git_marketplace_metadata_size(url, ref_name.as_deref(), &sparse_paths)
+        .map_err(MarketplaceAddError::InvalidRequest)?;
     let staging_root = marketplace_staging_root(&install_root);
     fs::create_dir_all(&staging_root).map_err(|err| {
         MarketplaceAddError::Internal(format!(
@@ -223,17 +251,14 @@ fn add_marketplace_sync(
     validate_marketplace_name_for_add(managed_marketplace_name, &marketplace_name)
         .map_err(MarketplaceAddError::InvalidRequest)?;
     validate_selected_marketplace_name(expected_name, &marketplace_name)?;
-    if let MarketplaceSource::Git { url, ref_name } = &source {
-        write_added_git_marketplace_metadata(
-            &staged_root,
-            &marketplace_name,
-            url,
-            ref_name.as_deref(),
-            &sparse_paths,
-            &revision,
-        )
-        .map_err(MarketplaceAddError::Internal)?;
-    }
+    write_installed_marketplace_metadata(
+        &staged_root,
+        url,
+        ref_name.as_deref(),
+        &sparse_paths,
+        &revision,
+    )
+    .map_err(MarketplaceAddError::Internal)?;
 
     let destination = install_root.join(safe_marketplace_dir_name(&marketplace_name)?);
     ensure_marketplace_destination_is_inside_install_root(&install_root, &destination)?;
@@ -241,13 +266,29 @@ fn add_marketplace_sync(
     // final revalidation/publication/config transaction and its rollback.
     let _operation = crate::installed_marketplaces::try_lock_marketplace_operation(codex_home, &marketplace_name)
         .map_err(|err| MarketplaceAddError::Internal(format!("marketplace operation is busy or unavailable: {err}")))?;
-    if destination.exists()
-        || find_marketplace_root_by_name(codex_home, &install_root, &marketplace_name)?.is_some()
+    // An identical source may have published while this checkout was being
+    // prepared. Reuse the verified winner without changing its revision/config.
+    let existing_root = find_marketplace_root_by_name(codex_home, &install_root, &marketplace_name)?;
+    if let Some(winner) = &existing_root
+        && winner == &destination
+        && let Some(winner_identity) =
+            installed_marketplace_source_identity(winner).map_err(MarketplaceAddError::Internal)?
+        && winner_identity
+            == git_marketplace_source_identity(url, ref_name.as_deref(), &sparse_paths)
+                .map_err(MarketplaceAddError::Internal)?
+        && validate_marketplace_source_root(winner).is_ok_and(|name| name == marketplace_name)
     {
+        return already_added_outcome(marketplace_name, &source, destination);
+    }
+    if destination.exists() || existing_root.is_some() {
         return Err(MarketplaceAddError::InvalidRequest(format!(
             "marketplace '{marketplace_name}' is already added from a different source; remove it before adding this source"
         )));
     }
+    let _publication =
+        lock_marketplace_publication(&install_root, &marketplace_name).map_err(|err| {
+            MarketplaceAddError::Internal(format!("failed to lock marketplace publication: {err}"))
+        })?;
     replace_marketplace_root(&staged_root, &destination).map_err(|err| {
         MarketplaceAddError::Internal(format!(
             "failed to install marketplace at {}: {err}",

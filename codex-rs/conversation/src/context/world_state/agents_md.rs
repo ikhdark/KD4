@@ -1,4 +1,5 @@
 use super::PreviousSectionState;
+use super::RetainedSectionContext;
 use super::WorldStateSection;
 use crate::instruction_snapshot::AgentsMdFreshness;
 use crate::context::ContextualUserFragment;
@@ -11,6 +12,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use sha2::Digest;
 use sha2::Sha256;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 const REPLACEMENT_NOTICE: &str =
@@ -151,15 +153,15 @@ impl AgentsMdState {
         }
     }
 
-    fn effective_instructions(&self) -> Option<UserInstructions> {
+    fn effective_instructions(&self) -> Option<Cow<'_, UserInstructions>> {
         let current = self.instructions.as_ref()?;
         if self.instructions_are_recovered_aggregate {
-            return Some(current.clone());
+            return Some(Cow::Borrowed(current));
         }
         let Some(legacy) = &self.legacy_retained else {
-            return Some(current.clone());
+            return Some(Cow::Borrowed(current));
         };
-        Some(UserInstructions {
+        Some(Cow::Owned(UserInstructions {
             directory: None,
             text: format!(
                 "Incomplete repository observation: the retained legacy aggregate has unresolved source membership. Its instructions retain only their original scope ({}), not the current cwd. {GLOBAL_SUPERSESSION_NOTICE} Known current contributions below supersede matching earlier sources, not other retained constraints.\n\nRetained legacy instructions:\n{}\n\nKnown current contributions (scope: {}):\n{}",
@@ -174,7 +176,7 @@ impl AgentsMdState {
                     .unwrap_or("source scopes stated in the body"),
                 current.text
             ),
-        })
+        }))
     }
 
     /// A body change within one verified scope as a bounded line diff from the
@@ -186,6 +188,7 @@ impl AgentsMdState {
         &self,
         previous: &AgentsMdSnapshot,
         current: &AgentsMdSnapshot,
+        remaining_diff_bytes: usize,
     ) -> Option<Box<dyn ContextualUserFragment>> {
         if previous.freshness != AgentsMdFreshness::Refreshed
             || current.freshness != AgentsMdFreshness::Refreshed
@@ -197,20 +200,32 @@ impl AgentsMdState {
             return None;
         }
         let (old, new) = (instruction_body(previous)?, instruction_body(current)?);
-        let limit = MAX_UPDATE_BYTES.min(UserInstructions::escaped_text_len(new) / 2);
+        let limit = MAX_UPDATE_BYTES
+            .min(UserInstructions::escaped_text_len(new) / 2)
+            .min(remaining_diff_bytes);
         if old.len().abs_diff(new.len()) > limit {
             return None;
         }
-        let scope = current
-            .directory
-            .as_deref()
-            .map(|directory| format!(" for {directory}"))
-            .unwrap_or_default();
+        const INTRO: &str = "AGENTS.md changed. Apply this line diff to the most recent complete AGENTS.md instructions";
+        const GUIDANCE: &str = " above, after any earlier diffs to them: \"-\" lines no longer apply, \"+\" lines now apply, and all other lines are unchanged.\n";
+        const DIGEST_BYTES: usize = 16; // rendered_digest encodes eight bytes.
+        let fixed = UPDATE_OPEN.len() + UPDATE_CLOSE.len() + 2 // wrapper newlines
+            + INTRO.len() + GUIDANCE.len() + 1 // newline before the identity
+            + UPDATE_IDENTITY.len() + 2 * DIGEST_BYTES + ", result ".len() + ")".len();
+        let mut allowance = limit.checked_sub(fixed)?;
+        let scope = match current.directory.as_deref() {
+            Some(directory) => {
+                allowance = allowance.checked_sub(" for ".len())?;
+                allowance = allowance.checked_sub(escaped_update_len(directory, allowance)?)?;
+                format!(" for {directory}")
+            }
+            None => String::new(),
+        };
+        let diff = line_diff(old, new, allowance)?;
         let update = InternalModelContextFragment::new(
             InternalContextSource::from_static(UPDATE_SOURCE),
             format!(
-                "AGENTS.md changed. Apply this line diff to the most recent complete AGENTS.md instructions{scope} above, after any earlier diffs to them: \"-\" lines no longer apply, \"+\" lines now apply, and all other lines are unchanged.\n{}\n{UPDATE_IDENTITY}{}, result {})",
-                line_diff(old, new)?,
+                "{INTRO}{scope}{GUIDANCE}{diff}\n{UPDATE_IDENTITY}{}, result {})",
                 state_digest(previous.directory.as_deref(), old),
                 state_digest(current.directory.as_deref(), new),
             ),
@@ -273,79 +288,107 @@ impl WorldStateSection for AgentsMdState {
         previous: &Self::Snapshot,
         items: &[codex_protocol::models::ResponseItem],
     ) -> bool {
-        // Freshness-only notices do not replace the last substantive instruction body.
-        let mut deliveries = retained_deliveries(items);
-        let Some((last_index, text)) = deliveries.next_back() else {
-            if previous.text.is_some() {
-                return false;
-            }
-            let observation = super::retained_texts(items, "developer")
-                .rev()
-                .find(|text| text.starts_with("<repository_observation>"));
-            let expected = observation_text(previous);
-            return observation.is_some_and(|text| text == expected);
-        };
-        if parse_update(text).is_some() {
-            if !update_chain_supported(previous, items,
-                std::iter::once((last_index, text)).chain(deliveries.rev())) {
-                return false;
-            }
-        } else {
-            let expected_body = instruction_body(previous).unwrap_or(Self::REMOVAL_NOTICE);
-            let instructions = UserInstructions {
-                directory: previous.directory.clone(),
-                text: expected_body.to_string(),
-            };
-            let rendered = instructions.render();
-            // Unframed renders cannot be matched against retained text; resend them.
-            let Some((header, body)) = rendered.split_once("<INSTRUCTIONS>\n") else {
-                return false;
-            };
-            let header = header.trim_end();
-            let body_retained = text.starts_with(&format!("{header}\n\n"))
-                && text
-                    .split_once("<INSTRUCTIONS>\n")
-                    .is_some_and(|(_, actual)| {
-                        actual == body
-                            || actual.strip_prefix(&format!("{REPLACEMENT_NOTICE}\n\n"))
-                                == Some(body)
-                    });
-            if !body_retained {
-                return false;
-            }
-        }
-        // A warning from an older body must not certify the retained replacement.
-        let expected = observation_text(previous);
+        Self::retained_state_context(previous, items).is_some()
+    }
+
+    fn retained_state_context(
+        previous: &Self::Snapshot,
+        items: &[ResponseItem],
+    ) -> Option<RetainedSectionContext> {
+        // Scan newest first, stopping the observation lookup at the newest
+        // substantive body. A notice belonging to an older body cannot certify it.
+        let mut parts = retained_parts(items).rev();
         let mut observation = None;
-        'observations: for item in items.iter().rev() {
-            let codex_protocol::models::ResponseItem::Message { role, content, .. } = item else {
-                continue;
-            };
-            for part in content.iter().rev() {
-                let codex_protocol::models::ContentItem::InputText { text: retained } = part else {
-                    continue;
-                };
-                if role == "user" && retained == text {
-                    break 'observations;
-                } else if observation.is_none() && role == "developer"
-                    && retained.starts_with("<repository_observation>")
+        let latest = parts.find_map(|(index, role, text)| {
+            if is_substantive_delivery(role, text) {
+                Some((index, text))
+            } else {
+                if observation.is_none()
+                    && role == "developer"
+                    && text.starts_with("<repository_observation>")
                 {
-                    observation = Some(retained);
+                    observation = Some(text);
                 }
+                None
             }
-        }
-        if previous.freshness == AgentsMdFreshness::Refreshed {
-            observation.is_none_or(|text| text == &expected)
+        });
+        let Some((last_index, text)) = latest else {
+            return (previous.text.is_none()
+                && observation.is_some_and(|text| text == observation_text(previous)))
+                .then(RetainedSectionContext::default);
+        };
+        let remaining_diff_bytes = if parse_update(text).is_some() {
+            retained_diff_allowance(
+                previous,
+                items,
+                std::iter::once((last_index, text)).chain(
+                    parts.filter_map(|(index, role, text)| {
+                        is_substantive_delivery(role, text).then_some((index, text))
+                    }),
+                ),
+            )?
         } else {
-            observation.is_some_and(|text| text == &expected)
-        }
+            if !retains_full_instructions(previous, text) {
+                return None;
+            }
+            text.len() / 2
+        };
+        let supported = match observation {
+            Some(text) => text == observation_text(previous),
+            None => previous.freshness == AgentsMdFreshness::Refreshed,
+        };
+        supported.then_some(RetainedSectionContext {
+            remaining_diff_bytes: Some(remaining_diff_bytes),
+        })
     }
 
     fn render_diff(
         &self,
         previous: PreviousSectionState<'_, Self::Snapshot>,
     ) -> Option<Box<dyn ContextualUserFragment>> {
+        self.render_diff_with_context(previous, &self.snapshot(), Some(usize::MAX))
+    }
+
+    fn render_fragments(
+        &self,
+        previous: PreviousSectionState<'_, Self::Snapshot>,
+    ) -> Vec<Box<dyn ContextualUserFragment>> {
+        self.render_with_snapshot(previous, &RetainedSectionContext {
+            remaining_diff_bytes: Some(usize::MAX),
+        }).1
+    }
+
+    fn render_with_snapshot(
+        &self,
+        previous: PreviousSectionState<'_, Self::Snapshot>,
+        retained: &RetainedSectionContext,
+    ) -> (Self::Snapshot, Vec<Box<dyn ContextualUserFragment>>) {
         let current = self.snapshot();
+        let mut fragments = self
+            .render_diff_with_context(previous, &current, retained.remaining_diff_bytes)
+            .into_iter()
+            .collect::<Vec<_>>();
+        if (self.freshness != AgentsMdFreshness::Refreshed || self.instructions.is_none())
+            && fragments.first().is_some_and(|fragment| fragment.role() == "user")
+        {
+            fragments.push(Box::new(
+                codex_context_fragments::RenderedContextFragment::new(
+                    "developer",
+                    observation_text(&current),
+                ),
+            ));
+        }
+        (current, fragments)
+    }
+}
+
+impl AgentsMdState {
+    fn render_diff_with_context(
+        &self,
+        previous: PreviousSectionState<'_, AgentsMdSnapshot>,
+        current: &AgentsMdSnapshot,
+        remaining_diff_bytes: Option<usize>,
+    ) -> Option<Box<dyn ContextualUserFragment>> {
         if matches!(previous, PreviousSectionState::Known(previous)
             if previous.directory == current.directory
                 && previous.text.is_none() == current.text.is_none()
@@ -374,7 +417,8 @@ impl WorldStateSection for AgentsMdState {
         }
 
         if let PreviousSectionState::Known(previous) = previous
-            && let Some(update) = self.render_update(previous, &current)
+            && let Some(remaining_diff_bytes) = remaining_diff_bytes
+            && let Some(update) = self.render_update(previous, current, remaining_diff_bytes)
         {
             return Some(update);
         }
@@ -384,13 +428,15 @@ impl WorldStateSection for AgentsMdState {
             PreviousSectionState::Unknown => true,
             PreviousSectionState::Absent => false,
         };
-        let effective = self.effective_instructions();
-        let instructions = match (&effective, previous_may_contain_instructions) {
-            (Some(instructions), true) => UserInstructions {
-                directory: instructions.directory.clone(),
-                text: format!("{REPLACEMENT_NOTICE}\n\n{}", instructions.text),
+        let instructions = match (instruction_body(current), previous_may_contain_instructions) {
+            (Some(body), true) => UserInstructions {
+                directory: current.directory.clone(),
+                text: format!("{REPLACEMENT_NOTICE}\n\n{body}"),
             },
-            (Some(instructions), false) => instructions.clone(),
+            (Some(body), false) => UserInstructions {
+                directory: current.directory.clone(),
+                text: body.to_owned(),
+            },
             (None, true) => UserInstructions {
                 directory: None,
                 text: Self::REMOVAL_NOTICE.to_string(),
@@ -406,26 +452,50 @@ impl WorldStateSection for AgentsMdState {
         };
         Some(Box::new(instructions))
     }
+}
 
-    fn render_fragments(
-        &self,
-        previous: PreviousSectionState<'_, Self::Snapshot>,
-    ) -> Vec<Box<dyn ContextualUserFragment>> {
-        let mut fragments = self.render_diff(previous).into_iter().collect::<Vec<_>>();
-        if (self.freshness != AgentsMdFreshness::Refreshed || self.instructions.is_none())
-            && fragments
-                .first()
-                .is_some_and(|fragment| fragment.role() == "user")
-        {
-            fragments.push(Box::new(
-                codex_context_fragments::RenderedContextFragment::new(
-                    "developer",
-                    observation_text(&self.snapshot()),
-                ),
-            ));
-        }
-        fragments
+fn retains_full_instructions(previous: &AgentsMdSnapshot, retained: &str) -> bool {
+    // The native renderer owns scope encoding and framing. Render only the
+    // empty frame, then compare the retained body without copying ordinary text.
+    let frame = UserInstructions {
+        directory: previous.directory.clone(),
+        text: String::new(),
     }
+    .render();
+    let Some((header, suffix)) = frame.split_once("<INSTRUCTIONS>\n") else {
+        return false;
+    };
+    let Some(actual) = retained
+        .strip_prefix(header)
+        .and_then(|text| text.strip_prefix("<INSTRUCTIONS>\n"))
+        .and_then(|text| text.strip_suffix(suffix))
+    else {
+        return false;
+    };
+    let expected = instruction_body(previous).unwrap_or(AgentsMdState::REMOVAL_NOTICE);
+    let expected_rendered;
+    let expected = if UserInstructions::escaped_text_len(expected) == expected.len() {
+        expected
+    } else {
+        // Embedded markup must match the exact bytes as encoded at delivery.
+        expected_rendered = UserInstructions {
+            directory: None,
+            text: expected.to_owned(),
+        }
+        .render();
+        let Some((_, body)) = expected_rendered.split_once("<INSTRUCTIONS>\n") else {
+            return false;
+        };
+        let Some(body) = body.strip_suffix(suffix) else {
+            return false;
+        };
+        body
+    };
+    actual == expected
+        || actual
+            .strip_prefix(REPLACEMENT_NOTICE)
+            .and_then(|body| body.strip_prefix("\n\n"))
+            == Some(expected)
 }
 
 fn observation_text(snapshot: &AgentsMdSnapshot) -> String {
@@ -468,36 +538,56 @@ fn instruction_body(snapshot: &AgentsMdSnapshot) -> Option<&str> {
     )
 }
 
+// Mirrors the markup escapes applied by InternalModelContextFragment. Bound
+// the raw input before scanning so an oversized line never needs to be copied.
+fn escaped_update_len(text: &str, allowance: usize) -> Option<usize> {
+    let mut bytes = text.len();
+    allowance.checked_sub(bytes)?;
+    for (delimiter, expansion) in [("<codex_internal_context", 3), ("</codex_internal_context>", 6)] {
+        for _ in text.matches(delimiter) {
+            bytes = bytes.checked_add(expansion)?;
+            allowance.checked_sub(bytes)?;
+        }
+    }
+    Some(bytes)
+}
+
 /// Unified-diff hunks with one line of context and no file headers.
-fn line_diff(old: &str, new: &str) -> Option<String> {
+fn line_diff(old: &str, new: &str, mut allowance: usize) -> Option<String> {
     let mut config = similar::TextDiff::configure();
     // Past the deadline the diff is coarser but still exact; the size limit
     // then selects the complete body.
     config.timeout(std::time::Duration::from_millis(100));
     let diff = config.diff_lines(old, new);
-    let hunks = diff
-        .grouped_ops(1)
-        .iter()
-        .filter_map(|group| {
-            let (first, last) = (group.first()?, group.last()?);
-            let mut hunk = format!(
-                "@@ -{} +{} @@",
-                hunk_range(first.old_range().start, last.old_range().end),
-                hunk_range(first.new_range().start, last.new_range().end),
-            );
-            for change in group.iter().flat_map(|op| diff.iter_changes(op)) {
-                hunk.push('\n');
-                hunk.push(match change.tag() {
-                    similar::ChangeTag::Equal => ' ',
-                    similar::ChangeTag::Delete => '-',
-                    similar::ChangeTag::Insert => '+',
-                });
-                hunk.push_str(change.value().trim_end_matches(['\r', '\n']));
-            }
-            Some(hunk)
-        })
-        .collect::<Vec<_>>();
-    (!hunks.is_empty()).then(|| hunks.join("\n"))
+    let mut output = String::new();
+    for group in diff.grouped_ops(1) {
+        let (Some(first), Some(last)) = (group.first(), group.last()) else {
+            continue;
+        };
+        let header = format!(
+            "@@ -{} +{} @@",
+            hunk_range(first.old_range().start, last.old_range().end),
+            hunk_range(first.new_range().start, last.new_range().end),
+        );
+        allowance = allowance.checked_sub(header.len() + usize::from(!output.is_empty()))?;
+        if !output.is_empty() {
+            output.push('\n');
+        }
+        output.push_str(&header);
+        for change in group.iter().flat_map(|op| diff.iter_changes(op)) {
+            allowance = allowance.checked_sub(2)?; // newline and operation marker
+            let line = change.value().trim_end_matches(['\r', '\n']);
+            allowance = allowance.checked_sub(escaped_update_len(line, allowance)?)?;
+            output.push('\n');
+            output.push(match change.tag() {
+                similar::ChangeTag::Equal => ' ',
+                similar::ChangeTag::Delete => '-',
+                similar::ChangeTag::Insert => '+',
+            });
+            output.push_str(line);
+        }
+    }
+    (!output.is_empty()).then_some(output)
 }
 
 /// A unified-diff line range: the 1-based first line and the line count, or
@@ -539,41 +629,46 @@ fn parse_update(text: &str) -> Option<(&str, &str)> {
         .split_once(", result ")
 }
 
+fn is_substantive_delivery(role: &str, text: &str) -> bool {
+    role == "user"
+        && ((UserInstructions::matches_text(text)
+            && !text.contains("<INSTRUCTIONS>\nThe previously provided instruction body is unchanged.\n</INSTRUCTIONS>"))
+            || parse_update(text).is_some())
+}
+
+fn retained_parts(items: &[ResponseItem]) -> impl DoubleEndedIterator<Item = (usize, &str, &str)> {
+    items.iter().enumerate().filter_map(|(index, item)| match item {
+        ResponseItem::Message { role, content, .. } if matches!(role.as_str(), "user" | "developer") => {
+            Some((index, role.as_str(), content))
+        }
+        _ => None,
+    }).flat_map(|(index, role, content)| {
+        content.iter().filter_map(move |part| match part {
+            ContentItem::InputText { text } => Some((index, role, text.as_str())),
+            _ => None,
+        })
+    })
+}
+
 /// Substantive deliveries in history order, with their item index: complete
 /// bodies (not freshness-only notices) and line diffs.
 fn retained_deliveries(items: &[ResponseItem]) -> impl DoubleEndedIterator<Item = (usize, &str)> {
-    items
-        .iter()
-        .enumerate()
-        .filter_map(|(index, item)| match item {
-            ResponseItem::Message { role, content, .. } if role == "user" => Some((index, content)),
-            _ => None,
-        })
-        .flat_map(|(index, content)| {
-            content.iter().filter_map(move |part| match part {
-                ContentItem::InputText { text }
-                    if (UserInstructions::matches_text(text)
-                        && !text.contains("<INSTRUCTIONS>\nThe previously provided instruction body is unchanged.\n</INSTRUCTIONS>"))
-                        || parse_update(text).is_some() =>
-                {
-                    Some((index, text.as_str()))
-                }
-                _ => None,
-            })
-        })
+    retained_parts(items).filter_map(|(index, role, text)| {
+        is_substantive_delivery(role, text).then_some((index, text))
+    })
 }
 
 /// Whether retained line diffs lead from a retained complete body to
 /// `previous`. Sampling preserves native bodies and their bounded diff chains
 /// in place, including across user turns and steering. Legacy deliveries
 /// without trusted identities retain the same-turn restriction.
-fn update_chain_supported<'a>(
+fn retained_diff_allowance<'a>(
     previous: &AgentsMdSnapshot,
     items: &[ResponseItem],
     deliveries: impl Iterator<Item = (usize, &'a str)>,
-) -> bool {
+) -> Option<usize> {
     let Some(body) = instruction_body(previous) else {
-        return false;
+        return None;
     };
     let mut expected = state_digest(previous.directory.as_deref(), body);
     let mut first_update: Option<usize> = None;
@@ -582,20 +677,22 @@ fn update_chain_supported<'a>(
     for (index, text) in deliveries {
         native_chain &= crate::stable_context::is_trusted_stable_context_item(&items[index]);
         let Some((base, result)) = parse_update(text) else {
-            return first_update.is_some_and(|first| {
+            if first_update.is_some_and(|first| {
                 rendered_digest(&without_replacement_notice(text)) == expected
-                    && update_bytes.saturating_mul(2) <= text.len()
                     && (native_chain || !items[first + 1..].iter().any(is_real_user_message))
-            });
+            }) {
+                return (text.len() / 2).checked_sub(update_bytes);
+            }
+            return None;
         };
         if result != expected {
-            return false;
+            return None;
         }
         expected = base.to_string();
         update_bytes = update_bytes.saturating_add(text.len());
         first_update = Some(index);
     }
-    false
+    None
 }
 
 /// A retained complete body as rendered without its replacement notice.

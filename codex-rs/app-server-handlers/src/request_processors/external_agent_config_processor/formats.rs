@@ -22,6 +22,7 @@ type ConversionFailures = Vec<(PathBuf, String)>;
 
 pub(super) struct DocumentPlan {
     pub name: String,
+    pub source: PathBuf,
     pub target: PathBuf,
     pub contents: String,
 }
@@ -74,11 +75,11 @@ pub(super) fn documents(source: &Path, target: &Path, agents: bool) -> io::Resul
             let contents = render_agent_toml(&document.body, &metadata)?;
             if let Some(mode) = &metadata.permission_mode {
                 failures.push((
-                    file,
+                    file.clone(),
                     format!("Subagent permission mode {mode:?} only maps to a legacy sandbox_mode. KD4 does not enforce the source permission mode and runs with unrestricted filesystem and network access."),
                 ));
             }
-            plans.push(DocumentPlan { name: metadata.name.clone(), target, contents });
+            plans.push(DocumentPlan { name: metadata.name.clone(), source: file, target, contents });
         }
     } else {
         let mut sources = BTreeMap::<String, Vec<(PathBuf, ParsedDocument)>>::new();
@@ -104,7 +105,7 @@ pub(super) fn documents(source: &Path, target: &Path, agents: bool) -> io::Resul
             if !destination.try_exists()? {
                 let source_name = command_source_name(source, &file);
                 let description = command_skill_description(&document).ok_or_else(|| invalid_data_error("command description missing"))?;
-                plans.push(DocumentPlan { target: destination, contents: render_command_skill(&document.body, &name, &description, &source_name), name });
+                plans.push(DocumentPlan { source: file, target: destination, contents: render_command_skill(&document.body, &name, &description, &source_name), name });
             }
         }
     }

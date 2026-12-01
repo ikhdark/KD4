@@ -1,20 +1,23 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use std::time::Instant;
 
 use codex_async_utils::CancelErr;
 use codex_async_utils::OrCancelExt;
 use codex_exec_server::ExecOutputStream as ServerExecOutputStream;
 use codex_exec_server::ExecParams;
 use codex_exec_server::ExecProcess;
+use codex_exec_server::ProcessOutputChunk;
+use codex_exec_server::ReadResponse;
 use futures::future::BoxFuture;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::error;
 use tracing::warn;
 use uuid::Uuid;
 
 use crate::exec::ExecCapturePolicy;
+use crate::exec::ExecExpiration;
 use crate::exec::StdoutStream;
 use crate::exec::execute_exec_request;
 use crate::exec_env::exec_env_policy_from_shell_policy;
@@ -25,13 +28,19 @@ use crate::session::TurnInput;
 use crate::session::turn_context::TurnContext;
 use crate::shell::Shell;
 use crate::state::TaskKind;
+use crate::tools::command_output_artifact::RawOutputArtifact;
+use crate::tools::command_output_artifact::capture::RawOutputArtifactTask;
 use crate::tools::format_exec_output_str;
+use crate::tools::project_exec_output_text;
+use crate::unified_exec::UNIFIED_EXEC_OUTPUT_MAX_BYTES;
+use crate::unified_exec::head_tail_buffer::HeadTailBuffer;
 
 use crate::tools::runtimes::maybe_wrap_shell_lc_with_snapshot_file;
 use crate::user_shell_command::user_shell_command_record_item_from_formatted_output;
 use codex_protocol::exec_output::ExecToolCallOutput;
 use codex_protocol::exec_output::StreamOutput;
 use codex_protocol::items::CommandExecutionItem;
+use codex_protocol::items::CommandExecutionOutputMetadata;
 use codex_protocol::items::CommandExecutionStatus;
 use codex_protocol::items::TurnItem;
 use codex_protocol::protocol::ErrorEvent;
@@ -210,6 +219,7 @@ pub(crate) async fn execute_user_shell_command(
         .await;
 
     let standalone_work_guard = turn_context.turn_timing_state.begin_standalone_work();
+    let exec_started_at = Instant::now();
     let exec_result = if turn_environment.environment.is_remote() {
         execute_remote_user_shell_command(
             &session,
@@ -219,6 +229,7 @@ pub(crate) async fn execute_user_shell_command(
             display_command.clone(),
             &call_id,
             &cancellation_token,
+            exec_started_at,
         )
         .await
     } else {
@@ -230,8 +241,14 @@ pub(crate) async fn execute_user_shell_command(
             &display_command,
             &call_id,
             &cancellation_token,
+            exec_started_at + Duration::from_millis(USER_SHELL_TIMEOUT_MS),
         )
         .await
+        .map(|output| UserShellOutput {
+            output,
+            remote_projection: None,
+            cancelled: false,
+        })
     };
     drop(standalone_work_guard);
 
@@ -276,15 +293,43 @@ pub(crate) async fn execute_user_shell_command(
                 )
                 .await;
         }
-        Ok(output) => {
-            let formatted_output =
-                format_exec_output_str(&output, turn_context.model_info.truncation_policy.into());
+        Ok(UserShellOutput {
+            output,
+            remote_projection,
+            cancelled,
+        }) => {
+            let (formatted_output, output_metadata) = match remote_projection {
+                Some((formatted_output, metadata)) => (formatted_output, Some(metadata)),
+                None => (
+                    format_exec_output_str(
+                        &output,
+                        turn_context.model_info.truncation_policy.into(),
+                    ),
+                    None,
+                ),
+            };
+            let persist = || {
+                persist_user_shell_output(
+                    &session,
+                    turn_context.as_ref(),
+                    &raw_command,
+                    output.exit_code,
+                    output.duration,
+                    formatted_output.clone(),
+                    mode,
+                )
+            };
+            if cancelled {
+                // Publish the model record before cancellation can interrupt
+                // live completion delivery, as for cancellation before startup.
+                persist().await;
+            }
             session
                 .emit_turn_item_completed(
                     turn_context.as_ref(),
                     TurnItem::CommandExecution(CommandExecutionItem {
                         environment: Some(turn_environment.provenance()),
-                        output_metadata: None,
+                        output_metadata,
                         id: call_id.clone(),
                         process_id: None,
                         parent_call_id: None,
@@ -311,27 +356,31 @@ pub(crate) async fn execute_user_shell_command(
                 )
                 .await;
 
-            persist_user_shell_output(
-                &session,
-                turn_context.as_ref(),
-                &raw_command,
-                output.exit_code,
-                output.duration,
-                formatted_output,
-                mode,
-            )
-            .await;
+            if !cancelled {
+                persist().await;
+            }
         }
-        Err(UserShellExecError::Failed(err)) => {
-            error!("user shell command failed: {err}");
-            let message = format!("execution error: {err}");
+        Err(failure) => {
+            let timed_out = matches!(failure, UserShellExecError::TimedOut);
+            let message = match failure {
+                UserShellExecError::TimedOut => "command timed out before starting".to_string(),
+                UserShellExecError::Failed(err) => {
+                    error!("user shell command failed: {err}");
+                    format!("execution error: {err}")
+                }
+                UserShellExecError::Cancelled => unreachable!("cancellation is handled above"),
+            };
             let exec_output = ExecToolCallOutput {
                 exit_code: -1,
                 stdout: StreamOutput::new(String::new()),
                 stderr: StreamOutput::new(message.clone()),
                 aggregated_output: StreamOutput::new(message.clone()),
-                duration: Duration::ZERO,
-                timed_out: false,
+                duration: if timed_out {
+                    exec_started_at.elapsed()
+                } else {
+                    Duration::ZERO
+                },
+                timed_out,
             };
             let formatted_output = format_exec_output_str(
                 &exec_output,
@@ -381,7 +430,29 @@ pub(crate) async fn execute_user_shell_command(
 #[derive(Debug)]
 enum UserShellExecError {
     Cancelled,
+    TimedOut,
     Failed(String),
+}
+
+struct UserShellOutput {
+    output: ExecToolCallOutput,
+    remote_projection: Option<(String, CommandExecutionOutputMetadata)>,
+    cancelled: bool,
+}
+
+impl UserShellExecError {
+    async fn await_stage<T>(
+        stage: impl std::future::Future<Output = T>,
+        cancellation_token: &CancellationToken,
+        deadline: Instant,
+    ) -> Result<T, Self> {
+        tokio::select! {
+            biased;
+            _ = cancellation_token.cancelled() => Err(Self::Cancelled),
+            _ = tokio::time::sleep_until(deadline) => Err(Self::TimedOut),
+            result = stage => Ok(result),
+        }
+    }
 }
 
 async fn execute_local_user_shell_command(
@@ -392,15 +463,19 @@ async fn execute_local_user_shell_command(
     display_command: &[String],
     call_id: &str,
     cancellation_token: &CancellationToken,
+    deadline: Instant,
 ) -> Result<ExecToolCallOutput, UserShellExecError> {
     let cwd = turn_environment.cwd().to_abs_path().map_err(|_| {
         UserShellExecError::Failed(
             "shell working directory is not native to the Codex host".to_string(),
         )
     })?;
-    let shell_snapshot_location = turn_environment
-        .shell_snapshot_for_config(turn_environment.cwd(), &turn_context.config)
-        .await;
+    let shell_snapshot_location = UserShellExecError::await_stage(
+        turn_environment.shell_snapshot_for_config(turn_environment.cwd(), &turn_context.config),
+        cancellation_token,
+        deadline,
+    )
+    .await?;
     let mut exec_env_map = create_env(
         &turn_context.config.permissions.shell_environment_policy,
         Some(session.thread_id),
@@ -417,6 +492,10 @@ async fn execute_local_user_shell_command(
         &mut exec_env_map,
     );
     let permission_profile = PermissionProfile::Disabled;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(UserShellExecError::TimedOut);
+    }
     let exec_env = ExecRequest {
         command: exec_command,
         codex_home: turn_context.config.codex_home.clone(),
@@ -425,7 +504,7 @@ async fn execute_local_user_shell_command(
         exec_server_env_config: None,
         // `/shell` is the explicit full-access escape hatch, so it must not
         // inherit a managed proxy from the surrounding session or turn.
-        expiration: USER_SHELL_TIMEOUT_MS.into(),
+        expiration: ExecExpiration::Timeout(remaining),
         capture_policy: ExecCapturePolicy::ShellTool,
         sandbox: SandboxType::None,
         windows_sandbox_policy_cwd: cwd.clone().into(),
@@ -466,12 +545,17 @@ async fn execute_remote_user_shell_command(
     display_command: Vec<String>,
     call_id: &str,
     cancellation_token: &CancellationToken,
-) -> Result<ExecToolCallOutput, UserShellExecError> {
+    started_at: Instant,
+) -> Result<UserShellOutput, UserShellExecError> {
+    let deadline = started_at + Duration::from_millis(USER_SHELL_TIMEOUT_MS);
     let policy = &turn_context.config.permissions.shell_environment_policy;
     let env_policy = exec_env_policy_from_shell_policy(policy);
-    let shell_snapshot = turn_environment
-        .shell_snapshot_for_config(turn_environment.cwd(), &turn_context.config)
-        .await;
+    let shell_snapshot = UserShellExecError::await_stage(
+        turn_environment.shell_snapshot_for_config(turn_environment.cwd(), &turn_context.config),
+        cancellation_token,
+        deadline,
+    )
+    .await?;
     let mut env = policy.r#set.clone();
     env.insert(
         CODEX_THREAD_ID_ENV_VAR.to_string(),
@@ -504,36 +588,45 @@ async fn execute_remote_user_shell_command(
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
     // The session owns startup even if the caller is cancelled before a handle
     // arrives. A late process is then terminated by the same cleanup guard.
-    session.terminal_tasks.spawn(async move {
-        let started = exec_backend
-            .start(params)
-            .await
-            .map(|started| RemoteShellCleanup::new(cleanup_tasks, started.process));
-        let _ = started_tx.send(started);
-    });
-    let cleanup = match started_rx.or_cancel(cancellation_token).await {
-        Err(CancelErr::Cancelled) => return Err(UserShellExecError::Cancelled),
-        Ok(Err(err)) => return Err(UserShellExecError::Failed(format!("{err:?}"))),
-        Ok(Ok(Err(err))) => return Err(UserShellExecError::Failed(format!("{err:?}"))),
-        Ok(Ok(Ok(cleanup))) => cleanup,
-    };
+    let cleanup = UserShellExecError::await_stage(
+        async {
+            session.terminal_tasks.spawn(async move {
+                let started = exec_backend
+                    .start(params)
+                    .await
+                    .map(|started| RemoteShellCleanup::new(cleanup_tasks, started.process));
+                let _ = started_tx.send(started);
+            });
+            started_rx.await
+        },
+        cancellation_token,
+        deadline,
+    )
+    .await?
+    .map_err(|err| UserShellExecError::Failed(format!("{err:?}")))?
+    .map_err(|err| UserShellExecError::Failed(format!("{err:?}")))?;
     // `RemoteShellCleanup::new` always owns the started process until disarmed.
     let Some(process) = cleanup.process.as_ref().map(Arc::clone) else {
         return Err(UserShellExecError::Failed(
             "remote shell startup returned no process".to_string(),
         ));
     };
-    let collect =
-        collect_remote_user_shell_output(session, turn_context, Arc::clone(&process), call_id);
-    let result = tokio::select! {
-        result = collect => result,
-        _ = cancellation_token.cancelled() => Err(UserShellExecError::Cancelled),
-        _ = tokio::time::sleep(Duration::from_millis(USER_SHELL_TIMEOUT_MS)) => {
-            Err(UserShellExecError::Failed("command timed out".to_string()))
-        }
-    };
+    let mut capture = RemoteShellCapture::default();
+    let result = UserShellExecError::await_stage(
+        collect_remote_user_shell_output(session, turn_context, &*process, call_id, &mut capture),
+        cancellation_token,
+        deadline,
+    )
+    .await
+    .and_then(std::convert::identity);
+    let duration = started_at.elapsed();
     cleanup.disarm();
-    terminate_remote_process_after_error(&session.terminal_tasks, process, result).await
+    if result.is_err() {
+        terminate_remote_process_after_error(&session.terminal_tasks, process).await;
+    }
+    Ok(capture
+        .into_output(session, turn_context, duration, result.err())
+        .await)
 }
 
 struct RemoteShellCleanup {
@@ -566,12 +659,7 @@ impl Drop for RemoteShellCleanup {
 async fn terminate_remote_process_after_error(
     cleanup_tasks: &tokio_util::task::TaskTracker,
     process: Arc<dyn ExecProcess>,
-    result: Result<ExecToolCallOutput, UserShellExecError>,
-) -> Result<ExecToolCallOutput, UserShellExecError> {
-    if result.is_ok() {
-        return result;
-    }
-
+) {
     let (attempt_tx, attempt_rx) = tokio::sync::oneshot::channel();
     cleanup_tasks.spawn(async move {
         let attempt = tokio::time::timeout(Duration::from_secs(1), process.terminate()).await;
@@ -582,7 +670,6 @@ async fn terminate_remote_process_after_error(
         }
     });
     let _ = attempt_rx.await;
-    result
 }
 
 async fn retry_remote_user_shell_termination(process: Arc<dyn ExecProcess>) {
@@ -611,25 +698,233 @@ async fn retry_remote_user_shell_termination(process: Arc<dyn ExecProcess>) {
     }
 }
 
+struct RemoteShellLog {
+    state: Arc<tokio::sync::Mutex<RawOutputArtifact>>,
+    writer: Option<RawOutputArtifactTask>,
+}
+
+impl RemoteShellLog {
+    fn new(session: &Session, turn_context: &TurnContext) -> Self {
+        let state = Arc::new(tokio::sync::Mutex::new(RawOutputArtifact::pending(
+            turn_context.config.codex_home.as_path(),
+            &session.thread_id.to_string(),
+        )));
+        let writer =
+            RawOutputArtifactTask::spawn(Some(Arc::clone(&state)), CancellationToken::new());
+        Self { state, writer }
+    }
+
+    async fn write(&mut self, bytes: &[u8]) {
+        RawOutputArtifactTask::write_chunk_off_executor(&mut self.writer, bytes).await;
+    }
+
+    async fn finish(mut self, incomplete: bool) -> Option<(String, bool)> {
+        let mut writer = self.writer.take()?;
+        if incomplete {
+            writer.mark_output_gap();
+        }
+        writer.finish().await;
+        match &*self.state.lock().await {
+            RawOutputArtifact::Stored {
+                id,
+                truncated,
+                finalized: true,
+                ..
+            } => Some((id.to_string(), *truncated)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct RemoteShellCapture {
+    stdout: HeadTailBuffer,
+    stderr: HeadTailBuffer,
+    aggregated: HeadTailBuffer,
+    exit_code: Option<i32>,
+    process_exited: bool,
+    output_drained: bool,
+    stream_gaps: [bool; 2],
+    log: Option<RemoteShellLog>,
+}
+
+impl RemoteShellCapture {
+    async fn into_output(
+        mut self,
+        session: &Session,
+        turn_context: &TurnContext,
+        duration: Duration,
+        failure: Option<UserShellExecError>,
+    ) -> UserShellOutput {
+        let failure_cause = failure.as_ref().map(|failure| match failure {
+            UserShellExecError::Cancelled => "command aborted by user".to_string(),
+            UserShellExecError::TimedOut => "command timed out".to_string(),
+            UserShellExecError::Failed(err) => {
+                error!("user shell command failed: {err}");
+                format!("execution error: {err}")
+            }
+        });
+        let incomplete_notice = failure_cause
+            .as_ref()
+            .map(|cause| format!("[remote shell output is incomplete: {cause}]\n"));
+        let output_gap = self.stream_gaps.into_iter().any(|gap| gap);
+        let mut decoding_lossy = false;
+        let mut retained_stream = |buffer: &HeadTailBuffer, gap, notice: Option<&str>| {
+            let loss_notice = if gap {
+                b"\n[remote executor output was lost; retained output is incomplete]\n".as_slice()
+            } else {
+                &[]
+            };
+            let retained = buffer.to_bytes_with_loss_notice(loss_notice);
+            let projected = buffer.display_bytes(&retained);
+            let text = String::from_utf8_lossy(&projected);
+            decoding_lossy |= projected.as_ref() != retained.as_slice()
+                || matches!(text, std::borrow::Cow::Owned(_));
+            StreamOutput {
+                text: match notice {
+                    Some(notice) => format!("{notice}{text}"),
+                    None => text.into_owned(),
+                },
+                truncated_after_lines: None,
+                truncated: failure.is_some() || gap || buffer.omitted_bytes() > 0,
+            }
+        };
+        let output = ExecToolCallOutput {
+            // An observed exit code cannot turn an incomplete observation into
+            // a successful command. Preserve the existing failure sentinel.
+            exit_code: if failure.is_some() {
+                -1
+            } else {
+                self.exit_code.unwrap_or(-1)
+            },
+            stdout: retained_stream(&self.stdout, self.stream_gaps[0], None),
+            stderr: retained_stream(
+                &self.stderr,
+                self.stream_gaps[1],
+                incomplete_notice.as_deref(),
+            ),
+            aggregated_output: retained_stream(
+                &self.aggregated,
+                output_gap,
+                incomplete_notice.as_deref(),
+            ),
+            duration,
+            timed_out: matches!(failure, Some(UserShellExecError::TimedOut)),
+        };
+        let mut formatted =
+            project_exec_output_text(&output, turn_context.model_info.truncation_policy.into());
+        let incomplete = output_gap || !self.output_drained;
+        // Small commands need no artifact. If only the model projection was
+        // reduced, the bounded aggregate still owns all received bytes.
+        let retained_artifact = tokio::time::timeout(Duration::from_secs(1), async {
+            if self.log.is_none()
+                && formatted.reduced
+                && self.aggregated.omitted_bytes() == 0
+                && self.aggregated.retained_bytes() > 0
+            {
+                let mut log = RemoteShellLog::new(session, turn_context);
+                log.write(&self.aggregated.to_bytes_with_loss_notice(&[]))
+                    .await;
+                self.log = Some(log);
+            }
+            self.log.take()?.finish(incomplete).await
+        })
+        .await
+        .ok()
+        .flatten();
+        let raw_output_artifact_id = retained_artifact.map(|(id, incomplete)| {
+            let completeness = if incomplete { " Capture is incomplete." } else { "" };
+            formatted.text.push_str(&format!(
+                "\nRetained remote output: use read_tool_output with artifact_id `{id}`.{completeness}"
+            ));
+            id
+        });
+        let metadata = CommandExecutionOutputMetadata {
+            incarnation: None,
+            process_exited: self.process_exited,
+            output_drained: self.output_drained,
+            aggregated_output_is_exact: !output.aggregated_output.truncated && !decoding_lossy,
+            streams_are_exact: !output.stdout.truncated
+                && !output.stderr.truncated
+                && !decoding_lossy,
+            decoding_lossy,
+            display_reduced: formatted.reduced,
+            search_no_match: false,
+            failure_cause,
+            raw_output_artifact_id,
+        };
+        UserShellOutput {
+            output,
+            remote_projection: Some((formatted.text, metadata)),
+            cancelled: matches!(failure, Some(UserShellExecError::Cancelled)),
+        }
+    }
+}
+
+enum RemoteShellPageOutput<'a> {
+    Eviction,
+    CaptureGap(ExecOutputStream),
+    Chunk(&'a ProcessOutputChunk),
+}
+
+fn remote_shell_stream(stream: ServerExecOutputStream) -> ExecOutputStream {
+    match stream {
+        ServerExecOutputStream::Stdout | ServerExecOutputStream::Pty => ExecOutputStream::Stdout,
+        ServerExecOutputStream::Stderr => ExecOutputStream::Stderr,
+    }
+}
+
+fn remote_shell_page(
+    response: &ReadResponse,
+    after_seq: u64,
+) -> impl Iterator<Item = RemoteShellPageOutput<'_>> {
+    let gap = response.output_gap.as_ref();
+    let eviction = gap.is_some_and(|gap| {
+        // A legacy throughSeq was an eviction watermark, not a capture position.
+        gap.evicted_through_seq.unwrap_or_else(|| {
+            if gap.capture_incomplete.is_empty() {
+                gap.through_seq
+            } else {
+                0
+            }
+        }) > after_seq
+    });
+    let mut losses = gap
+        .into_iter()
+        .flat_map(|gap| &gap.capture_incomplete)
+        .peekable();
+    let mut chunks = response.chunks.iter().peekable();
+    eviction
+        .then_some(RemoteShellPageOutput::Eviction)
+        .into_iter()
+        .chain(std::iter::from_fn(move || {
+            // A typed capture loss can be between two retained chunks.
+            if let Some(loss) =
+                losses.next_if(|loss| chunks.peek().is_none_or(|chunk| loss.seq < chunk.seq))
+            {
+                return Some(RemoteShellPageOutput::CaptureGap(remote_shell_stream(
+                    loss.stream,
+                )));
+            }
+            chunks.next().map(RemoteShellPageOutput::Chunk)
+        }))
+}
+
 async fn collect_remote_user_shell_output(
     session: &Session,
     turn_context: &TurnContext,
-    process: Arc<dyn ExecProcess>,
+    process: &dyn ExecProcess,
     call_id: &str,
-) -> Result<ExecToolCallOutput, UserShellExecError> {
-    let started_at = Instant::now();
+    capture: &mut RemoteShellCapture,
+) -> Result<(), UserShellExecError> {
     let mut after_seq = None;
-    let mut stdout = crate::unified_exec::head_tail_buffer::HeadTailBuffer::default();
-    let mut stderr = crate::unified_exec::head_tail_buffer::HeadTailBuffer::default();
-    let mut aggregated = crate::unified_exec::head_tail_buffer::HeadTailBuffer::default();
-    let mut exit_code = None;
     let mut closed = false;
-    let mut output_gap = false;
     let mut pending_stdout_delta = Vec::new();
     let mut pending_stderr_delta = Vec::new();
+    let mut aggregate_last_stream = None;
 
     loop {
-        let response = process
+        let mut response = process
             .read(
                 after_seq,
                 Some(64 * 1024),
@@ -637,67 +932,171 @@ async fn collect_remote_user_shell_output(
             )
             .await
             .map_err(|err| UserShellExecError::Failed(format!("{err:?}")))?;
-        if let Some(failure) = response.failure {
+        let page_start = after_seq.unwrap_or(0);
+        capture.exit_code = response.exit_code.or(capture.exit_code);
+        capture.process_exited |= response.exited;
+        // Promote to the bounded raw-log owner only before the first capture
+        // omission. The current aggregate is still the exact received prefix.
+        let mut page_bytes = response.chunks.iter().map(|chunk| chunk.chunk.0.len());
+        let needs_log = capture.log.is_none()
+            && capture.aggregated.omitted_bytes() == 0
+            && page_bytes
+                .try_fold(capture.aggregated.retained_bytes(), |total, bytes| {
+                    total
+                        .checked_add(bytes)
+                        .filter(|size| *size <= UNIFIED_EXEC_OUTPUT_MAX_BYTES)
+                })
+                .is_none();
+        let prefix = needs_log.then(|| capture.aggregated.to_bytes_with_loss_notice(&[]));
+        // Retain the whole read page before awaiting possible log or UI I/O.
+        // Cancelling a blocked delivery must not discard bytes already read.
+        for output in remote_shell_page(&response, page_start) {
+            match output {
+                RemoteShellPageOutput::Eviction => {
+                    capture.stdout.record_output_seam();
+                    capture.stderr.record_output_seam();
+                    capture.aggregated.record_output_seam();
+                    capture.stream_gaps = [true; 2];
+                }
+                RemoteShellPageOutput::CaptureGap(stream) => {
+                    match stream {
+                        ExecOutputStream::Stdout => {
+                            capture.stdout.record_output_seam();
+                            capture.stream_gaps[0] = true;
+                        }
+                        ExecOutputStream::Stderr => {
+                            capture.stderr.record_output_seam();
+                            capture.stream_gaps[1] = true;
+                        }
+                    }
+                    if aggregate_last_stream.as_ref() == Some(&stream) {
+                        capture.aggregated.record_output_seam();
+                    }
+                }
+                RemoteShellPageOutput::Chunk(chunk) => {
+                    let bytes = &chunk.chunk.0;
+                    let stream = remote_shell_stream(chunk.stream);
+                    match stream {
+                        ExecOutputStream::Stdout => capture.stdout.push_chunk(bytes),
+                        ExecOutputStream::Stderr => capture.stderr.push_chunk(bytes),
+                    }
+                    capture.aggregated.push_chunk(bytes);
+                    if !bytes.is_empty() {
+                        aggregate_last_stream = Some(stream);
+                    }
+                }
+            }
+        }
+        if let Some(prefix) = prefix {
+            capture.log = Some(RemoteShellLog::new(session, turn_context));
+            if let Some(log) = &mut capture.log {
+                log.write(&prefix).await;
+            }
+        }
+        if let Some(log) = &mut capture.log {
+            for chunk in &response.chunks {
+                log.write(&chunk.chunk.0).await;
+            }
+        }
+        if let Some(failure) = response.failure.take() {
             return Err(UserShellExecError::Failed(failure));
         }
-        if response.output_gap.is_some() {
-            // Do not join a partial codepoint to unrelated bytes after a gap.
-            emit_remote_user_shell_delta(session, turn_context, call_id, ExecOutputStream::Stdout, &mut pending_stdout_delta, true).await;
-            emit_remote_user_shell_delta(session, turn_context, call_id, ExecOutputStream::Stderr, &mut pending_stderr_delta, true).await;
-            output_gap = true;
-        }
         let drained = response.chunks.is_empty();
-        for chunk in response.chunks {
-            after_seq = Some(chunk.seq);
-            let bytes = chunk.chunk.into_inner();
-            let stream = match chunk.stream {
-                ServerExecOutputStream::Stdout | ServerExecOutputStream::Pty => {
-                    stdout.push_chunk(&bytes);
-                    ExecOutputStream::Stdout
+        for output in remote_shell_page(&response, page_start) {
+            let (stream, bytes) = match output {
+                RemoteShellPageOutput::Eviction => {
+                    flush_remote_shell_gap(
+                        session,
+                        turn_context,
+                        call_id,
+                        ExecOutputStream::Stdout,
+                        &mut pending_stdout_delta,
+                    )
+                    .await;
+                    flush_remote_shell_gap(
+                        session,
+                        turn_context,
+                        call_id,
+                        ExecOutputStream::Stderr,
+                        &mut pending_stderr_delta,
+                    )
+                    .await;
+                    continue;
                 }
-                ServerExecOutputStream::Stderr => {
-                    stderr.push_chunk(&bytes);
-                    ExecOutputStream::Stderr
+                RemoteShellPageOutput::CaptureGap(stream) => (stream, None),
+                RemoteShellPageOutput::Chunk(chunk) => {
+                    after_seq = Some(chunk.seq);
+                    (
+                        remote_shell_stream(chunk.stream),
+                        Some(chunk.chunk.0.as_slice()),
+                    )
                 }
             };
-            aggregated.push_chunk(&bytes);
-            let pending = if matches!(stream, ExecOutputStream::Stderr) {
-                &mut pending_stderr_delta
+            let pending = match stream {
+                ExecOutputStream::Stdout => &mut pending_stdout_delta,
+                ExecOutputStream::Stderr => &mut pending_stderr_delta,
+            };
+            if let Some(bytes) = bytes {
+                pending.extend_from_slice(bytes);
+                emit_remote_user_shell_delta(
+                    session,
+                    turn_context,
+                    call_id,
+                    stream,
+                    pending,
+                    false,
+                )
+                .await;
             } else {
-                &mut pending_stdout_delta
-            };
-            pending.extend_from_slice(&bytes);
-            emit_remote_user_shell_delta(session, turn_context, call_id, stream, pending, false).await;
+                flush_remote_shell_gap(session, turn_context, call_id, stream, pending).await;
+            }
         }
         after_seq = response.next_seq.checked_sub(1).or(after_seq);
-        exit_code = response.exit_code.or(exit_code);
         closed = response.closed;
         // Process closure does not imply that this bounded read returned its
         // final page. Preserve the original caller's cancellation/deadline.
         if closed && drained {
-            emit_remote_user_shell_delta(session, turn_context, call_id, ExecOutputStream::Stdout, &mut pending_stdout_delta, true).await;
-            emit_remote_user_shell_delta(session, turn_context, call_id, ExecOutputStream::Stderr, &mut pending_stderr_delta, true).await;
-            let loss_notice = if output_gap {
-                b"\n[remote executor output was lost; retained output is incomplete]\n".as_slice()
-            } else {
-                &[]
-            };
-            let retained_stream =
-                |buffer: &crate::unified_exec::head_tail_buffer::HeadTailBuffer| StreamOutput {
-                    text: String::from_utf8_lossy(&buffer.to_bytes_with_loss_notice(loss_notice))
-                        .into_owned(),
-                    truncated_after_lines: None,
-                    truncated: output_gap || buffer.omitted_bytes() > 0,
-                };
-            return Ok(ExecToolCallOutput {
-                exit_code: exit_code.unwrap_or(-1),
-                stdout: retained_stream(&stdout),
-                stderr: retained_stream(&stderr),
-                aggregated_output: retained_stream(&aggregated),
-                duration: started_at.elapsed(),
-                timed_out: false,
-            });
+            capture.output_drained = true;
+            emit_remote_user_shell_delta(
+                session,
+                turn_context,
+                call_id,
+                ExecOutputStream::Stdout,
+                &mut pending_stdout_delta,
+                true,
+            )
+            .await;
+            emit_remote_user_shell_delta(
+                session,
+                turn_context,
+                call_id,
+                ExecOutputStream::Stderr,
+                &mut pending_stderr_delta,
+                true,
+            )
+            .await;
+            return Ok(());
         }
+    }
+}
+
+async fn flush_remote_shell_gap(
+    session: &Session,
+    turn_context: &TurnContext,
+    call_id: &str,
+    stream: ExecOutputStream,
+    pending: &mut Vec<u8>,
+) {
+    if !pending.is_empty() {
+        let tail = std::mem::take(pending);
+        send_remote_user_shell_delta(
+            session,
+            turn_context,
+            call_id,
+            stream,
+            String::from_utf8_lossy(&tail).as_bytes(),
+        )
+        .await;
     }
 }
 
@@ -711,14 +1110,33 @@ async fn emit_remote_user_shell_delta(
 ) {
     let mut remaining = pending.as_slice();
     while let Some(prefix) = crate::unified_exec::head_tail_buffer::split_valid_utf8_prefix_with_max(
-        &mut remaining, 64 * 1024, flush_incomplete,
+        &mut remaining,
+        64 * 1024,
+        flush_incomplete,
     ) {
-        session.send_event(turn_context, EventMsg::ExecCommandOutputDelta(ExecCommandOutputDeltaEvent {
-            call_id: call_id.to_string(), stream: stream.clone(), chunk: prefix.to_vec(),
-        })).await;
+        send_remote_user_shell_delta(session, turn_context, call_id, stream.clone(), prefix).await;
     }
     let consumed = pending.len() - remaining.len();
     pending.drain(..consumed);
+}
+
+async fn send_remote_user_shell_delta(
+    session: &Session,
+    turn_context: &TurnContext,
+    call_id: &str,
+    stream: ExecOutputStream,
+    bytes: &[u8],
+) {
+    session
+        .send_event(
+            turn_context,
+            EventMsg::ExecCommandOutputDelta(ExecCommandOutputDeltaEvent {
+                call_id: call_id.to_string(),
+                stream,
+                chunk: bytes.to_vec(),
+            }),
+        )
+        .await;
 }
 
 async fn send_user_shell_error(session: &Session, turn_context: &TurnContext, message: &str) {

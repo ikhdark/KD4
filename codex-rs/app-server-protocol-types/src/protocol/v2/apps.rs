@@ -8,18 +8,20 @@ use ts_rs::TS;
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
-/// List available apps/connectors.
+/// List available apps/connectors with catalog presentation metadata.
+/// For installed runtime availability without catalog metadata, use `app/installed`.
 pub struct AppsListParams {
     /// Opaque pagination cursor returned by a previous call.
     #[ts(optional = nullable)]
     pub cursor: Option<String>,
-    /// Optional page size; defaults to a reasonable server-side value.
+    /// Optional page size; defaults to all remaining apps. Zero is treated as 1.
     #[ts(optional = nullable)]
     pub limit: Option<u32>,
     /// Optional thread id used to evaluate app feature gating from that thread's config.
     #[ts(optional = nullable)]
     pub thread_id: Option<String>,
-    /// When true, bypass app caches and fetch the latest data from sources.
+    /// On the first page, bypass app caches and fetch the latest data from
+    /// sources. Ignored on cursor continuations; omit the cursor to refresh again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub force_refetch: bool,
 }
@@ -177,6 +179,7 @@ fn non_empty_category(category: Option<&str>) -> Option<String> {
 pub struct AppsReadParams {
     /// App ids to read. The server accepts at most 100 ids and deduplicates repeated ids while
     /// preserving their first-request order.
+    #[schemars(length(max = 100))]
     pub app_ids: Vec<String>,
     /// When true, include display-only public tool summaries in the returned metadata.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -258,7 +261,10 @@ pub struct AppsListResponse {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
-/// Notification emitted when the app list changes.
+/// Advisory snapshot of the global app catalog, not a page or delta.
+/// Thread-scoped lists do not emit this notification. Loading may emit
+/// intermediate snapshots, so omission alone does not establish removal.
+/// Use a completed `app/list` result to reconcile removals.
 pub struct AppListUpdatedNotification {
     pub data: Vec<AppInfo>,
 }

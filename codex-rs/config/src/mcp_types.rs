@@ -237,6 +237,8 @@ impl McpServerConfig {
 /// Raw MCP config shape used for deserialization and supported-field JSON
 /// Schema generation.
 ///
+/// Individual config layers may inherit their transport from another layer, so
+/// the raw schema leaves transport selection to conversion of the effective config.
 /// Fields that are accepted only to produce targeted validation errors should
 /// be skipped in the generated schema.
 ///
@@ -272,11 +274,12 @@ pub struct RawMcpServerConfig {
     #[serde(default)]
     pub auth: Option<McpServerAuth>,
     #[serde(default)]
+    #[schemars(range(min = 0))]
     pub startup_timeout_sec: Option<f64>,
     #[serde(default)]
     pub startup_timeout_ms: Option<u64>,
     #[serde(default, with = "option_duration_secs")]
-    #[schemars(with = "Option<f64>")]
+    #[schemars(with = "Option<f64>", range(min = 0))]
     pub tool_timeout_sec: Option<Duration>,
     #[serde(default)]
     pub enabled: Option<bool>,
@@ -352,7 +355,9 @@ impl TryFrom<RawMcpServerConfig> for McpServerConfig {
         }
 
         let transport = if let Some(command) = command {
-            throw_if_set("stdio", "url", url.as_ref())?;
+            if url.is_some() {
+                return Err("MCP server transport cannot set both `command` and `url`".to_string());
+            }
             throw_if_set(
                 "stdio",
                 "bearer_token_env_var",
@@ -388,7 +393,7 @@ impl TryFrom<RawMcpServerConfig> for McpServerConfig {
                 env_http_headers,
             }
         } else {
-            return Err("invalid transport".to_string());
+            return Err("MCP server transport requires either `command` or `url`".to_string());
         };
 
         let environment_id =

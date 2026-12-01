@@ -88,8 +88,13 @@ impl AppsRequestProcessor {
     pub(crate) async fn apps_list(
         &self,
         request_id: &ConnectionRequestId,
-        params: AppsListParams,
+        mut params: AppsListParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        // Some clients carry the initial refresh flag across the entire scan.
+        // Only the initial request may bypass the caches.
+        if params.cursor.is_some() {
+            params.force_refetch = false;
+        }
         self.apps_list_inner(request_id, params)
             .await
             .map(|response| response.map(Into::into))
@@ -339,7 +344,7 @@ impl AppsRequestProcessor {
             .send_result(request_id, result.map(|(response, _)| response))
             .await;
 
-        if should_retry && !retry_params.force_refetch {
+        if should_retry && retry_params.cursor.is_none() && !retry_params.force_refetch {
             let mut retry_params = retry_params;
             retry_params.force_refetch = true;
             if let Err(err) = Self::apps_list_response(

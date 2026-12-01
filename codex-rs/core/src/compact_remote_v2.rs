@@ -680,30 +680,7 @@ async fn prepare_v2_retained_input_source(
     prompt_input: &[ResponseItem],
     untrimmed_items: &[ResponseItem],
 ) -> CodexResult<crate::compact::TaskInputCheckpoint> {
-    let mut retained = crate::compact::build_task_input_checkpoint_with_details(prompt_input);
-    crate::compact::bound_compaction_tool_outputs(sess, &mut retained.items).await?;
-    let omission_receipt_ids =
-        crate::compact::new_omission_receipt_ids(&retained.items, prompt_input);
-    let needs_source_recovery = retained.needs_source_recovery();
-    if let Some(text) = crate::compact::persist_task_compaction_text_recovery(
-        sess,
-        prompt_input,
-        untrimmed_items,
-        needs_source_recovery,
-        std::mem::take(&mut retained.overflow_omissions),
-    )
-    .await?
-    {
-        crate::compact::bind_omission_receipts_to_recovery(
-            &mut retained.items,
-            &text,
-            &omission_receipt_ids,
-        );
-        retained
-            .items
-            .push(crate::compact::compaction_context_message(text));
-    }
-    Ok(retained)
+    crate::compact::prepare_remote_task_input_checkpoint(sess, prompt_input, untrimmed_items).await
 }
 
 fn persisted_v2_compacted_item(replacement_history: Vec<ResponseItem>) -> CompactedItem {

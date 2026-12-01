@@ -259,30 +259,41 @@ fn canonical_repository_root(repo_root: &Path) -> Result<PathBuf, CapabilityPoli
     })
 }
 
-/// This turn's capability refusals. A refusal leaves the turn running, so the
-/// terminal boundary must still say whether permitted work could have replaced the
-/// refused operation. The host records what it observed and never reads intent from prose.
+/// Turn-local capability refusals are diagnostic evidence, not evidence that
+/// the refused operation was an assignment requirement.
 #[derive(Default)]
-pub(crate) struct CapabilityRefusals(std::sync::Mutex<Vec<CapabilityRefusal>>);
+pub(crate) struct CapabilityRefusals(std::sync::Mutex<CapabilityRefusalLog>);
+
+#[derive(Default)]
+struct CapabilityRefusalLog {
+    entries: Vec<CapabilityRefusal>,
+    typed_obligations: bool,
+    undisplayed_edit: bool,
+    undisplayed_work_refusal: bool,
+    unresolved_undisplayed_work: bool,
+}
 
 struct CapabilityRefusal {
     tool: String,
-    /// Reads can stand in for refused inspection, never for a refused source edit.
-    replaceable: bool,
+    is_edit: bool,
     followed_by_work: bool,
-    /// The one refused target of a tool the assignment may otherwise use (a patch
-    /// endpoint outside a writable scope, a remote environment); `None` when it
-    /// may not use the tool.
+    /// The one refused target of a tool the assignment may otherwise use; `None`
+    /// when the assignment may not use that tool at all.
     target: Option<String>,
 }
 
 impl CapabilityRefusals {
-    /// Distinct refused targets kept per turn; the first ones already make the
-    /// disposition incomplete, so later ones add no decision.
+    /// Limit target detail, not the unresolved state used at completion.
     const TARGET_LIMIT: usize = 8;
 
-    fn entries(&self) -> std::sync::MutexGuard<'_, Vec<CapabilityRefusal>> {
+    fn log(&self) -> std::sync::MutexGuard<'_, CapabilityRefusalLog> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Typed criteria and receipt validation, not a guessed purpose for each
+    /// tool call, determine whether a bound typed assignment remains blocked.
+    pub(crate) fn use_typed_obligations(&self) {
+        self.log().typed_obligations = true;
     }
 
     pub(crate) fn record(&self, tool: &str, class: TypedToolClass) {
@@ -295,77 +306,125 @@ impl CapabilityRefusals {
     }
 
     fn record_refusal(&self, tool: &str, class: TypedToolClass, target: Option<&str>) {
-        let mut entries = self.entries();
-        if let Some(refusal) = entries.iter_mut()
+        let mut log = self.log();
+        if let Some(refusal) = log.entries.iter_mut()
             .find(|refusal| refusal.tool == tool && refusal.target.as_deref() == target)
         {
             refusal.followed_by_work = false;
             return;
         }
+        let is_edit = class == TypedToolClass::StructuredEdit;
         if target.is_some()
-            && entries.iter().filter(|refusal| refusal.target.is_some()).count() >= Self::TARGET_LIMIT
+            && log.entries.iter().filter(|refusal| refusal.target.is_some()).count() >= Self::TARGET_LIMIT
         {
+            if is_edit {
+                log.undisplayed_edit = true;
+            } else {
+                log.undisplayed_work_refusal = true;
+                log.unresolved_undisplayed_work = true;
+            }
             return;
         }
-        entries.push(CapabilityRefusal {
+        log.entries.push(CapabilityRefusal {
             tool: tool.to_string(),
-            replaceable: class != TypedToolClass::StructuredEdit,
+            is_edit,
             followed_by_work: false,
             target: target.map(str::to_owned),
         });
     }
 
     pub(crate) fn record_permitted_work(&self) {
-        for refusal in self.entries().iter_mut() {
+        let mut log = self.log();
+        for refusal in &mut log.entries {
             refusal.followed_by_work = true;
         }
+        log.unresolved_undisplayed_work = false;
     }
 
-    /// Unresolved refusals make the host's disposition `incomplete`; a replaced
-    /// one stays an advisory because the worker may have legitimately finished.
+    /// Typed edit refusals are advisories; the exact-attempt receipt still
+    /// requires its authored criterion evidence. Plain-message assignments
+    /// have no structured edit requirements: keep their conservative fallback
+    /// instead of mistaking a permitted read for an explicitly requested edit.
     pub(crate) fn apply_to(
         &self,
         assessment: &mut codex_protocol::protocol::TurnCompletionAssessment,
     ) {
-        for refusal in self.entries().iter() {
+        let log = self.log();
+        for refusal in &log.entries {
             let tool = &refusal.tool;
-            // A refused target is named, so the wording covers that write only and
-            // not the tool the assignment used for its permitted targets.
             let refused = match &refusal.target {
                 Some(target) => format!("`{tool}` on `{target}`"),
                 None => format!("`{tool}`"),
             };
-            if refusal.replaceable && refusal.followed_by_work {
+            if refusal.is_edit {
+                if log.typed_obligations {
+                    assessment.advisories.push(format!(
+                        "Refused {refused}; the assignment does not authorize that edit."
+                    ));
+                } else {
+                    Self::record_gap(
+                        assessment,
+                        format!("Refused {refused}; this assignment has no permitted route to that work, so the report may not establish it."),
+                        format!("native:capability_refusal:{tool}"),
+                    );
+                }
+            } else if refusal.followed_by_work {
                 assessment.advisories.push(format!(
                     "Refused {refused}; permitted work followed, but the report may not cover the refused operation."
                 ));
-                continue;
-            }
-            assessment.verification_gaps.push(if refusal.replaceable {
-                format!("Refused {refused} and no permitted work followed, so the report may not establish the assignment.")
             } else {
-                format!("Refused {refused}; this assignment has no permitted route to that work, so the report may not establish it.")
-            });
-            let disposition = assessment.task_disposition.get_or_insert_with(|| {
-                codex_protocol::protocol::TurnTaskDisposition {
-                    schema_version: 1,
-                    plan_revision: None,
-                    input_revision: None,
-                    mutation_revision: 0,
-                    request_state: String::new(),
-                    artifact_state: "semantic_acceptance_unverified".into(),
-                    terminal_action: String::new(),
-                    unmet_obligations: Vec::new(),
-                    evidence_refs: Vec::new(),
-                    authority: "host_capability_refusal; not independent task acceptance".into(),
-                }
-            });
-            disposition.request_state = "incomplete".into();
-            disposition.terminal_action = "handoff_with_gaps".into();
-            let evidence = format!("native:capability_refusal:{tool}");
-            if !disposition.evidence_refs.contains(&evidence) {
-                disposition.evidence_refs.push(evidence);
+                Self::record_gap(
+                    assessment,
+                    format!("Refused {refused} and no permitted work followed, so the report may not establish the assignment."),
+                    format!("native:capability_refusal:{tool}"),
+                );
             }
+        }
+        if log.undisplayed_edit {
+            let detail = "Additional edit targets were refused; target details exceeded the reporting limit.";
+            if log.typed_obligations {
+                assessment.advisories.push(detail.into());
+            } else {
+                Self::record_gap(assessment, detail.into(), "native:capability_refusal:edit_target_overflow".into());
+            }
+        }
+        if log.unresolved_undisplayed_work {
+            Self::record_gap(
+                assessment,
+                "Additional operation targets were refused and no permitted work followed; target details exceeded the reporting limit.".into(),
+                "native:capability_refusal:target_overflow".into(),
+            );
+        } else if log.undisplayed_work_refusal {
+            assessment.advisories.push(
+                "Additional operation targets were refused; permitted work followed, but target details exceeded the reporting limit.".into(),
+            );
+        }
+    }
+
+    fn record_gap(
+        assessment: &mut codex_protocol::protocol::TurnCompletionAssessment,
+        gap: String,
+        evidence: String,
+    ) {
+        assessment.verification_gaps.push(gap);
+        let disposition = assessment.task_disposition.get_or_insert_with(|| {
+            codex_protocol::protocol::TurnTaskDisposition {
+                schema_version: 1,
+                plan_revision: None,
+                input_revision: None,
+                mutation_revision: 0,
+                request_state: String::new(),
+                artifact_state: "semantic_acceptance_unverified".into(),
+                terminal_action: String::new(),
+                unmet_obligations: Vec::new(),
+                evidence_refs: Vec::new(),
+                authority: "host_capability_refusal; not independent task acceptance".into(),
+            }
+        });
+        disposition.request_state = "incomplete".into();
+        disposition.terminal_action = "handoff_with_gaps".into();
+        if !disposition.evidence_refs.contains(&evidence) {
+            disposition.evidence_refs.push(evidence);
         }
     }
 }

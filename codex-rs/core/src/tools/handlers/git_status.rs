@@ -10,7 +10,7 @@ use serde_json::json;
 use crate::FunctionCallError;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
-use crate::tools::handlers::git_inspection::git_read_output;
+use crate::tools::handlers::git_inspection::git_observation_output;
 use crate::tools::handlers::git_inspection::prepare_git_read;
 use crate::tools::handlers::parse_arguments;
 use crate::tools::registry::CoreToolRuntime;
@@ -24,11 +24,16 @@ struct Arguments {
     #[serde(default)]
     paths: Vec<String>,
     max_files: Option<usize>,
+    #[serde(default)]
+    compact_files: bool,
     environment_id: Option<String>,
     wait_ms: Option<u64>,
     baseline: Option<String>,
     #[serde(default)]
     include_ownership: bool,
+    #[serde(default)]
+    ownership_only: bool,
+    ownership_before_sequence: Option<u64>,
 }
 
 impl ToolExecutor<ToolInvocation> for GitStatusHandler {
@@ -47,27 +52,34 @@ impl ToolExecutor<ToolInvocation> for GitStatusHandler {
             "index_status":string,"worktree_status":string},
             "required":["path","original_path","index_status","worktree_status"]});
         let view = json!({"type":"object","additionalProperties":false,"properties":{
-            "total_files":{"type":"integer","minimum":0},"files":{"type":"array","items":entry},
+            "total_files":{"type":"integer","minimum":0},"files":{"anyOf":[
+                {"type":"array","items":entry},{"type":"array","items":{"type":"integer","minimum":0}}
+            ]},
             "truncated":{"type":"boolean"}},"required":["total_files","files","truncated"]});
         ToolSpec::Function(ResponsesApiTool {
             name: "git_status".into(),
-            description: "Inspect Git's machine-readable NUL-delimited porcelain status with separate staged (HEAD to index), unstaged (index to working tree), untracked and conflicted views. Files with both staged and unstaged edits appear in both views, retaining both exact X/Y status columns (space means unchanged). path is the current/destination repository-root-relative path; original_path preserves the rename/copy source, never a parsed arrow string. Conflicts appear only in conflicted, not as staged resolutions. total_files counts unique status records; view totals overlap and remain complete when their file lists are truncated. Untracked directories are expanded to individual files; ignored files are excluded. Status paths limit changed-file selection, not a tracked-path existence check. Mutable observations are not coherent snapshots. Submodules report checked-out commit changes, not dirty nested working trees. Uses a private index copy, disables configured clean/process filters, hooks and fsmonitor, and never refreshes or locks the caller's index. No fetching or repository writes. Local full-disk-read environments only; failures, non-UTF-8 paths, timeouts and capture above 8 MiB fail explicitly, never as a clean view. Opt in with wait_ms/baseline for deduplicated working-tree/index/ref notifications and with include_ownership for advisory operation/agent lineage; events alone prove no change and hints authorize no overwrite. Use git_diff for patch contents of one comparison. No source-read credit or retained recovery handle.".into(),
+            description: "Inspect Git's machine-readable NUL-delimited porcelain status with separate staged (HEAD to index), unstaged (index to working tree), untracked and conflicted views. Files with both staged and unstaged edits belong to both views, retaining both exact X/Y status columns (space means unchanged). Use compact_files to store each displayed record once. path is the current/destination repository-root-relative path; original_path preserves the rename/copy source, never a parsed arrow string. Conflicts appear only in conflicted, not as staged resolutions. total_files counts unique status records; view totals overlap and remain complete when their file lists are truncated. Untracked directories are expanded to individual files; ignored files are excluded. Status paths limit changed-file selection, not a tracked-path existence check. Mutable observations are not coherent snapshots. Submodules report checked-out commit changes, not dirty nested working trees. Uses a private index copy, disables configured clean/process filters, hooks and fsmonitor, and never refreshes or locks the caller's index. Where suppressed conversion matters, the worktree column can differ from ordinary Git status; see warnings. No fetching or repository writes. Local full-disk-read environments only; failures, non-UTF-8 paths, timeouts and capture above 8 MiB fail explicitly, never as a clean view. Opt in with wait_ms/baseline for deduplicated working-tree/index/ref notifications and with include_ownership for advisory operation/agent lineage. Add ownership_only for bounded displayed-path hints without a baseline; events alone prove no change and hints authorize no overwrite. Use git_diff for patch contents of one comparison. No source-read credit. An oversized direct result retains the exact returned observation, not files outside the capture limit.".into(),
             strict: false, defer_loading: None,
             parameters: JsonSchema::object(BTreeMap::from([
                 ("wait_ms".into(), JsonSchema { minimum: Some(0.into()), maximum: Some(300000.into()), ..JsonSchema::integer(Some("Opt in to working-tree notifications: 0 captures a baseline; 1..300000 subscribes to relevant paths plus index/refs BEFORE baseline capture, then rechecks authoritative Git/content state. Duplicate events are ignored. Overflow/degraded coverage returns rescan_required, never proof of a change. Wait budget starts after capture; Git reads retain their own bounded deadlines. No atomic snapshot. Raw capture is bounded to 10000 selected files, 8 MiB/file and 64 MiB total; narrow paths on refusal.".into())) }),
                 ("baseline".into(), JsonSchema::string(Some("Optional previous state_sha256 for the same repository/path selection. Compared immediately after subscription; detects changes between calls. Requires wait_ms or include_ownership. Omit to wait for a change from a newly captured baseline.".into()))),
-                ("include_ownership".into(), JsonSchema::boolean(Some("Include process-local advisory producing-operation/agent hints for displayed changed paths, preserving overlapping patch lineage. Requires bounded raw capture, even without waiting. Unrecorded/ambiguous changes are unknown. Hints are not locks, exclusive ownership or authority to overwrite; a byte match is not exclusive attribution.".into()))),
+                ("include_ownership".into(), JsonSchema::boolean(Some("Include process-local advisory producing-operation/agent hints for displayed changed paths, preserving overlapping patch lineage. By default this also returns the established whole-scope state_sha256, even without waiting. Unrecorded/ambiguous changes are unknown. Hints are not locks, exclusive ownership or authority to overwrite; a byte match is not exclusive attribution.".into()))),
+                ("ownership_only".into(), JsonSchema::boolean(Some("Requires include_ownership and no wait_ms or baseline. Hash only regular displayed files (including rename/copy sources), with 8 MiB/file and 64 MiB total limits. Directories, symlinks, path aliases, Git links and paths through unvalidated parents are omitted from hints. If optional capture fails, valid status still returns; warnings note unavailable hints. Returns no state_sha256 or wait flags: omitted paths are not observed for state identity. Omit this option or use wait_ms:0 to capture a reusable whole-scope baseline.".into()))),
+                ("ownership_before_sequence".into(), JsonSchema { minimum: Some(1.into()), ..JsonSchema::integer(Some("Previous ownership_hints.next_before_sequence with the same paths and include_ownership for older retained lineage. Fresh observations may differ; a cursor does not pin provenance.".into())) }),
                 ("paths".into(), JsonSchema { max_items: Some(64), ..JsonSchema::array(JsonSchema::string(None), Some("Literal, case-sensitive repository-root-relative file/directory paths; omitted means the whole repository.".into())) }),
                 ("max_files".into(), JsonSchema { minimum: Some(1.into()), maximum: Some(1000.into()), ..JsonSchema::integer(Some("Maximum file records per view; default 50. Totals cover all selected changes.".into())) }),
+                ("compact_files".into(), JsonSchema::boolean(Some("Default false. Return each displayed record once in top-level files; each view's files are zero-based indices into it, in unchanged view order. View totals and truncation are unchanged. False returns full records in each view.".into()))),
                 ("environment_id".into(), JsonSchema::string(Some("Selected local execution environment.".into()))),
             ]), Some(vec![]), Some(false.into())),
-            output_schema: Some(json!({"type":"object","additionalProperties":false,"properties":{
+            output_schema: Some(crate::tools::context::exact_or_retained_output_schema(json!({"type":"object","additionalProperties":false,"properties":{
                 "environment_id":string,"repository_root":string,"paths":{"type":"array","items":string},
-                "total_files":{"type":"integer","minimum":0},"staged":view,"unstaged":view,
+                "total_files":{"type":"integer","minimum":0},"files":{"type":"array","items":entry},
+                "staged":view,"unstaged":view,
                 "untracked":view,"conflicted":view,"coherent_snapshot_verified":{"type":"boolean"},"warnings":string,
                 "state_sha256":string,"change_detected":{"type":"boolean"},"rescan_required":{"type":"boolean"},"timed_out":{"type":"boolean"},
+                "capture_limit_guidance":{"type":"string"},
                 "ownership_hints":{"type":"object","additionalProperties":true}},
-                "required":["environment_id","repository_root","paths","total_files","staged","unstaged","untracked","conflicted","coherent_snapshot_verified","warnings"]}).into()),
+                "required":["environment_id","repository_root","paths","total_files","staged","unstaged","untracked","conflicted","coherent_snapshot_verified","warnings"]})).into()),
         })
     }
 
@@ -84,6 +96,16 @@ impl ToolExecutor<ToolInvocation> for GitStatusHandler {
             {
                 return Err(FunctionCallError::RespondToModel("wait_ms must be 0..300000; baseline requires wait_ms or include_ownership".into()));
             }
+            if args.ownership_only
+                && (!args.include_ownership || args.wait_ms.is_some() || args.baseline.is_some())
+            {
+                return Err(FunctionCallError::RespondToModel(
+                    "ownership_only requires include_ownership and cannot be combined with wait_ms or baseline".into(),
+                ));
+            }
+            if args.ownership_before_sequence.is_some() && !args.include_ownership {
+                return Err(FunctionCallError::RespondToModel("ownership_before_sequence requires include_ownership".into()));
+            }
             let environment = prepare_git_read(
                 &invocation,
                 args.environment_id.as_deref(),
@@ -96,36 +118,37 @@ impl ToolExecutor<ToolInvocation> for GitStatusHandler {
                 .to_abs_path()
                 .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?
                 .to_path_buf();
-            let result = tokio::select! {
+            let mut result = tokio::select! {
                 _ = invocation.cancellation_token.cancelled() => return Err(FunctionCallError::RespondToModel("git_status cancelled; no repository writes were requested".into())),
                 result = async {
-                    if args.wait_ms.is_some() || args.include_ownership {
-                        let observed = codex_git_utils::observe_working_tree(cwd, args.paths, args.max_files.unwrap_or(50), args.baseline,
-                            std::time::Duration::from_millis(args.wait_ms.unwrap_or(0))).await?;
-                        let hints = if args.include_ownership {
-                            let reported = [&observed.status.staged, &observed.status.unstaged, &observed.status.untracked, &observed.status.conflicted]
-                                .into_iter().flat_map(|view| &view.files)
-                                .flat_map(|entry| std::iter::once(entry.path.as_str()).chain(entry.original_path.as_deref()))
-                                .map(|path| observed.status.repository_root.join(path)).collect::<std::collections::BTreeSet<_>>();
-                            let files = observed.files.iter().filter(|file| reported.contains(&file.path))
-                                .map(|file| (file.path.clone(), file.sha256.clone())).collect::<Vec<_>>();
-                            Some(codex_apply_patch::change_ownership_hints(&files))
-                        } else { None };
-                        let mut value = serde_json::to_value(observed).map_err(|error| error.to_string())?;
-                        if let Some(hints) = hints { value["ownership_hints"] = hints; }
+                    let max_files = args.max_files.unwrap_or(50);
+                    if args.ownership_only {
+                        let (status, files) = codex_git_utils::inspect_status_with_ownership_candidates(cwd, args.paths, max_files).await?;
+                        let files = files.into_iter().map(|file| (file.path, file.sha256)).collect::<Vec<_>>();
+                        let mut value = serde_json::to_value(status).map_err(|error| error.to_string())?;
+                        value["ownership_hints"] = codex_apply_patch::compact_change_ownership_hints(&files, args.ownership_before_sequence);
                         Ok::<_, String>(value)
+                    } else if args.wait_ms.is_some() || args.include_ownership {
+                        let observed = codex_git_utils::observe_working_tree(cwd, args.paths, max_files, args.baseline,
+                            std::time::Duration::from_millis(args.wait_ms.unwrap_or(0))).await?;
+                        let mut value = serde_json::to_value(&observed).map_err(|error| error.to_string())?;
+                        if args.include_ownership {
+                            value["ownership_hints"] = codex_apply_patch::compact_change_ownership_hints(&observed.ownership_files(), args.ownership_before_sequence);
+                        }
+                        Ok(value)
                     } else {
-                        serde_json::to_value(codex_git_utils::inspect_status(cwd, args.paths, args.max_files.unwrap_or(50)).await?)
+                        serde_json::to_value(codex_git_utils::inspect_status(cwd, args.paths, max_files).await?)
                             .map_err(|error| error.to_string())
                     }
                 } => result.map_err(FunctionCallError::RespondToModel)?,
             };
-            git_read_output(
-                result,
-                &environment.environment_id,
-                &invocation,
-                || "Git status exceeds the current model delivery budget; nothing was delivered. Use smaller max_files or narrower paths.".into(),
-            )
+            if ["staged", "unstaged", "untracked", "conflicted"].into_iter().any(|view| result[view]["truncated"] == true) {
+                result["capture_limit_guidance"] = json!("Each view caps at 1000 records. Partition a fresh observation by nonoverlapping literal paths; for unknown paths beyond an unpartitionable prefix, stream NUL-delimited porcelain v1 status in an authorized read-only Git workflow using a private index and with filters and fsmonitor disabled. A fresh observation can differ from this one.");
+            }
+            if args.compact_files {
+                compact_status_files(&mut result);
+            }
+            git_observation_output(result, &environment.environment_id, &invocation).await
         };
         // Git reads use a private index copy and request no repository writes;
         // a legacy failure leaves no effects to recover.
@@ -135,6 +158,28 @@ impl ToolExecutor<ToolInvocation> for GitStatusHandler {
                 .map_err(super::read_tool_output::settled_recovery_failure)
         })
     }
+}
+
+/// Keep each view's exact order and bounded membership while sharing records.
+fn compact_status_files(value: &mut serde_json::Value) {
+    let mut files = Vec::new();
+    let mut indices = BTreeMap::new();
+    for name in ["staged", "unstaged", "untracked", "conflicted"] {
+        if let Some(entries) = value[name]["files"].as_array_mut() {
+            for entry in entries {
+                let status = std::mem::take(entry);
+                let key = ["path", "original_path", "index_status", "worktree_status"]
+                    .map(|field| status[field].as_str().map(str::to_owned));
+                let index = *indices.entry(key).or_insert_with(|| {
+                    let index = files.len();
+                    files.push(status);
+                    index
+                });
+                *entry = json!(index);
+            }
+        }
+    }
+    value["files"] = json!(files);
 }
 
 impl CoreToolRuntime for GitStatusHandler {

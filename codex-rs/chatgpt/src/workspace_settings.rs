@@ -7,17 +7,19 @@ use std::sync::Weak;
 use std::time::Duration;
 use std::time::Instant;
 
+use codex_backend_client::backend_request_url;
 use codex_core::config::Config;
 use codex_login::CodexAuth;
 use serde::Deserialize;
 
-use crate::chatgpt_client::chatgpt_get_request_with_timeout;
+use crate::chatgpt_client::chatgpt_get_request;
 use crate::chatgpt_client::chatgpt_http_clients;
 
 const WORKSPACE_SETTINGS_TIMEOUT: Duration = Duration::from_secs(10);
 const WORKSPACE_SETTINGS_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const CODEX_PLUGINS_BETA_SETTING: &str = "enable_plugins";
 const MAX_ACTIVE_REFRESH_KEYS: usize = 128;
+const MAX_CACHED_SETTINGS_KEYS: usize = 128;
 
 #[derive(Debug, Deserialize)]
 struct WorkspaceSettingsResponse {
@@ -27,7 +29,7 @@ struct WorkspaceSettingsResponse {
 
 #[derive(Debug, Default)]
 pub struct WorkspaceSettingsCache {
-    entry: RwLock<Option<CachedWorkspaceSettings>>,
+    entries: RwLock<HashMap<WorkspaceSettingsCacheKey, CachedWorkspaceSettings>>,
     /// Only active callers own refresh outcomes. A different key cannot erase
     /// the outcome shared by existing waiters; later calls can retry failures.
     refreshes: Mutex<HashMap<WorkspaceSettingsCacheKey, Weak<WorkspaceRefresh>>>,
@@ -43,7 +45,6 @@ struct WorkspaceSettingsCacheKey {
 
 #[derive(Clone, Debug)]
 struct CachedWorkspaceSettings {
-    key: WorkspaceSettingsCacheKey,
     expires_at: Instant,
     codex_plugins_enabled: bool,
 }
@@ -64,25 +65,28 @@ impl WorkspaceSettingsCache {
     }
 
     fn get_codex_plugins_enabled(&self, key: &WorkspaceSettingsCacheKey) -> Option<bool> {
-        let entry = match self.entry.read() {
-            Ok(entry) => entry,
-            Err(err) => err.into_inner(),
-        };
-        let cached = entry.as_ref()?;
-        (cached.key == *key && Instant::now() < cached.expires_at)
-            .then_some(cached.codex_plugins_enabled)
+        let entries = self.entries.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cached = entries.get(key)?;
+        (Instant::now() < cached.expires_at).then_some(cached.codex_plugins_enabled)
     }
 
     fn set_codex_plugins_enabled(&self, key: WorkspaceSettingsCacheKey, enabled: bool) {
-        let mut entry = match self.entry.write() {
-            Ok(entry) => entry,
-            Err(err) => err.into_inner(),
-        };
-        *entry = Some(CachedWorkspaceSettings {
+        let mut entries = self.entries.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        entries.retain(|_, entry| entry.expires_at > now);
+        if !entries.contains_key(&key) && entries.len() >= MAX_CACHED_SETTINGS_KEYS
+            && let Some(oldest) = entries.iter().min_by_key(|(_, entry)| entry.expires_at)
+                .map(|(key, _)| key.clone())
+        {
+            entries.remove(&oldest);
+        }
+        entries.insert(
             key,
-            expires_at: Instant::now() + WORKSPACE_SETTINGS_CACHE_TTL,
-            codex_plugins_enabled: enabled,
-        });
+            CachedWorkspaceSettings {
+                expires_at: now + WORKSPACE_SETTINGS_CACHE_TTL,
+                codex_plugins_enabled: enabled,
+            },
+        );
     }
 }
 
@@ -148,12 +152,16 @@ async fn fetch_codex_plugins_enabled(
 ) -> anyhow::Result<bool> {
     let encoded_account_id = encode_path_segment(account_id);
     let http_clients = chatgpt_http_clients(config);
-    let settings: WorkspaceSettingsResponse = chatgpt_get_request_with_timeout(
+    let url = backend_request_url(
         &config.chatgpt_base_url,
+        &format!("/accounts/{encoded_account_id}/settings"),
+    )?;
+    let settings: WorkspaceSettingsResponse = chatgpt_get_request(
+        &url,
         auth,
+        None,
         &http_clients,
-        format!("/accounts/{encoded_account_id}/settings"),
-        Some(WORKSPACE_SETTINGS_TIMEOUT),
+        WORKSPACE_SETTINGS_TIMEOUT,
     )
     .await?;
 

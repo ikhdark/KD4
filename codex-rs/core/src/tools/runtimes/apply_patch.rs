@@ -452,7 +452,7 @@ impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRunti
                     self.revision_guard_mismatch = error.is_revision_guard_mismatch();
                     // Preflight reports conflicts in order, so the first typed
                     // mismatch is the one a retry must correct first.
-                    match &error {
+                    match error.primary_error() {
                         codex_apply_patch::ApplyPatchError::PatchContextMismatch(mismatch) => {
                             self.patch_mismatch = Some(mismatch.clone());
                         }
@@ -523,6 +523,7 @@ pub(crate) fn patch_failure_kind(error: &codex_apply_patch::ApplyPatchError) -> 
         ApplyPatchError::PathUri(_) => "path",
         ApplyPatchError::ImplicitInvocation => "implicit_invocation",
         ApplyPatchError::EnvironmentIdMismatch { .. } => "environment_mismatch",
+        ApplyPatchError::PreflightRejected { error, .. } => patch_failure_kind(error),
     }
 }
 
@@ -530,6 +531,7 @@ pub(crate) fn patch_failure_kind(error: &codex_apply_patch::ApplyPatchError) -> 
 pub(crate) fn patch_failure(error: &codex_apply_patch::ApplyPatchError) -> codex_protocol::tool_failure::ToolFailure {
     use codex_apply_patch::{ApplyPatchError, PatchContextMismatchKind};
     use codex_protocol::tool_failure::{ToolFailure, ToolFailureCode, ToolFieldError};
+    let error = error.primary_error();
     let mismatch_code = |kind| match kind {
         PatchContextMismatchKind::StaleRange => ToolFailureCode::StaleInput,
         PatchContextMismatchKind::AmbiguousMatch => ToolFailureCode::AmbiguousAnchor,
@@ -574,7 +576,13 @@ pub(crate) fn patch_failure(error: &codex_apply_patch::ApplyPatchError) -> codex
         _ => &[],
     };
     if !mismatches.is_empty() {
-        failure.details = Some(serde_json::json!({"conflicts": mismatches.iter().map(|mismatch| serde_json::json!({
+        // Preserve full typed evidence in the owner and manifest. Only
+        // project what fits in a bounded model-facing diagnostic.
+        const CONFLICT_BUDGET: usize = 24 * 1024;
+        let mut bytes = 0usize;
+        let mut projected = Vec::new();
+        for mismatch in mismatches {
+            let value = serde_json::json!({
             "code": mismatch_code(mismatch.kind), "kind": mismatch.kind,
             "path": mismatch.canonical_path, "hunk": mismatch.hunk_ordinal, "chunk": mismatch.chunk_ordinal,
             "current_content_sha256": mismatch.current_content_sha256,
@@ -584,7 +592,18 @@ pub(crate) fn patch_failure(error: &codex_apply_patch::ApplyPatchError) -> codex
             "current_excerpt": mismatch.current_excerpt,
             "candidate_locations": mismatch.candidate_locations,
             "edits_result_of_hunk": mismatch.edits_result_of_hunk,
-        })).collect::<Vec<_>>() }));
+            });
+            let Ok(encoded) = serde_json::to_vec(&value) else { break };
+            bytes = bytes.saturating_add(encoded.len() + 1);
+            if bytes > CONFLICT_BUDGET {
+                break;
+            }
+            projected.push(value);
+        }
+        failure.details = Some(serde_json::json!({
+            "conflicts_omitted": mismatches.len() - projected.len(),
+            "conflicts": projected,
+        }));
     }
     if let ApplyPatchError::ParseError(codex_apply_patch::ParseError::InvalidHunkError { line_number, .. }) = error {
         failure.details = Some(serde_json::json!({"line": line_number}));

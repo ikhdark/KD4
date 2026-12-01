@@ -1,7 +1,13 @@
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use codex_file_system::ReadDirectoryPage;
+use codex_file_system::ReadDirectoryPageOptions;
+use codex_file_system::RegularFileRead;
 use codex_file_system::WalkDirectoryEntry;
 use codex_file_system::WalkEntryMetadata;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -90,6 +96,41 @@ impl LocalFileSystem {
             .file_system
             .read_file_capped(path, max_bytes, None)
             .await
+    }
+
+    pub(crate) async fn read_regular_file_capped(
+        &self,
+        path: &PathUri,
+        max_bytes: usize,
+        sandbox: Option<&FileSystemSandboxContext>,
+    ) -> FileSystemResult<RegularFileRead> {
+        // Use the same local authority and cap as read_file_capped.
+        let _ = sandbox;
+        let path = path.to_abs_path()?;
+        let opened = run_cancellable_file_system_task(move |cancel| {
+            let (metadata, _) = metadata_following_links(path.as_path())?;
+            if !metadata.is_file() {
+                return Ok(None);
+            }
+            check_file_system_cancelled(&cancel)?;
+            Ok(Some(regular_file::open_sync(path.as_path())))
+        })
+        .await?;
+        let Some(opened) = opened else {
+            return Ok(RegularFileRead::NotRegular);
+        };
+        let result = match opened {
+            Ok((file, metadata)) => {
+                read_file_payload_capped(
+                    tokio::fs::File::from_std(file),
+                    metadata.len(),
+                    (max_bytes as u64).min(MAX_READ_FILE_BYTES),
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
+        Ok(RegularFileRead::Selected(result))
     }
 
     pub(crate) async fn open_file_for_read(
@@ -237,6 +278,26 @@ impl LocalFileSystem {
 }
 
 impl ExecutorFileSystem for LocalFileSystem {
+    fn read_regular_file<'a>(
+        &'a self,
+        path: &'a PathUri,
+        sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, RegularFileRead> {
+        Box::pin(self.read_regular_file_capped(path, MAX_READ_FILE_BYTES as usize, sandbox))
+    }
+
+    fn read_directory_page<'a>(
+        &'a self,
+        path: &'a PathUri,
+        options: ReadDirectoryPageOptions,
+        sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, ReadDirectoryPage> {
+        Box::pin(async move {
+            let (fs, sandbox) = self.file_system_for(sandbox)?;
+            fs.read_directory_page(path, options, sandbox).await
+        })
+    }
+
     fn lookup_batch<'a>(
         &'a self,
         requests: &'a [codex_file_system::FileSystemLookup],
@@ -641,6 +702,16 @@ impl UnsandboxedFileSystem {
 }
 
 impl ExecutorFileSystem for UnsandboxedFileSystem {
+    fn read_directory_page<'a>(
+        &'a self,
+        path: &'a PathUri,
+        options: ReadDirectoryPageOptions,
+        sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, ReadDirectoryPage> {
+        let _ = sandbox;
+        self.file_system.read_directory_page(path, options, None)
+    }
+
     fn read_file_range<'a>(
         &'a self,
         path: &'a PathUri,
@@ -1051,22 +1122,8 @@ impl DirectFileSystem {
         let path = path.to_abs_path()?;
         // One blocking task. A path that is not a link is its own target, so
         // only links need a second, target-following query.
-        let (metadata, is_symlink) = tokio::task::spawn_blocking(move || {
-            let _capture = codex_file_system::guard_patch_read(path.as_path())?;
-            let symlink_metadata = std::fs::symlink_metadata(path.as_path())?;
-            if symlink_metadata.file_type().is_symlink() {
-                // Preserve a known link entry when only its target is absent.
-                // Other target errors (notably permission/cycle errors) remain errors.
-                let metadata = match std::fs::metadata(path.as_path()) {
-                    Ok(metadata) => metadata,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => symlink_metadata,
-                    Err(error) => return Err(error),
-                };
-                Ok::<_, io::Error>((metadata, true))
-            } else {
-                Ok((symlink_metadata, false))
-            }
-        })
+        let (metadata, is_symlink) =
+            tokio::task::spawn_blocking(move || metadata_following_links(path.as_path()))
         .await
         .map_err(io::Error::other)??;
         Ok(file_metadata(&metadata, is_symlink))
@@ -1178,6 +1235,35 @@ impl DirectFileSystem {
 }
 
 impl ExecutorFileSystem for DirectFileSystem {
+    fn read_directory_page<'a>(
+        &'a self,
+        path: &'a PathUri,
+        options: ReadDirectoryPageOptions,
+        sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, ReadDirectoryPage> {
+        let _ = sandbox;
+        Box::pin(async move {
+            options.validate()?;
+            let binding = directory_page_cursor_binding(path);
+            let after = options
+                .cursor
+                .as_deref()
+                .map(|cursor| decode_directory_page_cursor(cursor, &binding))
+                .transpose()?;
+            let path = path.to_abs_path()?;
+            run_cancellable_file_system_task(move |cancel| {
+                read_directory_page_sync(
+                    path.as_path(),
+                    options.limit as usize,
+                    after.as_deref(),
+                    &binding,
+                    &cancel,
+                )
+            })
+            .await
+        })
+    }
+
     fn read_file_range<'a>(
         &'a self,
         path: &'a PathUri,
@@ -1240,10 +1326,6 @@ impl ExecutorFileSystem for DirectFileSystem {
             };
             self.walk_via_directory_reads(path, options, sandbox).await
         })
-    }
-
-    fn walk_read_ahead(&self) -> usize {
-        LOCAL_WALK_READ_AHEAD
     }
 
     /// Every request in one blocking task, in order, with the trait default's
@@ -2031,6 +2113,22 @@ fn is_changed_file_race_error(kind: io::ErrorKind) -> bool {
     )
 }
 
+fn metadata_following_links(path: &Path) -> io::Result<(std::fs::Metadata, bool)> {
+    let _capture = codex_file_system::guard_patch_read(path)?;
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_symlink() {
+        return Ok((metadata, false));
+    }
+
+    // Preserve a known link entry when only its target is absent. Other
+    // target errors (notably permission/cycle errors) remain errors.
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok((metadata, true)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok((metadata, true)),
+        Err(error) => Err(error),
+    }
+}
+
 fn file_metadata(metadata: &std::fs::Metadata, is_symlink: bool) -> FileMetadata {
     FileMetadata {
         is_directory: metadata.is_dir(),
@@ -2148,15 +2246,20 @@ fn read_directory_for_walk<'a>(
         let native_children = path.encoded_path().starts_with("/%00/bad/path/");
         let path = path.to_abs_path()?;
         run_cancellable_file_system_task(move |cancel| {
-            let _directories = if no_follow {
-                match pinned_walk_root_for(path.as_path()) {
+            if no_follow {
+                check_file_system_cancelled(&cancel)?;
+                let (pinned, below) = match pinned_walk_root_for(path.as_path()) {
                     // The walk holds the root chain (rename/delete denied), so
                     // re-check it through those handles and pin only the
                     // components below the root, with the same checks.
                     Some(pinned) => codex_file_system::validate_pinned_directories(&pinned.handles)
                         .and_then(|()| {
+                            let base = pinned.handles.last().ok_or_else(|| {
+                                io::Error::new(io::ErrorKind::InvalidInput, "walk has no pinned root")
+                            })?;
                             codex_file_system::lock_directory_components_below(
                                 &pinned.root,
+                                base,
                                 path.as_path(),
                             )
                         })
@@ -2167,24 +2270,33 @@ fn read_directory_for_walk<'a>(
                         codex_file_system::lock_directory_chain(path.as_path())
                             .map_err(|error| refused_walk_directory_error(path.as_path(), error))?,
                     ),
-                }
-            } else {
-                (None, Vec::new())
-            };
+                };
+                let directory = below
+                    .last()
+                    .or_else(|| pinned.as_ref().and_then(|pinned| pinned.handles.last()))
+                    .ok_or_else(|| io::Error::other("walk directory was not pinned"))?;
+                return read_pinned_walk_directory(
+                    directory,
+                    path.as_path(),
+                    native_children,
+                    max_entries,
+                    include_metadata,
+                    &cancel,
+                );
+            }
             read_directory_sync(
                 path.as_path(),
                 Some(max_entries),
                 &cancel,
-                !no_follow,
+                true,
                 |name, metadata, is_symlink, error| {
                     use std::os::windows::fs::FileTypeExt;
                     // A followed link whose target is absent is neither a file
                     // nor a directory, so the walker skips it as it always has;
                     // other failures keep their exact path.
-                    let absent_target = !no_follow
-                        && is_symlink == Some(true)
+                    let absent_target = is_symlink == Some(true)
                         && error.is_some_and(|error| error.kind() == io::ErrorKind::NotFound);
-                    let snapshot = Some(match metadata {
+                    let snapshot = match metadata {
                         Some(metadata) => {
                             let is_symlink = is_symlink.unwrap_or_else(|| metadata.is_symlink());
                             WalkEntryMetadata {
@@ -2204,7 +2316,7 @@ fn read_directory_for_walk<'a>(
                                             .modified()
                                             .ok()
                                             .map(system_time_to_unix_ms),
-                                        readonly: metadata.permissions().readonly(),
+                                        readonly: Some(metadata.permissions().readonly()),
                                         is_symlink,
                                     })
                                 }),
@@ -2225,21 +2337,8 @@ fn read_directory_for_walk<'a>(
                                 ),
                             }));
                         }
-                    });
-                    let file_name = name.to_str();
-                    let Some(unicode_name) = file_name.filter(|_| !native_children) else {
-                        let entry = codex_file_system::NativeWalkDirectoryEntry {
-                            path: PathUri::from_host_native_path(path.as_path().join(&name))?,
-                            file_name: name.to_string_lossy().into_owned(),
-                            name_is_lossless: file_name.is_some(),
-                            metadata: snapshot,
-                        };
-                        return Ok(Some(WalkDirectoryEntry::NativeEntry(Box::new(entry))));
                     };
-                    Ok(Some(WalkDirectoryEntry::Entry {
-                        file_name: unicode_name.to_owned(),
-                        metadata: snapshot,
-                    }))
+                    walk_directory_entry(path.as_path(), name, native_children, snapshot).map(Some)
                 },
             )
         })
@@ -2247,9 +2346,186 @@ fn read_directory_for_walk<'a>(
     })
 }
 
-/// Local no-follow directory reads kept in flight by a walk (measured with the
-/// KDR io_list_tree workload: 4 outperformed 1 and 8; kd4-io-filesystem-latency-ab).
-const LOCAL_WALK_READ_AHEAD: usize = 4;
+fn walk_directory_entry(
+    path: &Path,
+    name: std::ffi::OsString,
+    native_children: bool,
+    metadata: WalkEntryMetadata,
+) -> io::Result<WalkDirectoryEntry> {
+    let file_name = name.to_str();
+    let Some(unicode_name) = file_name.filter(|_| !native_children) else {
+        let entry = codex_file_system::NativeWalkDirectoryEntry {
+            path: PathUri::from_host_native_path(path.join(&name))?,
+            file_name: name.to_string_lossy().into_owned(),
+            name_is_lossless: file_name.is_some(),
+            metadata: Some(metadata),
+        };
+        return Ok(WalkDirectoryEntry::NativeEntry(Box::new(entry)));
+    };
+    Ok(WalkDirectoryEntry::Entry {
+        file_name: unicode_name.to_owned(),
+        metadata: Some(metadata),
+    })
+}
+
+fn read_pinned_walk_directory(
+    pin: &std::fs::File,
+    path: &Path,
+    native_children: bool,
+    max_entries: usize,
+    include_metadata: bool,
+    cancel: &CancellationToken,
+) -> io::Result<ReadDirectoryOutcome<WalkDirectoryEntry>> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem as win32;
+
+    check_file_system_cancelled(cancel)?;
+    // Obtain list access and an independent enumeration cursor on the pinned
+    // object, not on a new resolution of its name. Ancestors only need traverse
+    // access. The original pins remain alive throughout this read.
+    // SAFETY: the borrowed handle is live and all flags are valid for ReOpenFile.
+    let handle = unsafe {
+        win32::ReOpenFile(
+            pin.as_raw_handle(),
+            win32::FILE_LIST_DIRECTORY | win32::FILE_READ_ATTRIBUTES,
+            win32::FILE_SHARE_READ | win32::FILE_SHARE_WRITE | win32::FILE_SHARE_DELETE,
+            win32::FILE_FLAG_BACKUP_SEMANTICS | win32::FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: ReOpenFile returned a new owned handle.
+    let directory = unsafe { std::fs::File::from_raw_handle(handle) };
+    codex_file_system::validate_pinned_directories(std::slice::from_ref(&directory))?;
+
+    const NAME_OFFSET: usize = std::mem::offset_of!(win32::FILE_FULL_DIR_INFO, FileName);
+    let invalid_record =
+        || io::Error::new(io::ErrorKind::InvalidData, "invalid directory enumeration record");
+    // FILE_FULL_DIR_INFO records require 8-byte alignment and hold native UTF-16.
+    let mut buffer = [0u64; 2048];
+    let mut entries = Vec::new();
+    let mut kind = win32::FileFullDirectoryRestartInfo;
+    loop {
+        check_file_system_cancelled(cancel)?;
+        // SAFETY: the buffer is aligned, initialized and writable for its
+        // entire length; the synchronous call does not retain its pointer.
+        let ok = unsafe {
+            win32::GetFileInformationByHandleEx(
+                directory.as_raw_handle(),
+                kind,
+                buffer.as_mut_ptr().cast(),
+                std::mem::size_of_val(&buffer) as u32,
+            )
+        };
+        if ok == 0 {
+            let error = io::Error::last_os_error();
+            // An empty volume root can report FILE_NOT_FOUND on its first query.
+            if error.raw_os_error().is_some_and(|code| {
+                matches!(code as u32, ERROR_FILE_NOT_FOUND | ERROR_NO_MORE_FILES)
+            }) {
+                return Ok(ReadDirectoryOutcome {
+                    entries_examined: entries.len(),
+                    entries,
+                    limit_reached: false,
+                });
+            }
+            return Err(error);
+        }
+        kind = win32::FileFullDirectoryInfo;
+        // SAFETY: u8 can read the initialized buffer's entire byte representation.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), std::mem::size_of_val(&buffer))
+        };
+        let mut offset = 0;
+        loop {
+            check_file_system_cancelled(cancel)?;
+            let remaining = bytes
+                .get(offset..)
+                .filter(|bytes| bytes.len() >= std::mem::size_of::<win32::FILE_FULL_DIR_INFO>())
+                .ok_or_else(invalid_record)?;
+            // SAFETY: enough initialized bytes are present for the integer-only
+            // structure, including its one-unit trailing member.
+            let info = unsafe {
+                remaining
+                    .as_ptr()
+                    .cast::<win32::FILE_FULL_DIR_INFO>()
+                    .read_unaligned()
+            };
+            let next = info.NextEntryOffset as usize;
+            let end = if next == 0 { remaining.len() } else { next };
+            let name_bytes = info.FileNameLength as usize;
+            if next % 8 != 0
+                || end > remaining.len()
+                || name_bytes == 0
+                || name_bytes % 2 != 0
+                || name_bytes > end.saturating_sub(NAME_OFFSET)
+            {
+                return Err(invalid_record());
+            }
+            // SAFETY: bounds are checked above, and both the record and the
+            // UTF-16 member offset are aligned for u16.
+            let name = unsafe {
+                std::slice::from_raw_parts(
+                    remaining.as_ptr().add(NAME_OFFSET).cast::<u16>(),
+                    name_bytes / 2,
+                )
+            };
+            // Skip Win32's virtual current and parent entries as std::fs does.
+            if !matches!(name, [46] | [46, 46]) {
+                let attributes = info.FileAttributes;
+                let is_directory = attributes & win32::FILE_ATTRIBUTE_DIRECTORY != 0;
+                // MS-FSA FileFullDirectoryInformation returns a reparse tag in
+                // EaSize for reparse records. Match std's name-surrogate test.
+                let is_symlink = attributes & win32::FILE_ATTRIBUTE_REPARSE_POINT != 0
+                    && info.EaSize & 0x2000_0000 != 0;
+                let snapshot = WalkEntryMetadata {
+                    is_directory,
+                    is_file: !is_directory,
+                    is_symlink,
+                    details: include_metadata.then(|| {
+                        Box::new(codex_file_system::WalkFileMetadata {
+                            size: info.EndOfFile as u64,
+                            created_at_ms: Some(filetime_to_unix_ms(info.CreationTime)),
+                            modified_at_ms: Some(filetime_to_unix_ms(info.LastWriteTime)),
+                            readonly: Some(attributes & win32::FILE_ATTRIBUTE_READONLY != 0),
+                            is_symlink,
+                        })
+                    }),
+                };
+                entries.push(walk_directory_entry(
+                    path,
+                    std::ffi::OsString::from_wide(name),
+                    native_children,
+                    snapshot,
+                )?);
+                if entries.len() == max_entries {
+                    return Ok(ReadDirectoryOutcome {
+                        entries,
+                        entries_examined: max_entries,
+                        limit_reached: true,
+                    });
+                }
+            }
+            if next == 0 {
+                break;
+            }
+            offset += next;
+        }
+    }
+}
+
+fn filetime_to_unix_ms(ticks: i64) -> i64 {
+    // FILETIME counts signed 100 ns intervals from the Windows epoch. Use
+    // truncation toward zero, as for the std metadata path before 1970.
+    const UNIX_EPOCH_TICKS: i128 = 116_444_736_000_000_000;
+    ((i128::from(ticks) - UNIX_EPOCH_TICKS) / 10_000) as i64
+}
 
 /// Root chain pinned by one no-follow walk for its whole duration.
 struct PinnedWalkRoot {
@@ -2411,6 +2687,127 @@ fn refused_walk_directory_error(path: &Path, error: io::Error) -> io::Error {
     }
 }
 
+// Bound the shortlist and the resulting wire response independently. Native
+// basenames are much smaller on supported filesystems, which leaves room for
+// the cursor's path and instance binding in its separate encoded-size cap.
+const MAX_PAGE_NAME_BYTES: usize = 4096;
+const MAX_PAGE_TOTAL_NAME_BYTES: usize = 1024 * 1024;
+
+fn directory_page_cursor_binding(path: &PathUri) -> [u8; 32] {
+    use sha2::Digest as _;
+
+    static INSTANCE: LazyLock<uuid::Uuid> = LazyLock::new(uuid::Uuid::new_v4);
+    let mut hash = sha2::Sha256::new();
+    hash.update(INSTANCE.as_bytes());
+    hash.update(path.as_str().as_bytes());
+    hash.finalize().into()
+}
+
+fn decode_directory_page_cursor(cursor: &str, binding: &[u8; 32]) -> io::Result<String> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid directory page cursor");
+    let token = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| invalid())?;
+    let name = token.strip_prefix(binding.as_slice()).ok_or_else(invalid)?;
+    if name.is_empty() || name.len() > MAX_PAGE_NAME_BYTES {
+        return Err(invalid());
+    }
+    // The name is only a lexicographic lower bound; it is never joined to a path.
+    String::from_utf8(name.to_vec()).map_err(|_| invalid())
+}
+
+fn encode_directory_page_cursor(binding: &[u8; 32], name: &str) -> String {
+    let mut token = Vec::with_capacity(binding.len() + name.len());
+    token.extend_from_slice(binding);
+    token.extend_from_slice(name.as_bytes());
+    URL_SAFE_NO_PAD.encode(token)
+}
+
+fn read_directory_page_sync(
+    path: &Path,
+    limit: usize,
+    after: Option<&str>,
+    binding: &[u8; 32],
+    cancel: &CancellationToken,
+) -> io::Result<ReadDirectoryPage> {
+    check_file_system_cancelled(cancel)?;
+    // Native enumeration order is unspecified. Rescan without a held directory
+    // snapshot, retaining only the smallest limit + 1 names after the cursor.
+    // Classify only emitted candidates, not the entire directory on each page.
+    let mut candidates = BTreeMap::<String, std::fs::DirEntry>::new();
+    for entry in std::fs::read_dir(path)? {
+        check_file_system_cancelled(cancel)?;
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if after.is_some_and(|after| name.as_str() <= after) {
+            continue;
+        }
+        if name.len() > MAX_PAGE_NAME_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "directory entry name exceeds the page name limit",
+            ));
+        }
+        if candidates.len() > limit
+            && candidates
+                .last_key_value()
+                .is_some_and(|(last, _)| name.as_str() >= last.as_str())
+        {
+            continue;
+        }
+        let _ = candidates.insert(name, entry);
+        if candidates.len() > limit + 1 {
+            let _ = candidates.pop_last();
+        }
+    }
+
+    let mut has_more = candidates.len() > limit;
+    let mut entries = Vec::with_capacity(candidates.len().min(limit));
+    let mut last_name = None;
+    let mut bytes = 0;
+    for (name, entry) in candidates.into_iter().take(limit) {
+        check_file_system_cancelled(cancel)?;
+        if bytes + name.len() > MAX_PAGE_TOTAL_NAME_BYTES {
+            has_more = true;
+            break;
+        }
+        bytes += name.len();
+        let (_, metadata) = directory_entry_metadata(&entry, true);
+        if let Ok(metadata) = metadata {
+            entries.push(ReadDirectoryEntry {
+                file_name: name.clone(),
+                is_directory: metadata.is_dir(),
+                is_file: metadata.is_file(),
+            });
+        }
+        // Advance even if metadata lookup failed, as it can for broken links.
+        last_name = Some(name);
+    }
+    Ok(ReadDirectoryPage {
+        entries,
+        next_cursor: last_name
+            .filter(|_| has_more)
+            .map(|name| encode_directory_page_cursor(binding, &name)),
+    })
+}
+
+fn directory_entry_metadata(
+    entry: &std::fs::DirEntry,
+    follow_symlinks: bool,
+) -> (Option<bool>, io::Result<std::fs::Metadata>) {
+    // Windows DirEntry metadata describes the link itself. Only legacy or
+    // explicitly following consumers may query a link's target.
+    let is_symlink = entry
+        .file_type()
+        .ok()
+        .map(|file_type| file_type.is_symlink());
+    let metadata = match (follow_symlinks, is_symlink) {
+        (true, Some(true) | None) => std::fs::metadata(entry.path()),
+        _ => entry.metadata(),
+    };
+    (is_symlink, metadata)
+}
+
 fn read_directory_sync<T>(
     path: &Path,
     max_entries: Option<usize>,
@@ -2438,16 +2835,7 @@ fn read_directory_sync<T>(
         };
         let entry = entry?;
         entries_examined += 1;
-        // Windows DirEntry metadata describes the link itself. Only legacy or
-        // explicitly following consumers may query a link's target.
-        let is_symlink = entry
-            .file_type()
-            .ok()
-            .map(|file_type| file_type.is_symlink());
-        let metadata = match (follow_symlinks, is_symlink) {
-            (true, Some(true) | None) => std::fs::metadata(entry.path()),
-            _ => entry.metadata(),
-        };
+        let (is_symlink, metadata) = directory_entry_metadata(&entry, follow_symlinks);
         if let Some(entry) = classify(
             entry.file_name(),
             metadata.as_ref().ok(),

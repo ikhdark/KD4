@@ -1277,6 +1277,7 @@ impl AccountRequestProcessor {
         let rate_limit_reset_credits = detailed_rate_limit_reset_credits.or_else(|| {
             response
                 .rate_limit_reset_credits
+                .filter(|summary| summary.available_count >= 0)
                 .map(|summary| RateLimitResetCreditsSummary {
                     available_count: summary.available_count,
                     credits: None,
@@ -1320,7 +1321,7 @@ impl AccountRequestProcessor {
         .await
         .map_err(|_| internal_error("token usage profile fetch timed out"))?
         .map_err(|err| internal_error(format!("failed to fetch token usage profile: {err}")))?;
-        self.finish_account_read(auth_epoch, Self::account_token_usage_response(profile))
+        self.finish_account_read(auth_epoch, Self::account_token_usage_response(profile))?
     }
 
     async fn get_workspace_messages_response(
@@ -1366,26 +1367,40 @@ impl AccountRequestProcessor {
         })?
     }
 
-    fn account_token_usage_response(profile: TokenUsageProfile) -> GetAccountTokenUsageResponse {
+    fn account_token_usage_response(
+        profile: TokenUsageProfile,
+    ) -> Result<GetAccountTokenUsageResponse, JSONRPCErrorError> {
         let stats = profile.stats;
-        GetAccountTokenUsageResponse {
-            summary: AccountTokenUsageSummary {
-                lifetime_tokens: stats.lifetime_tokens,
-                peak_daily_tokens: stats.peak_daily_tokens,
-                longest_running_turn_sec: stats.longest_running_turn_sec,
-                current_streak_days: stats.current_streak_days,
-                longest_streak_days: stats.longest_streak_days,
-            },
-            daily_usage_buckets: stats.daily_usage_buckets.map(|buckets| {
+        let nonnegative = |value: Option<i64>| value.filter(|value| *value >= 0);
+        let daily_usage_buckets = stats
+            .daily_usage_buckets
+            .map(|buckets| {
                 buckets
                     .into_iter()
-                    .map(|bucket| AccountTokenUsageDailyBucket {
-                        start_date: bucket.start_date,
-                        tokens: bucket.tokens,
+                    .map(|bucket| {
+                        if bucket.tokens < 0 {
+                            return Err(internal_error(
+                                "token usage profile contains a negative daily token count",
+                            ));
+                        }
+                        Ok(AccountTokenUsageDailyBucket {
+                            start_date: bucket.start_date,
+                            tokens: bucket.tokens,
+                        })
                     })
-                    .collect()
-            }),
-        }
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?;
+        Ok(GetAccountTokenUsageResponse {
+            summary: AccountTokenUsageSummary {
+                lifetime_tokens: nonnegative(stats.lifetime_tokens),
+                peak_daily_tokens: nonnegative(stats.peak_daily_tokens),
+                longest_running_turn_sec: nonnegative(stats.longest_running_turn_sec),
+                current_streak_days: nonnegative(stats.current_streak_days),
+                longest_streak_days: nonnegative(stats.longest_streak_days),
+            },
+            daily_usage_buckets,
+        })
     }
 
     fn workspace_messages_response(

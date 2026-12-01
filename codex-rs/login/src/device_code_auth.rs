@@ -1,27 +1,37 @@
+use codex_http_client::RetryAfter;
 use codex_http_client::RouteAwareClientPool as HttpClient;
+use codex_http_client::RouteAwareRequestError;
+use codex_http_client::is_permanent_connection_error;
 use http::StatusCode;
 use serde::Deserialize;
 use serde::Serialize;
+use serde::de;
 use serde::de::Deserializer;
-use serde::de::{self};
+use std::io;
 use std::time::Duration;
 use tokio::time::Instant;
 
 use crate::default_client::create_raw_auth_client_pool;
 use crate::pkce::PkceCodes;
 use crate::server::ServerOptions;
-use std::io;
+use crate::server::normalize_login_options;
 
 const ANSI_BLUE: &str = "\x1b[94m";
 const ANSI_GRAY: &str = "\x1b[90m";
 const ANSI_RESET: &str = "\x1b[0m";
+
+const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_DEVICE_CODE_LIFETIME: Duration = Duration::from_secs(15 * 60);
+const POLL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_TRANSIENT_BACKOFF: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub struct DeviceCode {
     pub verification_url: String,
     pub user_code: String,
     device_auth_id: String,
-    interval: u64,
+    interval: Duration,
+    deadline: Instant,
     prepared: std::sync::Arc<crate::auth::PreparedAuthCommit>,
 }
 
@@ -30,8 +40,14 @@ struct UserCodeResp {
     device_auth_id: String,
     #[serde(alias = "user_code", alias = "usercode")]
     user_code: String,
-    #[serde(default, deserialize_with = "deserialize_interval")]
-    interval: u64,
+    #[serde(
+        default = "default_poll_interval",
+        deserialize_with = "deserialize_interval"
+    )]
+    interval: Duration,
+    // Only use expiry advice we recognize; older and custom issuers may omit it.
+    #[serde(default)]
+    expires_in: serde_json::Value,
 }
 
 #[derive(Serialize)]
@@ -45,12 +61,30 @@ struct TokenPollReq {
     user_code: String,
 }
 
-fn deserialize_interval<'de, D>(deserializer: D) -> Result<u64, D::Error>
+fn default_poll_interval() -> Duration {
+    DEFAULT_POLL_INTERVAL
+}
+
+fn parse_seconds(value: &serde_json::Value) -> Option<u64> {
+    match value {
+        serde_json::Value::Number(number) => number.as_u64(),
+        serde_json::Value::String(string) => string.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn deserialize_interval<'de, D>(deserializer: D) -> Result<Duration, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let s = String::deserialize(deserializer)?;
-    s.trim().parse::<u64>().map_err(de::Error::custom)
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let seconds = parse_seconds(&value)
+        .ok_or_else(|| de::Error::custom("device poll interval must be a nonnegative integer"))?;
+    Ok(if seconds == 0 {
+        DEFAULT_POLL_INTERVAL
+    } else {
+        Duration::from_secs(seconds)
+    })
 }
 
 #[derive(Deserialize)]
@@ -101,82 +135,156 @@ async fn request_user_code(
     }).await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "device code request timed out after 30 seconds"))?
 }
 
-/// Poll token endpoint until a code is issued or timeout occurs.
+enum PollOutcome {
+    Authorized(CodeSuccessResp),
+    Pending(Option<RetryAfter>),
+    Transient(Option<RetryAfter>),
+}
+
+async fn poll_token_attempt(
+    client: &HttpClient,
+    url: &str,
+    body: &str,
+    deadline: Instant,
+) -> io::Result<PollOutcome> {
+    let resp = match client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .body(body.to_owned())
+        .deadline(deadline)
+        .send()
+        .await
+    {
+        Ok(resp) => resp,
+        Err(RouteAwareRequestError::Timeout) => return Ok(PollOutcome::Transient(None)),
+        Err(RouteAwareRequestError::Request(error))
+            if (error.is_timeout() || error.is_connect() || error.is_request())
+                && !is_permanent_connection_error(&error) =>
+        {
+            return Ok(PollOutcome::Transient(None));
+        }
+        Err(error) => return Err(io::Error::other(error)),
+    };
+
+    let status = resp.status();
+    if status.is_success() {
+        // Reqwest preserves the serde error as the direct source for a complete but
+        // invalid JSON response. Retry interrupted body reads, not schema failures.
+        return match resp.json().await {
+            Ok(code) => Ok(PollOutcome::Authorized(code)),
+            Err(error)
+                if !std::error::Error::source(&error)
+                    .is_some_and(|source| source.is::<serde_json::Error>())
+                    && !is_permanent_connection_error(&error) =>
+            {
+                Ok(PollOutcome::Transient(None))
+            }
+            Err(error) => Err(io::Error::other(error)),
+        };
+    }
+
+    let retry_after = || RetryAfter::from_headers(resp.headers());
+    match status {
+        StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => Ok(PollOutcome::Pending(retry_after())),
+        StatusCode::REQUEST_TIMEOUT
+        | StatusCode::TOO_MANY_REQUESTS
+        | StatusCode::INTERNAL_SERVER_ERROR
+        | StatusCode::BAD_GATEWAY
+        | StatusCode::SERVICE_UNAVAILABLE
+        | StatusCode::GATEWAY_TIMEOUT => Ok(PollOutcome::Transient(retry_after())),
+        _ => Err(io::Error::other(format!(
+            "device auth failed with status {status}"
+        ))),
+    }
+}
+
+fn device_code_expired() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "device auth code expired")
+}
+
+/// Poll the repeatable status endpoint without extending the acquired code's lifetime.
 async fn poll_for_token(
     client: &HttpClient,
     auth_base_url: &str,
-    device_auth_id: &str,
-    user_code: &str,
-    interval: u64,
-) -> std::io::Result<CodeSuccessResp> {
+    device_code: &DeviceCode,
+) -> io::Result<CodeSuccessResp> {
     let url = format!("{auth_base_url}/deviceauth/token");
-    let deadline = Instant::now() + Duration::from_secs(15 * 60);
-    let timed_out = || {
-        io::Error::new(io::ErrorKind::TimedOut, "device auth timed out after 15 minutes")
-    };
-    let result = tokio::time::timeout_at(deadline, async {
-        loop {
-            if Instant::now() >= deadline {
-                return Err(timed_out());
-            }
-            let body = serde_json::to_string(&TokenPollReq {
-                device_auth_id: device_auth_id.to_string(),
-                user_code: user_code.to_string(),
-            })
-            .map_err(std::io::Error::other)?;
-            let resp = client
-                .post(&url)
-                .header("Content-Type", "application/json")
-                .body(body)
-                .send()
-                .await
-                .map_err(std::io::Error::other)?;
-
-            let status = resp.status();
-
-            if status.is_success() {
-                return resp.json().await.map_err(std::io::Error::other);
-            }
-
-            if status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND {
-                let sleep_for = Duration::from_secs(interval)
-                    .min(deadline.saturating_duration_since(Instant::now()));
-                tokio::time::sleep(sleep_for).await;
-                continue;
-            }
-
-            return Err(std::io::Error::other(format!(
-                "device auth failed with status {}",
-                resp.status()
-            )));
-        }
+    let body = serde_json::to_string(&TokenPollReq {
+        device_auth_id: device_code.device_auth_id.clone(),
+        user_code: device_code.user_code.clone(),
     })
-    .await
-    .map_err(|_| timed_out())?;
-    // An already-ready HTTP future may complete before the timeout is polled.
-    if Instant::now() >= deadline {
-        return Err(timed_out());
+    .map_err(io::Error::other)?;
+    let deadline = device_code.deadline;
+    let interval = device_code.interval;
+    let backoff_limit = interval.max(MAX_TRANSIENT_BACKOFF);
+    let mut backoff = interval;
+
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(device_code_expired());
+        }
+
+        let attempt_deadline = deadline.min(now + POLL_ATTEMPT_TIMEOUT);
+        // The route client bounds the send; the outer timer also bounds body consumption.
+        let attempt = tokio::time::timeout_at(
+            attempt_deadline,
+            poll_token_attempt(client, &url, &body, attempt_deadline),
+        )
+        .await;
+        // A ready future can win over the timer at the cutoff.
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(device_code_expired());
+        }
+        let outcome = attempt.unwrap_or(Ok(PollOutcome::Transient(None)))?;
+        let (delay, retry_after) = match outcome {
+            PollOutcome::Authorized(code) => return Ok(code),
+            PollOutcome::Pending(retry_after) => {
+                backoff = interval;
+                (interval, retry_after)
+            }
+            PollOutcome::Transient(retry_after) => {
+                backoff = backoff.saturating_mul(2).min(backoff_limit);
+                (backoff, retry_after)
+            }
+        };
+        let local_retry = now + delay.min(deadline.saturating_duration_since(now));
+        let retry_at = retry_after.map_or(local_retry, |advice| local_retry.max(advice.deadline()));
+        tokio::time::sleep_until(retry_at.min(deadline)).await;
     }
-    result
 }
 
-fn device_code_prompt(verification_url: &str, code: &str) -> String {
+fn device_code_prompt(verification_url: &str, code: &str, remaining: Duration) -> String {
     let version = env!("CARGO_PKG_VERSION");
+    let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
+    let (amount, unit) = if seconds > 0 && seconds.is_multiple_of(60) {
+        (seconds / 60, "minute")
+    } else {
+        (seconds, "second")
+    };
+    let plural = if amount == 1 { "" } else { "s" };
     format!(
         "\nWelcome to Codex [v{ANSI_GRAY}{version}{ANSI_RESET}]\n{ANSI_GRAY}OpenAI's command-line coding agent{ANSI_RESET}\n\
 \nFollow these steps to sign in with ChatGPT using device code authorization:\n\
 \n1. Open this link in your browser and sign in to your account\n   {ANSI_BLUE}{verification_url}{ANSI_RESET}\n\
-\n2. Enter this one-time code {ANSI_GRAY}(expires in 15 minutes){ANSI_RESET}\n   {ANSI_BLUE}{code}{ANSI_RESET}\n\
+\n2. Enter this one-time code {ANSI_GRAY}(expires in {amount} {unit}{plural}){ANSI_RESET}\n   {ANSI_BLUE}{code}{ANSI_RESET}\n\
 \n{ANSI_GRAY}Continue only if you started this login in Codex. If a website or another person gave you this code, cancel.{ANSI_RESET}\n",
     )
 }
 
-fn print_device_code_prompt(verification_url: &str, code: &str) {
-    let prompt = device_code_prompt(verification_url, code);
+fn print_device_code_prompt(device_code: &DeviceCode) {
+    let prompt = device_code_prompt(
+        &device_code.verification_url,
+        &device_code.user_code,
+        device_code.deadline.saturating_duration_since(Instant::now()),
+    );
     println!("{prompt}");
 }
 
 pub async fn request_device_code(opts: &ServerOptions) -> std::io::Result<DeviceCode> {
+    let mut opts = opts.clone();
+    normalize_login_options(&mut opts)?;
     let prepared = std::sync::Arc::new(crate::auth::PreparedAuthCommit::new(
         &opts.codex_home,
         opts.cli_auth_credentials_store_mode,
@@ -186,12 +294,22 @@ pub async fn request_device_code(opts: &ServerOptions) -> std::io::Result<Device
     let client = create_raw_auth_client_pool(&opts.auth_route_config);
     let api_base_url = format!("{base_url}/api/accounts");
     let uc = request_user_code(&client, &api_base_url, &opts.client_id).await?;
+    let acquired_at = Instant::now();
+    let lifetime = parse_seconds(&uc.expires_in)
+        .map(Duration::from_secs)
+        .unwrap_or(MAX_DEVICE_CODE_LIFETIME)
+        .min(MAX_DEVICE_CODE_LIFETIME);
+    if lifetime.is_zero() {
+        return Err(device_code_expired());
+    }
+    let deadline = acquired_at + lifetime;
 
     Ok(DeviceCode {
         verification_url: format!("{base_url}/codex/device"),
         user_code: uc.user_code,
         device_auth_id: uc.device_auth_id,
         interval: uc.interval,
+        deadline,
         prepared,
     })
 }
@@ -229,21 +347,15 @@ pub async fn complete_device_code_login(
 }
 
 pub async fn prepare_device_code_login(
-    opts: ServerOptions,
+    mut opts: ServerOptions,
     device_code: DeviceCode,
 ) -> std::io::Result<PendingDeviceCodeLogin> {
+    normalize_login_options(&mut opts)?;
     let base_url = opts.issuer.trim_end_matches('/');
     let client = create_raw_auth_client_pool(&opts.auth_route_config);
     let api_base_url = format!("{base_url}/api/accounts");
 
-    let code_resp = poll_for_token(
-        &client,
-        &api_base_url,
-        &device_code.device_auth_id,
-        &device_code.user_code,
-        device_code.interval,
-    )
-    .await?;
+    let code_resp = poll_for_token(&client, &api_base_url, &device_code).await?;
 
     let pkce = PkceCodes {
         code_verifier: code_resp.code_verifier,
@@ -278,7 +390,7 @@ pub async fn prepare_device_code_login(
 
 pub async fn run_device_code_login(opts: ServerOptions) -> std::io::Result<()> {
     let device_code = request_device_code(&opts).await?;
-    print_device_code_prompt(&device_code.verification_url, &device_code.user_code);
+    print_device_code_prompt(&device_code);
     complete_device_code_login(opts, device_code).await
 }
 

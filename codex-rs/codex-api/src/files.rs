@@ -7,6 +7,7 @@ use bytes::Bytes;
 use codex_http_client::BuildRouteAwareHttpClientError;
 use codex_http_client::ClientRouteClass;
 use codex_http_client::HttpClientFactory;
+use codex_http_client::HttpResponse;
 use codex_http_client::RouteAwareClientPool;
 use codex_http_client::RouteAwareClientPoolError;
 use codex_http_client::RouteAwareRequestBuilder;
@@ -15,6 +16,7 @@ use futures::Stream;
 use http::Method;
 use http::StatusCode;
 use http::header::CONTENT_LENGTH;
+use http::header::CONTENT_TYPE;
 use serde::Deserialize;
 use tokio::time::Instant;
 
@@ -22,6 +24,10 @@ pub const OPENAI_FILE_URI_PREFIX: &str = "sediment://";
 pub const OPENAI_FILE_UPLOAD_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
 
 const OPENAI_FILE_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const OPENAI_FILE_ROLLBACK_TIMEOUT: Duration = Duration::from_secs(5);
+const OPENAI_FILE_CONTROL_BODY_LIMIT: usize = 64 * 1024;
+const OPENAI_FILE_ERROR_BODY_LIMIT: usize = 4 * 1024;
+const OPENAI_FILE_ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(1);
 /// Slowest sustained blob-upload rate still treated as progress. The upload's
 /// whole-request timeout grows with the file so files up to the size limit remain
 /// uploadable on ordinary uplinks while a stalled transfer is still bounded.
@@ -30,6 +36,8 @@ const OPENAI_FILE_FINALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 const OPENAI_FILE_FINALIZE_RETRY_DELAY: Duration = Duration::from_millis(250);
 const OPENAI_FILE_BLOB_MAX_RETRIES: u32 = 4;
 const OPENAI_FILE_BLOB_RETRY_DELAY: Duration = Duration::from_millis(250);
+const OPENAI_FILE_BLOB_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+const OPENAI_FILE_BLOB_DRAIN_LIMIT: usize = 16 * 1024;
 const OPENAI_FILE_USE_CASE: &str = "codex";
 
 enum OpenAiFileContents {
@@ -78,6 +86,15 @@ pub enum OpenAiFileError {
         url: String,
         status: StatusCode,
         body: String,
+    },
+    #[error(
+        "OpenAI file response from {url} with status {status} exceeds the {limit_bytes}-byte limit (request ID: {request_id:?})"
+    )]
+    ControlResponseTooLarge {
+        url: String,
+        status: StatusCode,
+        limit_bytes: usize,
+        request_id: Option<String>,
     },
     #[error("failed to parse OpenAI file response from {url}: {source}")]
     Decode {
@@ -151,21 +168,32 @@ pub async fn delete_openai_file_with_pool(
     http_clients: &RouteAwareClientPool,
     file_id: &str,
 ) -> Result<(), OpenAiFileError> {
+    delete_openai_file_before(
+        base_url,
+        auth,
+        http_clients,
+        file_id,
+        Instant::now() + OPENAI_FILE_REQUEST_TIMEOUT,
+    )
+    .await
+}
+
+async fn delete_openai_file_before(
+    base_url: &str,
+    auth: &dyn AuthProvider,
+    http_clients: &RouteAwareClientPool,
+    file_id: &str,
+    deadline: Instant,
+) -> Result<(), OpenAiFileError> {
     let delete_url = file_endpoint_url(base_url, Some(file_id), false)?;
-    let request = authorized_request(http_clients, auth,
-        codex_client::Request::new(Method::DELETE, delete_url.clone())).await?;
-    let response = codex_http_client::with_dispatch_guard(auth.dispatch_guard(), request.send()).await
-        .map_err(|source| request_error(&delete_url, source))?;
-    let status = response.status();
-    if status.is_success() || status == StatusCode::NOT_FOUND {
-        return Ok(());
-    }
-    let body = response.text().await.unwrap_or_default();
-    Err(OpenAiFileError::UnexpectedStatus {
-        url: delete_url,
-        status,
-        body,
-    })
+    send_file_control_request(
+        http_clients,
+        auth,
+        codex_client::Request::new(Method::DELETE, delete_url),
+        deadline,
+    )
+    .await?;
+    Ok(())
 }
 
 fn percent_encode_path_segment(value: &str) -> String {
@@ -181,16 +209,32 @@ fn percent_encode_path_segment(value: &str) -> String {
     encoded
 }
 
-fn file_endpoint_url(base_url: &str, file_id: Option<&str>, uploaded: bool) -> Result<String, OpenAiFileError> {
+fn validate_file_id(file_id: &str) -> Result<(), OpenAiFileError> {
+    let message = if matches!(file_id, "." | "..") {
+        "invalid dot-segment file ID"
+    } else if file_id.trim().is_empty() {
+        "empty file ID"
+    } else {
+        return Ok(());
+    };
+    Err(OpenAiFileError::UploadFailed {
+        file_id: file_id.into(),
+        message: message.into(),
+    })
+}
+
+fn file_endpoint_url(
+    base_url: &str,
+    file_id: Option<&str>,
+    uploaded: bool,
+) -> Result<String, OpenAiFileError> {
     let mut url = url::Url::parse(base_url).map_err(|_| OpenAiFileError::InvalidBaseUrl)?;
     if !matches!(url.scheme(), "http" | "https") || url.cannot_be_a_base() {
         return Err(OpenAiFileError::InvalidBaseUrl);
     }
     let mut path = format!("{}/files", url.path().trim_end_matches('/'));
     if let Some(file_id) = file_id {
-        if matches!(file_id, "." | "..") {
-            return Err(OpenAiFileError::UploadFailed { file_id: file_id.into(), message: "invalid dot-segment file ID".into() });
-        }
+        validate_file_id(file_id)?;
         path.push('/');
         path.push_str(&percent_encode_path_segment(file_id));
     }
@@ -274,6 +318,7 @@ async fn upload_openai_file_contents_with_pool(
         });
     }
 
+    let create_deadline = Instant::now() + OPENAI_FILE_REQUEST_TIMEOUT;
     let create_url = file_endpoint_url(base_url, None, false)?;
     let create_request = codex_client::Request::new(Method::POST, create_url.clone())
         .with_json(&serde_json::json!({
@@ -281,19 +326,8 @@ async fn upload_openai_file_contents_with_pool(
             "file_size": file_size_bytes,
             "use_case": OPENAI_FILE_USE_CASE,
         }));
-    let create_request = authorized_request(http_clients, auth, create_request).await?;
-    let create_response = codex_http_client::with_dispatch_guard(auth.dispatch_guard(), create_request.send()).await
-        .map_err(|source| request_error(&create_url, source))?;
-    let create_status = create_response.status();
-    let create_body = create_response.text().await;
-    if !create_status.is_success() {
-        return Err(OpenAiFileError::UnexpectedStatus {
-            url: create_url,
-            status: create_status,
-            body: create_body.unwrap_or_default(),
-        });
-    }
-    let create_body = create_body.map_err(|source| request_error(&create_url, source.into()))?;
+    let create_body =
+        send_file_control_request(http_clients, auth, create_request, create_deadline).await?;
     let create_payload: CreateFileResponse = match serde_json::from_str(&create_body) {
         Ok(payload) => payload,
         Err(source) => {
@@ -305,14 +339,16 @@ async fn upload_openai_file_contents_with_pool(
             // The full decode is still required before attempting the blob upload.
             if create_body.trim_start().starts_with('{')
                 && let Ok(CreatedFileId { file_id }) = serde_json::from_str(&create_body)
-                && !file_id.trim().is_empty()
-                && !matches!(file_id.as_str(), "." | "..")
+                && validate_file_id(&file_id).is_ok()
             {
                 return Err(rollback_openai_file(base_url, auth, http_clients, file_id, error).await);
             }
             return Err(error);
         }
     };
+    // A fully decoded allocation still must be usable before sending the blob.
+    // An invalid ID cannot name a rollback target either.
+    let finalize_url = file_endpoint_url(base_url, Some(&create_payload.file_id), true)?;
     let file_id = create_payload.file_id.clone();
     let upload_result: Result<UploadedOpenAiFile, OpenAiFileError> = async {
         let upload_timeout = openai_file_upload_timeout(file_size_bytes);
@@ -346,16 +382,12 @@ async fn upload_openai_file_contents_with_pool(
             if Instant::now() >= upload_deadline {
                 return Err(upload_timed_out());
             }
+            let attempt_finished = Instant::now();
             let (error, retryable, server_advice) = match response {
-                Ok(mut response) => {
+                Ok(response) => {
                     let status = response.status();
                     let server_advice = blob_upload_retry_after(response.headers());
-                    // Preserve an admitted HTTP status even if the best-effort
-                    // drain cannot finish within the original upload budget.
-                    let _ = tokio::time::timeout_at(upload_deadline, async {
-                        while let Ok(Some(_)) = response.chunk().await {}
-                    })
-                    .await;
+                    drain_blob_response(response, upload_deadline).await;
                     if status.is_success() {
                         break;
                     }
@@ -373,7 +405,7 @@ async fn upload_openai_file_contents_with_pool(
                 }
             };
             let retry_at = server_advice.map(codex_http_client::RetryAfter::deadline)
-                .unwrap_or_else(|| Instant::now()
+                .unwrap_or_else(|| attempt_finished
                     + OPENAI_FILE_BLOB_RETRY_DELAY.saturating_mul(1 << retries));
             if retryable
                 && retries < OPENAI_FILE_BLOB_MAX_RETRIES
@@ -390,57 +422,30 @@ async fn upload_openai_file_contents_with_pool(
             return Err(error);
         }
 
-        let finalize_url = file_endpoint_url(base_url, Some(&create_payload.file_id), true)?;
         let finalize_deadline = Instant::now() + OPENAI_FILE_FINALIZE_TIMEOUT;
         let finalize_timed_out = || OpenAiFileError::UploadNotReady {
             file_id: create_payload.file_id.clone(),
         };
         loop {
-            let remaining = finalize_deadline
-                .saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(finalize_timed_out());
-            }
-            let finalize_attempt = async {
-                let mut request = codex_client::Request::new(Method::POST, finalize_url.clone())
-                    .with_json(&serde_json::json!({}));
-                request.timeout = Some(remaining);
-                let request = authorized_request(http_clients, auth, request)
-                    .await?
-                    .deadline(finalize_deadline);
-                if Instant::now() >= finalize_deadline {
-                    return Err(finalize_timed_out());
-                }
-                let response = codex_http_client::with_dispatch_guard(auth.dispatch_guard(), request.send()).await
-                    .map_err(|source| request_error(&finalize_url, source))?;
-                let status = response.status();
-                let body = response.text().await;
-                let body = if status.is_success() {
-                    body.map_err(|source| request_error(&finalize_url, source.into()))?
-                } else {
-                    body.unwrap_or_default()
-                };
-                Ok::<_, OpenAiFileError>((status, body))
-            };
-            let finalize_result = tokio::time::timeout_at(finalize_deadline, finalize_attempt).await;
             if Instant::now() >= finalize_deadline {
                 return Err(finalize_timed_out());
             }
-            let (finalize_status, finalize_body) =
-                finalize_result.map_err(|_| finalize_timed_out())??;
-            if !finalize_status.is_success() {
-                return Err(OpenAiFileError::UnexpectedStatus {
-                    url: finalize_url.clone(),
-                    status: finalize_status,
-                    body: finalize_body,
-                });
+            let request = codex_client::Request::new(Method::POST, finalize_url.clone())
+                .with_json(&serde_json::json!({}));
+            let finalize_result =
+                send_file_control_request(http_clients, auth, request, finalize_deadline).await;
+            if Instant::now() >= finalize_deadline {
+                return Err(finalize_timed_out());
             }
-            let finalize_payload: DownloadLinkResponse = serde_json::from_str(&finalize_body)
-                .map_err(|source| OpenAiFileError::Decode {
-                    url: finalize_url.clone(),
-                    source,
-                })?;
-
+            let finalize_body = finalize_result?;
+            let finalize_payload = serde_json::from_str::<DownloadLinkResponse>(&finalize_body);
+            if Instant::now() >= finalize_deadline {
+                return Err(finalize_timed_out());
+            }
+            let finalize_payload = finalize_payload.map_err(|source| OpenAiFileError::Decode {
+                url: finalize_url.clone(),
+                source,
+            })?;
             match finalize_payload.status.as_str() {
                 "success" => {
                     return Ok(UploadedOpenAiFile {
@@ -495,7 +500,15 @@ async fn rollback_openai_file(
     file_id: String,
     source: OpenAiFileError,
 ) -> OpenAiFileError {
-    match delete_openai_file_with_pool(base_url, auth, http_clients, &file_id).await {
+    match delete_openai_file_before(
+        base_url,
+        auth,
+        http_clients,
+        &file_id,
+        Instant::now() + OPENAI_FILE_ROLLBACK_TIMEOUT,
+    )
+    .await
+    {
         Ok(()) => source,
         Err(rollback) => OpenAiFileError::RollbackFailed {
             file_id,
@@ -511,6 +524,20 @@ fn openai_file_upload_timeout(file_size_bytes: u64) -> Duration {
     ))
 }
 
+async fn drain_blob_response(mut response: HttpResponse, upload_deadline: Instant) {
+    // Keep connection reuse opportunistic: the signed endpoint's body does not
+    // determine success or retry, and is never collected or logged.
+    let drain_deadline = upload_deadline.min(Instant::now() + OPENAI_FILE_BLOB_DRAIN_TIMEOUT);
+    let mut remaining = OPENAI_FILE_BLOB_DRAIN_LIMIT;
+    while remaining > 0 && Instant::now() < drain_deadline {
+        let Ok(Ok(Some(chunk))) = tokio::time::timeout_at(drain_deadline, response.chunk()).await
+        else {
+            break;
+        };
+        remaining = remaining.saturating_sub(chunk.len());
+    }
+}
+
 fn blob_upload_retry_after(headers: &http::HeaderMap) -> Option<codex_http_client::RetryAfter> {
     headers.get("x-ms-retry-after-ms")
         .and_then(|value| value.to_str().ok())
@@ -519,14 +546,126 @@ fn blob_upload_retry_after(headers: &http::HeaderMap) -> Option<codex_http_clien
         .or_else(|| codex_http_client::RetryAfter::from_headers(headers))
 }
 
+async fn send_file_control_request(
+    http_clients: &RouteAwareClientPool,
+    auth: &dyn AuthProvider,
+    request: codex_client::Request,
+    deadline: Instant,
+) -> Result<String, OpenAiFileError> {
+    let url = diagnostic_url(&request.url);
+    let delete = request.method == Method::DELETE;
+    let timed_out = || request_error(&url, RouteAwareRequestError::Timeout);
+    if Instant::now() >= deadline {
+        return Err(timed_out());
+    }
+    let send = async {
+        let request = authorized_request(http_clients, auth, request, deadline).await?;
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        codex_http_client::with_dispatch_guard(auth.dispatch_guard(), request.send())
+            .await
+            .map_err(|source| request_error(&url, source))
+    };
+    let response = tokio::time::timeout_at(deadline, send).await;
+    if Instant::now() >= deadline {
+        return Err(timed_out());
+    }
+    let mut response = response.map_err(|_| timed_out())??;
+    let status = response.status();
+    if delete && (status.is_success() || status == StatusCode::NOT_FOUND) {
+        return Ok(String::new());
+    }
+    let success = status.is_success();
+    let (limit, body_deadline) = if success {
+        (OPENAI_FILE_CONTROL_BODY_LIMIT, deadline)
+    } else {
+        (
+            OPENAI_FILE_ERROR_BODY_LIMIT,
+            deadline.min(Instant::now() + OPENAI_FILE_ERROR_BODY_TIMEOUT),
+        )
+    };
+    let request_id = file_response_request_id(response.headers());
+    let mut body = Vec::new();
+    let incomplete = loop {
+        let chunk = match tokio::time::timeout_at(body_deadline, response.chunk()).await {
+            Ok(chunk) if Instant::now() < body_deadline => chunk,
+            _ if success => return Err(timed_out()),
+            _ => break Some("deadline reached"),
+        };
+        match chunk {
+            Ok(Some(chunk)) => {
+                let remaining = limit - body.len();
+                if chunk.len() > remaining {
+                    if success {
+                        return Err(OpenAiFileError::ControlResponseTooLarge {
+                            url,
+                            status,
+                            limit_bytes: limit,
+                            request_id,
+                        });
+                    }
+                    body.extend_from_slice(&chunk[..remaining]);
+                    break Some("diagnostic byte limit reached");
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break None,
+            Err(source) if success => return Err(request_error(&url, source.into())),
+            Err(_) => break Some("body read failed"),
+        }
+    };
+    // Decode only the retained bytes with the original Content-Type, preserving
+    // reqwest's charset and BOM handling for responses within the byte cap.
+    let mut bounded_response = http::Response::new(Bytes::from(body));
+    if let Some(content_type) = response.headers().get(CONTENT_TYPE) {
+        bounded_response
+            .headers_mut()
+            .insert(CONTENT_TYPE, content_type.clone());
+    }
+    drop(response);
+    let body = HttpResponse::from(bounded_response).text().await;
+    if success {
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        return body.map_err(|source| request_error(&url, source.into()));
+    }
+    let mut body = body.unwrap_or_default();
+    if let Some(reason) = incomplete {
+        body.push_str(&format!("\n[HTTP error body incomplete: {reason}]"));
+    }
+    if let Some(request_id) = request_id {
+        body.push_str(&format!("\n[request ID: {request_id:?}]"));
+    }
+    Err(OpenAiFileError::UnexpectedStatus { url, status, body })
+}
+
+fn file_response_request_id(headers: &http::HeaderMap) -> Option<String> {
+    const MAX_REQUEST_ID_BYTES: usize = 128;
+    ["x-request-id", "request-id", "x-oai-request-id", "x-ms-request-id"]
+        .iter()
+        .filter_map(|name| headers.get(*name)?.to_str().ok())
+        .find(|value| !value.is_empty())
+        .map(|value| {
+            // HeaderValue::to_str only accepts visible ASCII.
+            if value.len() > MAX_REQUEST_ID_BYTES {
+                format!("{}…", &value[..MAX_REQUEST_ID_BYTES])
+            } else {
+                value.to_owned()
+            }
+        })
+}
+
 async fn authorized_request(
     http_clients: &RouteAwareClientPool,
     auth: &dyn AuthProvider,
     mut request: codex_client::Request,
+    deadline: Instant,
 ) -> Result<RouteAwareRequestBuilder, OpenAiFileError> {
     let url = diagnostic_url(&request.url);
-    request.timeout = Some(request.timeout.unwrap_or(OPENAI_FILE_REQUEST_TIMEOUT));
-    let request = request.into_prepared()
+    request.timeout = Some(deadline.saturating_duration_since(Instant::now()));
+    let request = request.into_prepared_async().await
         .map_err(|message| OpenAiFileError::Auth { url: url.clone(), source: AuthError::Build(message) })?;
     let request = auth.apply_auth(request).await
         .map_err(|source| OpenAiFileError::Auth {
@@ -535,9 +674,12 @@ async fn authorized_request(
         })?;
     let prepared = request.prepare_body_for_send()
         .map_err(|message| OpenAiFileError::Auth { url, source: AuthError::Build(message) })?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let timeout = request.timeout.map_or(remaining, |timeout| timeout.min(remaining));
     let mut builder = http_clients.request(request.method.clone(), &request.url)
         .headers(prepared.headers.clone())
-        .timeout(request.timeout.unwrap_or(OPENAI_FILE_REQUEST_TIMEOUT));
+        .timeout(timeout)
+        .deadline(deadline);
     if request.body.is_some() { builder = builder.body(prepared.body_bytes()); }
     Ok(builder)
 }

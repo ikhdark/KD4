@@ -46,6 +46,22 @@ pub fn xml_text(text: &str) -> impl std::fmt::Display + '_ {
     }
 }
 
+/// Count the UTF-8 bytes written by `xml_text` without allocating the escaped string.
+pub fn xml_text_len(text: &str) -> usize {
+    text.bytes().fold(text.len(), |len, byte| {
+        len.saturating_add(xml_text_entity(byte).map_or(0, |entity| entity.len() - 1))
+    })
+}
+
+fn xml_text_entity(byte: u8) -> Option<&'static str> {
+    match byte {
+        b'&' => Some("&amp;"),
+        b'<' => Some("&lt;"),
+        b'>' => Some("&gt;"),
+        _ => None,
+    }
+}
+
 /// Format a double-quoted XML attribute, including whitespace character references.
 pub fn xml_attribute(text: &str) -> impl std::fmt::Display + '_ {
     EscapedText {
@@ -77,13 +93,21 @@ impl std::fmt::Display for EscapedText<'_> {
         let mut start = 0;
         for (index, byte) in self.text.bytes().enumerate() {
             let replacement = match (&self.kind, byte) {
-                (EscapeKind::XmlText | EscapeKind::XmlAttribute, b'&') => "&amp;",
-                (EscapeKind::XmlText | EscapeKind::XmlAttribute, b'<') => "&lt;",
-                (EscapeKind::XmlText | EscapeKind::XmlAttribute, b'>') => "&gt;",
-                (EscapeKind::XmlAttribute, b'"') => "&quot;",
-                (EscapeKind::XmlAttribute, b'\r') => "&#13;",
-                (EscapeKind::XmlAttribute, b'\n') => "&#10;",
-                (EscapeKind::XmlAttribute, b'\t') => "&#9;",
+                (EscapeKind::XmlText | EscapeKind::XmlAttribute, byte) => {
+                    if let Some(entity) = xml_text_entity(byte) {
+                        entity
+                    } else if matches!(self.kind, EscapeKind::XmlAttribute) {
+                        match byte {
+                            b'"' => "&quot;",
+                            b'\r' => "&#13;",
+                            b'\n' => "&#10;",
+                            b'\t' => "&#9;",
+                            _ => continue,
+                        }
+                    } else {
+                        continue;
+                    }
+                }
                 (EscapeKind::JsonPointer, b'~') => "~0",
                 (EscapeKind::JsonPointer, b'/') => "~1",
                 _ => continue,
@@ -105,7 +129,7 @@ pub fn sha1_hex(bytes: impl AsRef<[u8]>) -> String {
 /// only ASCII alphanumeric, '.', '_', '-', and '/' are allowed.
 pub fn sanitize_metric_tag_value(value: &str) -> String {
     const MAX_LEN: usize = 256;
-    let sanitized: String = value
+    let mut sanitized: String = value
         .chars()
         .map(|ch| {
             if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '/') {
@@ -114,14 +138,14 @@ pub fn sanitize_metric_tag_value(value: &str) -> String {
                 '_'
             }
         })
+        .skip_while(|&ch| ch == '_')
+        .take(MAX_LEN)
         .collect();
-    let trimmed = sanitized.trim_matches('_');
-    let trimmed = trimmed[..trimmed.len().min(MAX_LEN)].trim_matches('_');
-    if !trimmed.bytes().any(|byte| byte.is_ascii_alphanumeric()) {
-        "unspecified".to_string()
-    } else {
-        trimmed.to_string()
+    if !sanitized.bytes().any(|byte| byte.is_ascii_alphanumeric()) {
+        return "unspecified".to_string();
     }
+    sanitized.truncate(sanitized.trim_end_matches('_').len());
+    sanitized
 }
 
 

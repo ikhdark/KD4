@@ -171,12 +171,9 @@ pub enum InputModality {
     Image,
 }
 
-/// Backward-compatible default when `input_modalities` is omitted on the wire.
-///
-/// Legacy payloads predate modality metadata, so we conservatively assume both text and images are
-/// accepted unless a preset explicitly narrows support.
+/// Missing capability metadata does not establish image support.
 pub fn default_input_modalities() -> Vec<InputModality> {
-    vec![InputModality::Text, InputModality::Image]
+    vec![InputModality::Text]
 }
 
 /// A reasoning effort option that can be surfaced for a model.
@@ -437,9 +434,9 @@ pub struct ModelInfo {
     /// Maximum context window allowed for config overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_context_window: Option<i64>,
-    /// Token threshold for automatic compaction. When omitted, core derives it
-    /// from `context_window` (90%). When provided, core clamps it to 90% of the
-    /// context window when available.
+    /// Token threshold for automatic compaction. With a known context window,
+    /// the default and upper bound are the lesser of 90% of that window and
+    /// the model's effective input window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compact_token_limit: Option<i64>,
     /// Opaque identifier for compaction-compatible model configurations.
@@ -482,6 +479,23 @@ pub struct ModelInfo {
 impl ModelInfo {
     /// A public `/models` listing establishes membership, not model capabilities.
     pub fn from_public_model_id(id: String) -> Self {
+        Self::public_descriptor(id, crate::models::default_base_instructions())
+    }
+
+    /// Construct a public listing from one instruction snapshot so a refresh
+    /// cannot give sibling descriptors different defaults.
+    pub fn from_public_model_ids(ids: impl IntoIterator<Item = String>) -> Vec<Self> {
+        let mut instructions = None;
+        ids.into_iter()
+            .map(|id| {
+                let snapshot =
+                    instructions.get_or_insert_with(crate::models::default_base_instructions);
+                Self::public_descriptor(id, snapshot.clone())
+            })
+            .collect()
+    }
+
+    fn public_descriptor(id: String, base_instructions: String) -> Self {
         Self {
             display_name: id.clone(),
             slug: id,
@@ -500,7 +514,7 @@ impl ModelInfo {
             default_service_tier: None,
             availability_nux: None,
             upgrade: None,
-            base_instructions: crate::models::default_base_instructions(),
+            base_instructions,
             uses_default_base_instructions: true,
             model_messages: None,
             include_skills_usage_instructions: true,
@@ -531,7 +545,7 @@ impl ModelInfo {
         }
     }
 
-    /// Validate model-owned admission limits before activating a descriptor.
+    /// Validate model-owned capabilities before activating a descriptor.
     /// Tool-output truncation has a different, intentionally zero-clamping policy.
     pub fn validate_capabilities(&self) -> Result<(), String> {
         for (field, value) in [
@@ -554,6 +568,35 @@ impl ModelInfo {
                 self.slug, self.effective_context_window_percent,
             ));
         }
+        // An empty list need not describe all provider capabilities. A nonempty
+        // list, however, must not contradict an explicit default.
+        if let Some(default) = &self.default_reasoning_level
+            && !self.supported_reasoning_levels.is_empty()
+            && !self
+                .supported_reasoning_levels
+                .iter()
+                .any(|level| {
+                    &level.effort == default
+                        || matches!(
+                            (default, &level.effort),
+                            (ReasoningEffort::Max, ReasoningEffort::Ultra)
+                                | (ReasoningEffort::Ultra, ReasoningEffort::Max)
+                        )
+                })
+        {
+            return Err(format!(
+                "model `{}`: default reasoning effort `{default}` is not advertised as supported",
+                self.slug
+            ));
+        }
+        if let Some(tier) = self.default_service_tier.as_deref()
+            && !self.accepts_configured_service_tier(tier)
+        {
+            return Err(format!(
+                "model `{}`: default service tier `{tier}` is not supported",
+                self.slug
+            ));
+        }
         Ok(())
     }
 
@@ -561,10 +604,21 @@ impl ModelInfo {
         self.context_window.or(self.max_context_window)
     }
 
+    /// Input capacity after reserving the configured headroom.
+    pub fn effective_context_window(&self) -> Option<i64> {
+        self.resolved_context_window().map(|window| {
+            window.saturating_mul(self.effective_context_window_percent) / 100
+        })
+    }
+
     pub fn auto_compact_token_limit(&self) -> Option<i64> {
         let context_limit = self
             .resolved_context_window()
-            .map(|context_window| ((i128::from(context_window) * 9) / 10) as i64);
+            .zip(self.effective_context_window())
+            .map(|(context_window, effective_window)| {
+                let default_limit = ((i128::from(context_window) * 9) / 10) as i64;
+                default_limit.min(effective_window)
+            });
         let config_limit = self.auto_compact_token_limit;
         if let Some(context_limit) = context_limit {
             return Some(

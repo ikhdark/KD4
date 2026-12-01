@@ -4,107 +4,204 @@ use super::REMOTE_WORKSPACE_MARKETPLACE_NAME;
 use super::REMOTE_WORKSPACE_SHARED_WITH_ME_MARKETPLACE_NAME;
 use super::REMOTE_WORKSPACE_SHARED_WITH_ME_PRIVATE_MARKETPLACE_NAME;
 use super::REMOTE_WORKSPACE_SHARED_WITH_ME_UNLISTED_MARKETPLACE_NAME;
+use super::RemoteInstalledPlugin;
 use super::RemotePluginCatalogError;
+use super::RemotePluginDirectoryItem;
 use super::RemotePluginScope;
 use super::RemotePluginServiceConfig;
 use super::ensure_chatgpt_auth;
 use super::fetch_installed_plugins_for_scope_with_download_url;
-use super::remote_plugin_canonical_marketplace_name;
+use super::remote_installed_plugin_to_cache_entry;
+use super::sort_remote_installed_plugins_by_marketplace;
 use crate::store::PLUGINS_CACHE_DIR;
 use crate::store::PluginStore;
 use crate::store::PluginStoreError;
 use crate::store::is_reserved_plugin_cache_entry;
 use codex_login::CodexAuth;
 use codex_plugin::PluginId;
+use codex_protocol::auth::AuthMode;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::fs;
+use std::future::poll_fn;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::task::Poll;
+use tokio::sync::Notify;
+use tokio::sync::oneshot;
+use tokio::task::JoinSet;
 use tracing::info;
 use tracing::warn;
 
-static REMOTE_PLUGIN_CACHE_MUTATIONS_IN_FLIGHT: OnceLock<Mutex<RemotePluginCacheMutations>> =
+const MAX_CONCURRENT_BUNDLE_INSTALLS: usize = 4;
+
+static REMOTE_PLUGIN_CACHE_ROOTS: OnceLock<Mutex<HashMap<PathBuf, Arc<RemotePluginCacheRoot>>>> =
     OnceLock::new();
 
+type LocalCacheChanged = Arc<dyn Fn() + Send + Sync + 'static>;
+type InstalledSnapshotAccepted = Arc<dyn Fn(Option<Vec<RemoteInstalledPlugin>>) + Send + Sync + 'static>;
+type RemoteInstalledPluginBundleSyncResult =
+    Result<RemoteInstalledPluginBundleSyncOutcome, RemoteInstalledPluginBundleSyncError>;
+
 #[derive(Default)]
-struct RemotePluginCacheMutations {
-    in_flight: HashMap<RemotePluginCacheMutationKey, usize>,
-    generations: HashMap<PathBuf, u64>,
-    independent_in_flight: HashMap<PathBuf, usize>,
-    syncs: HashMap<RemoteInstalledPluginBundleSyncKey, RemoteInstalledPluginBundleSyncState>,
+struct RemotePluginCacheRoot {
+    state: Mutex<RemotePluginCacheState>,
+    // Only blocking transaction finalizers take this lock. Scheduling, invalidation
+    // and cancellation use the short state lock, never a filesystem lock.
+    publication: Mutex<()>,
 }
 
 #[derive(Default)]
-struct RemoteInstalledPluginBundleSyncState {
+struct RemotePluginCacheState {
+    independent_in_flight: usize,
+    in_flight: HashMap<RemotePluginCacheMutationKey, usize>,
+    generation: u64,
+    authority_epoch: u64,
     authority: Option<RemoteInstalledPluginBundleSyncAuthority>,
-    epoch: u64,
-    in_flight: bool,
-    requested: Option<RemoteInstalledPluginBundleSyncRequest>,
+    active: Option<ActiveSync>,
+    requested: Option<SyncRequest>,
+    refresh_local_cache: bool,
 }
 
 #[derive(PartialEq, Eq)]
 struct RemoteInstalledPluginBundleSyncAuthority {
     chatgpt_base_url: String,
+    proxy_policy: codex_http_client::OutboundProxyPolicy,
+    auth_mode: AuthMode,
     account_id: Option<String>,
     chatgpt_user_id: Option<String>,
+    lifecycle_id: Option<String>,
     is_workspace_account: bool,
 }
 
-struct RemoteInstalledPluginBundleSyncRequest {
+impl RemoteInstalledPluginBundleSyncAuthority {
+    fn identified(&self) -> bool {
+        self.lifecycle_id.is_some() || (self.account_id.is_some() && self.chatgpt_user_id.is_some())
+    }
+}
+
+#[derive(Clone)]
+struct SyncInputs {
     codex_home: PathBuf,
     config: RemotePluginServiceConfig,
     auth: CodexAuth,
-    epoch: u64,
-    on_local_cache_changed: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
-    completion: Option<tokio::sync::oneshot::Sender<RemoteInstalledPluginBundleSyncResult>>,
     runtime: tokio::runtime::Handle,
 }
 
-type RemoteInstalledPluginBundleSyncResult =
-    Result<RemoteInstalledPluginBundleSyncOutcome, RemoteInstalledPluginBundleSyncError>;
+struct SyncRequest {
+    inputs: SyncInputs,
+    listeners: SyncListeners,
+}
 
-struct RemoteInstalledPluginBundleSyncGuard(RemoteInstalledPluginBundleSyncKey);
+#[derive(Default)]
+struct SyncListeners {
+    background: bool,
+    on_local_cache_changed: Option<LocalCacheChanged>,
+    on_installed_snapshot: Option<InstalledSnapshotAccepted>,
+    completions: Vec<oneshot::Sender<RemoteInstalledPluginBundleSyncResult>>,
+}
+
+impl SyncListeners {
+    // Keep the latest manager callback (it can carry a newer manager-side
+    // fence), but never replace another caller's explicit completion.
+    fn append(&mut self, mut newer: Self) {
+        self.background |= newer.background;
+        if newer.on_local_cache_changed.is_some() {
+            self.on_local_cache_changed = newer.on_local_cache_changed;
+        }
+        if newer.on_installed_snapshot.is_some() {
+            self.on_installed_snapshot = newer.on_installed_snapshot;
+        }
+        self.completions.append(&mut newer.completions);
+    }
+
+    fn wanted(&self) -> bool {
+        self.background || self.completions.iter().any(|sender| !sender.is_closed())
+    }
+}
+
+struct ActiveSync {
+    generation: u64,
+    accepting: bool,
+    listeners: SyncListeners,
+    wake: Arc<Notify>,
+    has_snapshot_observer: bool,
+}
+
+struct RemoteInstalledPluginBundleSyncGuard {
+    root: Arc<RemotePluginCacheRoot>,
+    authority_epoch: u64,
+    generation: u64,
+    wake: Arc<Notify>,
+    admitted_publication: AtomicBool,
+}
 
 impl Drop for RemoteInstalledPluginBundleSyncGuard {
     fn drop(&mut self) {
-        let mutations = REMOTE_PLUGIN_CACHE_MUTATIONS_IN_FLIGHT.get_or_init(Default::default);
-        let key = self.0.clone();
-        let release = move || {
-            let requested = {
-                let mut mutations = lock_cache_mutations();
-                let Some(state) = mutations.syncs.get_mut(&key) else {
-                    return;
-                };
-                state.in_flight = false;
-                take_ready_sync_request(&mut mutations, &key)
-            };
-            if let Some(requested) = requested {
-                spawn_remote_installed_plugin_bundle_sync(requested, key);
+        let ready = {
+            let mut state = self.root.lock_state();
+            // Arc registrations outlive cancellation until every blocking owner
+            // of the old pass (including commit/rollback) has released it.
+            if self.authority_epoch != state.authority_epoch
+                && self.admitted_publication.load(Ordering::Relaxed)
+            {
+                // A superseded pass can lose its result after an already-admitted
+                // blocking commit. Let the replacement invalidate derived caches.
+                state.refresh_local_cache = true;
             }
+            state.active = None;
+            self.root.take_ready_sync(&mut state)
         };
-        // A last registration may be released by async cancellation while an
-        // unrelated publication owns the mutex. Do not wait for disk I/O there.
-        if let Ok(mut mutations) = mutations.try_lock() {
-            if let Some(state) = mutations.syncs.get_mut(&self.0) {
-                state.in_flight = false;
-            }
-            let requested = take_ready_sync_request(&mut mutations, &self.0);
-            drop(mutations);
-            if let Some(requested) = requested {
-                spawn_remote_installed_plugin_bundle_sync(requested, self.0.clone());
-            }
-        } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn_blocking(release);
-        } else {
-            release();
+        if let Some(ready) = ready {
+            spawn_remote_installed_plugin_bundle_sync(ready);
         }
     }
+}
+
+impl RemotePluginCacheRoot {
+    fn lock_state(&self) -> MutexGuard<'_, RemotePluginCacheState> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn take_ready_sync(self: &Arc<Self>, state: &mut RemotePluginCacheState) -> Option<ReadySync> {
+        if state.independent_in_flight != 0 || state.active.is_some() {
+            return None;
+        }
+        let request = state.requested.take()?;
+        if !request.listeners.wanted() {
+            return None;
+        }
+        let wake = Arc::new(Notify::new());
+        state.active = Some(ActiveSync {
+            generation: state.generation,
+            accepting: true,
+            has_snapshot_observer: request.listeners.on_installed_snapshot.is_some(),
+            listeners: request.listeners,
+            wake: Arc::clone(&wake),
+        });
+        Some(ReadySync {
+            inputs: request.inputs,
+            registration: Arc::new(RemoteInstalledPluginBundleSyncGuard {
+                root: Arc::clone(self),
+                authority_epoch: state.authority_epoch,
+                generation: state.generation,
+                wake,
+                admitted_publication: AtomicBool::new(false),
+            }),
+        })
+    }
+}
+
+struct ReadySync {
+    inputs: SyncInputs,
+    registration: Arc<RemoteInstalledPluginBundleSyncGuard>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -134,196 +231,271 @@ pub enum RemoteInstalledPluginBundleSyncError {
     #[error("{0}")]
     Store(#[from] PluginStoreError),
 
-    #[error("failed to join stale remote plugin cache cleanup task: {0}")]
+    #[error("failed to join remote installed plugin cache task: {0}")]
     Join(#[from] tokio::task::JoinError),
 
     #[error("failed to remove stale remote plugin cache entries: {0}")]
     CacheRemove(String),
-}
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct RemoteInstalledPluginBundleSyncKey {
-    plugin_cache_root: PathBuf,
+    #[error("remote plugin bundle sync was superseded before completion")]
+    Superseded,
+
+    #[error("{0}")]
+    Shared(#[source] Arc<Self>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct RemotePluginCacheMutationKey {
-    plugin_cache_root: PathBuf,
     marketplace_name: String,
     plugin_name: String,
 }
 
 pub struct RemotePluginCacheMutationGuard {
+    root: Arc<RemotePluginCacheRoot>,
     key: RemotePluginCacheMutationKey,
     sync_registration: Option<Arc<RemoteInstalledPluginBundleSyncGuard>>,
     invalidates_snapshot: bool,
-    snapshot_generation: Option<u64>,
 }
 
 pub(crate) fn maybe_start_remote_installed_plugin_bundle_sync(
     codex_home: PathBuf,
     config: RemotePluginServiceConfig,
     auth: Option<CodexAuth>,
-    on_local_cache_changed: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
+    on_local_cache_changed: Option<LocalCacheChanged>,
+    on_installed_snapshot: Option<InstalledSnapshotAccepted>,
 ) {
     let Some(auth) = auth else {
         invalidate_remote_installed_plugin_bundle_sync(&codex_home);
         return;
     };
-    enqueue_remote_installed_plugin_bundle_sync(RemoteInstalledPluginBundleSyncRequest {
-        codex_home,
-        config,
-        auth,
-        epoch: 0,
-        on_local_cache_changed,
-        completion: None,
-        runtime: tokio::runtime::Handle::current(),
+    // API-key or other unsupported auth is a boundary, not a reusable account.
+    if ensure_chatgpt_auth(Some(&auth)).is_err() {
+        invalidate_remote_installed_plugin_bundle_sync(&codex_home);
+        return;
+    }
+    enqueue_remote_installed_plugin_bundle_sync(SyncRequest {
+        inputs: SyncInputs {
+            codex_home,
+            config,
+            auth,
+            runtime: tokio::runtime::Handle::current(),
+        },
+        listeners: SyncListeners {
+            background: true,
+            on_local_cache_changed,
+            on_installed_snapshot,
+            ..Default::default()
+        },
     });
 }
 
-fn enqueue_remote_installed_plugin_bundle_sync(mut request: RemoteInstalledPluginBundleSyncRequest) {
-    let key = RemoteInstalledPluginBundleSyncKey {
-        plugin_cache_root: remote_plugin_cache_root(&request.codex_home),
-    };
-    let authority = RemoteInstalledPluginBundleSyncAuthority {
-        chatgpt_base_url: request.config.chatgpt_base_url.clone(),
-        account_id: request.auth.get_account_id(),
-        chatgpt_user_id: request.auth.get_chatgpt_user_id(),
-        is_workspace_account: request.auth.is_workspace_account(),
-    };
-    {
-        let mut mutations_guard = lock_cache_mutations();
-        if request.completion.as_ref().is_some_and(tokio::sync::oneshot::Sender::is_closed) {
-            return;
-        }
-        // Borrow the guarded fields disjointly so the entry stays live.
-        let mutations = &mut *mutations_guard;
-        let state = mutations.syncs.entry(key.clone()).or_default();
-        if state.authority.as_ref() != Some(&authority) {
-            state.authority = Some(authority);
-            state.epoch = state.epoch.wrapping_add(1);
-            let generation = mutations
-                .generations
-                .entry(key.plugin_cache_root.clone())
-                .or_default();
-            *generation = generation.wrapping_add(1);
-        }
-        request.epoch = state.epoch;
-        if request.on_local_cache_changed.is_none()
-            && let Some(previous) = state.requested.as_ref()
-            && previous.epoch == request.epoch
-        {
-            request.on_local_cache_changed = previous.on_local_cache_changed.clone();
-        }
-        // One physical owner per home; a changed account/config supersedes
-        // its publication authority immediately, not just its callback.
-        state.requested = Some(request);
-        let Some(ready) = take_ready_sync_request(mutations, &key) else {
-            return;
-        };
-        request = ready;
-    }
-    spawn_remote_installed_plugin_bundle_sync(request, key);
-}
-
-fn take_ready_sync_request(
-    mutations: &mut RemotePluginCacheMutations,
-    key: &RemoteInstalledPluginBundleSyncKey,
-) -> Option<RemoteInstalledPluginBundleSyncRequest> {
-    if mutations.independent_in_flight.contains_key(&key.plugin_cache_root) {
-        return None;
-    }
-    let state = mutations.syncs.get_mut(key)?;
-    if state.in_flight {
-        return None;
-    }
-    let request = state.requested.take()?;
-    state.in_flight = true;
-    Some(request)
-}
-
-fn spawn_remote_installed_plugin_bundle_sync(
-    mut request: RemoteInstalledPluginBundleSyncRequest,
-    key: RemoteInstalledPluginBundleSyncKey,
+fn change_authority(
+    state: &mut RemotePluginCacheState,
+    authority: Option<RemoteInstalledPluginBundleSyncAuthority>,
 ) {
-    let guard = Arc::new(RemoteInstalledPluginBundleSyncGuard(key));
-    let runtime = request.runtime.clone();
-    runtime.spawn(async move {
-        let _guard = guard;
-        let sync = async {
-            let registration = Arc::clone(&_guard);
-            let epoch = request.epoch;
-            let snapshot = tokio::task::spawn_blocking(move || {
-                let mutations = lock_cache_mutations();
-                mutations
-                    .syncs
-                    .get(&registration.0)
-                    .filter(|state| state.epoch == epoch)
-                    .map(|_| {
-                        mutations
-                            .generations
-                            .get(&registration.0.plugin_cache_root)
-                            .copied()
-                            .unwrap_or_default()
-                    })
-            })
-            .await?;
-            match snapshot {
-                Some(generation) => {
-                    sync_remote_installed_plugin_bundles_with_registration(
-                        request.codex_home,
-                        &request.config,
-                        Some(&request.auth),
-                        generation,
-                        Arc::clone(&_guard),
-                    )
-                    .await
-                }
-                None => Ok(RemoteInstalledPluginBundleSyncOutcome::default()),
-            }
-        };
-        let result = if let Some(completion) = request.completion.as_mut() {
-            // A cancelled one-shot still cancels its reversible async work.
-            // Already-admitted blocking workers retain the registration until
-            // their publication/rollback or cleanup has actually finished.
-            tokio::select! {
-                result = sync => result,
-                _ = completion.closed() => return,
-            }
-        } else {
-            sync.await
-        };
-        let outcome = match &result {
-            Ok(outcome) | Err(RemoteInstalledPluginBundleSyncError::Partial { outcome, .. }) => {
-                Some(outcome)
-            }
-            Err(_) => None,
-        };
-        if outcome.is_some_and(RemoteInstalledPluginBundleSyncOutcome::changed_local_cache)
-            && let Some(on_local_cache_changed) = request.on_local_cache_changed
+    state.authority = authority;
+    state.authority_epoch = state.authority_epoch.wrapping_add(1);
+    state.generation = state.generation.wrapping_add(1);
+    let superseded = state.requested.take();
+    supersede_listeners(superseded.map_or_else(SyncListeners::default, |request| request.listeners));
+    if let Some(active) = state.active.as_mut() {
+        active.accepting = false;
+        supersede_listeners(std::mem::take(&mut active.listeners));
+        active.wake.notify_one();
+    }
+}
+
+fn supersede_listeners(listeners: SyncListeners) {
+    for sender in listeners.completions {
+        let _ = sender.send(Err(RemoteInstalledPluginBundleSyncError::Superseded));
+    }
+}
+
+fn enqueue_remote_installed_plugin_bundle_sync(mut request: SyncRequest) {
+    if !request.listeners.wanted() {
+        return;
+    }
+    let root = cache_root_state(&request.inputs.codex_home);
+    let authority = RemoteInstalledPluginBundleSyncAuthority {
+        chatgpt_base_url: request.inputs.config.chatgpt_base_url.clone(),
+        proxy_policy: request.inputs.config.outbound_proxy_policy(),
+        auth_mode: request.inputs.auth.api_auth_mode(),
+        account_id: request.inputs.auth.get_account_id(),
+        chatgpt_user_id: request.inputs.auth.get_chatgpt_user_id(),
+        lifecycle_id: request.inputs.auth.lifecycle_id(),
+        is_workspace_account: request.inputs.auth.is_workspace_account(),
+    };
+    let ready = {
+        let mut state = root.lock_state();
+        if !request.listeners.wanted() {
+            return;
+        }
+        if !authority.identified() || state.authority.as_ref() != Some(&authority) {
+            change_authority(&mut state, Some(authority));
+        }
+        let generation = state.generation;
+        if let Some(active) = state.active.as_mut()
+            && active.accepting
+            && active.generation == generation
+            && (request.listeners.on_installed_snapshot.is_none() || active.has_snapshot_observer)
         {
-            on_local_cache_changed();
-        }
-        match &result {
-            Ok(outcome) => {
-                info!(
-                    installed_plugin_ids = ?outcome.installed_plugin_ids,
-                    removed_cache_plugin_ids = ?outcome.removed_cache_plugin_ids,
-                    failed_remote_plugin_ids = ?outcome.failed_remote_plugin_ids,
-                    "completed remote installed plugin bundle sync"
-                );
+            // A newer observation ticket cannot vouch for this pass's bytes.
+            request.listeners.on_installed_snapshot = None;
+            active.listeners.append(request.listeners);
+            None
+        } else {
+            if let Some(previous) = state.requested.take() {
+                let mut listeners = previous.listeners;
+                listeners.append(request.listeners);
+                request.listeners = listeners;
             }
-            Err(err) => {
-                warn!(
-                    error = %err,
-                    "remote installed plugin bundle sync failed"
-                );
+            state.requested = Some(request);
+            root.take_ready_sync(&mut state)
+        }
+    };
+    if let Some(ready) = ready {
+        spawn_remote_installed_plugin_bundle_sync(ready);
+    }
+}
+
+fn spawn_remote_installed_plugin_bundle_sync(ready: ReadySync) {
+    let ReadySync { inputs, registration } = ready;
+    let runtime = inputs.runtime.clone();
+    runtime.spawn(async move {
+        notify_pending_local_cache_change(&registration);
+        let cancelled = async {
+            tokio::select! {
+                _ = registration.wake.notified() => (),
+                _ = poll_fn(|cx| {
+                    let mut state = registration.root.lock_state();
+                    let active = state.active.as_mut().expect("registered bundle sync");
+                    if active.listeners.background
+                        || active.listeners.completions.iter_mut().any(|sender| sender.poll_closed(cx).is_pending())
+                    {
+                        return Poll::Pending;
+                    }
+                    // Close admission atomically with the last listener leaving;
+                    // an equivalent newcomer must create a pass, not join this one.
+                    active.accepting = false;
+                    Poll::Ready(())
+                }) => (),
             }
-        }
-        if let Some(completion) = request.completion {
-            let _ = completion.send(result);
-        }
+        };
+        let sync = sync_remote_installed_plugin_bundles_with_registration(
+            inputs.codex_home.clone(),
+            &inputs.config,
+            Some(&inputs.auth),
+            Arc::clone(&registration),
+        );
+        let result = tokio::select! {
+            biased;
+            _ = cancelled => return,
+            result = sync => result,
+        };
+        finish_remote_installed_plugin_bundle_sync(inputs, &registration, result);
     });
+}
+
+fn notify_pending_local_cache_change(registration: &RemoteInstalledPluginBundleSyncGuard) {
+    let notify = {
+        let mut state = registration.root.lock_state();
+        if state.authority_epoch != registration.authority_epoch || !state.refresh_local_cache {
+            return;
+        }
+        let notify = state.active.as_ref().and_then(|active| {
+            active.listeners.on_local_cache_changed.clone()
+        });
+        if notify.is_some() {
+            state.refresh_local_cache = false;
+        }
+        notify
+    };
+    if let Some(notify) = notify {
+        notify();
+    }
+}
+
+fn finish_remote_installed_plugin_bundle_sync(
+    inputs: SyncInputs,
+    registration: &RemoteInstalledPluginBundleSyncGuard,
+    result: RemoteInstalledPluginBundleSyncResult,
+) {
+    let outcome = match &result {
+        Ok(outcome) | Err(RemoteInstalledPluginBundleSyncError::Partial { outcome, .. }) => {
+            Some(outcome)
+        }
+        Err(_) => None,
+    };
+    let mut listeners;
+    let notify;
+    {
+        let mut state = registration.root.lock_state();
+        if state.authority_epoch != registration.authority_epoch {
+            return;
+        }
+        let active = state.active.as_mut().expect("registered bundle sync");
+        active.accepting = false;
+        listeners = std::mem::take(&mut active.listeners);
+        let changed = outcome.is_some_and(RemoteInstalledPluginBundleSyncOutcome::changed_local_cache);
+        if changed {
+            state.refresh_local_cache = true;
+        }
+        notify = if state.refresh_local_cache {
+            listeners.on_local_cache_changed.clone().or_else(|| {
+                state.requested.as_ref()?.listeners.on_local_cache_changed.clone()
+            })
+        } else {
+            None
+        };
+        if notify.is_some() {
+            state.refresh_local_cache = false;
+        }
+        if state.generation != registration.generation {
+            // An independent mutation invalidated this observation while it was
+            // active. Keep all waiters for the first post-mutation observation.
+            let mut trailing = std::mem::take(&mut listeners);
+            if let Some(request) = state.requested.as_mut() {
+                trailing.append(std::mem::take(&mut request.listeners));
+                request.listeners = trailing;
+            } else {
+                state.requested = Some(SyncRequest { inputs, listeners: trailing });
+            }
+        }
+    }
+    if let Some(notify) = notify {
+        notify();
+    }
+    match &result {
+        Ok(outcome) => {
+            info!(
+                installed_plugin_ids = ?outcome.installed_plugin_ids,
+                removed_cache_plugin_ids = ?outcome.removed_cache_plugin_ids,
+                failed_remote_plugin_ids = ?outcome.failed_remote_plugin_ids,
+                "completed remote installed plugin bundle sync"
+            );
+        }
+        Err(err) => warn!(error = %err, "remote installed plugin bundle sync failed"),
+    }
+    complete_listeners(listeners.completions, result);
+}
+
+fn complete_listeners(
+    mut listeners: Vec<oneshot::Sender<RemoteInstalledPluginBundleSyncResult>>,
+    result: RemoteInstalledPluginBundleSyncResult,
+) {
+    listeners.retain(|sender| !sender.is_closed());
+    if let Some(last) = listeners.pop() {
+        if listeners.is_empty() {
+            let _ = last.send(result);
+        } else {
+            let shared = result.map_err(Arc::new);
+            for sender in listeners.into_iter().chain([last]) {
+                let _ = sender.send(
+                    shared.clone().map_err(RemoteInstalledPluginBundleSyncError::Shared),
+                );
+            }
+        }
+    }
 }
 
 pub async fn sync_remote_installed_plugin_bundles_once(
@@ -332,21 +504,21 @@ pub async fn sync_remote_installed_plugin_bundles_once(
     auth: Option<&CodexAuth>,
 ) -> Result<RemoteInstalledPluginBundleSyncOutcome, RemoteInstalledPluginBundleSyncError> {
     let auth = ensure_chatgpt_auth(auth)?.clone();
-    let (completion, result) = tokio::sync::oneshot::channel();
-    let request = RemoteInstalledPluginBundleSyncRequest {
-        codex_home,
-        config: config.clone(),
-        auth,
-        epoch: 0,
-        on_local_cache_changed: None,
-        completion: Some(completion),
-        runtime: tokio::runtime::Handle::current(),
-    };
-    tokio::task::spawn_blocking(move || enqueue_remote_installed_plugin_bundle_sync(request)).await?;
+    let (completion, result) = oneshot::channel();
+    enqueue_remote_installed_plugin_bundle_sync(SyncRequest {
+        inputs: SyncInputs {
+            codex_home,
+            config: config.clone(),
+            auth,
+            runtime: tokio::runtime::Handle::current(),
+        },
+        listeners: SyncListeners {
+            completions: vec![completion],
+            ..Default::default()
+        },
+    });
     result.await.map_err(|_| {
-        PluginStoreError::Invalid(
-            "remote plugin bundle sync was superseded before execution".to_string(),
-        )
+        PluginStoreError::Invalid("remote plugin bundle sync ended without a result".to_string())
     })?
 }
 
@@ -354,22 +526,17 @@ async fn sync_remote_installed_plugin_bundles_with_registration(
     codex_home: PathBuf,
     config: &RemotePluginServiceConfig,
     auth: Option<&CodexAuth>,
-    generation: u64,
-    sync_registration: Arc<RemoteInstalledPluginBundleSyncGuard>,
-) -> Result<RemoteInstalledPluginBundleSyncOutcome, RemoteInstalledPluginBundleSyncError> {
+    registration: Arc<RemoteInstalledPluginBundleSyncGuard>,
+) -> RemoteInstalledPluginBundleSyncResult {
     let mut outcome = RemoteInstalledPluginBundleSyncOutcome::default();
-    let result = sync_remote_installed_plugin_bundles_inner(
-        codex_home,
-        config,
-        auth,
-        &mut outcome,
-        generation,
-        sync_registration,
-    )
-    .await;
+    let result =
+        sync_remote_installed_plugin_bundles_inner(codex_home, config, auth, &mut outcome, registration)
+            .await;
     outcome.installed_plugin_ids.sort();
     outcome.installed_plugin_ids.dedup();
     outcome.removed_cache_plugin_ids.sort();
+    outcome.failed_remote_plugin_ids.sort();
+    outcome.failed_remote_plugin_ids.dedup();
     match result {
         Ok(()) => Ok(outcome),
         Err(source) if outcome.changed_local_cache() => {
@@ -382,213 +549,258 @@ async fn sync_remote_installed_plugin_bundles_with_registration(
     }
 }
 
+impl RemoteInstalledPluginBundleSyncGuard {
+    fn is_current(&self) -> bool {
+        self.root.lock_state().snapshot_is_current(self.generation)
+    }
+
+    fn accept_installed_snapshot(&self, mut snapshot: Option<Vec<RemoteInstalledPlugin>>) {
+        let accept = {
+            let mut state = self.root.lock_state();
+            if !state.snapshot_is_current(self.generation) {
+                return;
+            }
+            state
+                .active
+                .as_mut()
+                .expect("registered bundle sync")
+                .listeners
+                .on_installed_snapshot
+                .take()
+        };
+        if let Some(accept) = accept {
+            // The observer also checks its own authority/ticket after this
+            // handoff; never run a manager callback while holding root state.
+            if let Some(plugins) = &mut snapshot {
+                sort_remote_installed_plugins_by_marketplace(plugins);
+            }
+            accept(snapshot);
+        }
+    }
+}
+
+impl RemotePluginCacheState {
+    fn snapshot_is_current(&self, generation: u64) -> bool {
+        self.generation == generation && self.independent_in_flight == 0
+    }
+}
+
+struct BundleCandidate {
+    plugin: RemotePluginDirectoryItem,
+    local_id: PluginId,
+}
+
+impl BundleCandidate {
+    fn release_version(&self) -> Option<&str> {
+        self.plugin
+            .release
+            .version
+            .as_deref()
+            .map(str::trim)
+            .filter(|version| !version.is_empty())
+    }
+}
+
+type CacheInspection = Option<Result<(), PluginStoreError>>;
+
+fn inspect_cached_bundle(
+    store: &PluginStore,
+    candidate: &BundleCandidate,
+    registration: &RemoteInstalledPluginBundleSyncGuard,
+) -> CacheInspection {
+    let _entry_lock =
+        crate::store::try_lock_plugin_cache_entry(store.plugin_base_root(&candidate.local_id).as_path())
+            .ok()?;
+    if !registration.is_current() {
+        return Some(Ok(()));
+    }
+    if !candidate.release_version().is_some_and(|expected| {
+        store.active_plugin_version(&candidate.local_id).as_deref() == Some(expected)
+    }) {
+        return None;
+    }
+    // The entry lock protects these preparatory reads. Root publication custody
+    // is necessary only for the legacy identity backfill that can change disk.
+    match store.remote_plugin_id(&candidate.local_id) {
+        Ok(Some(existing)) if existing != candidate.plugin.id => None,
+        Ok(Some(_)) => Some(Ok(())),
+        Ok(None) => {
+            let Ok(_publication) = registration.lock_for_publication() else {
+                return Some(Ok(()));
+            };
+            Some(store.write_remote_plugin_id(&candidate.local_id, &candidate.plugin.id))
+        }
+        Err(err) => Some(Err(err)),
+    }
+}
+
 async fn sync_remote_installed_plugin_bundles_inner(
     codex_home: PathBuf,
     config: &RemotePluginServiceConfig,
     auth: Option<&CodexAuth>,
     outcome: &mut RemoteInstalledPluginBundleSyncOutcome,
-    generation: u64,
-    sync_registration: Arc<RemoteInstalledPluginBundleSyncGuard>,
+    registration: Arc<RemoteInstalledPluginBundleSyncGuard>,
 ) -> Result<(), RemoteInstalledPluginBundleSyncError> {
     let auth = ensure_chatgpt_auth(auth)?;
-    let global = async {
-        let scope = RemotePluginScope::Global;
-        let installed_plugins = fetch_installed_plugins_for_scope_with_download_url(
+    let fetch = |scope| async move {
+        let items = fetch_installed_plugins_for_scope_with_download_url(
             config, auth, scope, /*include_download_urls*/ true,
         )
         .await?;
-        Ok::<_, RemotePluginCatalogError>((scope, installed_plugins))
+        let projected = items
+            .iter()
+            .map(remote_installed_plugin_to_cache_entry)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok::<_, RemotePluginCatalogError>((items, projected))
     };
-    let workspace = async {
-        let scope = RemotePluginScope::Workspace;
-        let installed_plugins = fetch_installed_plugins_for_scope_with_download_url(
-            config, auth, scope, /*include_download_urls*/ true,
-        )
-        .await?;
-        Ok::<_, RemotePluginCatalogError>((scope, installed_plugins))
-    };
-    let user = async {
-        let scope = RemotePluginScope::User;
-        let installed_plugins = fetch_installed_plugins_for_scope_with_download_url(
-            config, auth, scope, /*include_download_urls*/ true,
-        )
-        .await?;
-        Ok::<_, RemotePluginCatalogError>((scope, installed_plugins))
-    };
+    let (global, workspace, user) = tokio::join!(
+        fetch(RemotePluginScope::Global),
+        fetch(RemotePluginScope::Workspace),
+        fetch(RemotePluginScope::User),
+    );
 
-    let (global, workspace, user) = tokio::try_join!(global, workspace, user)?;
-    let store = PluginStore::try_new(codex_home.clone())?;
-    let mut installed_plugin_names_by_marketplace =
-        BTreeMap::<String, BTreeSet<String>>::from_iter([
-            (REMOTE_GLOBAL_MARKETPLACE_NAME.to_string(), BTreeSet::new()),
-            (
-                REMOTE_CREATED_BY_ME_MARKETPLACE_NAME.to_string(),
-                BTreeSet::new(),
-            ),
-            (
-                REMOTE_WORKSPACE_MARKETPLACE_NAME.to_string(),
-                BTreeSet::new(),
-            ),
-            (
-                REMOTE_WORKSPACE_SHARED_WITH_ME_MARKETPLACE_NAME.to_string(),
-                BTreeSet::new(),
-            ),
-            (
-                REMOTE_WORKSPACE_SHARED_WITH_ME_PRIVATE_MARKETPLACE_NAME.to_string(),
-                BTreeSet::new(),
-            ),
-            (
-                REMOTE_WORKSPACE_SHARED_WITH_ME_UNLISTED_MARKETPLACE_NAME.to_string(),
-                BTreeSet::new(),
-            ),
-        ]);
-    let mut failed_remote_plugin_ids = BTreeSet::new();
-
-    for (_scope, installed_plugins) in [global, workspace, user] {
-        for installed_plugin in installed_plugins {
-            let plugin = installed_plugin.plugin;
-            let marketplace_name = remote_plugin_canonical_marketplace_name(&plugin)?.to_string();
-            installed_plugin_names_by_marketplace
-                .entry(marketplace_name.clone())
-                .or_default()
-                .insert(plugin.name.clone());
-            let plugin_id = match PluginId::new(plugin.name.clone(), marketplace_name.clone()) {
-                Ok(plugin_id) => plugin_id,
-                Err(err) => {
-                    warn!(
-                        remote_plugin_id = %plugin.id,
-                        plugin = %plugin.name,
-                        marketplace = %marketplace_name,
-                        error = %err,
-                        "skipping remote installed plugin with invalid local cache id"
-                    );
-                    failed_remote_plugin_ids.insert(plugin.id);
-                    continue;
-                }
-            };
-            let release_version = plugin
-                .release
-                .version
-                .as_deref()
-                .map(str::trim)
-                .filter(|version| !version.is_empty());
-            let cached_identity = {
-                let store = store.clone();
-                let plugin_id = plugin_id.clone();
-                let remote_plugin_id = plugin.id.clone();
-                let release_version = release_version.map(str::to_string);
-                let registration = sync_registration.clone();
-                tokio::task::spawn_blocking(move || {
-                    let _registration = registration;
-                    let _entry_lock = match crate::store::try_lock_plugin_cache_entry(
-                        store.plugin_base_root(&plugin_id).as_path(),
-                    ) {
-                        Ok(lock) => lock,
-                        Err(_) => return None,
-                    };
-                    let _publication = match lock_snapshot_publication(
-                        store.codex_home().as_path(),
-                        generation,
-                    ) {
-                        Ok(publication) => publication,
-                        Err(_) => return Some(Ok(())),
-                    };
-                    if !release_version.as_deref().is_some_and(|expected| {
-                        store.active_plugin_version(&plugin_id).as_deref() == Some(expected)
-                    }) {
-                        return None;
-                    }
-                    match store.remote_plugin_id(&plugin_id) {
-                        Ok(Some(existing)) if existing != remote_plugin_id => None,
-                        Ok(Some(_)) => Some(Ok(())),
-                        Ok(None) => {
-                            Some(store.write_remote_plugin_id(&plugin_id, &remote_plugin_id))
-                        }
-                        Err(err) => Some(Err(err)),
-                    }
-                })
-                .await?
-            };
-            if let Some(identity_result) = cached_identity {
-                if let Err(err) = identity_result {
-                    warn!(
-                        remote_plugin_id = %plugin.id,
-                        plugin = %plugin.name,
-                        marketplace = %marketplace_name,
-                        error = %err,
-                        "failed to persist identity for cached remote installed plugin"
-                    );
-                    failed_remote_plugin_ids.insert(plugin.id);
-                }
+    let mut scope_failure = None;
+    let mut installed_snapshot = Vec::new();
+    let mut installed_names = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut candidates = BTreeMap::<String, Vec<BundleCandidate>>::new();
+    for (scope, result) in [
+        (RemotePluginScope::Global, global),
+        (RemotePluginScope::Workspace, workspace),
+        (RemotePluginScope::User, user),
+    ] {
+        let (items, projected) = match result {
+            Ok(scope) => scope,
+            Err(error) => {
+                warn!(?scope, %error, "remote installed plugin inventory scope failed");
+                scope_failure.get_or_insert(error);
                 continue;
             }
-
-            let bundle = match crate::remote_bundle::validate_remote_plugin_bundle(
-                &plugin.id,
-                &marketplace_name,
-                &plugin.name,
-                release_version,
-                plugin.release.bundle_download_url.as_deref(),
-                plugin.release.app_manifest.clone(),
-            ) {
-                Ok(bundle) => bundle,
-                Err(err) => {
-                    warn!(
-                        remote_plugin_id = %plugin.id,
-                        plugin = %plugin.name,
-                        marketplace = %marketplace_name,
-                        error = %err,
-                        "skipping remote installed plugin bundle download"
-                    );
-                    failed_remote_plugin_ids.insert(plugin.id);
-                    continue;
+        };
+        for (item, projected) in items.into_iter().zip(projected) {
+            let plugin = item.plugin;
+            let marketplace = &projected.marketplace_name;
+            installed_names
+                .entry(marketplace.clone())
+                .or_default()
+                .insert(installed_cache_entry_name(&plugin.name).into_owned());
+            match PluginId::new(plugin.name.clone(), marketplace.clone()) {
+                Ok(local_id) => {
+                    // A group keeps catalog order for colliding destinations,
+                    // including case-only aliases on case-insensitive filesystems.
+                    candidates
+                        .entry(local_id.as_key().to_ascii_lowercase())
+                        .or_default()
+                        .push(BundleCandidate { plugin, local_id });
                 }
-            };
-
-            let mut mutation = acquire_remote_plugin_cache_mutation(
-                &codex_home,
-                &marketplace_name,
-                &plugin.name,
-                /*invalidates_snapshot*/ false,
-            )
-            .await?;
-            mutation.sync_registration = Some(sync_registration.clone());
-            mutation.snapshot_generation = Some(generation);
-            match crate::remote_bundle::download_and_install_remote_plugin_bundle_with_guard(
-                codex_home.clone(),
-                bundle,
-                &config.http_clients,
-                mutation,
-            )
-            .await
-            {
-                Ok(result) => {
-                    outcome.installed_plugin_ids.push(result.plugin_id.as_key());
-                }
-                Err(err) => {
+                Err(error) => {
                     warn!(
-                        remote_plugin_id = %plugin.id,
-                        plugin = %plugin.name,
-                        marketplace = %marketplace_name,
-                        error = %err,
-                        "failed to download remote installed plugin bundle"
+                        remote_plugin_id = %plugin.id, plugin = %plugin.name, %marketplace, %error,
+                        "skipping remote installed plugin with invalid local cache id"
                     );
-                    failed_remote_plugin_ids.insert(plugin.id);
+                    outcome.failed_remote_plugin_ids.push(plugin.id);
+                }
+            }
+            installed_snapshot.push(projected);
+        }
+    }
+    registration.accept_installed_snapshot(scope_failure.is_none().then_some(installed_snapshot));
+    if !registration.is_current() {
+        return Ok(());
+    }
+    if candidates.is_empty()
+        && let Some(error) = scope_failure.take()
+    {
+        return Err(error.into());
+    }
+
+    let runtime = tokio::runtime::Handle::current();
+    let cache_registration = Arc::clone(&registration);
+    let store_home = codex_home.clone();
+    let (store, inspected) = tokio::task::spawn_blocking(move || {
+        let store = PluginStore::try_new(store_home)?;
+        // One blocking dispatch for every first-entry cache inspection; fully
+        // cached inventories never create the per-group async download tasks.
+        let mut misses = Vec::new();
+        let mut failed = Vec::new();
+        for group in candidates.into_values() {
+            let mut group = group.into_iter();
+            while let Some(candidate) = group.next() {
+                match inspect_cached_bundle(&store, &candidate, &cache_registration) {
+                    Some(result) => {
+                        if let Err(error) = result {
+                            record_identity_failure(&candidate, &error, &mut failed);
+                        }
+                    }
+                    None => {
+                        misses.push((candidate, group.collect::<Vec<_>>()));
+                        break;
+                    }
                 }
             }
         }
+        Ok::<_, PluginStoreError>((store, (misses, failed)))
+    })
+    .await??;
+    let (misses, failed) = inspected;
+    outcome.failed_remote_plugin_ids.extend(failed);
+
+    let mut queued = misses.into_iter();
+    let mut tasks = JoinSet::new();
+    let mut install_error = None;
+    loop {
+        while tasks.len() < MAX_CONCURRENT_BUNDLE_INSTALLS {
+            let Some((first, remainder)) = queued.next() else {
+                break;
+            };
+            tasks.spawn(install_bundle_group(
+                store.clone(),
+                config.clone(),
+                Arc::clone(&registration),
+                first,
+                remainder,
+            ));
+        }
+        let Some(result) = tasks.join_next().await else {
+            break;
+        };
+        match result {
+            Ok((installed, failed, error)) => {
+                outcome.installed_plugin_ids.extend(installed);
+                outcome.failed_remote_plugin_ids.extend(failed);
+                if install_error.is_none() {
+                    install_error = error;
+                }
+            }
+            Err(error) => {
+                install_error.get_or_insert(error);
+            }
+        }
+    }
+    if let Some(error) = install_error {
+        return Err(error.into());
+    }
+    if let Some(error) = scope_failure {
+        // Partial inventory can authorize installs, never the retirement of
+        // any absent name: neither workspace nor user responses are disjoint.
+        return Err(error.into());
     }
 
-    outcome.failed_remote_plugin_ids = failed_remote_plugin_ids.into_iter().collect();
     let (removed, result) = tokio::task::spawn_blocking(move || {
-        let _registration = sync_registration;
         let mut removed = Vec::new();
-        let result = remove_stale_remote_plugin_caches_since(
-            codex_home.as_path(),
-            &installed_plugin_names_by_marketplace,
-            generation,
+        let mut retired = Vec::new();
+        let result = retire_stale_remote_plugin_caches(
+            &codex_home,
+            &installed_names,
+            &registration,
             &mut removed,
+            &mut retired,
         );
+        drop(registration);
+        // Detached paths are private and reserved. Their recursive disposal
+        // neither owns the active sync nor delays logical-change notification.
+        if !retired.is_empty() {
+            runtime.spawn_blocking(move || dispose_retired_bundle_caches(retired));
+        }
         (removed, result)
     })
     .await?;
@@ -596,220 +808,242 @@ async fn sync_remote_installed_plugin_bundles_inner(
     result.map_err(RemoteInstalledPluginBundleSyncError::CacheRemove)
 }
 
+fn record_identity_failure(
+    candidate: &BundleCandidate,
+    error: &PluginStoreError,
+    failed: &mut Vec<String>,
+) {
+    warn!(
+        remote_plugin_id = %candidate.plugin.id,
+        plugin = %candidate.plugin.name,
+        marketplace = %candidate.local_id.marketplace_name(),
+        %error,
+        "failed to persist identity for cached remote installed plugin"
+    );
+    failed.push(candidate.plugin.id.clone());
+}
+
+async fn install_bundle_group(
+    store: PluginStore,
+    config: RemotePluginServiceConfig,
+    registration: Arc<RemoteInstalledPluginBundleSyncGuard>,
+    first: BundleCandidate,
+    remainder: Vec<BundleCandidate>,
+) -> (Vec<String>, Vec<String>, Option<tokio::task::JoinError>) {
+    let mut installed = Vec::new();
+    let mut failed = Vec::new();
+    for (index, candidate) in std::iter::once(first).chain(remainder).enumerate() {
+        if !registration.is_current() {
+            break;
+        }
+        // Only colliding declarations need an intervening reinspection; the
+        // preceding attempt may have updated exactly this bundle destination.
+        let candidate = if index == 0 {
+            candidate
+        } else {
+            let store = store.clone();
+            let registration = Arc::clone(&registration);
+            match tokio::task::spawn_blocking(move || {
+                let inspection = inspect_cached_bundle(&store, &candidate, &registration);
+                (candidate, inspection)
+            })
+            .await
+            {
+                Ok((candidate, None)) => candidate,
+                Ok((candidate, Some(result))) => {
+                    if let Err(error) = result {
+                        record_identity_failure(&candidate, &error, &mut failed);
+                    }
+                    continue;
+                }
+                Err(error) => return (installed, failed, Some(error)),
+            }
+        };
+        let plugin = &candidate.plugin;
+        let marketplace = candidate.local_id.marketplace_name();
+        let bundle = match crate::remote_bundle::validate_remote_plugin_bundle(
+            &plugin.id,
+            marketplace,
+            &plugin.name,
+            candidate.release_version(),
+            plugin.release.bundle_download_url.as_deref(),
+            plugin.release.app_manifest.clone(),
+        ) {
+            Ok(bundle) => bundle,
+            Err(error) => {
+                warn!(
+                    remote_plugin_id = %plugin.id, plugin = %plugin.name, %marketplace, %error,
+                    "skipping remote installed plugin bundle download"
+                );
+                failed.push(plugin.id.clone());
+                continue;
+            }
+        };
+        let mutation = acquire_remote_plugin_cache_mutation(
+            Arc::clone(&registration.root),
+            marketplace,
+            &plugin.name,
+            Some(Arc::clone(&registration)),
+        );
+        match crate::remote_bundle::download_and_install_remote_plugin_bundle_with_guard(
+            store.codex_home().as_path().to_path_buf(),
+            bundle,
+            &config.http_clients,
+            mutation,
+        )
+        .await
+        {
+            Ok(result) => installed.push(result.plugin_id.as_key()),
+            Err(error) => {
+                warn!(
+                    remote_plugin_id = %plugin.id, plugin = %plugin.name, %marketplace, %error,
+                    "failed to download remote installed plugin bundle"
+                );
+                failed.push(plugin.id.clone());
+            }
+        }
+    }
+    (installed, failed, None)
+}
+
 pub async fn mark_remote_plugin_cache_mutation_in_flight(
     codex_home: &Path,
     marketplace_name: &str,
     plugin_name: &str,
 ) -> Result<RemotePluginCacheMutationGuard, tokio::task::JoinError> {
-    acquire_remote_plugin_cache_mutation(
-        codex_home,
+    Ok(acquire_remote_plugin_cache_mutation(
+        cache_root_state(codex_home),
         marketplace_name,
         plugin_name,
-        /*invalidates_snapshot*/ true,
-    )
-    .await
+        None,
+    ))
 }
 
-async fn acquire_remote_plugin_cache_mutation(
-    codex_home: &Path,
+fn acquire_remote_plugin_cache_mutation(
+    root: Arc<RemotePluginCacheRoot>,
     marketplace_name: &str,
     plugin_name: &str,
-    invalidates_snapshot: bool,
-) -> Result<RemotePluginCacheMutationGuard, tokio::task::JoinError> {
-    let codex_home = codex_home.to_path_buf();
-    let marketplace_name = marketplace_name.to_string();
-    let plugin_name = plugin_name.to_string();
-    tokio::task::spawn_blocking(move || {
-        mark_remote_plugin_cache_mutation_in_flight_inner(
-            &codex_home,
-            &marketplace_name,
-            &plugin_name,
-            invalidates_snapshot,
-        )
-    })
-    .await
-}
-
-fn mark_remote_plugin_cache_mutation_in_flight_inner(
-    codex_home: &Path,
-    marketplace_name: &str,
-    plugin_name: &str,
-    invalidates_snapshot: bool,
+    sync_registration: Option<Arc<RemoteInstalledPluginBundleSyncGuard>>,
 ) -> RemotePluginCacheMutationGuard {
     let key = RemotePluginCacheMutationKey {
-        plugin_cache_root: remote_plugin_cache_root(codex_home),
         marketplace_name: marketplace_name.to_string(),
         plugin_name: plugin_name.to_string(),
     };
-    let mutations = REMOTE_PLUGIN_CACHE_MUTATIONS_IN_FLIGHT
-        .get_or_init(|| Mutex::new(RemotePluginCacheMutations::default()));
-    let mut mutations = match mutations.lock() {
-        Ok(mutations) => mutations,
-        Err(err) => err.into_inner(),
-    };
-    // A sync's own install is part of its catalog snapshot. Only independent
-    // mutations invalidate that snapshot; both still participate in exclusion.
-    if invalidates_snapshot {
-        let generation = mutations
-            .generations
-            .entry(key.plugin_cache_root.clone())
-            .or_default();
-        *generation = generation.wrapping_add(1);
-        *mutations
-            .independent_in_flight
-            .entry(key.plugin_cache_root.clone())
-            .or_default() += 1;
+    let invalidates_snapshot = sync_registration.is_none();
+    {
+        let mut state = root.lock_state();
+        // A sync's own install is part of its catalog snapshot. Only independent
+        // mutations invalidate it; both still participate in exclusion.
+        if invalidates_snapshot {
+            state.generation = state.generation.wrapping_add(1);
+            state.independent_in_flight += 1;
+        }
+        *state.in_flight.entry(key.clone()).or_default() += 1;
     }
-    *mutations.in_flight.entry(key.clone()).or_default() += 1;
     RemotePluginCacheMutationGuard {
+        root,
         key,
-        sync_registration: None,
+        sync_registration,
         invalidates_snapshot,
-        snapshot_generation: None,
     }
 }
 
-pub(crate) struct RemotePluginCachePublicationGuard {
-    _mutations: MutexGuard<'static, RemotePluginCacheMutations>,
+pub(crate) struct RemotePluginCachePublicationGuard<'a> {
+    _publication: MutexGuard<'a, ()>,
 }
 
-impl RemotePluginCacheMutationGuard {
-    pub(crate) fn lock_for_publication(
+impl RemotePluginCacheRoot {
+    fn lock_for_publication(
         &self,
-    ) -> Result<RemotePluginCachePublicationGuard, PluginStoreError> {
-        let mutations = lock_cache_mutations();
-        if let Some(generation) = self.snapshot_generation
-            && !snapshot_is_current(&mutations, &self.key.plugin_cache_root, generation)
+        registration: Option<&RemoteInstalledPluginBundleSyncGuard>,
+        stale_entry: Option<&RemotePluginCacheMutationKey>,
+    ) -> Result<Option<RemotePluginCachePublicationGuard<'_>>, PluginStoreError> {
+        let publication = self
+            .publication
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = self.lock_state();
+        if let Some(registration) = registration
+            && !state.snapshot_is_current(registration.generation)
         {
             return Err(PluginStoreError::Invalid(
                 "remote plugin bundle snapshot was superseded before publication".to_string(),
             ));
         }
-        Ok(RemotePluginCachePublicationGuard {
-            _mutations: mutations,
-        })
+        if stale_entry.is_some_and(|key| state.in_flight.contains_key(key)) {
+            return Ok(None);
+        }
+        if let Some(registration) = registration {
+            registration.admitted_publication.store(true, Ordering::Relaxed);
+        }
+        // Admission is linearized against generation changes under state. A
+        // blocking transaction admitted before invalidation keeps publication
+        // custody through commit/rollback; later transactions recheck before
+        // becoming visible. Invalidation itself never waits for disk.
+        Ok(Some(RemotePluginCachePublicationGuard {
+            _publication: publication,
+        }))
+    }
+}
+
+impl RemoteInstalledPluginBundleSyncGuard {
+    fn lock_for_publication(&self) -> Result<RemotePluginCachePublicationGuard<'_>, PluginStoreError> {
+        self.root
+            .lock_for_publication(Some(self), None)
+            .map(|guard| guard.expect("unconditional publication after generation check"))
+    }
+}
+
+impl RemotePluginCacheMutationGuard {
+    pub(crate) fn lock_for_publication(
+        &self,
+    ) -> Result<RemotePluginCachePublicationGuard<'_>, PluginStoreError> {
+        self.root
+            .lock_for_publication(self.sync_registration.as_deref(), None)
+            .map(|guard| guard.expect("unconditional publication after generation check"))
     }
 }
 
 impl Drop for RemotePluginCacheMutationGuard {
     fn drop(&mut self) {
-        let Some(mutations) = REMOTE_PLUGIN_CACHE_MUTATIONS_IN_FLIGHT.get() else {
-            return;
+        let ready = {
+            let mut state = self.root.lock_state();
+            if self.invalidates_snapshot {
+                state.generation = state.generation.wrapping_add(1);
+                state.independent_in_flight -= 1;
+            }
+            if let std::collections::hash_map::Entry::Occupied(mut entry) =
+                state.in_flight.entry(self.key.clone())
+            {
+                *entry.get_mut() -= 1;
+                if *entry.get() == 0 {
+                    entry.remove();
+                }
+            }
+            self.root.take_ready_sync(&mut state)
         };
-        if let Ok(mut mutations) = mutations.try_lock() {
-            let requested = release_remote_plugin_cache_mutation(
-                &mut mutations,
-                &self.key,
-                self.invalidates_snapshot,
-            );
-            drop(mutations);
-            if let Some(requested) = requested {
-                spawn_remote_installed_plugin_bundle_sync(
-                    requested,
-                    RemoteInstalledPluginBundleSyncKey {
-                        plugin_cache_root: self.key.plugin_cache_root.clone(),
-                    },
-                );
-            }
-            return;
-        }
-        // Publication/cleanup may briefly hold this lock across a rename. A
-        // cancelled download must not wait for filesystem I/O on an async thread.
-        let key = self.key.clone();
-        let invalidates_snapshot = self.invalidates_snapshot;
-        let registration = self.sync_registration.take();
-        let release = move || {
-            let _registration = registration;
-            let mut mutations = mutations
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let requested =
-                release_remote_plugin_cache_mutation(&mut mutations, &key, invalidates_snapshot);
-            drop(mutations);
-            if let Some(requested) = requested {
-                spawn_remote_installed_plugin_bundle_sync(
-                    requested,
-                    RemoteInstalledPluginBundleSyncKey {
-                        plugin_cache_root: key.plugin_cache_root,
-                    },
-                );
-            }
-        };
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn_blocking(release);
-        } else {
-            release();
+        if let Some(ready) = ready {
+            spawn_remote_installed_plugin_bundle_sync(ready);
         }
     }
 }
 
-fn release_remote_plugin_cache_mutation(
-    mutations: &mut RemotePluginCacheMutations,
-    key: &RemotePluginCacheMutationKey,
-    invalidates_snapshot: bool,
-) -> Option<RemoteInstalledPluginBundleSyncRequest> {
-    if invalidates_snapshot {
-        let generation = mutations
-            .generations
-            .entry(key.plugin_cache_root.clone())
-            .or_default();
-        *generation = generation.wrapping_add(1);
-        if let Some(count) = mutations.independent_in_flight.get_mut(&key.plugin_cache_root) {
-            *count -= 1;
-            if *count == 0 {
-                mutations.independent_in_flight.remove(&key.plugin_cache_root);
-            }
-        }
+fn installed_cache_entry_name(name: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(windows) {
+        std::borrow::Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(name)
     }
-    if let Some(count) = mutations.in_flight.get_mut(key) {
-        *count -= 1;
-        if *count == 0 {
-            mutations.in_flight.remove(key);
-        }
-    }
-    take_ready_sync_request(
-        mutations,
-        &RemoteInstalledPluginBundleSyncKey {
-            plugin_cache_root: key.plugin_cache_root.clone(),
-        },
-    )
 }
 
-fn lock_cache_mutations() -> MutexGuard<'static, RemotePluginCacheMutations> {
-    REMOTE_PLUGIN_CACHE_MUTATIONS_IN_FLIGHT
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn snapshot_is_current(mutations: &RemotePluginCacheMutations, root: &Path, generation: u64) -> bool {
-    mutations.generations.get(root).copied().unwrap_or_default() == generation
-        && !mutations.independent_in_flight.contains_key(root)
-}
-
-fn lock_snapshot_publication(
-    codex_home: &Path,
-    generation: u64,
-) -> Result<RemotePluginCachePublicationGuard, PluginStoreError> {
-    let mutations = lock_cache_mutations();
-    if !snapshot_is_current(&mutations, &remote_plugin_cache_root(codex_home), generation) {
-        return Err(PluginStoreError::Invalid(
-            "remote plugin bundle snapshot was superseded before publication".to_string(),
-        ));
-    }
-    Ok(RemotePluginCachePublicationGuard {
-        _mutations: mutations,
-    })
-}
-
-fn remove_stale_remote_plugin_caches_since(
+fn retire_stale_remote_plugin_caches(
     codex_home: &Path,
     installed_plugin_names_by_marketplace: &BTreeMap<String, BTreeSet<String>>,
-    generation: u64,
+    registration: &RemoteInstalledPluginBundleSyncGuard,
     removed_cache_plugin_ids: &mut Vec<String>,
+    retired_dirs: &mut Vec<tempfile::TempDir>,
 ) -> Result<(), String> {
-    let root = remote_plugin_cache_root(codex_home);
-    if !snapshot_is_current(&lock_cache_mutations(), &root, generation) {
+    if !registration.is_current() {
         return Ok(());
     }
     for marketplace_name in [
@@ -820,20 +1054,20 @@ fn remove_stale_remote_plugin_caches_since(
         REMOTE_WORKSPACE_SHARED_WITH_ME_PRIVATE_MARKETPLACE_NAME,
         REMOTE_WORKSPACE_SHARED_WITH_ME_UNLISTED_MARKETPLACE_NAME,
     ] {
-        let marketplace_root = codex_home.join(PLUGINS_CACHE_DIR).join(marketplace_name);
+        let marketplace_root = remote_plugin_cache_root(codex_home).join(marketplace_name);
         if !marketplace_root.exists() {
             continue;
         }
-        let installed_plugin_names = installed_plugin_names_by_marketplace
-            .get(marketplace_name)
-            .cloned()
-            .unwrap_or_default();
+        let installed_plugin_names = installed_plugin_names_by_marketplace.get(marketplace_name);
         for entry in fs::read_dir(&marketplace_root).map_err(|err| {
             format!(
                 "failed to read remote plugin cache directory {}: {err}",
                 marketplace_root.display()
             )
         })? {
+            if !registration.is_current() {
+                return Ok(());
+            }
             let entry = entry.map_err(|err| {
                 format!(
                     "failed to enumerate remote plugin cache directory {}: {err}",
@@ -847,33 +1081,12 @@ fn remove_stale_remote_plugin_caches_since(
                     file_name
                 )
             })?;
-            // A mutation guard names only its plugin, while the store stages that plugin's
-            // transaction in a sibling entry; deleting it could strand the previous version.
+            // A mutation guard names only its plugin; the store stages the
+            // transaction in a reserved sibling that may own a previous version.
             if is_reserved_plugin_cache_entry(&plugin_name)
-                || installed_plugin_names.contains(&plugin_name)
-            {
-                continue;
-            }
-            // Retire a cache entry under the same authority as publication, then
-            // recursively delete outside it. Account changes never wait for a
-            // whole cache tree removal, and stale epochs cannot move newer roots.
-            let retired = tempfile::Builder::new()
-                .prefix(".plugin-stale-")
-                .tempdir_in(&marketplace_root)
-                .map_err(|err| {
-                    format!("failed to stage stale remote plugin cache removal: {err}")
-                })?;
-            let mutations = lock_cache_mutations();
-            if !snapshot_is_current(&mutations, &root, generation) {
-                return Ok(());
-            }
-            if mutations
-                .in_flight
-                .contains_key(&RemotePluginCacheMutationKey {
-                    plugin_cache_root: root.clone(),
-                    marketplace_name: marketplace_name.to_string(),
-                    plugin_name: plugin_name.clone(),
-                })
+                || installed_plugin_names.is_some_and(|names|
+                    names.contains(installed_cache_entry_name(&plugin_name).as_ref())
+                )
             {
                 continue;
             }
@@ -889,45 +1102,66 @@ fn remove_stale_remote_plugin_caches_since(
                     ));
                 }
             };
+            let retired = tempfile::Builder::new()
+                .prefix(".plugin-stale-")
+                .tempdir_in(&marketplace_root)
+                .map_err(|err| {
+                    format!("failed to stage stale remote plugin cache removal: {err}")
+                })?;
+            let key = RemotePluginCacheMutationKey {
+                marketplace_name: marketplace_name.to_string(),
+                plugin_name: plugin_name.clone(),
+            };
+            let _publication = match registration
+                .root
+                .lock_for_publication(Some(registration), Some(&key))
+            {
+                Ok(Some(publication)) => publication,
+                Ok(None) => continue,
+                Err(_) => return Ok(()),
+            };
             fs::rename(&cache_path, retired.path().join("stale-plugin-root")).map_err(|err| {
                 format!(
                     "failed to retire stale remote plugin cache entry {}: {err}",
                     cache_path.display()
                 )
             })?;
-            drop(mutations);
             let plugin_key = PluginId::new(plugin_name.clone(), marketplace_name.to_string())
                 .map(|plugin_id| plugin_id.as_key())
                 .unwrap_or_else(|_| format!("{plugin_name}@{marketplace_name}"));
             removed_cache_plugin_ids.push(plugin_key);
-            let retired_path = retired.path().to_path_buf();
-            retired.close().map_err(|err| {
-                format!(
-                    "failed to remove retired remote plugin cache entry at {}: {err}",
-                    retired_path.display()
-                )
-            })?;
+            retired_dirs.push(retired);
         }
     }
 
-    removed_cache_plugin_ids.sort();
     Ok(())
+}
+
+fn dispose_retired_bundle_caches(retired_dirs: Vec<tempfile::TempDir>) {
+    for retired in retired_dirs {
+        let retired_path = retired.path().to_path_buf();
+        if let Err(error) = retired.close() {
+            warn!(
+                path = %retired_path.display(), %error,
+                "failed to dispose of retired remote plugin cache"
+            );
+        }
+    }
 }
 
 fn remote_plugin_cache_root(codex_home: &Path) -> PathBuf {
     codex_home.join(PLUGINS_CACHE_DIR)
 }
 
+fn cache_root_state(codex_home: &Path) -> Arc<RemotePluginCacheRoot> {
+    let mut roots = REMOTE_PLUGIN_CACHE_ROOTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(roots.entry(remote_plugin_cache_root(codex_home)).or_default())
+}
+
 pub(crate) fn invalidate_remote_installed_plugin_bundle_sync(codex_home: &Path) {
-    let root = remote_plugin_cache_root(codex_home);
-    let mut mutations = lock_cache_mutations();
-    let generation = mutations.generations.entry(root.clone()).or_default();
-    *generation = generation.wrapping_add(1);
-    if let Some(state) = mutations.syncs.get_mut(&RemoteInstalledPluginBundleSyncKey {
-        plugin_cache_root: root,
-    }) {
-        state.epoch = state.epoch.wrapping_add(1);
-        state.authority = None;
-        state.requested = None;
-    }
+    let root = cache_root_state(codex_home);
+    change_authority(&mut root.lock_state(), None);
 }

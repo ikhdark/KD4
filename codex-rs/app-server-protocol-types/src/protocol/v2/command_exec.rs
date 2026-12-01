@@ -1,8 +1,13 @@
 use super::SandboxPolicy;
 use codex_experimental_api_macros::ExperimentalApi;
 use schemars::JsonSchema;
+use schemars::r#gen::SchemaGenerator;
+use schemars::schema::InstanceType;
+use schemars::schema::Schema;
+use schemars::schema::SchemaObject;
 use serde::Deserialize;
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use ts_rs::TS;
@@ -25,93 +30,230 @@ impl CommandExecTerminalSize {
     }
 }
 
-/// Run a standalone command (argv vector) in the server sandbox without
-/// creating a thread or turn.
-///
-/// The final `command/exec` response is deferred until the process exits and is
-/// sent only after all `command/exec/outputDelta` notifications for that
-/// connection have been emitted.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS, ExperimentalApi)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct CommandExecParams {
-    /// Command argv vector. Empty arrays are rejected.
-    pub command: Vec<String>,
-    /// Optional client-supplied, connection-scoped process id.
-    ///
-    /// Required for `tty`, `streamStdin`, `streamStdoutStderr`, and follow-up
-    /// `command/exec/write`, `command/exec/resize`, and
-    /// `command/exec/terminate` calls. When omitted, buffered execution gets an
-    /// internal id that is not exposed to the client.
-    #[ts(optional = nullable)]
-    pub process_id: Option<String>,
-    /// Enable PTY mode.
-    ///
-    /// This implies `streamStdin` and `streamStdoutStderr`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub tty: bool,
-    /// Allow follow-up `command/exec/write` requests to write stdin bytes.
-    ///
-    /// Requires a client-supplied `processId`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub stream_stdin: bool,
-    /// Stream stdout/stderr via `command/exec/outputDelta` notifications.
-    ///
-    /// Streamed bytes are not duplicated into the final response and require a
-    /// client-supplied `processId`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub stream_stdout_stderr: bool,
-    /// Optional per-stream stdout/stderr capture cap in bytes.
-    ///
-    /// When omitted, the server default applies. Cannot be combined with
-    /// `disableOutputCap`.
-    #[ts(type = "number | null")]
-    #[ts(optional = nullable)]
-    pub output_bytes_cap: Option<usize>,
-    /// Disable stdout/stderr capture truncation for this request.
-    ///
-    /// Cannot be combined with `outputBytesCap`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub disable_output_cap: bool,
-    /// Disable the timeout entirely for this request.
-    ///
-    /// Cannot be combined with `timeoutMs`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub disable_timeout: bool,
-    /// Optional timeout in milliseconds.
-    ///
-    /// When omitted, the server default applies. Cannot be combined with
-    /// `disableTimeout`.
-    #[ts(type = "number | null")]
-    #[ts(optional = nullable)]
-    pub timeout_ms: Option<i64>,
-    /// Optional working directory. Defaults to the server cwd.
-    #[ts(optional = nullable)]
-    pub cwd: Option<PathBuf>,
-    /// Optional environment overrides merged into the server-computed
-    /// environment.
-    ///
-    /// Matching names override inherited values. Set a key to `null` to unset
-    /// an inherited variable.
-    #[ts(optional = nullable)]
-    pub env: Option<HashMap<String, Option<String>>>,
-    /// Optional initial PTY size in character cells. Only valid when `tty` is
-    /// true.
-    #[ts(optional = nullable)]
-    pub size: Option<CommandExecTerminalSize>,
-    /// Optional sandbox policy for this command.
-    ///
-    /// Uses the same shape as thread/turn execution sandbox configuration and
-    /// defaults to the user's configured policy when omitted. Cannot be
-    /// combined with `permissionProfile`.
-    #[ts(optional = nullable)]
-    pub sandbox_policy: Option<SandboxPolicy>,
-    /// Optional active permissions profile id for this command.
-    ///
-    /// Defaults to the user's configured permissions when omitted. Cannot be
-    /// combined with `sandboxPolicy`.
-    #[ts(optional = nullable)]
-    pub permission_profile: Option<String>,
+// Derive the base JSON shape from the same fields, rather than shadowing the
+// wire types, defaults and descriptions in the conditional schema below.
+macro_rules! command_exec_params {
+    ($(#[$meta:meta])* $vis:vis struct $name:ident $(, ts = $ts:ident)? $(, schema = $schema:ident)?) => {
+        /// Run a standalone command (argv vector) in the server sandbox without
+        /// creating a thread or turn.
+        ///
+        /// The final `command/exec` response is deferred until the process exits and is
+        /// sent only after all `command/exec/outputDelta` notifications for that
+        /// connection have been emitted.
+        $(#[$meta])*
+        #[serde(rename_all = "camelCase")]
+        $vis struct $name {
+            /// Command argv vector. Empty arrays are rejected.
+            $(#[$schema(length(min = 1))])?
+            pub command: Vec<String>,
+            /// Optional client-supplied, connection-scoped process id.
+            ///
+            /// Required for `tty`, `streamStdin`, `streamStdoutStderr`, `disableTimeout`,
+            /// and follow-up `command/exec/write`, `command/exec/resize`, and
+            /// `command/exec/terminate` calls. When omitted, buffered execution gets an
+            /// internal id that is not exposed to the client.
+            $(#[$ts(optional = nullable)])?
+            pub process_id: Option<String>,
+            /// Enable PTY mode.
+            ///
+            /// This implies `streamStdin` and `streamStdoutStderr`.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            pub tty: bool,
+            /// Allow follow-up `command/exec/write` requests to write stdin bytes.
+            ///
+            /// Requires a client-supplied `processId`.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            pub stream_stdin: bool,
+            /// Stream stdout/stderr via `command/exec/outputDelta` notifications.
+            ///
+            /// Streamed bytes are not duplicated into the final response and require a
+            /// client-supplied `processId`.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            pub stream_stdout_stderr: bool,
+            /// Optional per-stream stdout/stderr capture cap in bytes.
+            ///
+            /// When omitted, the server default applies. Cannot be combined with
+            /// `disableOutputCap`.
+            $(#[$ts(type = "number | null")])?
+            $(#[$ts(optional = nullable)])?
+            pub output_bytes_cap: Option<usize>,
+            /// Disable stdout/stderr capture truncation for this request.
+            ///
+            /// Cannot be combined with `outputBytesCap`.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            pub disable_output_cap: bool,
+            /// Disable the timeout entirely for this request.
+            ///
+            /// Requires a client-supplied `processId` so the command can be terminated.
+            /// Cannot be combined with `timeoutMs`.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            pub disable_timeout: bool,
+            /// Optional timeout in milliseconds.
+            ///
+            /// When omitted, the server default applies. Cannot be combined with
+            /// `disableTimeout`.
+            $(#[$ts(type = "number | null")])?
+            $(#[$ts(optional = nullable)])?
+            pub timeout_ms: Option<i64>,
+            /// Optional working directory. Defaults to the server cwd.
+            $(#[$ts(optional = nullable)])?
+            pub cwd: Option<PathBuf>,
+            /// Optional environment overrides merged into the server-computed
+            /// environment.
+            ///
+            /// Matching names override inherited values. Set a key to `null` to unset
+            /// an inherited variable.
+            $(#[$ts(optional = nullable)])?
+            pub env: Option<HashMap<String, Option<String>>>,
+            /// Optional initial PTY size in character cells. Only valid when `tty` is
+            /// true.
+            $(#[$ts(optional = nullable)])?
+            pub size: Option<CommandExecTerminalSize>,
+            /// Optional sandbox policy for this command.
+            ///
+            /// Uses the same shape as thread/turn execution sandbox configuration and
+            /// defaults to the user's configured policy when omitted. Cannot be
+            /// combined with `permissionProfile`.
+            $(#[$ts(optional = nullable)])?
+            pub sandbox_policy: Option<SandboxPolicy>,
+            /// Optional active permissions profile id for this command.
+            ///
+            /// Defaults to the user's configured permissions when omitted. Cannot be
+            /// combined with `sandboxPolicy`.
+            $(#[$ts(optional = nullable)])?
+            pub permission_profile: Option<String>,
+        }
+    };
+}
+
+command_exec_params! {
+    #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, TS, ExperimentalApi)]
+    #[ts(export_to = "v2/")]
+    pub struct CommandExecParams, ts = ts
+}
+
+command_exec_params! {
+    #[derive(JsonSchema)]
+    #[schemars(rename = "CommandExecParams")]
+    #[allow(dead_code)]
+    struct CommandExecParamsSchema, schema = schemars
+}
+
+impl JsonSchema for CommandExecParams {
+    fn schema_name() -> String {
+        CommandExecParamsSchema::schema_name()
+    }
+
+    fn schema_id() -> Cow<'static, str> {
+        CommandExecParamsSchema::schema_id()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let mut schema = CommandExecParamsSchema::json_schema(generator).into_object();
+        // Serde gives omitted flags the value false and maps both missing and
+        // null option fields to None. Test presence and the value separately.
+        let enabled = |name| {
+            command_exec_property(
+                name,
+                SchemaObject {
+                    const_value: Some(serde_json::Value::Bool(true)),
+                    ..Default::default()
+                }
+                .into(),
+            )
+        };
+        let supplied = |name| {
+            command_exec_property(
+                name,
+                negated_schema(
+                    SchemaObject {
+                        instance_type: Some(InstanceType::Null.into()),
+                        ..Default::default()
+                    }
+                    .into(),
+                ),
+            )
+        };
+        let mut requires_process_id = SchemaObject::default();
+        requires_process_id.subschemas().any_of = Some(
+            ["tty", "streamStdin", "streamStdoutStderr", "disableTimeout"]
+                .into_iter()
+                .map(enabled)
+                .collect(),
+        );
+        schema.subschemas().all_of = Some(
+            [
+                (requires_process_id.into(), supplied("processId")),
+                (
+                    enabled("disableTimeout"),
+                    negated_schema(supplied("timeoutMs")),
+                ),
+                (
+                    enabled("disableOutputCap"),
+                    negated_schema(supplied("outputBytesCap")),
+                ),
+                (supplied("size"), enabled("tty")),
+                (
+                    supplied("permissionProfile"),
+                    negated_schema(supplied("sandboxPolicy")),
+                ),
+            ]
+            .into_iter()
+            .map(|(condition, requirement)| {
+                let mut rule = SchemaObject::default();
+                let subschemas = rule.subschemas();
+                subschemas.if_schema = Some(Box::new(condition));
+                subschemas.then_schema = Some(Box::new(requirement));
+                rule.into()
+            })
+            .collect(),
+        );
+        schema.into()
+    }
+}
+
+fn command_exec_property(name: &str, predicate: Schema) -> Schema {
+    let mut schema = SchemaObject::default();
+    let object = schema.object();
+    object.required.insert(name.to_owned());
+    object.properties.insert(name.to_owned(), predicate);
+    schema.into()
+}
+
+fn negated_schema(schema: Schema) -> Schema {
+    let mut negated = SchemaObject::default();
+    negated.subschemas().not = Some(Box::new(schema));
+    negated.into()
+}
+
+/// Schema-only representation of output encoded by base64's STANDARD engine.
+pub(super) struct ExactOutputBase64;
+
+impl JsonSchema for ExactOutputBase64 {
+    fn is_referenceable() -> bool {
+        false
+    }
+
+    fn schema_name() -> String {
+        "ExactOutputBase64".to_owned()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let mut schema = String::json_schema(generator).into_object();
+        // Full groups or a padded tail with zero unused bits. Empty bytes encode as "".
+        schema.string().pattern = Some(
+            "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$"
+                .to_owned(),
+        );
+
+        // Some regex engines let $ match before a final newline. Exclude every
+        // non-alphabet character explicitly without requiring regex lookaround.
+        // The string type on the negated schema keeps Option's null valid.
+        let mut invalid_characters = String::json_schema(generator).into_object();
+        invalid_characters.string().pattern = Some("[^A-Za-z0-9+/=]".to_owned());
+        schema.subschemas().not = Some(Box::new(invalid_characters.into()));
+        schema.into()
+    }
 }
 
 /// Per-stream capture facts, independent of the root process exit status.
@@ -144,10 +286,12 @@ pub struct CommandExecResponse {
     /// Exact undelivered stdout suffix, appended after streamed raw deltas.
     /// When present use these bytes, not the lossy legacy `stdout` projection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<ExactOutputBase64>")]
     #[ts(optional)]
     pub stdout_base64: Option<String>,
     /// Exact undelivered stderr suffix; same contract as `stdoutBase64`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<ExactOutputBase64>")]
     #[ts(optional)]
     pub stderr_base64: Option<String>,
     /// Absent only for peers/backends that cannot report capture facts.
@@ -171,9 +315,9 @@ pub struct CommandExecWriteParams {
     /// Optional base64-encoded stdin bytes to write.
     #[ts(optional = nullable)]
     pub delta_base64: Option<String>,
-    /// Close input after queued bytes. Unix PTYs drain accepted input and return
-    /// an error because terminal input cannot be half-closed reliably. No
-    /// terminal-control bytes are synthesized; use pipe stdin for EOF.
+    /// Close pipe stdin after queued bytes. PTYs reject requests with this
+    /// flag before accepting any bytes from the same request, even when
+    /// `deltaBase64` is set. No terminal-control bytes are synthesized.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub close_stdin: bool,
 }
@@ -242,6 +386,7 @@ pub struct CommandExecOutputDeltaNotification {
     /// Output stream for this chunk.
     pub stream: CommandExecOutputStream,
     /// Base64-encoded output bytes.
+    #[schemars(with = "ExactOutputBase64")]
     pub delta_base64: String,
     /// `true` on the final streamed chunk for a stream when `outputBytesCap`
     /// truncated later output on that stream.

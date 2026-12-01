@@ -106,7 +106,7 @@ pub struct Thread {
     /// Whether the thread is ephemeral and should not be materialized on disk.
     pub ephemeral: bool,
     /// Persisted thread history contract selected when this thread was created.
-    #[experimental("thread.historyMode")]
+    /// Older servers may omit this field; the compatibility default is `legacy`.
     #[serde(default)]
     pub history_mode: ThreadHistoryMode,
     /// Model provider used for this thread (for example, 'openai').

@@ -3,11 +3,14 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use codex_exec_server::ExecServerError;
 use codex_exec_server::HttpClient;
 use codex_exec_server::HttpHeader;
 use codex_exec_server::HttpRedirectPolicy;
 use codex_exec_server::HttpRequestParams;
+use codex_exec_server::HttpResponseBodyStream;
 use http::HeaderMap;
+use http::HeaderValue;
 use oauth2::HttpRequest;
 use oauth2::HttpResponse;
 use rmcp::transport::auth::OAuthHttpClient;
@@ -18,7 +21,7 @@ use rmcp::transport::auth::OAuthHttpRequest;
 
 use crate::oauth::OAuthRequestAuthority;
 
-pub(crate) const MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
+const MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
 static NEXT_OAUTH_REQUEST_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
@@ -26,9 +29,13 @@ pub(crate) struct OAuthHttpClientAdapter {
     http_client: Arc<dyn HttpClient>,
     default_headers: HeaderMap,
     resource_origin: url::Origin,
-    buffered_responses: bool,
     timeout_cap: Option<Duration>,
     authority: Option<OAuthRequestAuthority>,
+}
+
+enum OAuthHttpResponse {
+    Complete(HttpResponse),
+    Redirect { status: u16, location: HeaderValue },
 }
 
 impl OAuthHttpClientAdapter {
@@ -48,7 +55,6 @@ impl OAuthHttpClientAdapter {
             http_client,
             default_headers,
             resource_origin: resource.origin(),
-            buffered_responses: false,
             timeout_cap: None,
             authority: None,
         })
@@ -56,11 +62,6 @@ impl OAuthHttpClientAdapter {
 
     pub(crate) fn with_authority(mut self, authority: OAuthRequestAuthority) -> Self {
         self.authority = Some(authority);
-        self
-    }
-
-    pub(crate) fn with_buffered_responses(mut self) -> Self {
-        self.buffered_responses = true;
         self
     }
 
@@ -123,20 +124,16 @@ impl OAuthHttpClientAdapter {
                 .body(body.clone())
                 .map_err(|error| OAuthHttpClientError::from(error.to_string()))?;
             *request.headers_mut() = parts.headers.clone();
+            let execute = self.execute_once(request, remaining, follow);
             let response = match deadline {
-                Some(deadline) => {
-                    tokio::time::timeout_at(deadline, self.execute_once(request, remaining))
-                        .await
-                        .map_err(|_| OAuthHttpClientError::from("OAuth HTTP request timed out"))??
-                }
-                None => self.execute_once(request, remaining).await?,
+                Some(deadline) => tokio::time::timeout_at(deadline, execute)
+                    .await
+                    .map_err(|_| OAuthHttpClientError::from("OAuth HTTP request timed out"))??,
+                None => execute.await?,
             };
-            let status = response.status().as_u16();
-            if !follow || !matches!(status, 301 | 302 | 303 | 307 | 308) {
-                return Ok(response);
-            }
-            let Some(location) = response.headers().get(http::header::LOCATION) else {
-                return Ok(response);
+            let (status, location) = match response {
+                OAuthHttpResponse::Complete(response) => return Ok(response),
+                OAuthHttpResponse::Redirect { status, location } => (status, location),
             };
             if hop == 10 {
                 return Err(OAuthHttpClientError::from("too many OAuth HTTP redirects"));
@@ -192,7 +189,8 @@ impl OAuthHttpClientAdapter {
         &self,
         request: HttpRequest,
         timeout: Option<Duration>,
-    ) -> Result<HttpResponse, OAuthHttpClientError> {
+        follow: bool,
+    ) -> Result<OAuthHttpResponse, OAuthHttpClientError> {
         if let Some(authority) = &self.authority {
             authority.check().await.map_err(|error| {
                 OAuthHttpClientError::from(error.to_string())
@@ -240,50 +238,51 @@ impl OAuthHttpClientAdapter {
             timeout_ms,
             redirect_policy: HttpRedirectPolicy::Stop,
             request_id: format!("oauth-request-{request_id}"),
-            stream_response: !self.buffered_responses,
+            stream_response: true,
         };
-        let (response, body) = if self.buffered_responses {
-            let mut response = self
-                .http_client
-                .http_request(params)
-                .await
-                .map_err(|error| OAuthHttpClientError::from(error.to_string()))?;
-            let body = std::mem::replace(&mut response.body, Vec::new().into()).into_inner();
-            (response, body)
-        } else {
-            let (response, mut body_stream) = self
-                .http_client
-                .http_request_stream(params)
-                .await
-                .map_err(|error| OAuthHttpClientError::from(error.to_string()))?;
-            let mut body = Vec::new();
-            while let Some(chunk) = body_stream
-                .recv()
-                .await
-                .map_err(|error| OAuthHttpClientError::from(error.to_string()))?
-            {
-                if chunk.len() > MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES - body.len() {
-                    return Err(OAuthHttpClientError::from(format!(
-                        "OAuth HTTP response body exceeds {MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES} bytes"
-                    )));
-                }
-                body.extend_from_slice(&chunk);
-            }
-            (response, body)
-        };
-        if body.len() > MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES {
-            return Err(OAuthHttpClientError::from(format!(
-                "OAuth HTTP response body exceeds {MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES} bytes"
-            )));
-        }
+        let (response, body_stream) = self
+            .http_client
+            .http_request_stream(params)
+            .await
+            .map_err(|error| OAuthHttpClientError::from(error.to_string()))?;
         let mut builder = oauth2::http::Response::builder().status(response.status);
         for header in response.headers {
             builder = builder.header(header.name, header.value);
         }
-        builder
-            .body(body)
-            .map_err(|error| OAuthHttpClientError::from(error.to_string()))
+        let response = builder
+            .body(())
+            .map_err(|error| OAuthHttpClientError::from(error.to_string()))?;
+        let status = response.status().as_u16();
+        if follow
+            && matches!(status, 301 | 302 | 303 | 307 | 308)
+            && let Some(location) = response.headers().get(http::header::LOCATION)
+        {
+            // Dropping the stream cancels a remote body or discards a local one.
+            return Ok(OAuthHttpResponse::Redirect {
+                status,
+                location: location.clone(),
+            });
+        }
+        let body = read_oauth_response_body(body_stream)
+            .await
+            .map_err(|error| OAuthHttpClientError::from(error.to_string()))?;
+        Ok(OAuthHttpResponse::Complete(response.map(|()| body)))
     }
+}
+
+pub(crate) async fn read_oauth_response_body(
+    mut body_stream: HttpResponseBodyStream,
+) -> Result<Vec<u8>, ExecServerError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = body_stream.recv_bytes().await? {
+        if chunk.len() > MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES - body.len() {
+            return Err(ExecServerError::HttpRequest(format!(
+                "OAuth HTTP response body exceeds {MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES} bytes"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 impl OAuthHttpClient for OAuthHttpClientAdapter {

@@ -216,10 +216,7 @@ DIRECT_TURN_ID_NOTIFICATION_TYPES: tuple[type[BaseModel], ...] = (
     TurnPlanUpdatedNotification,
 )
 
-NESTED_TURN_NOTIFICATION_TYPES: tuple[type[BaseModel], ...] = (
-    TurnCompletedNotification,
-    TurnStartedNotification,
-)
+NESTED_TURN_NOTIFICATION_TYPES: tuple[type[BaseModel], ...] = (TurnStartedNotification,)
 
 
 def notification_turn_id(payload: BaseModel) -> str | None:

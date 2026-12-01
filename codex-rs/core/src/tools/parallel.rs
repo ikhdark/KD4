@@ -3785,7 +3785,11 @@ impl Drop for ToolCallTimingGuard {
         // Snapshot once so concurrent boundary updates cannot make one event
         // internally inconsistent. Keep the legacy dispatch field as a
         // compatibility alias for parallel-gate wait.
-        let snapshot = self.timing.snapshot(completed_at);
+        let snapshot = if self.tool_source == "direct" {
+            self.timing.snapshot(completed_at)
+        } else {
+            self.timing.snapshot_for_nested_result(completed_at)
+        };
         if let Some(turn_timing_state) = self.turn_timing_state.as_ref() {
             turn_timing_state.record_tool_dispatch_timing(
                 &self.call_id,

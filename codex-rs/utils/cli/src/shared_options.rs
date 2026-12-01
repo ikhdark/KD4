@@ -8,6 +8,7 @@ use std::path::PathBuf;
 #[derive(Args, Clone, Debug, Default)]
 pub struct SharedCliOptions {
     /// Image(s) to attach to the initial prompt. Repeat -i or use comma-separated paths.
+    /// For a filename containing a comma, use --image-path.
     #[arg(
         long = "image",
         short = 'i',
@@ -68,6 +69,32 @@ pub struct SharedCliOptions {
 }
 
 impl SharedCliOptions {
+    /// Combine image flags at a single command level in command-line order.
+    /// Clap gives each comma-split value its own index, preserving list order.
+    pub fn merge_image_paths_in_arg_order(
+        matches: &clap::ArgMatches,
+        images: &mut Vec<PathBuf>,
+        literal_paths: &mut Vec<PathBuf>,
+    ) {
+        if images.is_empty() || literal_paths.is_empty() {
+            images.append(literal_paths);
+            return;
+        }
+        let mut paths: Vec<_> = ["images", "image_paths"]
+            .into_iter()
+            .flat_map(|id| {
+                matches
+                    .indices_of(id)
+                    .into_iter()
+                    .flatten()
+                    .zip(matches.get_many::<PathBuf>(id).into_iter().flatten())
+            })
+            .collect();
+        paths.sort_unstable_by_key(|(index, _)| *index);
+        *images = paths.into_iter().map(|(_, path)| path.clone()).collect();
+        literal_paths.clear();
+    }
+
     /// Preserve where sandbox bypass flags were given instead of letting clap
     /// copy a global exec flag into unrelated ancestor selections.
     pub fn scope_sandbox_selection(command: clap::Command) -> clap::Command {

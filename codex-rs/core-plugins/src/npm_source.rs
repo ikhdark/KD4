@@ -1,6 +1,12 @@
+use crate::loader::plugin_source_exit_error;
+use crate::loader::plugin_source_runner_error;
 use crate::plugin_bundle_archive::unpack_plugin_bundle_tar_gz;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use serde::Deserialize;
+use sha2::Digest;
+use sha2::Sha512;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -20,24 +26,8 @@ pub(crate) fn materialize_npm_plugin_source(
     package: &str,
     version: Option<&str>,
     registry: Option<&str>,
-) -> Result<(AbsolutePathBuf, TempDir), String> {
-    let staging_root = codex_home.join(NPM_PLUGIN_SOURCE_STAGING_DIR);
-    fs::create_dir_all(&staging_root).map_err(|err| {
-        format!(
-            "failed to create marketplace plugin source staging directory {}: {err}",
-            staging_root.display()
-        )
-    })?;
-    let tempdir = tempfile::Builder::new()
-        .prefix("marketplace-plugin-source-")
-        .tempdir_in(&staging_root)
-        .map_err(|err| {
-            format!(
-                "failed to create marketplace plugin source staging directory in {}: {err}",
-                staging_root.display()
-            )
-        })?;
-
+) -> Result<(AbsolutePathBuf, TempDir, String), String> {
+    let tempdir = npm_source_tempdir(codex_home)?;
     pack_npm_package(tempdir.path(), package, version, registry)?;
     let archive_path = find_npm_package_archive(tempdir.path())?;
     let archive_bytes = read_npm_package_archive(&archive_path)?;
@@ -59,7 +49,79 @@ pub(crate) fn materialize_npm_plugin_source(
     validate_npm_package_metadata(&plugin_root, package)?;
     let plugin_root = AbsolutePathBuf::try_from(plugin_root)
         .map_err(|err| format!("failed to resolve materialized plugin source path: {err}"))?;
-    Ok((plugin_root, tempdir))
+    // Derive proof from the exact bounded archive bytes we validated and
+    // extracted, without requesting npm pack's potentially large file listing.
+    let integrity = format!("sha512-{}", STANDARD.encode(&Sha512::digest(&archive_bytes)[..]));
+    Ok((plugin_root, tempdir, integrity))
+}
+
+pub(crate) fn npm_remote_plugin_integrity(
+    codex_home: &Path,
+    package: &str,
+    version: Option<&str>,
+    registry: Option<&str>,
+) -> Option<String> {
+    // Use the same npm config discovery context as pack. Npm may return an
+    // array for a selector matching several releases; do not guess which
+    // artifact pack would choose when the observation is not singular.
+    let staging = npm_source_tempdir(codex_home).ok()?;
+    let mut command = Command::new(npm_command());
+    command
+        .current_dir(staging.path())
+        .args(["view", "--json", "--prefer-online"]);
+    if let Some(registry) = registry {
+        command.arg("--registry").arg(registry);
+    }
+    command
+        .arg("--")
+        .arg(npm_package_spec(package, version))
+        .arg("dist.integrity");
+    let output = crate::startup_sync::run_git_command_with_timeout(
+        &mut command,
+        "npm view plugin integrity",
+        std::time::Duration::from_secs(15),
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    serde_json::from_slice::<String>(&output.stdout)
+        .ok()
+        .filter(|integrity| is_immutable_npm_integrity(integrity))
+}
+
+fn npm_source_tempdir(codex_home: &Path) -> Result<TempDir, String> {
+    let staging_root = codex_home.join(NPM_PLUGIN_SOURCE_STAGING_DIR);
+    fs::create_dir_all(&staging_root).map_err(|err| {
+        format!(
+            "failed to create marketplace plugin source staging directory {}: {err}",
+            staging_root.display()
+        )
+    })?;
+    tempfile::Builder::new()
+        .prefix("marketplace-plugin-source-")
+        .tempdir_in(&staging_root)
+        .map_err(|err| {
+            format!(
+                "failed to create marketplace plugin source staging directory in {}: {err}",
+                staging_root.display()
+            )
+        })
+}
+
+fn npm_package_spec(package: &str, version: Option<&str>) -> String {
+    version.map_or_else(
+        || package.to_string(),
+        |version| format!("{package}@{version}"),
+    )
+}
+
+fn is_immutable_npm_integrity(integrity: &str) -> bool {
+    integrity
+        .strip_prefix("sha512-")
+        .filter(|digest| digest.len() == 88)
+        .and_then(|digest| STANDARD.decode(digest).ok())
+        .is_some_and(|digest| digest.len() == 64)
 }
 
 fn pack_npm_package(
@@ -68,10 +130,7 @@ fn pack_npm_package(
     version: Option<&str>,
     registry: Option<&str>,
 ) -> Result<(), String> {
-    let package_spec = version.map_or_else(
-        || package.to_string(),
-        |version| format!("{package}@{version}"),
-    );
+    let package_spec = npm_package_spec(package, version);
     let mut command = Command::new(npm_command());
     command
         .current_dir(destination)
@@ -88,17 +147,13 @@ fn pack_npm_package(
         &mut command,
         "npm pack",
         std::time::Duration::from_secs(60),
-    )?;
+    )
+    .map_err(|err| plugin_source_runner_error("npm pack", &err))?;
     if output.status.success() {
         return Ok(());
     }
 
-    Err(format!(
-        "npm pack failed with status {}\nstdout:\n{}\nstderr:\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout).trim(),
-        String::from_utf8_lossy(&output.stderr).trim()
-    ))
+    Err(plugin_source_exit_error("npm pack", &output))
 }
 
 fn find_npm_package_archive(destination: &Path) -> Result<PathBuf, String> {

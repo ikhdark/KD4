@@ -310,49 +310,48 @@ fn maybe_wrap_cmd_with_snapshot(
         return command.to_vec();
     };
 
-    let mut restore_keys = explicit_env_overrides
+    // Explicit keys are already environment-map keys, not Cmd source text.
+    // The parser owns validation of keys coming from the snapshot.
+    let restore_keys = explicit_env_overrides
         .keys()
         .map(String::as_str)
-        .filter(|key| is_valid_cmd_environment_name(key))
+        .chain([CODEX_THREAD_ID_ENV_VAR, CODEX_PERMISSION_PROFILE_ENV_VAR])
+        .chain(SHELL_TRANSPORT_ENV_KEYS.iter().copied())
         .collect::<Vec<_>>();
-    restore_keys.extend([CODEX_THREAD_ID_ENV_VAR, CODEX_PERMISSION_PROFILE_ENV_VAR]);
-    restore_keys.extend(SHELL_TRANSPORT_ENV_KEYS.iter().copied());
-    restore_keys.sort_unstable_by_key(|key| key.to_ascii_lowercase());
-    restore_keys.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
 
     for (key, value) in snapshot_environment {
         if restore_keys
             .iter()
-            .any(|protected| key.eq_ignore_ascii_case(protected))
+            .any(|protected| cmd_environment_keys_equal(&key, protected))
         {
             continue;
         }
-        env.retain(|candidate, _| !candidate.eq_ignore_ascii_case(&key));
+        env.retain(|candidate, _| !cmd_environment_keys_equal(candidate, &key));
         env.insert(key, value);
     }
     command.to_vec()
 }
 
-fn is_valid_cmd_environment_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.chars().any(|character| {
-            matches!(
-                character,
-                '=' | '"'
-                    | '%'
-                    | '!'
-                    | '^'
-                    | '&'
-                    | '|'
-                    | '<'
-                    | '>'
-                    | '('
-                    | ')'
-                    | '\r'
-                    | '\n'
-                    | '\0'
-            )
-        })
+fn cmd_environment_keys_equal(left: &str, right: &str) -> bool {
+    if left.eq_ignore_ascii_case(right) {
+        return true;
+    }
+    #[cfg(windows)]
+    if !left.is_ascii() || !right.is_ascii() {
+        use windows_sys::Win32::Globalization::CompareStringOrdinal;
+
+        let left = left.encode_utf16().collect::<Vec<_>>();
+        let right = right.encode_utf16().collect::<Vec<_>>();
+        let (Ok(left_len), Ok(right_len)) = (i32::try_from(left.len()), i32::try_from(right.len()))
+        else {
+            return false;
+        };
+        // SAFETY: Both UTF-16 buffers are live and passed with their exact lengths.
+        // CSTR_EQUAL (2) is native case-insensitive ordinal equality.
+        return unsafe { CompareStringOrdinal(left.as_ptr(), left_len, right.as_ptr(), right_len, 1) }
+            == 2;
+    }
+    false
 }
 
 

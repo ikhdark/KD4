@@ -37,7 +37,7 @@ struct StagedOpenAiFile {
 
 enum StagedOpenAiArgument {
     Single(StagedOpenAiFile),
-    Array(Vec<StagedOpenAiFile>),
+    Array(Vec<Option<StagedOpenAiFile>>),
 }
 
 #[derive(Default)]
@@ -257,7 +257,7 @@ pub(crate) async fn prepare_mcp_tool_arguments_for_openai_files(
             let mut pending = Vec::new();
             for (field_name, staged_argument) in staged_arguments {
                 let (files, is_array) = match staged_argument {
-                    StagedOpenAiArgument::Single(file) => (vec![file], false),
+                    StagedOpenAiArgument::Single(file) => (vec![Some(file)], false),
                     StagedOpenAiArgument::Array(files) => (files, true),
                 };
                 let field_index = fields.len();
@@ -267,7 +267,7 @@ pub(crate) async fn prepare_mcp_tool_arguments_for_openai_files(
                     files
                         .into_iter()
                         .enumerate()
-                        .map(|(index, file)| (field_index, index, file)),
+                        .filter_map(|(index, file)| file.map(|file| (field_index, index, file))),
                 );
             }
             let mut pending = pending.into_iter();
@@ -329,15 +329,21 @@ pub(crate) async fn prepare_mcp_tool_arguments_for_openai_files(
             Ok::<_, String>(Some(JsonValue::Object(rewritten_arguments)))
         }
         .await;
-        if result.is_err() {
-            owner.rollback().await;
+        match result {
+            Ok(arguments) => {
+                // A cancelled receiver drops the prepared guard, which owns rollback.
+                let _ = tx.send(Ok(PreparedOpenAiArguments {
+                    arguments,
+                    cleanup: Some(owner),
+                }));
+            }
+            Err(error) => {
+                let _ = tx.send(Err(error));
+                // The guard hands unconfirmed IDs to the session's bounded
+                // cleanup worker without delaying the original failure.
+                drop(owner);
+            }
         }
-        let result = result.map(|arguments| PreparedOpenAiArguments {
-            arguments,
-            cleanup: Some(owner),
-        });
-        // A cancelled receiver drops the prepared guard, which owns rollback.
-        let _ = tx.send(result);
     });
     rx.await
         .map_err(|error| format!("file preparation worker failed: {error}"))?
@@ -363,15 +369,16 @@ async fn stage_argument_value_for_openai_files(
             Ok(Some(StagedOpenAiArgument::Single(staged)))
         }
         JsonValue::Array(values) => {
-            let Some(file_paths) = values
-                .iter()
-                .map(JsonValue::as_str)
-                .collect::<Option<Vec<_>>>()
-            else {
+            if values.iter().any(|value| !(value.is_string() || value.is_null())) {
                 return Ok(None);
-            };
-            let mut staged_files = Vec::with_capacity(file_paths.len());
-            for (index, file_path) in file_paths.into_iter().enumerate() {
+            }
+            let mut staged_files = Vec::with_capacity(values.len());
+            for (index, value) in values.iter().enumerate() {
+                let Some(file_path) = value.as_str() else {
+                    // Preserve a null slot without a file read, allocation or upload.
+                    staged_files.push(None);
+                    continue;
+                };
                 let staged = stage_openai_file(
                     step_context,
                     field_name,
@@ -381,7 +388,7 @@ async fn stage_argument_value_for_openai_files(
                 )
                 .await?;
                 staging_budget.record_file(staged.contents.len())?;
-                staged_files.push(staged);
+                staged_files.push(Some(staged));
             }
             Ok(Some(StagedOpenAiArgument::Array(staged_files)))
         }

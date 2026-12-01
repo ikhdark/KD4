@@ -12,7 +12,7 @@ startedAtMs: number,
  */
 reason?: string | null,
 /**
- * [UNSTABLE] When set, the agent is asking the user to allow writes under this root
- * for the remainder of the session (unclear if this is honored today).
+ * Legacy root hint. Current patch approvals do not grant directory-wide
+ * writes; `acceptForSession` applies only to the approved files.
  */
 grantRoot?: string | null, };

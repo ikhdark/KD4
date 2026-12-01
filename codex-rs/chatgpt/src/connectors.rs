@@ -2,9 +2,10 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::time::Duration;
 
-use crate::chatgpt_client::chatgpt_get_request_with_timeout;
+use crate::chatgpt_client::chatgpt_get_request;
 use crate::chatgpt_client::chatgpt_http_clients;
 
+use codex_backend_client::backend_request_url;
 use codex_connectors::AppInfo;
 use codex_connectors::ConnectorDirectoryCacheContext;
 use codex_connectors::ConnectorDirectoryCacheKey;
@@ -82,15 +83,17 @@ pub async fn list_all_connectors_with_options(
         force_refetch,
         move |path| {
             let auth = auth.clone();
+            let auth_manager = auth_manager.clone();
             let http_clients = http_clients.clone();
             let chatgpt_base_url = chatgpt_base_url.clone();
             async move {
-                chatgpt_get_request_with_timeout::<DirectoryListResponse>(
-                    &chatgpt_base_url,
+                let url = backend_request_url(&chatgpt_base_url, &path)?;
+                chatgpt_get_request::<DirectoryListResponse>(
+                    &url,
                     &auth,
+                    Some(&auth_manager),
                     &http_clients,
-                    path,
-                    Some(DIRECTORY_CONNECTORS_TIMEOUT),
+                    DIRECTORY_CONNECTORS_TIMEOUT,
                 )
                 .await
             }

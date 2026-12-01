@@ -8,7 +8,9 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
+import tempfile
 import time
 import tomllib
 from dataclasses import dataclass
@@ -18,7 +20,7 @@ from scripts.build import rust_tool_env as shared_rust_tool_env
 from scripts.common.atomic_json import write_json_atomic
 from scripts.common.generated_output_lock import repository_lock
 
-from scripts.common.process_owner import run_owned
+from scripts.common.process_owner import CleanupFailed, run_owned
 from .layout import pe_machine
 from .targets import REPO_ROOT
 from .targets import PackageVariant
@@ -53,7 +55,7 @@ def package_build_lease(spec, profile, *, inputs=None):
         path is not None
         and not (path.is_file() and path.stat().st_nlink > 1)
         and not path.resolve().is_relative_to(
-            package_target_base(spec, profile).resolve()
+            package_target_base(spec, profile)
         )
         for path in inputs
     ):
@@ -76,7 +78,7 @@ def package_build_lease(spec, profile, *, inputs=None):
                 (
                     spec.target,
                     profile,
-                    str(package_target_base(spec, profile).resolve()),
+                    str(package_target_base(spec, profile)),
                 ): target,
             }
         )
@@ -201,43 +203,72 @@ def build_source_binaries(
         expected_target = _target_for_tools(
             package_target_base(spec, profile), observation["recipe"]["tools"], external
         )
-        if target_dir != expected_target:
+        if target_dir != expected_target.resolve():
             raise RuntimeError(
                 "package external inputs changed while acquiring the build lease; retry packaging"
             )
-        if external["status"] != "ok":
-            # Unknown closure cannot authorize either our skip or Cargo's
-            # timestamp-based native reuse. This target is private and leased.
-            if any(
-                path is not None and path.resolve().is_relative_to(target_dir.resolve())
-                for path in (
-                    entrypoint_bin,
-                    code_mode_host_bin,
-                )
-            ):
-                raise RuntimeError(
-                    "Cannot rebuild unverified external inputs over explicit prebuilt inputs in the package target"
-                )
-            run_owned(
-                [
-                    resolve_command(cargo, env=build_env) or cargo,
-                    "clean",
-                    "--target-dir",
-                    str(target_dir),
-                ],
-                cwd=CODEX_RS_ROOT,
-                check=True,
-                env=build_env,
+        inputs_match = (
+            previous_stamp is not None
+            and source_build_stamp_metadata_matches(
+                previous_stamp,
+                spec=spec,
+                profile=profile,
+                variant=variant,
+                recipe=observation["recipe"],
             )
-        run_cargo_build(
-            cargo,
-            spec,
-            profile,
-            binaries,
-            build_env=build_env,
-            target_dir=target_dir,
-            release_version=release_version,
+            and source_build_stamp_source_matches(
+                previous_stamp, source=observation["source"]
+            )
         )
+        native_target_proven = (
+            inputs_match
+            and previous_stamp.get("native_target_proven") is True
+            and native_outputs_match(previous_stamp, requested_binaries, outputs, variant)
+        )
+        if not native_target_proven:
+            # A Cargo success does not repair timestamp freshness when content
+            # changed, the old receipt was lost, or a proven output changed.
+            # Do not carry an output selected for reuse across invalidation.
+            binaries = requested_binaries
+            reused_outputs.clear()
+        explicit_in_target = any(
+            path is not None and path.resolve().is_relative_to(target_dir)
+            for path in (entrypoint_bin, code_mode_host_bin)
+        )
+        if not native_target_proven and (
+            external["status"] != "ok"
+            or explicit_in_target
+            or inputs_match
+            or target_dir != expected_target
+        ):
+            # Do not clean around explicit user inputs, still-valid sibling
+            # outputs, or Cargo configuration whose cache paths are unknown.
+            build_in_fresh_target(
+                cargo, spec, profile, binaries, outputs, variant, target_dir, build_env
+            )
+        else:
+            if not native_target_proven and target_dir.exists():
+                run_owned(
+                    [
+                        resolve_command(cargo, env=build_env) or cargo,
+                        "clean",
+                        "--target-dir",
+                        str(target_dir),
+                    ],
+                    cwd=CODEX_RS_ROOT,
+                    check=True,
+                    env=build_env,
+                )
+            run_cargo_build(
+                cargo,
+                spec,
+                profile,
+                binaries,
+                build_env=build_env,
+                target_dir=target_dir,
+                release_version=release_version,
+            )
+            native_target_proven = True
 
     validate_source_outputs(outputs)
     if binaries:
@@ -252,11 +283,61 @@ def build_source_binaries(
             recipe_before=observation["recipe"],
             reused_outputs=reused_outputs,
             previous_stamp=previous_stamp,
+            native_target_proven=native_target_proven,
             build_env=build_env,
             cargo=cargo,
             release_version=release_version,
         )
     return outputs
+
+
+def native_outputs_match(stamp, binaries, outputs, variant):
+    for binary in binaries:
+        key = source_output_key_for_binary(binary, variant=variant)
+        path = expected_output_for_binary(binary, outputs=outputs, variant=variant)
+        if not path.exists():
+            # Cargo must materialize missing outputs, including a new variant.
+            continue
+        fingerprint = (
+            stamp.get("entrypoints", {}).get(variant.name)
+            if key == "entrypoint_bin" and "entrypoints" in stamp
+            else stamp["outputs"].get(key)
+        )
+        if not source_output_matches_fingerprint(path, fingerprint):
+            return False
+    return True
+
+
+def build_in_fresh_target(cargo, spec, profile, binaries, outputs, variant, target_dir, env):
+    with tempfile.TemporaryDirectory(
+        prefix=".package-build-", dir=target_dir.parent
+    ) as work:
+        work = Path(work)
+        run_cargo_build(
+            cargo,
+            spec,
+            profile,
+            binaries,
+            build_env=env,
+            target_dir=work,
+            build_dir=work / "build",
+        )
+        output_dir = cargo_profile_output_dir(spec, profile, target_dir=work)
+        copies = []
+        for binary in binaries:
+            destination = expected_output_for_binary(
+                binary, outputs=outputs, variant=variant
+            )
+            source = output_dir / destination.name
+            if not source.is_file():
+                raise RuntimeError(f"Cargo did not produce {source}")
+            copies.append((source, destination))
+        for source, destination in copies:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            # Replace the directory entry, not an old Cargo hardlink's bytes.
+            staged = work / destination.name
+            shutil.copy2(source, staged)
+            os.replace(staged, destination)
 
 
 def run_cargo_build(
@@ -268,6 +349,7 @@ def run_cargo_build(
     target_dir: Path,
     release_version: str | None = None,
     build_env: dict[str, str] | None = None,
+    build_dir: Path | None = None,
 ) -> None:
     cargo_env = (
         build_env
@@ -286,6 +368,11 @@ def run_cargo_build(
         "--profile",
         profile,
     ]
+    if build_dir is not None:
+        # --target-dir alone does not isolate a configured Cargo build-dir.
+        # Older Cargo uses the fresh target dir for both outputs and intermediates.
+        build_dir_value = json.dumps(str(build_dir), ensure_ascii=False)
+        cmd.extend(["--config", f"build.build-dir={build_dir_value}"])
     for binary in binaries:
         cmd.extend(["--bin", binary])
 
@@ -424,28 +511,24 @@ def cargo_profile_output_dir(
 
 def package_target_base(spec: TargetSpec, profile: str) -> Path:
     explicit = os.environ.get(PACKAGE_TARGET_DIR_ENV)
-    return (
-        resolve_cargo_target_dir(explicit)
-        if explicit is not None
-        else (
-            CODEX_RS_ROOT
-            / "target"
-            / "package"
-            / f"{spec.target}-{cargo_profile_dirname(profile)}"
-        )
-    )
+    if explicit is not None:
+        return resolve_cargo_target_dir(explicit).resolve()
+    # Test and bench share Cargo output directory names with dev and release,
+    # respectively, but must retain separate package cache/stamp lanes.
+    lane = "debug" if profile == "dev" else profile
+    return (CODEX_RS_ROOT / "target" / "package" / f"{spec.target}-{lane}").resolve()
 
 
 def cargo_package_target_dir(spec: TargetSpec, profile: str) -> Path:
     base = package_target_base(spec, profile)
     held = (_leased_targets.get() or {}).get(
-        (spec.target, profile, str(base.resolve()))
+        (spec.target, profile, str(base))
     )
     if held is not None:
         return held
     env = cargo_build_env(spec, profile, target_dir=base)
     identity = effective_tool_contents(spec, env)
-    return _target_for_tools(base, identity, external_input_fingerprint(spec, env))
+    return _target_for_tools(base, identity, external_input_fingerprint(spec, env)).resolve()
 
 
 def _target_for_tools(base, identity, external_inputs=None):
@@ -461,15 +544,13 @@ def effective_tool_contents(spec, env):
     build_tools = {}
     linkers = {}
     unavailable = {}
-    paths = cargo_config_paths(env)
-    for legacy, modern in zip(paths[::2], paths[1::2]):
-        # Cargo prefers `config` over `config.toml` in the same directory,
-        # and nearer configuration files override ancestors and CARGO_HOME.
-        path = legacy if legacy.is_file() else modern
-        if not path.is_file():
-            continue
+    for path in active_cargo_config_paths(env):
         try:
             config = tomllib.loads(path.read_text(encoding="utf-8"))
+            build = config.get("build", {})
+            targets = config.get("target", {})
+            if not isinstance(build, dict) or not isinstance(targets, dict):
+                raise ValueError("unsupported Cargo tool configuration")
         except (OSError, ValueError):
             unavailable[str(path)] = {"status": "unavailable"}
             continue
@@ -480,10 +561,10 @@ def effective_tool_contents(spec, env):
             return value
 
         for name in ("rustc", "rustc-wrapper", "rustc-workspace-wrapper"):
-            value = config.get("build", {}).get(name)
+            value = build.get(name)
             if isinstance(value, str):
                 build_tools.setdefault(name, config_command(value))
-        for target, values in config.get("target", {}).items():
+        for target, values in targets.items():
             if isinstance(values, dict) and isinstance(values.get("linker"), str):
                 linkers.setdefault(target, config_command(values["linker"]))
 
@@ -680,9 +761,9 @@ def find_windows_lld_link() -> str | None:
 
 
 def cargo_profile_dirname(profile: str) -> str:
-    if profile == "dev":
+    if profile in {"dev", "test"}:
         return "debug"
-    if profile == "release":
+    if profile in {"release", "bench"}:
         return "release"
     return profile
 
@@ -834,8 +915,10 @@ def write_source_build_stamp(
     recipe_before: dict | None = None,
     reused_outputs: dict[str, dict] | None = None,
     previous_stamp: dict | None = None,
+    native_target_proven: bool = False,
 ) -> None:
     stamp = {
+        "native_target_proven": native_target_proven,
         "target": spec.target,
         "profile": profile,
         "variant": variant.name,
@@ -1007,7 +1090,7 @@ def build_recipe_fingerprint(
     """Capture toolchain and environment inputs that can change Cargo output."""
     base = package_target_base(spec, profile)
     held = (_leased_targets.get() or {}).get(
-        (spec.target, profile, str(base.resolve()))
+        (spec.target, profile, str(base))
     )
     effective_env = (
         build_env
@@ -1020,7 +1103,7 @@ def build_recipe_fingerprint(
     # derivation reuses this observation rather than hashing the tools again.
     tools = effective_tool_contents(spec, effective_env)
     external_inputs = external_input_fingerprint(spec, effective_env)
-    target_dir = held or _target_for_tools(base, tools, external_inputs)
+    target_dir = held or _target_for_tools(base, tools, external_inputs).resolve()
     if build_env is None:
         effective_env = cargo_build_env(
             spec, profile, target_dir=target_dir, release_version=release_version
@@ -1049,7 +1132,7 @@ def build_recipe_fingerprint(
     ]
 
     return {
-        "schema_version": 8,
+        "schema_version": 9,
         "target": spec.target,
         "profile": profile,
         "cargo": command_identity(cargo, "--version", "--verbose", env=effective_env),
@@ -1095,6 +1178,58 @@ def cargo_config_paths(env: dict[str, str]) -> tuple[Path, ...]:
         directory / name
         for directory in directories
         for name in ("config", "config.toml")
+    )
+
+
+def active_cargo_config_paths(env):
+    paths = cargo_config_paths(env)
+    for legacy, modern in zip(paths[::2], paths[1::2]):
+        # Cargo prefers the legacy file at the same location. The search
+        # order is nearest first; CARGO_HOME has lowest priority.
+        path = legacy if legacy.is_file() else modern
+        if path.is_file():
+            yield path
+
+
+def observable_cargo_configs(env):
+    if "CARGO_BUILD_BUILD_DIR" in env:
+        raise ValueError("Cargo build-dir is configured outside the package target")
+    configs = []
+    for path in active_cargo_config_paths(env):
+        document = tomllib.loads(path.read_text(encoding="utf-8"))
+        if "include" in document:
+            # Direct files alone cannot prove nested, optional or flag-gated
+            # includes, or the effective tools and input paths they select.
+            raise ValueError(f"Cargo config includes are not qualified for reuse: {path}")
+        variables = document.get("env", {})
+        if not isinstance(variables, dict) or not all(
+            cargo_env_entry_is_shadowed(name, value, env)
+            for name, value in variables.items()
+        ):
+            # Unshadowed configuration can supply forced or config-relative
+            # paths to build processes that the parent environment cannot see.
+            raise ValueError(f"Cargo config [env] is not qualified for reuse: {path}")
+        build = document.get("build", {})
+        if not isinstance(build, dict) or "build-dir" in build:
+            raise ValueError(f"Cargo build-dir is not qualified for reuse: {path}")
+        configs.append((path, document))
+    return configs
+
+
+def cargo_env_entry_is_shadowed(name, setting, env):
+    # Cargo only injects a non-forced value when the process environment does
+    # not already contain the key. Accept no-ops without resolving a partial
+    # set of active Cargo [env] entries or their inter-file merge.
+    if name not in env:
+        return False
+    if isinstance(setting, str):
+        return True
+    return (
+        isinstance(setting, dict)
+        and not set(setting) - {"value", "force", "relative"}
+        and isinstance(setting.get("value"), str)
+        and setting.get("force", False) is False
+        and isinstance(setting.get("relative", False), bool)
     )
 
 
@@ -1190,6 +1325,12 @@ def external_input_fingerprint(spec: TargetSpec, env: dict[str, str]) -> dict:
                 dependency_edges(child, base)
 
     try:
+        configs = observable_cargo_configs(env)
+        if (
+            any(name in env for name in ("RUSTY_V8_MIRROR", "RUSTY_V8_MIRROR_TAG"))
+            and not (env.get("RUSTY_V8_ARCHIVE") and env.get("RUSTY_V8_SRC_BINDING_PATH"))
+        ):
+            raise ValueError("V8 mirror inputs have no qualified content closure")
         for name in ("RUSTY_V8_ARCHIVE", "RUSTY_V8_SRC_BINDING_PATH"):
             selected = env.get(name)
             if not selected:
@@ -1204,7 +1345,13 @@ def external_input_fingerprint(spec: TargetSpec, env: dict[str, str]) -> dict:
                     raise ValueError(f"unbound remote native input: {name}")
                 inputs[name] = {"url": selected, "sha256": pin.lower()}
                 continue
-            path = (root / selected).resolve(strict=True)
+            path = Path(selected)
+            if not path.is_absolute():
+                # V8 reads the archive from its own build-script directory,
+                # and passes the binding path through to Rust's include!.
+                # Neither resolves relative inputs from the packaging cwd.
+                raise ValueError(f"unqualified relative native input: {name}")
+            path = path.resolve(strict=True)
             if path.is_dir():
                 digest_tree(path)
             else:
@@ -1219,12 +1366,7 @@ def external_input_fingerprint(spec: TargetSpec, env: dict[str, str]) -> dict:
             raise ValueError("remote binding input has no content-bound local snapshot")
         if (root / "Cargo.toml").is_file():
             local_package(root)
-        paths = cargo_config_paths(env)
-        for legacy, modern in zip(paths[::2], paths[1::2]):
-            config = legacy if legacy.is_file() else modern
-            if not config.is_file():
-                continue
-            document = tomllib.loads(config.read_text(encoding="utf-8"))
+        for config, document in configs:
             base = config.parent.parent
             local_edges(document, base)
             for path in document.get("paths", []):
@@ -1300,7 +1442,7 @@ def command_identity(
     if executable is None:
         return {"path": command, "status": "unavailable", "error": "tool not found"}
     try:
-        completed = subprocess.run(
+        completed = run_owned(
             [executable, *args],
             check=True,
             cwd=CODEX_RS_ROOT,
@@ -1310,7 +1452,7 @@ def command_identity(
             text=True,
             timeout=DISCOVERY_TIMEOUT_SECONDS,
         )
-    except (OSError, subprocess.SubprocessError) as error:
+    except (CleanupFailed, OSError, subprocess.SubprocessError) as error:
         return {"path": executable, "status": "unavailable", "error": str(error)}
     return {
         "path": str(Path(executable).resolve()),
@@ -1392,35 +1534,54 @@ def source_tree_fingerprint() -> dict[str, str]:
             .decode("utf-8", "surrogateescape")
             .strip()
         )
-        tracked_diff = run_git_bytes(git, "diff", "--binary", "HEAD", "--", ".")
+        tracked_names = run_git_bytes(git, "ls-files", "--cached", "-z", "--", ".")
         untracked_names = run_git_bytes(
             git, "ls-files", "--others", "--exclude-standard", "-z", "--", "."
         )
-        # Hash untracked file CONTENTS too: name-only hashing lets an edit to
-        # a not-yet-added source file reuse stale binaries silently.
-        untracked_contents = hashlib.sha256()
-        for name in untracked_names.split(b"\0"):
+        # Git display diffs do not bind raw worktree bytes: for example,
+        # filters or checkout links can hide their changes. Hash ordinary
+        # files and decline reuse on links, including linked ancestors.
+        names = sorted(
+            set(tracked_names.split(b"\0")) | set(untracked_names.split(b"\0"))
+        )
+        root = CODEX_RS_ROOT.resolve(strict=True)
+        worktree = hashlib.sha256()
+        observed_dirs = {root}
+        for name in names:
             if not name:
                 continue
-            untracked_contents.update(name)
-            untracked_contents.update(b"\0")
-            file_path = CODEX_RS_ROOT / name.decode("utf-8", "surrogateescape")
+            path = root / name.decode("utf-8", "surrogateescape")
+            for parent in reversed(path.parents):
+                if parent.is_relative_to(root) and parent not in observed_dirs:
+                    try:
+                        info = parent.lstat()
+                    except (FileNotFoundError, NotADirectoryError):
+                        break
+                    if getattr(info, "st_reparse_tag", 0) or not stat.S_ISDIR(info.st_mode):
+                        raise ValueError(f"opaque Cargo source directory: {parent}")
+                    observed_dirs.add(parent)
+            worktree.update(len(name).to_bytes(8, "big"))
+            worktree.update(name)
             try:
-                with file_path.open("rb") as source:
-                    for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                        untracked_contents.update(chunk)
-            except OSError:
-                return {"status": "unavailable", "reason": "unreadable-source"}
-            untracked_contents.update(b"\0")
+                info = path.lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                # A missing tracked file can represent a worktree deletion.
+                worktree.update(b"missing\0")
+                continue
+            if getattr(info, "st_reparse_tag", 0) or not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"opaque Cargo source path: {path}")
+            worktree.update(b"file\0" + (info.st_mode & 0o111).to_bytes(1, "big"))
+            with path.open("rb") as source:
+                worktree.update(hashlib.file_digest(source, "sha256").digest())
+    except ValueError as error:
+        return {"status": "unavailable", "reason": str(error)}
     except (OSError, subprocess.SubprocessError):
-        return {"status": "unavailable", "reason": "git-unavailable"}
+        return {"status": "unavailable", "reason": "unreadable-source"}
 
     return {
         "status": "ok",
         "git_head": head,
-        "working_tree_sha256": hashlib.sha256(tracked_diff).hexdigest(),
-        "untracked_names_sha256": hashlib.sha256(untracked_names).hexdigest(),
-        "untracked_contents_sha256": untracked_contents.hexdigest(),
+        "working_tree_sha256": worktree.hexdigest(),
     }
 
 

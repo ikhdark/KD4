@@ -2,10 +2,12 @@ use std::ffi::OsString;
 use std::path::Path;
 
 use crate::GitToolingError;
-use crate::operations::ensure_git_repository;
-use crate::operations::resolve_head;
-use crate::operations::resolve_repository_root;
+use crate::operations::GitCommandControl;
+use crate::operations::ensure_git_repository_with_control;
+use crate::operations::resolve_head_with_control;
+use crate::operations::resolve_repository_root_with_control;
 use crate::operations::run_git_for_stdout;
+use crate::operations::run_git_for_stdout_with_control;
 
 /// Returns the merge-base commit between `HEAD` and the latest version between local
 /// and remote of the provided branch, if both exist.
@@ -19,32 +21,41 @@ pub fn merge_base_with_head(
     repo_path: &Path,
     branch: &str,
 ) -> Result<Option<String>, GitToolingError> {
-    ensure_git_repository(repo_path)?;
-    let repo_root = resolve_repository_root(repo_path)?;
-    let head = match resolve_head(repo_root.as_path())? {
-        Some(head) => head,
-        None => return Ok(None),
-    };
+    let control = GitCommandControl::new();
+    ensure_git_repository_with_control(repo_path, &control)?;
+    let repo_root = resolve_repository_root_with_control(repo_path, &control)?;
+    let head = resolve_head_with_control(&repo_root, &control)?;
+    merge_base_with_resolved_head(&repo_root, head.as_deref(), branch, &control)
+}
 
-    let Some(branch_ref) = resolve_branch_ref(repo_root.as_path(), branch)? else {
+/// Use the repository and HEAD already resolved by this operation, not a
+/// potentially different HEAD discovered by another Git invocation.
+pub(crate) fn merge_base_with_resolved_head(
+    repo_root: &Path,
+    head: Option<&str>,
+    branch: &str,
+    control: &GitCommandControl,
+) -> Result<Option<String>, GitToolingError> {
+    control.check()?;
+    let Some(head) = head else {
+        return Ok(None);
+    };
+    let Some(branch_ref) = resolve_branch_ref(repo_root, branch, control)? else {
         return Ok(None);
     };
 
     let preferred_ref =
-        if let Some(upstream) = resolve_upstream_if_remote_ahead(repo_root.as_path(), branch)? {
-            resolve_branch_ref(repo_root.as_path(), &upstream)?.unwrap_or(branch_ref)
+        if let Some(upstream) = resolve_upstream_if_remote_ahead(repo_root, branch, control)? {
+            resolve_branch_ref(repo_root, &upstream, control)?.unwrap_or(branch_ref)
         } else {
             branch_ref
         };
 
-    let merge_base = run_git_for_stdout(
-        repo_root.as_path(),
-        vec![
-            OsString::from("merge-base"),
-            OsString::from(head),
-            OsString::from(preferred_ref),
-        ],
+    let merge_base = run_git_for_stdout_with_control(
+        repo_root,
+        ["merge-base", head, &preferred_ref],
         /*env*/ None,
+        control,
     )?;
 
     Ok(Some(merge_base))
@@ -64,10 +75,14 @@ pub fn resolve_commit(repo_root: &Path, revision: &str) -> Result<String, GitToo
     )
 }
 
-fn resolve_branch_ref(repo_root: &Path, branch: &str) -> Result<Option<String>, GitToolingError> {
+fn resolve_branch_ref(
+    repo_root: &Path,
+    branch: &str,
+    control: &GitCommandControl,
+) -> Result<Option<String>, GitToolingError> {
     // `--quiet` makes a name that does not resolve exit with status 1, leaving
     // 128 for fatal failures that must not be reported as an absent branch.
-    let rev = run_git_for_stdout(
+    let rev = run_git_for_stdout_with_control(
         repo_root,
         vec![
             OsString::from("rev-parse"),
@@ -76,6 +91,7 @@ fn resolve_branch_ref(repo_root: &Path, branch: &str) -> Result<Option<String>, 
             OsString::from(branch),
         ],
         /*env*/ None,
+        control,
     );
 
     match rev {
@@ -88,8 +104,9 @@ fn resolve_branch_ref(repo_root: &Path, branch: &str) -> Result<Option<String>, 
 fn resolve_upstream_if_remote_ahead(
     repo_root: &Path,
     branch: &str,
+    control: &GitCommandControl,
 ) -> Result<Option<String>, GitToolingError> {
-    let upstream = match run_git_for_stdout(
+    let upstream = match run_git_for_stdout_with_control(
         repo_root,
         vec![
             OsString::from("rev-parse"),
@@ -98,6 +115,7 @@ fn resolve_upstream_if_remote_ahead(
             OsString::from(format!("{branch}@{{upstream}}")),
         ],
         /*env*/ None,
+        control,
     ) {
         Ok(name) => {
             let trimmed = name.trim();
@@ -110,7 +128,7 @@ fn resolve_upstream_if_remote_ahead(
         Err(other) => return Err(other),
     };
 
-    let counts = match run_git_for_stdout(
+    let counts = match run_git_for_stdout_with_control(
         repo_root,
         vec![
             OsString::from("rev-list"),
@@ -119,6 +137,7 @@ fn resolve_upstream_if_remote_ahead(
             OsString::from(format!("{branch}...{upstream}")),
         ],
         /*env*/ None,
+        control,
     ) {
         Ok(counts) => counts,
         // Both operands resolved above, so a failed comparison is a Git failure

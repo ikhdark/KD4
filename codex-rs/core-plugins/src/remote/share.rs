@@ -13,12 +13,19 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
+use std::time::Duration;
 use tracing::warn;
 
 mod checkout;
 mod local_paths;
 
 const REMOTE_PLUGIN_SHARE_MAX_ARCHIVE_BYTES: usize = 50 * 1024 * 1024;
+// Keep the common immediate mapping visibility without making remote
+// mutations wait indefinitely on best-effort local cache persistence.
+const LOCAL_PATH_UPDATE_WAIT: Duration = Duration::from_millis(100);
+const UPLOAD_ACK_DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
+const UPLOAD_ACK_DRAIN_MAX_BYTES: usize = 8 * 1024;
+const UPLOAD_ACK_DRAIN_MAX_CHUNKS: usize = 8;
 
 pub use checkout::checkout_remote_plugin_share;
 
@@ -218,16 +225,12 @@ async fn save_remote_plugin_share_with_client(
         ));
     }
 
-    let home = codex_home.to_path_buf();
-    let remote_id = response.plugin_id.clone();
-    let local_path = plugin_path.clone();
-    let mapping_result = tokio::task::spawn_blocking(move || {
-        local_paths::record_plugin_share_local_path(&home, &remote_id, local_path)
-    })
-    .await;
-    if let Err(err) = mapping_result.unwrap_or_else(|err| Err(io::Error::other(err))) {
-        warn!(remote_plugin_id = %response.plugin_id, "failed to record plugin share local path mapping: {err}");
-    }
+    let mapping_update = local_paths::enqueue_plugin_share_local_path_update(
+        codex_home,
+        response.plugin_id.clone(),
+        Some(plugin_path.clone()),
+    );
+    let _ = tokio::time::timeout(LOCAL_PATH_UPDATE_WAIT, mapping_update).await;
 
     Ok(RemotePluginShareSaveResult {
         remote_plugin_id: response.plugin_id,
@@ -247,6 +250,10 @@ pub async fn list_remote_plugin_shares(
         return Ok(Vec::new());
     }
 
+    let home = codex_home.to_path_buf();
+    let mapping_read =
+        tokio::task::spawn_blocking(move || local_paths::load_plugin_share_local_paths(&home));
+    // The installed-state request still owns the error if both operations fail.
     let installed_by_id = fetch_installed_plugins_for_scope_with_client(
         client,
         config,
@@ -257,28 +264,22 @@ pub async fn list_remote_plugin_shares(
     .into_iter()
     .map(|plugin| (plugin.plugin.id.clone(), plugin))
     .collect::<BTreeMap<_, _>>();
-    let home = codex_home.to_path_buf();
-    let local_plugin_paths = tokio::task::spawn_blocking(move || {
-        match local_paths::load_plugin_share_local_paths(&home) {
-            Ok(paths) => Ok(paths),
-            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
-                warn!("ignoring malformed plugin share local path mapping: {err}");
-                Ok(BTreeMap::new())
-            }
-            Err(err) => Err(err),
-        }
-    })
-    .await
-    .map_err(|err| {
+    let local_plugin_paths = match mapping_read.await.map_err(|err| {
         RemotePluginCatalogError::UnexpectedResponse(format!(
             "failed to join plugin share mapping read: {err}"
         ))
-    })?
-    .map_err(|err| {
-        RemotePluginCatalogError::UnexpectedResponse(format!(
-            "failed to load plugin share local path mapping: {err}"
-        ))
-    })?;
+    })? {
+        Ok(paths) => paths,
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+            warn!("ignoring malformed plugin share local path mapping: {err}");
+            BTreeMap::new()
+        }
+        Err(err) => {
+            return Err(RemotePluginCatalogError::UnexpectedResponse(format!(
+                "failed to load plugin share local path mapping: {err}"
+            )));
+        }
+    };
 
     created_plugins
         .into_iter()
@@ -346,18 +347,12 @@ pub async fn delete_remote_plugin_share(
     let client = &config.http_clients;
     let request = authenticated_request(client.delete(&url), auth);
     send_and_expect_status(request, Some(&url), &[StatusCode::NO_CONTENT]).await?;
-    let home = codex_home.to_path_buf();
-    let remote_id = remote_plugin_id.to_string();
-    let mapping_result = tokio::task::spawn_blocking(move || {
-        local_paths::remove_plugin_share_local_path(&home, &remote_id)
-    })
-    .await;
-    if let Err(err) = mapping_result.unwrap_or_else(|err| Err(io::Error::other(err))) {
-        warn!(
-            remote_plugin_id = %remote_plugin_id,
-            "failed to remove plugin share local path mapping: {err}"
-        );
-    }
+    let mapping_update = local_paths::enqueue_plugin_share_local_path_update(
+        codex_home,
+        remote_plugin_id.to_string(),
+        /*local_plugin_path*/ None,
+    );
+    let _ = tokio::time::timeout(LOCAL_PATH_UPDATE_WAIT, mapping_update).await;
     Ok(())
 }
 
@@ -566,8 +561,24 @@ async fn send_and_expect_status(
             body,
         });
     }
-    // Preserve the prior drain-to-completion/timeout policy, including ignored
-    // success-body read errors, without retaining or decoding acknowledgement text.
-    while let Ok(Some(_)) = response.chunk().await {}
+    if api_url.is_none() {
+        // The signed upload acknowledgement is unused. Reuse connections for
+        // small acknowledgements without letting a slow body delay finalization.
+        let _ = tokio::time::timeout(UPLOAD_ACK_DRAIN_TIMEOUT, async {
+            let mut bytes = 0usize;
+            for _ in 0..UPLOAD_ACK_DRAIN_MAX_CHUNKS {
+                let Ok(Some(chunk)) = response.chunk().await else {
+                    break;
+                };
+                bytes = bytes.saturating_add(chunk.len());
+                if bytes >= UPLOAD_ACK_DRAIN_MAX_BYTES {
+                    break;
+                }
+            }
+        })
+        .await;
+    } else {
+        while let Ok(Some(_)) = response.chunk().await {}
+    }
     Ok(())
 }

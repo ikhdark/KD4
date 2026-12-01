@@ -81,6 +81,29 @@ impl CodeModeSessionDelegate for RemoteDelegate {
         })
     }
 
+    fn nested_parent_joined(
+        &self,
+        cell_id: &CellId,
+        runtime_tool_call_id: &str,
+        suspended_at: std::time::Instant,
+        resumed_at: std::time::Instant,
+    ) {
+        if self.peer.nested_parent_join
+            && let Some(observation) = codex_code_mode_protocol::host::WireNestedParentJoin::from_local(
+                suspended_at, resumed_at,
+            )
+        {
+            self.peer.send_optional_observation(
+                codex_code_mode_protocol::host::HostToClient::NestedParentJoined {
+                    session_id: self.session_id.clone(),
+                    cell_id: cell_id.into(),
+                    runtime_tool_call_id: runtime_tool_call_id.to_owned(),
+                    observation,
+                },
+            );
+        }
+    }
+
     fn cell_closed(&self, cell_id: &CellId) {
         self.peer
             .close_cell(self.session_id.clone(), cell_id.clone());

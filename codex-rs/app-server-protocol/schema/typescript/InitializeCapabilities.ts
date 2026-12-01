@@ -26,9 +26,11 @@ fileChangeEffects?: boolean,
 /**
  * Opt into a replacement connection when the server retires this stdio
  * connection because its output backlog cannot be admitted. The server then
- * writes one `transport/stdioConnectionRetired` notification and serves a
- * new connection on the same pipes, which must `initialize` again. Without
- * it the retired connection only closes. Ignored on other transports.
+ * writes one `transport/stdioConnectionRetired` control frame (see
+ * `StdioConnectionRetiredNotification`). Parse it before application
+ * notifications, discard any interrupted line, and `initialize` again on
+ * the same pipes. Without opt-in the connection only closes. Ignored on
+ * other transports.
  */
 stdioReattach?: boolean,
 /**

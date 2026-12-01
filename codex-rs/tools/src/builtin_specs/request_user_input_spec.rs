@@ -1,5 +1,6 @@
 use codex_protocol::config_types::ModeKind;
 use codex_protocol::request_user_input::RequestUserInputArgs;
+use codex_protocol::validation::nonblank_text_schema_pattern;
 use crate::JsonSchema;
 use crate::ResponsesApiTool;
 use crate::ToolSpec;
@@ -22,7 +23,7 @@ pub fn create_request_user_input_tool(description: String) -> ToolSpec {
         ),
     ]);
 
-    let options_schema = JsonSchema::array(JsonSchema::object(
+    let mut options_schema = JsonSchema::array(JsonSchema::object(
             option_props,
             Some(vec!["label".to_string(), "description".to_string()]),
             Some(false.into()),
@@ -30,13 +31,18 @@ pub fn create_request_user_input_tool(description: String) -> ToolSpec {
             "Provide 2-4 meaningful, mutually exclusive choices; do not add filler options. Put the recommended option first and suffix its label with \"(Recommended)\". Do not include an \"Other\" option in this list; the client will add a free-form \"Other\" option automatically."
                 .to_string(),
         ));
+    options_schema.min_items = Some(2);
+    options_schema.max_items = Some(4);
 
     let question_props = BTreeMap::from([
         (
             "id".to_string(),
-            JsonSchema::string(Some(
-                "Stable identifier for mapping answers (snake_case).".to_string(),
-            )),
+            JsonSchema {
+                pattern: Some(nonblank_text_schema_pattern()),
+                ..JsonSchema::string(Some(
+                    "Nonblank, stable identifier for mapping answers (prefer snake_case).".to_string(),
+                ))
+            },
         ),
         (
             "header".to_string(),
@@ -56,7 +62,7 @@ pub fn create_request_user_input_tool(description: String) -> ToolSpec {
         ("options".to_string(), options_schema),
     ]);
 
-    let questions_schema = JsonSchema::array(
+    let mut questions_schema = JsonSchema::array(
         JsonSchema::object(
             question_props,
             Some(vec![
@@ -67,13 +73,18 @@ pub fn create_request_user_input_tool(description: String) -> ToolSpec {
             ]),
             Some(false.into()),
         ),
-        Some("Questions to show the user. Prefer 1 and do not exceed 3".to_string()),
+        Some("Questions to show the user. Prefer one; question IDs must be unique.".to_string()),
     );
+    questions_schema.min_items = Some(1);
+    questions_schema.max_items = Some(3);
 
     let artifact = JsonSchema::object(
         BTreeMap::from([
             ("path".to_string(), JsonSchema::string(Some("Absolute artifact path.".to_string()))),
-            ("sha256".to_string(), JsonSchema::string(Some("Previously verified SHA-256.".to_string()))),
+            ("sha256".to_string(), JsonSchema {
+                pattern: Some("^[0-9A-Fa-f]{64}$".to_string()),
+                ..JsonSchema::string(Some("Previously verified SHA-256.".to_string()))
+            }),
         ]),
         Some(vec!["path".to_string(), "sha256".to_string()]),
         Some(false.into()),
@@ -82,22 +93,74 @@ pub fn create_request_user_input_tool(description: String) -> ToolSpec {
         ("questions".to_string(), questions_schema),
         (
             "artifact_handoff".to_string(),
-            JsonSchema::array(artifact, Some(
-                "When the entire request is to choose one of two already verified build artifacts, bind each option of the single question to its artifact in displayed order. A native click returns the selected artifact's path, digest and size after rechecking both files. The host adds a dismissal control that selects nothing and grants no consent. This neither runs nor publishes either file; leave it absent when further work is required.".to_string()
-            )),
+            JsonSchema {
+                min_items: Some(2),
+                max_items: Some(2),
+                ..JsonSchema::array(artifact, Some(
+                    "When the entire request is to choose one of two already verified build artifacts, ask one question with exactly two distinct, nonblank option labels. Bind each option to its artifact in displayed order. A native click returns the selected artifact's path, digest and size after rechecking both files. The host adds a dismissal control that selects nothing and grants no consent. This neither runs nor publishes either file; leave it absent when further work is required.".to_string()
+                ))
+            },
         ),
     ]);
+
+    // Keep the common declaration at the root and constrain only the artifact mode.
+    let ordinary = JsonSchema::object(
+        BTreeMap::from([("questions".into(), JsonSchema::default())]),
+        None,
+        Some(false.into()),
+    );
+    let handoff_option = JsonSchema::object(
+        BTreeMap::from([(
+            "label".into(),
+            JsonSchema {
+                pattern: Some(nonblank_text_schema_pattern()),
+                ..JsonSchema::string(None)
+            },
+        )]),
+        None,
+        None,
+    );
+    let handoff_question = JsonSchema::object(
+        BTreeMap::from([(
+            "options".into(),
+            JsonSchema {
+                min_items: Some(2),
+                max_items: Some(2),
+                ..JsonSchema::array(handoff_option, None)
+            },
+        )]),
+        None,
+        None,
+    );
+    let handoff = JsonSchema::object(
+        BTreeMap::from([
+            (
+                "questions".into(),
+                JsonSchema {
+                    min_items: Some(1),
+                    max_items: Some(1),
+                    ..JsonSchema::array(handoff_question, None)
+                },
+            ),
+            ("artifact_handoff".into(), JsonSchema::default()),
+        ]),
+        Some(vec!["artifact_handoff".into()]),
+        None,
+    );
 
     ToolSpec::Function(ResponsesApiTool {
         name: REQUEST_USER_INPUT_TOOL_NAME.to_string(),
         description,
         strict: false,
         defer_loading: None,
-        parameters: JsonSchema::object(
-            properties,
-            Some(vec!["questions".to_string()]),
-            Some(false.into()),
-        ),
+        parameters: JsonSchema {
+            one_of: Some(vec![ordinary, handoff]),
+            ..JsonSchema::object(
+                properties,
+                Some(vec!["questions".to_string()]),
+                Some(false.into()),
+            )
+        },
         output_schema: Some(json!({
             "type": "object",
             "properties": {
@@ -123,16 +186,28 @@ pub fn create_request_user_input_tool(description: String) -> ToolSpec {
                     "description": "How the request ended. Timed-out answers are automatic defaults, not user approval. Legacy clients may omit this field."
                 },
                 "artifact_handoff": {
-                    "type": "object",
                     "description": "A prebound artifact selection or dismissal receipt, or the reason no handoff was made.",
-                    "properties": {
-                        "status": { "enum": ["selected", "dismissed", "artifact_state_changed", "no_structured_selection"] },
-                        "path": { "type": "string" },
-                        "sha256": { "type": "string" },
-                        "size": { "type": "integer" }
-                    },
-                    "required": ["status"],
-                    "additionalProperties": false
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "properties": {
+                                "status": { "const": "selected" },
+                                "path": { "type": "string", "minLength": 1 },
+                                "sha256": { "type": "string", "pattern": "^[0-9A-Fa-f]{64}$" },
+                                "size": { "type": "integer", "minimum": 0 }
+                            },
+                            "required": ["status", "path", "sha256", "size"],
+                            "additionalProperties": false
+                        },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "status": { "enum": ["dismissed", "artifact_state_changed", "no_structured_selection"] }
+                            },
+                            "required": ["status"],
+                            "additionalProperties": false
+                        }
+                    ]
                 },
                 "scope_input_provenance": {
                     "type": "object",

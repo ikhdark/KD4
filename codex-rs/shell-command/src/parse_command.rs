@@ -5,6 +5,7 @@ use crate::powershell::extract_trusted_noprofile_powershell_command;
 use codex_protocol::parse_command::ParsedCommand;
 use shlex::split as shlex_split;
 use shlex::try_join as shlex_try_join;
+use std::path::Path;
 use std::path::PathBuf;
 
 pub fn shlex_join(tokens: &[String]) -> String {
@@ -24,8 +25,25 @@ pub fn extract_shell_command(command: &[String]) -> Option<(&str, &str)> {
 /// The goal of the parsed metadata is to be able to provide the user with a human readable gis
 /// of what it is doing.
 pub fn parse_command(command: &[String]) -> Vec<ParsedCommand> {
+    summarize_parsed_command(command, None)
+}
+
+// The callback combines a path with the effective `cd` path, or with an
+// empty base for the first `cd`. A failed rebase yields unknown metadata.
+type PathRebase<'a> = dyn Fn(&Path, &Path) -> Option<PathBuf> + 'a;
+
+/// Parses display metadata with executor-specific path rebasing after `cd`.
+/// Read operands without a preceding `cd` remain in their original spelling.
+pub fn parse_command_with_path_rebase(
+    command: &[String],
+    rebase: &PathRebase<'_>,
+) -> Vec<ParsedCommand> {
+    summarize_parsed_command(command, Some(rebase))
+}
+
+fn summarize_parsed_command(command: &[String], rebase: Option<&PathRebase<'_>>) -> Vec<ParsedCommand> {
     // Parse and then collapse consecutive duplicate commands to avoid redundant summaries.
-    let mut parsed = parse_command_impl(command);
+    let mut parsed = parse_command_impl_with_path_rebase(command, rebase);
     if parsed
         .iter()
         .any(|cmd| matches!(cmd, ParsedCommand::Unknown { .. }))
@@ -51,7 +69,14 @@ fn single_unknown_for_command(command: &[String]) -> ParsedCommand {
 
 
 pub fn parse_command_impl(command: &[String]) -> Vec<ParsedCommand> {
-    if let Some(commands) = parse_shell_lc_commands(command) {
+    parse_command_impl_with_path_rebase(command, None)
+}
+
+fn parse_command_impl_with_path_rebase(
+    command: &[String],
+    rebase: Option<&PathRebase<'_>>,
+) -> Vec<ParsedCommand> {
+    if let Some(commands) = parse_shell_lc_commands(command, rebase) {
         return commands;
     }
 
@@ -86,34 +111,41 @@ pub fn parse_command_impl(command: &[String]) -> Vec<ParsedCommand> {
 
     let parts = drop_small_formatting_commands(parts, &operators);
 
-    summarize_commands(&parts).unwrap_or_else(|| vec![single_unknown_for_command(command)])
+    summarize_commands(&parts, rebase).unwrap_or_else(|| vec![single_unknown_for_command(command)])
 }
 
 /// Summarize source-ordered commands with one shared cwd/rebasing policy.
-fn summarize_commands(parts: &[Vec<String>]) -> Option<Vec<ParsedCommand>> {
+fn summarize_commands(
+    parts: &[Vec<String>],
+    rebase: Option<&PathRebase<'_>>,
+) -> Option<Vec<ParsedCommand>> {
     let mut commands = Vec::new();
-    let mut cwd: Option<String> = None;
+    let mut cwd: Option<PathBuf> = None;
     for tokens in parts {
         if let Some((head, tail)) = tokens.split_first()
             && head == "cd"
         {
             let dir = cd_target(tail)?;
-            cwd = Some(match &cwd {
-                Some(base) => join_paths(base, &dir),
-                None => dir,
-            });
+            if let Some(rebase) = rebase {
+                let base = cwd.as_deref().unwrap_or_else(|| Path::new(""));
+                cwd = Some(rebase(base, Path::new(dir))?);
+            } else {
+                push_summary_path(cwd.get_or_insert_with(PathBuf::new), dir);
+            }
             continue;
         }
         let parsed = summarize_main_tokens(tokens);
         let parsed = match parsed {
             ParsedCommand::Read { cmd, name, path } => {
                 if let Some(base) = &cwd {
-                    let full = join_paths(base, &path.to_string_lossy());
-                    ParsedCommand::Read {
-                        cmd,
-                        name,
-                        path: PathBuf::from(full),
-                    }
+                    let path = if let Some(rebase) = rebase {
+                        rebase(base, &path)?
+                    } else if is_abs_like(&path.to_string_lossy()) {
+                        path
+                    } else {
+                        base.join(path)
+                    };
+                    ParsedCommand::Read { cmd, name, path }
                 } else {
                     ParsedCommand::Read { cmd, name, path }
                 }
@@ -396,7 +428,7 @@ fn awk_data_file_operand(tokens: &[String]) -> Option<String> {
     (!path.starts_with('-') && is_small_awk_formatter(formatter)).then(|| path.clone())
 }
 
-fn cd_target(args: &[String]) -> Option<String> {
+fn cd_target(args: &[String]) -> Option<&str> {
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -414,7 +446,7 @@ fn cd_target(args: &[String]) -> Option<String> {
         break;
     }
     match &args[i..] {
-        [target] if target != "-" => Some(target.clone()),
+        [target] if target != "-" => Some(target),
         _ => None,
     }
 }
@@ -487,14 +519,24 @@ fn parse_find_query_and_path(tail: &[String]) -> (Option<String>, Option<String>
     (query, path)
 }
 
-fn parse_shell_lc_commands(original: &[String]) -> Option<Vec<ParsedCommand>> {
+fn parse_shell_lc_commands(
+    original: &[String],
+    rebase: Option<&PathRebase<'_>>,
+) -> Option<Vec<ParsedCommand>> {
     // Only handle bash/zsh here; PowerShell is stripped separately without bash parsing.
     let (_, script) = extract_bash_command(original)?;
-    Some(parse_shell_script(script))
+    Some(parse_shell_script_with_path_rebase(script, rebase))
 }
 
 /// Parses command metadata from a Bash-compatible shell script.
 pub fn parse_shell_script(script: &str) -> Vec<ParsedCommand> {
+    parse_shell_script_with_path_rebase(script, None)
+}
+
+fn parse_shell_script_with_path_rebase(
+    script: &str,
+    rebase: Option<&PathRebase<'_>>,
+) -> Vec<ParsedCommand> {
     if let Some(tree) = try_parse_shell(script)
         && let Some((all_commands, operators)) =
             try_parse_word_only_commands_with_operators(&tree, script)
@@ -506,6 +548,7 @@ pub fn parse_shell_script(script: &str) -> Vec<ParsedCommand> {
             String::new()
         };
         let has_pipe = operators.iter().any(|op| op == "|");
+        let has_alternate_flow = operators.iter().any(|op| matches!(op.as_str(), "||" | ";"));
         let has_sed_n = all_commands.iter().any(|words| {
             words.first().is_some_and(|word| word == "sed")
                 && words.get(1).is_some_and(|word| word == "-n")
@@ -518,7 +561,7 @@ pub fn parse_shell_script(script: &str) -> Vec<ParsedCommand> {
                         .checked_sub(1)
                         .and_then(|i| operators.get(i))
                         .is_some_and(|op| op == "|")
-                    || operators.iter().any(|op| matches!(op.as_str(), "||" | ";"))
+                    || has_alternate_flow
                     || cd_target(&words[1..]).is_none())
         }) {
             return vec![ParsedCommand::Unknown {
@@ -536,7 +579,7 @@ pub fn parse_shell_script(script: &str) -> Vec<ParsedCommand> {
                 cmd: script.to_string(),
             }];
         }
-        let Some(mut commands) = summarize_commands(&filtered_commands) else {
+        let Some(mut commands) = summarize_commands(&filtered_commands, rebase) else {
             return vec![ParsedCommand::Unknown {
                 cmd: script.to_string(),
             }];
@@ -1267,14 +1310,13 @@ fn is_abs_like(path: &str) -> bool {
     false
 }
 
-fn join_paths(base: &str, rel: &str) -> String {
-    if is_abs_like(rel) {
-        return rel.to_string();
+fn push_summary_path(base: &mut PathBuf, path: &str) {
+    if is_abs_like(path) {
+        base.clear();
     }
-    if base.is_empty() {
-        return rel.to_string();
+    if base.as_os_str().is_empty() {
+        *base = PathBuf::from(path);
+    } else {
+        base.push(path);
     }
-    let mut buf = PathBuf::from(base);
-    buf.push(rel);
-    buf.to_string_lossy().to_string()
 }

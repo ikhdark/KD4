@@ -251,8 +251,49 @@ pub fn command_mutation(command: &[String], cwd: Option<&Path>) -> CommandMutati
 }
 
 fn is_known_mutating_command(command: &[String]) -> bool {
-    let normalized = normalized_command_tokens(command);
-    let unwrapped = unwrap_command_tokens(&normalized);
+    if let Some((_, script)) = codex_shell_command::bash::extract_bash_command(command) {
+        if let Some(commands) = codex_shell_command::bash::parse_shell_script_into_commands(script) {
+            return commands.iter().any(|argv| is_known_mutating_argv(argv));
+        }
+        return codex_shell_command::bash::possible_command_argvs(script)
+            .iter()
+            .any(|argv| is_known_mutating_argv(argv))
+            || has_shell_output_redirect(script);
+    }
+    if let Some((_, script)) =
+        codex_shell_command::powershell::extract_powershell_command(command)
+    {
+        if let Some(commands) =
+            codex_shell_command::powershell::parse_powershell_command_into_plain_commands(command)
+        {
+            return commands.iter().any(|argv| is_known_mutating_argv(argv));
+        }
+        return opaque_shell_has_mutation_intent(script);
+    }
+    if command
+        .first()
+        .is_some_and(|program| command_basename(&program.to_ascii_lowercase()) == "cmd")
+    {
+        if let Some(argv) = simple_wrapped_script_argv(command) {
+            return is_known_mutating_argv(&argv);
+        }
+        if let Some(position) = command.iter().position(|arg| arg.eq_ignore_ascii_case("/c"))
+            && let [script] = &command[position + 1..]
+        {
+            return opaque_shell_has_mutation_intent(script);
+        }
+        return false;
+    }
+    is_known_mutating_argv(command)
+}
+
+fn is_known_mutating_argv(command: &[String]) -> bool {
+    // Structured argv already separates command position from argument data.
+    let normalized = command
+        .iter()
+        .map(|part| part.to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    let unwrapped = normalized.as_slice();
     if (is_format_only_tokens(unwrapped) && !unwrapped.iter().any(|token| token == "--check"))
         || matches!(
             unwrapped,
@@ -282,51 +323,62 @@ fn is_known_mutating_command(command: &[String]) -> bool {
     ) {
         return true;
     }
-    let tokens = shell_filter_tokens(&command.join(" ").to_ascii_lowercase());
-    if tokens.iter().any(|token| {
-        matches!(
-            command_basename(token),
-            "apply_patch"
-                | "add-content"
-                | "chmod"
-                | "chown"
-                | "chgrp"
-                | "copy-item"
-                | "cp"
-                | "dd"
-                | "del"
-                | "erase"
-                | "md"
-                | "mkdir"
-                | "move-item"
-                | "mv"
-                | "new-item"
-                | "ni"
-                | "out-file"
-                | "patch"
-                | "rd"
-                | "reg"
-                | "remove-item"
-                | "ren"
-                | "rename-item"
-                | "rm"
-                | "rmdir"
-                | "rsync"
-                | "set-content"
-                | "set-item"
-                | "set-itemproperty"
-                | "tee"
-                | "tee-object"
-                | "touch"
-                | "truncate"
-        )
-    }) || tokens_contain_redirect(&tokens)
-    {
-        return true;
-    }
-    // Invoking an interpreter is not proof that its script writes anything.
-    // Unknown scripts still invalidate conservatively when observation fails.
-    false
+    unwrapped
+        .first()
+        .is_some_and(|program| is_known_mutating_program(program))
+}
+
+fn opaque_shell_has_mutation_intent(script: &str) -> bool {
+    // Keep a literal leading command or a shell output redirect, without
+    // treating an arbitrary word inside opaque source as an executable.
+    script
+        .split_whitespace()
+        .next()
+        .is_some_and(|program| is_known_mutating_program(&program.to_ascii_lowercase()))
+        || has_shell_output_redirect(script)
+}
+
+fn has_shell_output_redirect(script: &str) -> bool {
+    tokens_contain_redirect(&shell_filter_tokens(script))
+}
+
+fn is_known_mutating_program(program: &str) -> bool {
+    matches!(
+        command_basename(program),
+        "apply_patch"
+            | "add-content"
+            | "chmod"
+            | "chown"
+            | "chgrp"
+            | "copy-item"
+            | "cp"
+            | "dd"
+            | "del"
+            | "erase"
+            | "md"
+            | "mkdir"
+            | "move-item"
+            | "mv"
+            | "new-item"
+            | "ni"
+            | "out-file"
+            | "patch"
+            | "rd"
+            | "reg"
+            | "remove-item"
+            | "ren"
+            | "rename-item"
+            | "rm"
+            | "rmdir"
+            | "rsync"
+            | "set-content"
+            | "set-item"
+            | "set-itemproperty"
+            | "tee"
+            | "tee-object"
+            | "touch"
+            | "truncate"
+    )
 }
 
 pub fn command_reads_repository_history(command: &[String]) -> bool {

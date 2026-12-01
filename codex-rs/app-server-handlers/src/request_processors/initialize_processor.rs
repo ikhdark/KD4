@@ -4,6 +4,7 @@ use std::sync::atomic::AtomicBool;
 use axum::http::HeaderValue;
 use codex_analytics::AppServerRpcTransport;
 use codex_app_server_protocol_types::ServerLocalWatermark;
+use codex_app_server_protocol_types::schema_support::SERVER_NOTIFICATION_METADATA;
 use codex_login::default_client::SetOriginatorError;
 use codex_login::default_client::get_codex_user_agent;
 use codex_login::default_client::set_default_client_residency_requirement;
@@ -125,6 +126,16 @@ impl InitializeRequestProcessor {
         self.outgoing
             .set_connection_file_change_effects(connection_id, file_change_effects)
             .await;
+        let unknown_opt_out_positions: Vec<_> = opt_out_notification_methods
+            .iter()
+            .enumerate()
+            .filter_map(|(index, method)| {
+                (!SERVER_NOTIFICATION_METADATA
+                    .iter()
+                    .any(|notification| notification.method == method.as_str()))
+                .then_some(index + 1)
+            })
+            .collect();
         if session
             .initialize(InitializedConnectionSessionState {
                 experimental_api_enabled,
@@ -137,6 +148,14 @@ impl InitializeRequestProcessor {
             .is_err()
         {
             return Err(invalid_request("Already initialized"));
+        }
+
+        if !unknown_opt_out_positions.is_empty() {
+            tracing::warn!(
+                ?connection_id,
+                ?unknown_opt_out_positions,
+                "initialize optOutNotificationMethods contains unrecognized names (positions are one-based)"
+            );
         }
 
         if tracing::enabled!(target: "codex_app_server::queue_origin_custody", tracing::Level::DEBUG) {

@@ -4,6 +4,13 @@
     "query": {
       "type": "string"
     },
+    "queryId": {
+      "description": "Optional client-chosen ID, unique per update within this session. Use it to correlate progress and completion even when query text repeats.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "sessionId": {
       "type": "string"
     }

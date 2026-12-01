@@ -1,5 +1,6 @@
 //! Passive, owner-produced nested operation receipts for capture/export.
 
+use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,10 +9,39 @@ use codex_code_mode::CodeModeToolKind;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
 use codex_tools::ToolName;
+use futures::FutureExt;
 use serde_json::Value as JsonValue;
 
 use super::ExecContext;
 use super::ToolPayload;
+
+pub(super) const MAX_INLINE_RECEIPT_BYTES: usize = 64 * 1024;
+
+pub(super) type ExactResultArtifact = Arc<std::sync::OnceLock<(String, String, u64)>>;
+
+/// Try the inline encoding without allocating or traversing a full copy of
+/// the receipt that will instead be archived by the canonical artifact owner.
+fn inline_receipt_text(evidence: &JsonValue) -> Option<String> {
+    struct InlineReceipt(Vec<u8>);
+
+    impl io::Write for InlineReceipt {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() > MAX_INLINE_RECEIPT_BYTES.saturating_sub(self.0.len()) {
+                return Err(io::Error::other("operation receipt exceeds its inline limit"));
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut output = InlineReceipt(Vec::new());
+    serde_json::to_writer(&mut output, evidence).ok()?;
+    String::from_utf8(output.0).ok()
+}
 
 pub(super) fn publish(
     exec: &ExecContext,
@@ -24,6 +54,7 @@ pub(super) fn publish(
     result: &JsonValue,
     failed: bool,
     duration: Duration,
+    exact_result: Option<ExactResultArtifact>,
     preceding: Option<futures::future::BoxFuture<'static, ()>>,
 ) -> Option<futures::future::Shared<futures::future::BoxFuture<'static, ()>>> {
     // Keep the executed payload, including hook replacements, and the native
@@ -31,7 +62,7 @@ pub(super) fn publish(
     // completion can substitute for this receipt.
     publish_envelope(
         exec, cell_id, call_id, parent_call_id, runtime_tool_call_id, tool_name,
-        payload_json(payload), result, failed, duration, preceding,
+        payload_json(payload), result, failed, duration, exact_result, preceding,
     )
 }
 
@@ -79,7 +110,7 @@ pub(super) fn publish_rejection(
     });
     publish_envelope(
         exec, cell_id, call_id, parent_call_id, runtime_tool_call_id, tool_name,
-        payload, &result, true, duration, preceding,
+        payload, &result, true, duration, None, preceding,
     )
 }
 
@@ -94,6 +125,7 @@ fn publish_envelope(
     result: &JsonValue,
     failed: bool,
     duration: Duration,
+    exact_result: Option<ExactResultArtifact>,
     preceding: Option<futures::future::BoxFuture<'static, ()>>,
 ) -> Option<futures::future::Shared<futures::future::BoxFuture<'static, ()>>> {
     let evidence = serde_json::json!({"payload": payload, "result": result});
@@ -104,32 +136,57 @@ fn publish_envelope(
         "tool_name": tool_name.to_string(),
     });
     let tool_is_launch = tool_name.namespace.is_none() && tool_name.name == "exec_command";
+    // These receipts are also native lifecycle boundaries, rather than only
+    // passive export evidence. Keep the plan before direct delivery and a
+    // yielded command's launch receipt before the next callback can retire it.
+    let ordered = (tool_is_launch && result["session_id"].is_number())
+        || *tool_name == ToolName::plain("update_plan");
     let session = Arc::clone(&exec.session);
     let turn = Arc::clone(&exec.turn);
     let call_id = call_id.to_string();
-    // Use the existing bounded, session-owned retention queue. Cancellation of
-    // the cell observer cannot discard an accepted receipt, and normal cell
-    // completion observes this tail before retiring its packet.
-    exec.session.services.code_mode_service.queue_packet_retention(
+    let service = &exec.session.services.code_mode_service;
+    let (required_pressure, required) = match preceding {
+        Some(work) => {
+            let (pressure, tail) = service.queue_packet_retention(&exec.session, cell_id, false, work);
+            (pressure, Some(tail))
+        }
+        None => (None, None),
+    };
+    let (archive_pressure, archive) = service.queue_packet_retention(
         &exec.session,
         cell_id,
+        !ordered,
         async move {
-            if let Some(preceding) = preceding {
-                preceding.await;
+            if let Some(required) = required {
+                required.await;
             }
-            let text = evidence.to_string();
-            let text = if text.len() <= 64 * 1024 {
+            // Keep the initial view attributable without reopening the result.
+            let command_view = (tool_is_launch && evidence["result"]["delivered_view_bytes"].is_u64()
+                && evidence["result"]["raw_output_artifact_id"].is_string())
+                .then(|| serde_json::json!({
+                    "output_artifact_id": evidence["result"]["raw_output_artifact_id"],
+                    "delivered_view_bytes": evidence["result"]["delivered_view_bytes"],
+                }));
+            let reference_text = exact_result.as_ref().and_then(|slot| slot.get()).and_then(
+                |(id, sha256, bytes)| {
+                    let mut reference = serde_json::json!({
+                        "payload": evidence["payload"],
+                        "result_reference": {
+                            "artifact_id": id, "canonical_sha256": sha256, "canonical_bytes": bytes,
+                            "recovery": {"tool": "read_tool_output", "arguments": {
+                                "artifact_id": id, "selectors": [{"kind": "bytes", "start": 0, "end": bytes}],
+                            }},
+                        },
+                    });
+                    if let Some(view) = &command_view {
+                        reference["command_view"] = view.clone();
+                    }
+                    inline_receipt_text(&reference)
+                },
+            );
+            let text = if let Some(text) = reference_text.or_else(|| inline_receipt_text(&evidence)) {
                 text
             } else {
-                // Keep the measured initial view attributable without requiring an
-                // exporter to reopen the entire (possibly very large) envelope.
-                // This is not the stdout artifact's retained or consumed size.
-                let command_view = (tool_is_launch && evidence["result"]["delivered_view_bytes"].is_u64()
-                    && evidence["result"]["raw_output_artifact_id"].is_string())
-                    .then(|| serde_json::json!({
-                        "output_artifact_id": evidence["result"]["raw_output_artifact_id"],
-                        "delivered_view_bytes": evidence["result"]["delivered_view_bytes"],
-                    }));
                 let canonical = codex_tools::CanonicalToolResult::json(evidence);
                 // A producer's stdout artifact is not the native JSON receipt.
                 // Retain this exact envelope with the existing artifact owner.
@@ -189,5 +246,14 @@ fn publish_envelope(
                 },
             )).await;
         },
-    )
+    );
+    if ordered {
+        return Some(archive);
+    }
+    match (required_pressure, archive_pressure) {
+        (Some(required), Some(archive)) => Some(async move {
+            futures::future::join(required, archive).await;
+        }.boxed().shared()),
+        (required, archive) => required.or(archive),
+    }
 }

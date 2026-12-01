@@ -5,7 +5,9 @@ use http::HeaderMap;
 use http::HeaderName;
 use http::HeaderValue;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::env;
+use std::ffi::OsStr;
 use std::ffi::OsString;
 
 pub(crate) fn create_env_for_mcp_server(
@@ -18,12 +20,19 @@ pub(crate) fn create_env_for_mcp_server(
         .copied()
         .chain(additional_env_vars)
         .filter_map(|var| env::var_os(var).map(|value| (OsString::from(var), value)));
-    Ok(merge_env_layers(inherited, extra_env))
+    Ok(merge_env_layers(
+        inherited,
+        extra_env,
+        /*fold_ascii_case*/ cfg!(windows),
+    ))
 }
 
-pub(crate) fn env_keys_equal(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
-    left.as_encoded_bytes()
-        .eq_ignore_ascii_case(right.as_encoded_bytes())
+pub(crate) fn local_env_keys_equal(left: &OsStr, right: &OsStr) -> bool {
+    if cfg!(windows) {
+        env_keys_equal_ignore_ascii_case(left, right)
+    } else {
+        left == right
+    }
 }
 
 pub(crate) fn create_env_overlay_for_remote_mcp_server(
@@ -37,27 +46,41 @@ pub(crate) fn create_env_overlay_for_remote_mcp_server(
         .iter()
         .filter(|var| !var.is_remote_source())
         .filter_map(|var| env::var_os(var.name()).map(|value| (OsString::from(var.name()), value)));
-    merge_env_layers(forwarded, extra_env)
+    // Connected remote executors are validated as Windows before a start.
+    // Fold for that target, not for the orchestrator host; the wire format
+    // has one overlay, so preserve explicit-over-forwarded precedence here.
+    merge_env_layers(forwarded, extra_env, /*fold_ascii_case*/ true)
 }
 
 fn merge_env_layers(
     inherited: impl IntoIterator<Item = (OsString, OsString)>,
     extra_env: Option<HashMap<OsString, OsString>>,
+    fold_ascii_case: bool,
 ) -> HashMap<OsString, OsString> {
-    let mut env: HashMap<OsString, OsString> = HashMap::new();
-    // Match shell_environment::apply_env_overlay without converting OsString
-    // data: local stdio accepts it, while the remote launcher validates Unicode.
-    // Resolve aliases within each layer before applying the explicit layer, so
-    // spelling cannot override layer precedence after the maps are flattened.
-    for layer in [inherited.into_iter().collect(), extra_env.unwrap_or_default()] {
+    let mut env: HashMap<OsString, OsString> = inherited.into_iter().collect();
+    let explicit = extra_env.unwrap_or_default();
+    if !fold_ascii_case {
+        env.extend(explicit);
+        return env;
+    }
+
+    // Normalize each case-insensitive layer before applying the next, preserving
+    // explicit-over-inherited precedence even when their spellings differ.
+    let inherited = std::mem::take(&mut env);
+    for layer in [inherited, explicit] {
         let mut entries = layer.into_iter().collect::<Vec<_>>();
         entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
         for (key, value) in entries {
-            env.retain(|existing, _| !env_keys_equal(existing, &key));
+            env.retain(|existing, _| !env_keys_equal_ignore_ascii_case(existing, &key));
             env.insert(key, value);
         }
     }
     env
+}
+
+fn env_keys_equal_ignore_ascii_case(left: &OsStr, right: &OsStr) -> bool {
+    left.as_encoded_bytes()
+        .eq_ignore_ascii_case(right.as_encoded_bytes())
 }
 
 pub(crate) fn remote_mcp_env_var_names(env_vars: &[McpServerEnvVar]) -> Result<Vec<String>> {
@@ -88,60 +111,66 @@ pub(crate) fn build_default_headers(
     http_headers: Option<HashMap<String, String>>,
     env_http_headers: Option<HashMap<String, String>>,
 ) -> Result<HeaderMap> {
+    let static_headers = normalize_header_layer(http_headers, "http_headers")?;
+    let env_headers = normalize_header_layer(env_http_headers, "env_http_headers")?;
     let mut headers = HeaderMap::new();
 
-    if let Some(static_headers) = http_headers {
-        for (name, value) in static_headers {
-            let header_name = match HeaderName::from_bytes(name.as_bytes()) {
-                Ok(name) => name,
-                Err(err) => {
-                    tracing::warn!("invalid HTTP header name `{name}`: {err}");
-                    continue;
-                }
-            };
-            let mut header_value = match HeaderValue::from_str(value.as_str()) {
-                Ok(value) => value,
-                Err(err) => {
-                    tracing::warn!("invalid HTTP header value for `{name}`: {err}");
-                    continue;
-                }
-            };
-            header_value.set_sensitive(true);
-            headers.insert(header_name, header_value);
-        }
+    for (name, value) in static_headers {
+        let mut value = HeaderValue::from_str(&value).map_err(|error| {
+            anyhow!("invalid value for HTTP header `{name}` in http_headers: {error}")
+        })?;
+        value.set_sensitive(true);
+        headers.insert(name, value);
     }
 
-    if let Some(env_headers) = env_http_headers {
-        for (name, env_var) in env_headers {
-            if let Ok(value) = env::var(&env_var) {
-                if value.trim().is_empty() {
-                    continue;
-                }
-
-                let header_name = match HeaderName::from_bytes(name.as_bytes()) {
-                    Ok(name) => name,
-                    Err(err) => {
-                        tracing::warn!("invalid HTTP header name `{name}`: {err}");
-                        continue;
-                    }
-                };
-
-                let mut header_value = match HeaderValue::from_str(value.as_str()) {
-                    Ok(value) => value,
-                    Err(err) => {
-                        tracing::warn!(
-                            "invalid HTTP header value read from {env_var} for `{name}`: {err}"
-                        );
-                        continue;
-                    }
-                };
-                header_value.set_sensitive(true);
-                headers.insert(header_name, header_value);
-            }
+    // Environment bindings are optional when missing or blank. A present
+    // malformed value is a local error, not a reason to silently change auth.
+    for (name, env_var) in env_headers {
+        if env_var.is_empty() || env_var.contains(['=', '\0']) {
+            return Err(anyhow!(
+                "invalid environment variable name {env_var:?} for HTTP header `{name}` in env_http_headers"
+            ));
         }
+        let value = match env::var(&env_var) {
+            Ok(value) if !value.trim().is_empty() => value,
+            Ok(_) | Err(env::VarError::NotPresent) => continue,
+            Err(env::VarError::NotUnicode(_)) => {
+                return Err(anyhow!(
+                    "environment variable {env_var:?} for HTTP header `{name}` is not valid Unicode"
+                ));
+            }
+        };
+        let mut value = HeaderValue::from_str(&value).map_err(|error| {
+            anyhow!(
+                "invalid value from environment variable {env_var:?} for HTTP header `{name}`: {error}"
+            )
+        })?;
+        value.set_sensitive(true);
+        // Environment-derived fields intentionally replace equal static names.
+        headers.insert(name, value);
     }
 
     Ok(headers)
+}
+
+fn normalize_header_layer(
+    headers: Option<HashMap<String, String>>,
+    layer: &str,
+) -> Result<Vec<(HeaderName, String)>> {
+    let mut entries: Vec<_> = headers.unwrap_or_default().into_iter().collect();
+    entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    let mut seen = HashSet::with_capacity(entries.len());
+    entries
+        .into_iter()
+        .map(|(name, value)| {
+            let normalized = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|error| anyhow!("invalid HTTP header name {name:?} in {layer}: {error}"))?;
+            if !seen.insert(normalized.clone()) {
+                return Err(anyhow!("duplicate HTTP header name `{normalized}` in {layer}"));
+            }
+            Ok((normalized, value))
+        })
+        .collect()
 }
 
 pub(crate) const DEFAULT_ENV_VARS: &[&str] =

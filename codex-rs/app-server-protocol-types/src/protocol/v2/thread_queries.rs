@@ -83,7 +83,7 @@ pub struct ThreadSearchParams {
     /// Opaque pagination cursor returned by a previous call.
     #[ts(optional = nullable)]
     pub cursor: Option<String>,
-    /// Optional page size; defaults to a reasonable server-side value.
+    /// Optional page size; defaults to 25. Zero is treated as 1 and values above 100 as 100.
     #[ts(optional = nullable)]
     pub limit: Option<u32>,
     /// Optional sort key; defaults to created_at.
@@ -177,8 +177,8 @@ pub struct ThreadSearchResult {
 #[ts(export_to = "v2/")]
 pub struct ThreadSearchResponse {
     pub data: Vec<ThreadSearchResult>,
-    /// Opaque cursor to pass to the next call to continue after the last item.
-    /// if None, there are no more items to return.
+    /// Opaque cursor for continuing the search. Follow a non-null cursor even
+    /// when a filtered page is short or empty; null means the search is exhausted.
     pub next_cursor: Option<String>,
     /// Opaque cursor to pass as `cursor` when reversing `sortDirection`.
     /// This is only populated when the page contains at least one thread.
@@ -188,13 +188,13 @@ pub struct ThreadSearchResponse {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export_to = "v2/")]
 pub struct ThreadLoadedListParams {
     /// Opaque pagination cursor returned by a previous call.
     #[ts(optional = nullable)]
     pub cursor: Option<String>,
-    /// Optional page size; defaults to no limit.
+    /// Optional page size; defaults to no limit. Zero is treated as one.
     #[ts(optional = nullable)]
     pub limit: Option<u32>,
 }
@@ -235,7 +235,7 @@ pub struct ThreadTurnsListParams {
     /// Opaque cursor to pass to the next call to continue after the last turn.
     #[ts(optional = nullable)]
     pub cursor: Option<String>,
-    /// Optional turn page size.
+    /// Optional turn page size; defaults to 25. Zero is treated as 1 and values above 100 as 100.
     #[ts(optional = nullable)]
     pub limit: Option<u32>,
     /// Optional turn pagination direction; defaults to descending.
@@ -266,13 +266,17 @@ pub struct ThreadTurnsListResponse {
 #[ts(export_to = "v2/")]
 pub struct ThreadItemsListParams {
     pub thread_id: String,
-    /// Optional turn id to filter by. When omitted, returns items across the thread.
+    /// Optional turn id to filter by. When omitted, returns a flat list across
+    /// the thread without turn IDs. To group by turn, use `thread/turns/list` or
+    /// query a known turn and retain its ID with the results.
     #[ts(optional = nullable)]
     pub turn_id: Option<String>,
     /// Opaque cursor to pass to the next call to continue after the last item.
     #[ts(optional = nullable)]
     pub cursor: Option<String>,
-    /// Optional item page size.
+    /// Optional item page size; defaults to 25. Zero is treated as 1 and values above 100 as 100.
+    /// Limits item count, not body size. For lightweight turn history, use
+    /// `thread/turns/list` with a summary or notLoaded items view.
     #[ts(optional = nullable)]
     pub limit: Option<u32>,
     /// Optional item pagination direction; defaults to ascending.

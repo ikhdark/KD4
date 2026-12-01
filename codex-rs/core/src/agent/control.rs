@@ -1,9 +1,9 @@
 use crate::agent::AgentStatus;
-use crate::agent::agent_status_from_task;
 use crate::agent::registry::AgentMetadata;
 use crate::agent::registry::AgentRegistry;
 use crate::agent::role::DEFAULT_ROLE_NAME;
 use crate::agent::role::resolve_role_config;
+use crate::agent::status::cold_agent_status_from_task;
 use crate::agent::status::is_final;
 use crate::agent::task_coordinator::AgentTaskCoordinator;
 use crate::agent_communication::AgentCommunicationContext;
@@ -86,6 +86,8 @@ pub(crate) struct AgentJobBinding {
     pub(crate) state_db: Arc<codex_state::StateRuntime>,
     pub(crate) job_id: String,
     pub(crate) item_id: String,
+    pub(crate) pending_attempt: i64,
+    pub(crate) spawned_thread: Arc<std::sync::OnceLock<ThreadId>>,
     pub(crate) runtime_timeout: Option<tokio::time::Duration>,
 }
 
@@ -181,24 +183,25 @@ impl ThreadUsageTotals {
         }
     }
 
-    pub(crate) fn known_classes(self) -> [(&'static str, Option<u64>); 5] {
+    pub(crate) fn known_classes(self) -> [(&'static str, Option<u64>); 6] {
         let known = |value, reported| {
             self.coverage.and_then(|coverage| {
                 (!coverage.saturated && reported == Some(coverage.receipts)).then_some(value)
             })
         };
+        let input = known(self.input_tokens, self.coverage.map(|c| c.input_tokens));
+        let cached_input = known(
+            self.cached_input_tokens,
+            self.coverage.map(|c| c.cached_input_tokens),
+        );
+        let uncached_input = input
+            .zip(cached_input)
+            .filter(|_| self.coverage.is_some_and(|coverage| coverage.invalid_receipts == 0))
+            .and_then(|(input, cached)| input.checked_sub(cached));
         [
-            (
-                "input",
-                known(self.input_tokens, self.coverage.map(|c| c.input_tokens)),
-            ),
-            (
-                "cached_input",
-                known(
-                    self.cached_input_tokens,
-                    self.coverage.map(|c| c.cached_input_tokens),
-                ),
-            ),
+            ("input", input),
+            ("cached_input", cached_input),
+            ("uncached_input", uncached_input),
             (
                 "output",
                 known(self.output_tokens, self.coverage.map(|c| c.output_tokens)),
@@ -298,6 +301,8 @@ pub(crate) struct AgentControl {
     v2_residency: Arc<V2Residency>,
     v2_load_flights:
         Arc<std::sync::Mutex<HashMap<ThreadId, Arc<watch::Sender<V2AgentLoadCompletion>>>>>,
+    shutdowns: Arc<legacy::AgentShutdowns>,
+    cold_recovery_targets: Arc<std::sync::Mutex<HashMap<ThreadId, (ThreadId, AgentPath)>>>,
     agent_execution_limiter: Arc<AgentExecutionLimiter>,
     /// Durable typed-task state shared by the root thread and all of its sub-agents.
     task_coordinator: AgentTaskCoordinator,
@@ -606,7 +611,7 @@ impl AgentControl {
                 }
                 match control
                     .task_coordinator()
-                    .heartbeat_typed_actor_binding(&binding, progress)
+                    .heartbeat_typed_actor_binding_if_due(&binding, progress)
                     .await
                 {
                     Ok(true) => {}
@@ -649,6 +654,9 @@ impl AgentControl {
     pub(crate) async fn reconcile_live_typed_actor_heartbeats(
         &self,
     ) -> codex_agent_task_store::StoreResult<()> {
+        let Ok(state) = self.upgrade() else {
+            return Ok(());
+        };
         for metadata in self.state.live_agents() {
             let (Some(agent_path), Some(thread_id)) = (metadata.agent_path, metadata.agent_id)
             else {
@@ -660,8 +668,13 @@ impl AgentControl {
             if binding.thread_id.as_deref() != Some(thread_id.to_string().as_str()) {
                 continue;
             }
+            // A restored but unloaded attempt is resumable, not a live
+            // actor entitled to renewal.
+            let Ok(thread) = state.get_thread(thread_id).await else {
+                continue;
+            };
             let TypedActorHeartbeat::Renew { progress } =
-                typed_actor_heartbeat(&self.get_status(thread_id).await)
+                typed_actor_heartbeat(&thread.agent_status().await)
             else {
                 continue;
             };
@@ -840,21 +853,23 @@ impl AgentControl {
             .then(|| last_task_message_from_communication(&communication))
             .flatten();
         self.submit_inter_agent_communication_with_effects(
-            agent_id, state, communication, context, execution_guard, last_task_message, followup_wake,
+            agent_id, state, None, communication, context, execution_guard, last_task_message, followup_wake,
         ).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn submit_inter_agent_communication_with_preview(
         &self,
         agent_id: ThreadId,
         state: &Arc<ThreadManagerState>,
+        receiver: &Arc<crate::CodexThread>,
         communication: InterAgentCommunication,
         context: AgentCommunicationContext,
         execution_guard: Option<AgentExecutionGuard>,
         last_task_message: Option<String>,
     ) -> CodexResult<String> {
         self.submit_inter_agent_communication_with_effects(
-            agent_id, state, communication, context, execution_guard, last_task_message, None,
+            agent_id, state, Some(receiver), communication, context, execution_guard, last_task_message, None,
         ).await
     }
 
@@ -863,6 +878,7 @@ impl AgentControl {
         &self,
         agent_id: ThreadId,
         state: &Arc<ThreadManagerState>,
+        receiver: Option<&Arc<crate::CodexThread>>,
         communication: InterAgentCommunication,
         context: AgentCommunicationContext,
         execution_guard: Option<AgentExecutionGuard>,
@@ -877,7 +893,7 @@ impl AgentControl {
         });
         let communication_log_metadata = crate::agent_communication::logging_enabled()
             .then(|| crate::agent_communication::agent_communication_log_metadata(&communication));
-        let queue = (!communication.trigger_turn)
+        let queue = (receiver.is_none() && !communication.trigger_turn)
             .then(|| self.state.input_queue_for_delivery(agent_id))
             .flatten();
         let result = if let Some(queue) = queue {
@@ -885,7 +901,11 @@ impl AgentControl {
                 .enqueue_queue_only_communication(agent_id, &queue, communication, task_message)
                 .await
         } else {
-            let receiver = state.get_thread(agent_id).await?;
+            let exact_spawn_receiver = receiver.is_some();
+            let receiver = match receiver {
+                Some(receiver) => Arc::clone(receiver),
+                None => state.get_thread(agent_id).await?,
+            };
             let validation_origin = (communication.trigger_turn && communication.id.is_some())
                 .then(|| context.followup_validation_scope().cloned())
                 .flatten();
@@ -897,12 +917,14 @@ impl AgentControl {
                     task_message,
                 )
                 .await;
-            self.handle_thread_request_result(
-                agent_id,
-                state,
-                Ok((receiver, submitted)),
-            )
-            .await
+            if exact_spawn_receiver {
+                // Pending spawn cleanup, not generic send failure handling,
+                // owns detachment and graph closure for this exact instance.
+                submitted
+            } else {
+                self.handle_thread_request_result(agent_id, state, Ok((receiver, submitted)))
+                    .await
+            }
         };
         if let (Some(metadata), Ok(communication_id)) =
             (communication_log_metadata, result.as_ref())
@@ -1023,7 +1045,7 @@ impl AgentControl {
         if let Ok(thread) = state.get_thread(agent_id).await {
             return thread.agent_status().await;
         }
-        // Completed actors may be unloaded while their identity and durable receipt remain.
+        // Unloaded actors can retain a resumable attempt or a terminal receipt.
         let Some(path) = self
             .state
             .agent_metadata_for_thread(agent_id)
@@ -1031,22 +1053,27 @@ impl AgentControl {
         else {
             return AgentStatus::NotFound;
         };
-        let coordinator = self.task_coordinator();
-        let Some(binding) = coordinator
-            .binding_for_agent_path(&path)
-            .filter(|binding| binding.thread_id.as_deref() == Some(agent_id.to_string().as_str()))
-        else {
-            return AgentStatus::NotFound;
-        };
-        match coordinator
-            .get_agent_task(binding.assignment_id, Some(0))
+        self.cold_agent_task(&path, agent_id)
             .await
-        {
-            Ok(task) if task.current_attempt.attempt_id == binding.attempt_id => {
-                agent_status_from_task(&task, None).unwrap_or(AgentStatus::NotFound)
-            }
-            _ => AgentStatus::NotFound,
+            .as_ref()
+            .and_then(cold_agent_status_from_task)
+            .unwrap_or(AgentStatus::NotFound)
+    }
+
+    async fn cold_agent_task(
+        &self,
+        path: &AgentPath,
+        thread_id: ThreadId,
+    ) -> Option<codex_agent_task_store::AgentTask> {
+        let coordinator = self.task_coordinator();
+        let binding = coordinator.binding_for_agent_path(path)?;
+        if binding.thread_id.as_deref() != Some(thread_id.to_string().as_str()) {
+            return None;
         }
+        // A zero general history tail still includes the exact current
+        // terminal host observation (including any structured stop cause).
+        let task = coordinator.get_agent_task(binding.assignment_id, Some(0)).await.ok()?;
+        (task.current_attempt.attempt_id == binding.attempt_id).then_some(task)
     }
 
     pub(crate) fn register_session_root(
@@ -1310,13 +1337,14 @@ impl AgentControl {
         &self,
         root_thread_id: ThreadId,
     ) -> CodexResult<()> {
-        self.restore_cold_descendants_inner(root_thread_id, false).await
+        self.restore_cold_descendants_inner(root_thread_id, false, None).await
     }
 
     async fn restore_cold_descendants_inner(
         &self,
         root_thread_id: ThreadId,
         retry_unavailable: bool,
+        prefix: Option<&AgentPath>,
     ) -> CodexResult<()> {
         let state = self.upgrade()?;
         let Some(graph) = state.agent_graph_store() else {
@@ -1325,35 +1353,76 @@ impl AgentControl {
         // Coverage is needed to prove absence, not to restore known children.
         // Historical gaps must not prevent recovery of an otherwise readable tree.
         // Check without waiting: resume must not stall on a certification that may never return.
-        if !graph.edge_coverage_certified().await.map_err(|err| CodexErr::Fatal(err.to_string()))? {
+        if !retry_unavailable
+            && !graph
+                .edge_coverage_certified()
+                .await
+                .map_err(|err| CodexErr::Fatal(err.to_string()))?
+        {
             tracing::warn!(
                 %root_thread_id,
                 "thread index coverage is incomplete; restoring known descendants only"
             );
         }
-        let root_path = self
-            .get_agent_metadata(root_thread_id)
-            .and_then(|metadata| metadata.agent_path)
-            .unwrap_or_else(AgentPath::root);
-        let mut queue = VecDeque::from([(root_thread_id, root_path)]);
+        // Listing resumes at the exact unresolved edge, not from the tree root.
+        let mut queue = if retry_unavailable {
+            let mut targets = self
+                .cold_recovery_targets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .map(|(&child, (parent, path))| (*parent, path.clone(), Some(child)))
+                .collect::<Vec<_>>();
+            targets.sort_by_key(|(_, path, child)| (path.as_str().len(), child.map(|id| id.to_string())));
+            VecDeque::from(targets)
+        } else {
+            let root_path = self
+                .get_agent_metadata(root_thread_id)
+                .and_then(|metadata| metadata.agent_path)
+                .unwrap_or_else(AgentPath::root);
+            VecDeque::from([(root_thread_id, root_path, None)])
+        };
         let mut seen = HashSet::from([root_thread_id]);
-        while let Some((parent, parent_path)) = queue.pop_front() {
-            let children = graph
-                .list_thread_spawn_children(
-                    parent,
-                    Some(codex_agent_graph_store::ThreadSpawnEdgeStatus::Open),
-                )
-                .await
-                .map_err(|error| CodexErr::Fatal(error.to_string()))?;
+        while let Some((parent, parent_path, target)) = queue.pop_front() {
+            if retry_unavailable && self.state.agent_id_for_path(&parent_path) != Some(parent) {
+                // This target belongs to an older incarnation of the branch.
+                if let Some(child) = target {
+                    self.resolve_cold_descendant(child);
+                }
+                continue;
+            }
+            let children = if let Some(child) = target {
+                vec![child]
+            } else {
+                graph
+                    .list_thread_spawn_children(
+                        parent,
+                        Some(codex_agent_graph_store::ThreadSpawnEdgeStatus::Open),
+                    )
+                    .await
+                    .map_err(|error| CodexErr::Fatal(error.to_string()))?
+            };
             for child in children {
+                if prefix.is_some_and(|prefix| !self.cold_branch_may_match(child, &parent_path, prefix)) {
+                    if target.is_none() {
+                        // This newly reachable edge was not visited in the
+                        // initial restore. Leave it for a later matching list.
+                        self.remember_cold_target(child, parent, &parent_path);
+                    }
+                    continue;
+                }
                 if !seen.insert(child) {
+                    // A recovered branch may encounter a separately queued retry.
+                    if retry_unavailable {
+                        continue;
+                    }
                     return Err(CodexErr::InvalidRequest(format!(
                         "repeated cold agent edge to {child}"
                     )));
                 }
+                let registered = self.get_agent_metadata(child);
                 if retry_unavailable
-                    && let Some(metadata) = self.get_agent_metadata(child)
-                    && let Some(path) = metadata.agent_path
+                    && let Some(path) = registered.as_ref().and_then(|metadata| metadata.agent_path.clone())
                 {
                     if path.as_str().rsplit_once('/').map(|(prefix, _)| prefix)
                         != Some(parent_path.as_str())
@@ -1364,8 +1433,10 @@ impl AgentControl {
                     }
                     // Registered since it was recorded (addressed by id, or a spawn
                     // committed): its identity is resolved, so the record is stale.
-                    self.task_coordinator().record_unavailable_descendant(child, false);
-                    queue.push_back((child, path));
+                    self.resolve_cold_descendant(child);
+                    if target.is_some() && prefix.is_none_or(|prefix| paths_overlap(&path, prefix)) {
+                        queue.push_back((child, path, None));
+                    }
                     continue;
                 }
                 // A loaded child not yet registered is an in-flight spawn between
@@ -1375,13 +1446,9 @@ impl AgentControl {
                 // direct resume has its own and must still be re-read here. A spawn
                 // under such a child is in flight while its own registry has not
                 // committed it and still holds the parent's spawn reservation.
-                let loaded_unregistered =
-                    if retry_unavailable && self.get_agent_metadata(child).is_none() {
-                        state.get_thread(child).await.ok()
-                    } else {
-                        None
-                    };
-                if let Some(thread) = loaded_unregistered.as_ref() {
+                let loaded = state.get_thread(child).await.ok();
+                let loaded_unregistered = if registered.is_none() { loaded.as_ref() } else { None };
+                if let Some(thread) = loaded_unregistered {
                     let registry = thread.codex.session.services.agent_control.registry();
                     if Arc::ptr_eq(registry, &self.state)
                         || (registry.agent_metadata_for_thread(child).is_none()
@@ -1395,9 +1462,8 @@ impl AgentControl {
                 let foreign_loaded = loaded_unregistered.is_some();
                 // A just-published live child's rollout may not yet be flushed.
                 // Its registered runtime is authoritative; do not read it back as cold.
-                if let Ok(thread) = state.get_thread(child).await
-                    && let Some(metadata) = self.get_agent_metadata(child)
-                    && let Some(path) = metadata.agent_path
+                if let Some(thread) = loaded.as_ref()
+                    && let Some(path) = registered.and_then(|metadata| metadata.agent_path)
                 {
                     let snapshot = thread.config_snapshot().await;
                     if snapshot.parent_thread_id != Some(parent)
@@ -1409,8 +1475,30 @@ impl AgentControl {
                             "live agent `{path}` has inconsistent lineage"
                         )));
                     }
-                    self.task_coordinator().record_unavailable_descendant(child, false);
-                    queue.push_back((child, path));
+                    self.resolve_cold_descendant(child);
+                    queue.push_back((child, path, None));
+                    continue;
+                }
+                // Bulk graph observations select candidates only. A close
+                // after this exact read invalidates its publication ticket.
+                let recovery = match self.state.begin_cold_agent_recovery(parent, child) {
+                    Ok(recovery) => recovery,
+                    Err(CodexErr::ThreadNotFound(_) | CodexErr::UnsupportedOperation(_)) => {
+                        self.defer_cold_descendant(child, parent, &parent_path, false);
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                if !graph
+                    .has_thread_spawn_child(
+                        parent,
+                        child,
+                        codex_agent_graph_store::ThreadSpawnEdgeStatus::Open,
+                    )
+                    .await
+                    .map_err(|error| CodexErr::Fatal(error.to_string()))?
+                {
+                    self.resolve_cold_descendant(child);
                     continue;
                 }
                 let stored = match state
@@ -1425,11 +1513,11 @@ impl AgentControl {
                     Err(CodexErr::ThreadNotFound(_)) => {
                         // Keep the graph edge and obligation; do not resurrect an
                         // archived worker or block healthy sibling restoration.
-                        self.task_coordinator().record_unavailable_descendant(child, true);
+                        self.defer_cold_descendant(child, parent, &parent_path, false);
                         continue;
                     }
                     Err(error) => {
-                        self.keep_foreign_loaded_unavailable(foreign_loaded, child, error)?;
+                        self.keep_foreign_loaded_unavailable(foreign_loaded, child, parent, &parent_path, error)?;
                         continue;
                     }
                 };
@@ -1439,12 +1527,7 @@ impl AgentControl {
                     && let Some(rollout_path) = stored.rollout_path.as_deref()
                     // A retry finding the row still provisional for a child already
                     // recorded unavailable keeps it so without rescanning its rollout.
-                    && ((retry_unavailable
-                        && self
-                            .task_coordinator()
-                            .unavailable_descendants()
-                            .iter()
-                            .any(|(id, _)| *id == child.to_string()))
+                    && (target.is_some()
                         || codex_rollout::has_unavailable_session_meta(rollout_path, child)
                             .await
                             .unwrap_or_else(|error| {
@@ -1456,13 +1539,15 @@ impl AgentControl {
                 {
                     // Preserve the edge and obligation until the actual metadata
                     // returns; never infer an agent identity from a provisional row.
-                    self.task_coordinator().record_unavailable_descendant(child, true);
+                    self.defer_cold_descendant(child, parent, &parent_path, false);
                     continue;
                 }
                 let Some(path) = stored.source.get_agent_path() else {
                     self.keep_foreign_loaded_unavailable(
                         foreign_loaded,
                         child,
+                        parent,
+                        &parent_path,
                         CodexErr::InvalidRequest(format!(
                             "retained agent {child} has no canonical path"
                         )),
@@ -1477,10 +1562,16 @@ impl AgentControl {
                     self.keep_foreign_loaded_unavailable(
                         foreign_loaded,
                         child,
+                        parent,
+                        &parent_path,
                         CodexErr::InvalidRequest(format!(
                             "retained agent `{path}` has inconsistent lineage"
                         )),
                     )?;
+                    continue;
+                }
+                if prefix.is_some_and(|prefix| !paths_overlap(&path, prefix)) {
+                    self.remember_cold_target(child, parent, &parent_path);
                     continue;
                 }
                 if let Some(binding) = self.task_coordinator().binding_for_agent_path(&path) {
@@ -1488,7 +1579,7 @@ impl AgentControl {
                         // Refuse this identity without making the parent's history
                         // and unrelated descendants unavailable. Keep the durable
                         // binding/edge intact and expose the unresolved obligation.
-                        self.task_coordinator().record_descendant_binding_conflict(child);
+                        self.defer_cold_descendant(child, parent, &parent_path, true);
                         tracing::warn!(
                             %root_thread_id, %child, %path,
                             "retained agent has a conflicting binding; leaving its subtree unavailable"
@@ -1496,27 +1587,90 @@ impl AgentControl {
                         continue;
                     }
                     if let Err(error) = self.rehydrate_binding_with_stored(binding, Some(stored)).await {
-                        self.keep_foreign_loaded_unavailable(foreign_loaded, child, error)?;
+                        if matches!(error, CodexErr::ThreadNotFound(_)) {
+                            self.defer_cold_descendant(child, parent, &parent_path, false);
+                        } else {
+                            self.keep_foreign_loaded_unavailable(
+                                foreign_loaded, child, parent, &parent_path, error,
+                            )?;
+                        }
                         continue;
                     }
-                } else if let Err(error) = self.state.restore_cold_agent(
-                    AgentMetadata {
-                        agent_id: Some(child),
-                        agent_path: Some(path.clone()),
-                        agent_nickname: stored.agent_nickname,
-                        agent_role: stored.agent_role,
-                        last_task_message: None,
-                    },
-                    parent,
-                ) {
-                    self.keep_foreign_loaded_unavailable(foreign_loaded, child, error)?;
+                } else if let Err(error) = recovery.restore(AgentMetadata {
+                    agent_id: Some(child),
+                    agent_path: Some(path.clone()),
+                    agent_nickname: stored.agent_nickname,
+                    agent_role: stored.agent_role,
+                    last_task_message: None,
+                }) {
+                    if matches!(error, CodexErr::ThreadNotFound(_) | CodexErr::UnsupportedOperation(_)) {
+                        self.defer_cold_descendant(child, parent, &parent_path, false);
+                    } else {
+                        self.keep_foreign_loaded_unavailable(
+                            foreign_loaded, child, parent, &parent_path, error,
+                        )?;
+                    }
                     continue;
                 }
-                self.task_coordinator().record_unavailable_descendant(child, false);
-                queue.push_back((child, path));
+                self.resolve_cold_descendant(child);
+                queue.push_back((child, path, None));
             }
         }
         Ok(())
+    }
+
+    /// A known sibling branch with the requested name rules out unresolved
+    /// siblings without reading their metadata. Otherwise the exact path may
+    /// only become knowable when the unavailable row returns.
+    fn cold_branch_may_match(&self, child: ThreadId, parent: &AgentPath, prefix: &AgentPath) -> bool {
+        if agent_matches_prefix(Some(parent), prefix) {
+            return true;
+        }
+        let Some(next) = prefix
+            .as_str()
+            .strip_prefix(parent.as_str())
+            .and_then(|rest| rest.strip_prefix('/'))
+            .and_then(|rest| rest.split('/').next())
+            .and_then(|name| parent.join(name).ok())
+        else {
+            return false;
+        };
+        self.state.agent_id_for_path(&next).is_none_or(|id| id == child)
+    }
+
+    fn remember_cold_target(&self, child: ThreadId, parent: ThreadId, parent_path: &AgentPath) {
+        self.cold_recovery_targets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(child, (parent, parent_path.clone()));
+    }
+
+    fn defer_cold_descendant(
+        &self,
+        child: ThreadId,
+        parent: ThreadId,
+        parent_path: &AgentPath,
+        binding_conflict: bool,
+    ) {
+        let mut targets = self
+            .cold_recovery_targets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        targets.insert(child, (parent, parent_path.clone()));
+        if binding_conflict {
+            self.task_coordinator().record_descendant_binding_conflict(child);
+        } else {
+            self.task_coordinator().record_unavailable_descendant(child, true);
+        }
+    }
+
+    fn resolve_cold_descendant(&self, child: ThreadId) {
+        let mut targets = self
+            .cold_recovery_targets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        targets.remove(&child);
+        self.task_coordinator().record_unavailable_descendant(child, false);
     }
 
     /// A retry re-reads a child loaded outside this tree's registry (a direct
@@ -1527,13 +1681,15 @@ impl AgentControl {
         &self,
         foreign_loaded: bool,
         child: ThreadId,
+        parent: ThreadId,
+        parent_path: &AgentPath,
         error: CodexErr,
     ) -> CodexResult<()> {
         if !foreign_loaded || matches!(error, CodexErr::Fatal(_)) {
             return Err(error);
         }
         tracing::warn!(%child, %error, "directly resumed agent could not be restored; keeping it unavailable");
-        self.task_coordinator().record_unavailable_descendant(child, true);
+        self.defer_cold_descendant(child, parent, parent_path, false);
         Ok(())
     }
 
@@ -1634,6 +1790,14 @@ impl AgentControl {
         // Like cold-tree restore, a cold agent's membership comes only from a durable
         // open spawn edge. Without the graph no closure is recorded durably, so only a
         // runtime that is still loaded shows the agent was not closed: close unloads it.
+        let closing_is_absence = |error| match error {
+            CodexErr::UnsupportedOperation(_) => CodexErr::ThreadNotFound(thread_id),
+            other => other,
+        };
+        let recovery = self
+            .state
+            .begin_cold_agent_recovery(parent, thread_id)
+            .map_err(closing_is_absence)?;
         let open = match state.agent_graph_store() {
             Some(graph) => graph
                 .has_thread_spawn_child(
@@ -1657,19 +1821,18 @@ impl AgentControl {
                 "retained agent `{path}` binding changed during recovery"
             )));
         }
-        self.state.restore_cold_agent(
-            AgentMetadata {
+        recovery
+            .restore(AgentMetadata {
                 agent_id: Some(thread_id),
                 agent_path: Some(path),
                 agent_nickname: stored.agent_nickname,
                 agent_role: stored.agent_role,
                 last_task_message: None,
-            },
-            parent,
-        )?;
+            })
+            .map_err(closing_is_absence)?;
         // Its identity, lineage and open edge are proven: any earlier
         // unavailable record for this child no longer holds.
-        self.task_coordinator().record_unavailable_descendant(thread_id, false);
+        self.resolve_cold_descendant(thread_id);
         Ok(())
     }
 
@@ -1726,30 +1889,81 @@ impl AgentControl {
             })
             .transpose()?;
 
-        // Retry only when a previous cold traversal left an unresolved edge.
-        // Existing identities are traversed without re-registering them.
-        if !self.task_coordinator().unavailable_descendants().is_empty()
-            && let Err(error) = self
-                .restore_cold_descendants_inner(ThreadId::from(self.session_id), true)
-                .await
+        let root_id = self
+            .state
+            .agent_id_for_path(&AgentPath::root())
+            .unwrap_or_else(|| ThreadId::from(self.session_id));
+        if let Err(error) = self
+            .restore_cold_descendants_inner(root_id, true, resolved_prefix.as_ref())
+            .await
         {
             tracing::warn!(%error, "could not recover an unavailable descendant");
         }
 
-        // Hydrate identities only. No child runtime, bootstrap input or model call is started.
+        // Hydrate identities only. Known agents bypass both the binding
+        // rehydration and its per-thread linear registry search.
+        let known_ids = self
+            .state
+            .live_agents()
+            .into_iter()
+            .filter_map(|metadata| metadata.agent_id)
+            .collect::<HashSet<_>>();
         let mut bindings = self.task_coordinator().bindings_for_recovery();
         bindings.sort_by(|left, right| left.agent_path.cmp(&right.agent_path));
+        let mut candidates = Vec::new();
         for binding in bindings {
-            // An unstarted launch has no thread yet; its in-flight spawn owns the path.
-            if binding.thread_id.is_none() {
+            let Some(raw_id) = binding.thread_id.as_deref() else {
+                // An unstarted launch has no thread yet.
                 continue;
-            }
+            };
             let path = AgentPath::try_from(binding.agent_path.as_str())
                 .map_err(CodexErr::InvalidRequest)?;
             if resolved_prefix
                 .as_ref()
                 .is_some_and(|prefix| !agent_matches_prefix(Some(&path), prefix))
             {
+                continue;
+            }
+            let id = ThreadId::from_string(raw_id).map_err(|_| {
+                CodexErr::InvalidRequest(format!("retained agent `{path}` has no valid thread id"))
+            })?;
+            if !known_ids.contains(&id) {
+                candidates.push((id, path, binding));
+            }
+        }
+        // Closed task bindings remain addressable through task lookup. A
+        // retained edge outside the Open traversal is not a listing candidate.
+        // Gaps and live-only ancestors can hide edges from both traversals;
+        // those bindings still get their exact membership check.
+        let closed_ids = if !candidates.is_empty()
+            && let Some(graph) = state.agent_graph_store()
+        {
+            let branch_root = resolved_prefix
+                .as_ref()
+                .and_then(|prefix| self.state.agent_id_for_path(prefix))
+                .unwrap_or(root_id);
+            let retained = graph
+                .list_thread_spawn_descendants(branch_root, None)
+                .await
+                .map_err(|error| CodexErr::Fatal(error.to_string()))?;
+            let open = graph
+                .list_thread_spawn_descendants(
+                    branch_root,
+                    Some(codex_agent_graph_store::ThreadSpawnEdgeStatus::Open),
+                )
+                .await
+                .map_err(|error| CodexErr::Fatal(error.to_string()))?
+                .into_iter()
+                .collect::<HashSet<_>>();
+            retained
+                .into_iter()
+                .filter(|id| !open.contains(id))
+                .collect::<HashSet<_>>()
+        } else {
+            HashSet::new()
+        };
+        for (id, path, binding) in candidates {
+            if closed_ids.contains(&id) {
                 continue;
             }
             match self.rehydrate_binding(binding).await {
@@ -1809,18 +2023,12 @@ impl AgentControl {
             let runtime_loaded = runtime.is_some();
             let status = if let Some(thread) = runtime {
                 thread.agent_status().await
-            } else if let Some(binding) = metadata.agent_path.as_ref()
-                .and_then(|path| self.task_coordinator().binding_for_agent_path(path))
-                .filter(|binding| binding.thread_id.as_deref() == Some(thread_id.to_string().as_str()))
+            } else if let Some(path) = metadata.agent_path.as_ref()
+                && let Some(task) = self.cold_agent_task(path, thread_id).await
             {
-                match self.task_coordinator().get_agent_task(binding.assignment_id, Some(0)).await {
-                    Ok(task) if task.current_attempt.attempt_id == binding.attempt_id => {
-                        let status = agent_status_from_task(&task, None).unwrap_or(AgentStatus::NotFound);
-                        task_snapshots.insert(binding.assignment_id, task);
-                        status
-                    }
-                    _ => AgentStatus::NotFound,
-                }
+                let status = cold_agent_status_from_task(&task).unwrap_or(AgentStatus::NotFound);
+                task_snapshots.insert(task.assignment.assignment_id, task);
+                status
             } else {
                 AgentStatus::NotFound
             };
@@ -1886,30 +2094,31 @@ impl AgentControl {
                 Some(state) => state.get_thread(child_thread_id).await.ok(),
                 None => None,
             };
-            let usage_threads = match state.as_ref() {
-                Some(state) => state
-                    .loaded_agent_subtree_snapshot(
-                        child_thread_id,
-                        control.state.known_spawn_edges(),
-                    )
-                    .await
-                    .unwrap_or_else(|error| {
-                        warn!(%child_thread_id, %error, "failed to retain delegation usage owners");
-                        HashMap::new()
-                    }),
-                None => HashMap::new(),
-            };
-            // Keep accounting owned by this watcher while publishing the result
-            // independently. Both branches finish before the watcher retires.
-            let accounting_state = state.clone();
-            let accounting_barrier = child_thread
+            // Publication can trigger teardown. Only the local owner capture
+            // must happen before delivery; durable graph and usage reads can
+            // proceed independently. Start preparing the report in parallel
+            // even when the local thread-map snapshot is waiting for its lock.
+            let (owners_captured, wait_for_owners) = tokio::sync::oneshot::channel();
+            let (metrics_task, metrics_snapshot) = tokio::sync::oneshot::channel();
+            let _terminal_owner = child_thread
                 .as_ref()
                 .map(|thread| thread.codex.session.terminal_tasks.token());
+            let accounting_state = state.clone();
             let accounting = async {
-                // Publication can also release the manager's last external
-                // owner. Keep graph services alive through metrics emission.
-                let _state_owner = accounting_state;
-                let _terminal_owner = accounting_barrier;
+                let usage_threads = match accounting_state.as_ref() {
+                    Some(state) => state
+                        .loaded_agent_subtree_snapshot(
+                            child_thread_id,
+                            control.state.known_spawn_edges(),
+                        )
+                        .await
+                        .unwrap_or_else(|error| {
+                            warn!(%child_thread_id, %error, "failed to retain delegation usage owners");
+                            HashMap::new()
+                        }),
+                    None => HashMap::new(),
+                };
+                let _ = owners_captured.send(());
                 // Record aggregate cost for this delegation while its subtree is still
                 // readable. Per-thread accounting alone would report the child's tokens
                 // without the descendants it spawned, making deep delegation look cheap.
@@ -1939,8 +2148,8 @@ impl AgentControl {
                     (child_agent_path.as_ref(), watched_binding.as_ref())
                 {
                     let task_coordinator = control.task_coordinator();
-                    let assignment_id = Some(binding.assignment_id);
-                    match task_coordinator
+                    let assignment_id = binding.assignment_id;
+                    let sealed = match task_coordinator
                         .seal_missing_receipt_for_attempt(
                             child_agent_path,
                             child_thread_id,
@@ -1949,59 +2158,52 @@ impl AgentControl {
                         )
                         .await
                     {
-                        Ok(Some(receipt)) => {
-                            if let Some(child_thread) = child_thread.as_ref() {
-                                let session_telemetry = child_thread.session_telemetry();
-                                task_coordinator
-                                    .maybe_emit_terminal_metrics(
-                                        receipt.assignment_id,
-                                        &session_telemetry,
-                                    )
-                                    .await;
-                            } else {
-                                warn!(
-                                    agent_path = %child_agent_path,
-                                    "could not emit missing-receipt typed-task metrics because the child thread was unavailable"
-                                );
-                            }
-                        }
-                        Ok(None) => {}
+                        Ok(Some(_)) => true,
+                        Ok(None) => false,
                         Err(error) => {
                             warn!(
                                 agent_path = %child_agent_path,
                                 %error,
                                 "failed to seal missing typed-agent receipt"
                             );
+                            false
                         }
-                    }
-                    if let Some(assignment_id) = assignment_id {
-                        match task_coordinator.get_agent_task(assignment_id, None).await {
-                            Ok(task) => {
-                                if watched_binding.as_ref().is_some_and(|binding| {
-                                    binding.attempt_id != task.current_attempt.attempt_id
-                                }) {
-                                    return;
-                                }
-                                protected_host_summary =
-                                    crate::agent::status::completion_diagnostics_from_task(&task);
-                                if let Some((durable_status, durable_handoff)) =
-                                    crate::agent::status::agent_status_and_handoff_from_task(
-                                        &task,
-                                        Some((binding.attempt_id, &status)),
-                                    )
-                                {
-                                    status = durable_status;
-                                    handoff = durable_handoff;
-                                }
+                    };
+                    match task_coordinator.get_agent_task(assignment_id, Some(0)).await {
+                        Ok(task) => {
+                            if binding.attempt_id != task.current_attempt.attempt_id {
+                                return;
                             }
-                            Err(error) => warn!(
+                            protected_host_summary =
+                                crate::agent::status::completion_diagnostics_from_task(&task);
+                            if let Some((durable_status, durable_handoff)) =
+                                crate::agent::status::agent_status_and_handoff_from_task(
+                                    &task,
+                                    Some((binding.attempt_id, &status)),
+                                )
+                            {
+                                status = durable_status;
+                                handoff = durable_handoff;
+                            }
+                            if sealed {
+                                let _ = metrics_task.send((assignment_id, Some(task)));
+                            }
+                        }
+                        Err(error) => {
+                            warn!(
                                 %assignment_id,
                                 %error,
                                 "failed to load durable typed-agent outcome for completion watcher"
-                            ),
+                            );
+                            if sealed {
+                                let _ = metrics_task.send((assignment_id, None));
+                            }
                         }
                     }
                 }
+                // Do not let this notification drop the graph's last loaded
+                // usage owners before the accounting branch has cloned them.
+                let _ = wait_for_owners.await;
 
                 let Some(state) = state else {
                     return;
@@ -2079,7 +2281,25 @@ impl AgentControl {
                     .inject_user_message_without_turn(message)
                     .await;
             };
-            tokio::join!(notification, accounting);
+            let task_metrics = async {
+                let Ok((assignment_id, task)) = metrics_snapshot.await else {
+                    return;
+                };
+                let Some(child_thread) = child_thread.as_ref() else {
+                    warn!(%assignment_id, "could not emit missing-receipt typed-task metrics because the child thread was unavailable");
+                    return;
+                };
+                let coordinator = control.task_coordinator();
+                let telemetry = child_thread.session_telemetry();
+                if let Some(task) = task {
+                    coordinator.emit_terminal_metrics_from_snapshot(&task, &telemetry);
+                } else {
+                    // Delivery had no usable snapshot. Preserve metrics retry
+                    // without adding another store read to report publication.
+                    coordinator.maybe_emit_terminal_metrics(assignment_id, &telemetry).await;
+                }
+            };
+            tokio::join!(notification, accounting, task_metrics);
         }))
     }
 
@@ -2302,6 +2522,10 @@ fn typed_actor_heartbeat(status: &AgentStatus) -> TypedActorHeartbeat {
         | AgentStatus::Errored(_) => TypedActorHeartbeat::Idle,
         AgentStatus::Shutdown | AgentStatus::NotFound => TypedActorHeartbeat::Stop,
     }
+}
+
+fn paths_overlap(left: &AgentPath, right: &AgentPath) -> bool {
+    agent_matches_prefix(Some(left), right) || agent_matches_prefix(Some(right), left)
 }
 
 fn agent_matches_prefix(agent_path: Option<&AgentPath>, prefix: &AgentPath) -> bool {

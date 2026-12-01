@@ -13,6 +13,9 @@ import subprocess
 from pathlib import Path
 from pathlib import PureWindowsPath
 
+from scripts.common.process_owner import CleanupFailed
+from scripts.common.process_owner import run_owned
+
 from .targets import REPO_ROOT
 from .targets import HOST_RELEASE_TARGETS
 from .targets import normalize_machine
@@ -424,21 +427,27 @@ def validate_pe_targets(
             )
 
 
+def host_can_probe_entrypoint_version(spec: TargetSpec) -> bool:
+    return (
+        os.name == "nt"
+        and HOST_RELEASE_TARGETS.get(normalize_machine(platform.machine())) == spec.target
+    )
+
+
 def validate_host_entrypoint_version(
     entrypoint: Path, spec: TargetSpec, expected_version: str
 ) -> None:
-    host_target = HOST_RELEASE_TARGETS.get(normalize_machine(platform.machine()))
-    if os.name != "nt" or host_target != spec.target or pe_machine(entrypoint) is None:
+    if not host_can_probe_entrypoint_version(spec) or pe_machine(entrypoint) is None:
         return
     try:
-        completed = subprocess.run(
+        completed = run_owned(
             [entrypoint, "--version"],
             check=True,
             capture_output=True,
             text=True,
             timeout=15,
         )
-    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+    except (OSError, subprocess.SubprocessError, CleanupFailed) as error:
         raise RuntimeError(
             f"Packaged entrypoint failed --version: {entrypoint}"
         ) from error

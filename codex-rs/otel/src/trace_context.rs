@@ -133,10 +133,13 @@ pub(crate) fn context_from_trace_headers(
     traceparent: Option<&str>,
     tracestate: Option<&str>,
 ) -> Option<Context> {
-    let traceparent = traceparent?;
+    let traceparent = traceparent?.trim_matches([' ', '\t']);
+    if !is_w3c_traceparent(traceparent) {
+        return None;
+    }
     let mut headers = HashMap::new();
     headers.insert("traceparent".to_string(), traceparent.to_string());
-    if let Some(tracestate) = tracestate {
+    if let Some(tracestate) = tracestate.filter(|value| is_w3c_tracestate(value)) {
         headers.insert("tracestate".to_string(), tracestate.to_string());
     }
 
@@ -145,6 +148,45 @@ pub(crate) fn context_from_trace_headers(
         return None;
     }
     Some(context)
+}
+
+fn is_w3c_traceparent(header: &str) -> bool {
+    // The SDK checks ID values but its hexadecimal parsers also accept short
+    // fields. Enforce the fixed W3C prefix before asking it to extract context.
+    let mut fields = header.splitn(5, '-');
+    let valid_hex = |field: &str, width: usize| {
+        field.len() == width && field.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    let Some(version) = fields.next().filter(|field| valid_hex(field, 2) && *field != "ff")
+    else {
+        return false;
+    };
+    if ![32, 16, 2]
+        .into_iter()
+        .all(|width| fields.next().is_some_and(|field| valid_hex(field, width)))
+    {
+        return false;
+    }
+    // Version 00 ends after the flags. Later versions may carry extension data.
+    match fields.next() {
+        None => true,
+        Some(extension) => version != "00" && !extension.is_empty(),
+    }
+}
+
+fn is_w3c_tracestate(header: &str) -> bool {
+    let mut seen = BTreeSet::new();
+    // Match the extractor's bounded prefix. Check the original member before
+    // extraction can normalize a malformed value (for example, "key==value").
+    header.split_terminator(',').take(32).all(|member| {
+        let member = member.trim_matches([' ', '\t']);
+        member.is_empty()
+            || member.split_once('=').is_some_and(|(key, value)| {
+                is_tracestate_member_key(key)
+                    && is_header_safe_tracestate_member_value(value)
+                    && seen.insert(key)
+            })
+    })
 }
 
 fn load_traceparent_context() -> Option<Context> {

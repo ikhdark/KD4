@@ -28,6 +28,7 @@ struct ClientSegmentAssembly {
     raw: Vec<u8>,
     next_segment_id: usize,
     last_chunk_seen_at: Instant,
+    replaces_incomplete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,13 +43,20 @@ pub(super) struct ClientSegmentReassembler {
     assemblies: HashMap<(ClientId, StreamId), ClientSegmentAssembly>,
     // A socket can end after its last chunk but before application admission.
     // Retain completion custody across reconnect until the receive frontier commits.
-    completed: HashMap<(ClientId, StreamId, u64), Arc<Vec<u8>>>,
+    completed: HashMap<(ClientId, StreamId, u64), CompletedClientSegment>,
     reserved_bytes: usize,
+}
+
+#[derive(Clone)]
+pub(super) struct CompletedClientSegment {
+    pub(super) raw: Arc<Vec<u8>>,
+    pub(super) initialize_cursor: Option<Arc<str>>,
+    pub(super) replaces_incomplete: bool,
 }
 
 pub(super) enum ClientSegmentObservation {
     Forward(Box<ClientEnvelope>),
-    Reassembled(Box<ClientEnvelope>, Arc<Vec<u8>>),
+    Reassembled(Box<ClientEnvelope>, CompletedClientSegment),
     Pending,
     RestartRequired(Box<ClientEnvelope>),
     Dropped,
@@ -56,7 +64,6 @@ pub(super) enum ClientSegmentObservation {
 
 impl ClientSegmentReassembler {
     pub(super) fn observe(&mut self, envelope: ClientEnvelope) -> ClientSegmentObservation {
-        self.expire_assemblies();
         let ClientEvent::ClientMessageChunk {
             segment_id,
             segment_count,
@@ -126,13 +133,17 @@ impl ClientSegmentReassembler {
                 reason,
                 "dropping invalid segmented remote-control client envelope"
             );
-            self.remove_assembly(&envelope.client_id, &stream_id);
+            // An invalid envelope does not forfeit a previously accepted prefix.
             return ClientSegmentObservation::Dropped;
         }
 
         let now = Instant::now();
         let key = (envelope.client_id.clone(), stream_id.clone());
-        if segment_id == 0 && self.assemblies.get(&key).is_some_and(|assembly| assembly.metadata != metadata) {
+        let replaces_incomplete = segment_id == 0
+            && self.assemblies.get(&key).is_some_and(|assembly| assembly.metadata != metadata);
+        if replaces_incomplete {
+            // A segmented initialize can intentionally reset the generation.
+            // Its completed body must prove that before it advances ingress.
             self.remove_assembly(&envelope.client_id, &stream_id);
         }
         if !self.assemblies.contains_key(&key) {
@@ -140,13 +151,13 @@ impl ClientSegmentReassembler {
                 return ClientSegmentObservation::RestartRequired(Box::new(envelope));
             }
             if message_size_bytes
-                    > REMOTE_CONTROL_SEGMENT_ASSEMBLY_MAX_BYTES.saturating_sub(self.reserved_bytes)
+                > REMOTE_CONTROL_SEGMENT_ASSEMBLY_MAX_BYTES.saturating_sub(self.reserved_bytes)
+                || self.assemblies.len() + self.completed.len()
+                    >= REMOTE_CONTROL_SEGMENT_ASSEMBLY_MAX_COUNT
             {
-                return ClientSegmentObservation::Dropped;
-            }
-            self.evict_assemblies_if_full();
-            if self.assemblies.len() + self.completed.len() >= REMOTE_CONTROL_SEGMENT_ASSEMBLY_MAX_COUNT {
-                return ClientSegmentObservation::Dropped;
+                // Never evict another stream's live prefix to admit this one.
+                // The reader can restart from the committed relay frontier.
+                return ClientSegmentObservation::RestartRequired(Box::new(envelope));
             }
             // Reserve the declared final size, not just the currently decoded
             // prefix. Independent streams share the existing aggregate ceiling.
@@ -158,6 +169,7 @@ impl ClientSegmentReassembler {
                     raw: Vec::new(),
                     next_segment_id: 0,
                     last_chunk_seen_at: now,
+                    replaces_incomplete,
                 },
             );
         }
@@ -176,15 +188,15 @@ impl ClientSegmentReassembler {
                     client_id = envelope.client_id.0.as_str(),
                     "resetting segmented remote-control client envelope after metadata mismatch"
                 );
-                AssemblyUpdate::Drop
+                AssemblyUpdate::Restart
             } else if segment_id < assembly.next_segment_id {
                 AssemblyUpdate::Pending
             } else if segment_id != assembly.next_segment_id {
                 warn!(
                     client_id = envelope.client_id.0.as_str(),
-                    "dropping out-of-order segmented remote-control client envelope"
+                    "restarting after a missing remote-control client segment"
                 );
-                AssemblyUpdate::Drop
+                AssemblyUpdate::Restart
             } else {
                 assembly.last_chunk_seen_at = now;
                 let chunk_start = assembly.raw.len();
@@ -208,9 +220,17 @@ impl ClientSegmentReassembler {
                                 client_id = envelope.client_id.0.as_str(),
                                 "dropping reassembled remote-control client envelope with mismatched size"
                             );
-                            AssemblyUpdate::Drop
+                            if assembly.replaces_incomplete {
+                                AssemblyUpdate::Restart
+                            } else {
+                                AssemblyUpdate::Drop
+                            }
                         } else {
-                            AssemblyUpdate::Complete(Arc::new(std::mem::take(&mut assembly.raw)))
+                            AssemblyUpdate::Complete(CompletedClientSegment {
+                                raw: Arc::new(std::mem::take(&mut assembly.raw)),
+                                initialize_cursor: envelope.cursor.as_deref().map(Arc::from),
+                                replaces_incomplete: assembly.replaces_incomplete,
+                            })
                         }
                     }
                     Err(DecodeSliceError::OutputSliceTooSmall) => {
@@ -218,14 +238,16 @@ impl ClientSegmentReassembler {
                             client_id = envelope.client_id.0.as_str(),
                             "dropping segmented remote-control client envelope after size overflow"
                         );
-                        AssemblyUpdate::Drop
+                        assembly.raw.truncate(chunk_start);
+                        AssemblyUpdate::Ignore
                     }
                     Err(err) => {
                         warn!(
                             client_id = envelope.client_id.0.as_str(),
                             "dropping segmented remote-control client envelope with invalid base64: {err}"
                         );
-                        AssemblyUpdate::Drop
+                        assembly.raw.truncate(chunk_start);
+                        AssemblyUpdate::Ignore
                     }
                 }
             }
@@ -234,6 +256,7 @@ impl ClientSegmentReassembler {
         match result {
             AssemblyUpdate::Pending => ClientSegmentObservation::Pending,
             AssemblyUpdate::Ignore => ClientSegmentObservation::Dropped,
+            AssemblyUpdate::Restart => ClientSegmentObservation::RestartRequired(Box::new(envelope)),
             AssemblyUpdate::Drop => {
                 self.remove_assembly(&envelope.client_id, &stream_id);
                 ClientSegmentObservation::Dropped
@@ -247,22 +270,34 @@ impl ClientSegmentReassembler {
         }
     }
 
-    pub(super) fn expire_assemblies(&mut self) {
+    pub(super) fn has_incomplete(&self) -> bool {
+        !self.assemblies.is_empty()
+    }
+
+    pub(super) fn stream_has_incomplete(&self, client: &ClientId, stream: Option<&StreamId>) -> bool {
+        match stream {
+            Some(stream) => self.assemblies.contains_key(&(client.clone(), stream.clone())),
+            // A streamless legacy envelope may address this client's assigned stream.
+            None => self.assemblies.keys().any(|(assembling_client, _)| client == assembling_client),
+        }
+    }
+
+    pub(super) fn has_expired_assembly(&self) -> bool {
         let now = Instant::now();
-        self.assemblies.retain(|_, assembly| {
-            if now.duration_since(assembly.last_chunk_seen_at)
-                < REMOTE_CONTROL_SEGMENT_ASSEMBLY_TIMEOUT
-            {
-                return true;
-            }
+        self.assemblies.values().any(|assembly| {
+            now.duration_since(assembly.last_chunk_seen_at) >= REMOTE_CONTROL_SEGMENT_ASSEMBLY_TIMEOUT
+        })
+    }
+
+    pub(super) fn restart_incomplete(&mut self) {
+        for (_, assembly) in self.assemblies.drain() {
             self.reserved_bytes -= assembly.metadata.message_size_bytes;
-            false
-        });
+        }
     }
 
     pub(super) fn commit_completed(&mut self, client_id: &ClientId, stream_id: &StreamId, seq_id: u64) {
-        if let Some(raw) = self.completed.remove(&(client_id.clone(), stream_id.clone(), seq_id)) {
-            self.reserved_bytes -= raw.len();
+        if let Some(completed) = self.completed.remove(&(client_id.clone(), stream_id.clone(), seq_id)) {
+            self.reserved_bytes -= completed.raw.len();
         }
     }
 
@@ -272,9 +307,9 @@ impl ClientSegmentReassembler {
 
     pub(super) fn invalidate_stream(&mut self, client_id: &ClientId, stream_id: &StreamId) {
         self.remove_assembly(client_id, stream_id);
-        self.completed.retain(|(client, stream, _), raw| {
+        self.completed.retain(|(client, stream, _), completed| {
             if client == client_id && stream == stream_id {
-                self.reserved_bytes -= raw.len();
+                self.reserved_bytes -= completed.raw.len();
                 false
             } else { true }
         });
@@ -304,26 +339,14 @@ impl ClientSegmentReassembler {
         }
     }
 
-    fn evict_assemblies_if_full(&mut self) {
-        while self.assemblies.len() + self.completed.len() >= REMOTE_CONTROL_SEGMENT_ASSEMBLY_MAX_COUNT {
-            let Some((client_id, stream_id)) = self
-                .assemblies
-                .iter()
-                .min_by_key(|(_, assembly)| assembly.last_chunk_seen_at)
-                .map(|(client_id, _)| client_id.clone())
-            else {
-                return;
-            };
-            self.remove_assembly(&client_id, &stream_id);
-        }
-    }
 }
 
 enum AssemblyUpdate {
     Pending,
     Ignore,
+    Restart,
     Drop,
-    Complete(Arc<Vec<u8>>),
+    Complete(CompletedClientSegment),
 }
 
 impl ClientSegmentMetadata {
@@ -375,98 +398,155 @@ pub fn remote_control_response_size_error(
         })
 }
 
-pub(super) fn encode_server_payloads_for_transport(
-    envelope: ServerEnvelope,
-) -> io::Result<Vec<EncodedServerPayload>> {
-    encode_server_envelope_with(envelope, |envelope, payload| EncodedServerPayload {
-        segment_id: envelope.event.segment_id(),
-        client_id: envelope.client_id,
-        stream_id: envelope.stream_id,
-        seq_id: envelope.seq_id,
-        payload,
-    })
+pub(super) struct PreparedServerMessage {
+    pub(super) len: usize,
+    pub(super) bytes: Option<Vec<u8>>,
 }
 
-fn encode_server_envelope_with<T>(
-    envelope: ServerEnvelope,
-    mut encoded: impl FnMut(ServerEnvelope, String) -> T,
-) -> io::Result<Vec<T>> {
-    struct LimitedEnvelope {
-        bytes: Vec<u8>,
-        limit: usize,
-    }
-    impl io::Write for LimitedEnvelope {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidData,
-                    "remote-control server envelope exceeds reassembled size limit",
-                ));
-            }
-            self.bytes.extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
+// Route and frame metadata (including the largest u64 sequence) can never
+// exceed this upper bound. JSON escaping expands each input byte by at most six.
+pub(super) fn server_routing_bytes(client: &ClientId, stream: &StreamId) -> usize {
+    client.0.len().saturating_add(stream.0.len()).saturating_mul(6).saturating_add(256)
+}
 
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let payload = if matches!(envelope.event, ServerEvent::ServerMessage { .. }) {
-        // JSON string escaping expands each input byte by at most six. The
-        // fixed envelope keys, quotes, tag and u64 sequence fit in 256 bytes.
-        // This conservative outer bound avoids serializing routing twice; the
-        // exact raw-message ceiling is still enforced below before publication.
-        let routing_bytes = envelope
-            .client_id
-            .0
-            .len()
-            .saturating_add(envelope.stream_id.0.len())
-            .saturating_mul(6)
-            .saturating_add(256);
-        let mut writer = LimitedEnvelope {
-            bytes: Vec::new(),
-            limit: REMOTE_CONTROL_REASSEMBLED_MAX_BYTES.saturating_add(routing_bytes),
-        };
-        serde_json::to_writer(&mut writer, &envelope)
-            .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
-        String::from_utf8(writer.bytes).map_err(io::Error::other)?
-    } else {
-        serde_json::to_string(&envelope).map_err(io::Error::other)?
-    };
-    if !matches!(envelope.event, ServerEvent::ServerMessage { .. })
-        || payload.len() <= REMOTE_CONTROL_SEGMENT_MAX_BYTES
+pub(super) fn server_message_replay_segments(
+    message_bytes: usize,
+    client: &ClientId,
+    stream: &StreamId,
+) -> usize {
+    if message_bytes.saturating_add(server_routing_bytes(client, stream))
+        <= REMOTE_CONTROL_SEGMENT_MAX_BYTES
     {
-        return Ok(vec![encoded(envelope, payload)]);
+        return 1;
     }
+    if message_bytes > REMOTE_CONTROL_REASSEMBLED_MAX_BYTES {
+        return REMOTE_CONTROL_SEGMENT_COUNT_MAX;
+    }
+    // A shorter actual sequence can only make a candidate fit earlier. If
+    // worst-case routing fails, retain the old conservative reservation;
+    // a shorter actual sequence may still allow encoding.
+    let routing = ServerEnvelope {
+        event: ServerEvent::Pong { status: super::protocol::PongStatus::Unknown },
+        client_id: client.clone(),
+        stream_id: stream.clone(),
+        seq_id: u64::MAX,
+    };
+    segmented_layout(&routing, message_bytes)
+        .map_or(REMOTE_CONTROL_SEGMENT_COUNT_MAX, |(_, count)| count)
+}
 
-    #[derive(serde::Deserialize)]
-    struct SerializedMessage<'a> {
-        #[serde(borrow)]
-        message: &'a serde_json::value::RawValue,
-    }
-    // Borrow the inner JSON already serialized above, rather than serializing
-    // the original application message a second time.
-    let serialized: SerializedMessage<'_> = serde_json::from_str(&payload).map_err(io::Error::other)?;
-    let raw = serialized.message.get().as_bytes();
-    let message_size_bytes = raw.len();
-    if message_size_bytes > REMOTE_CONTROL_REASSEMBLED_MAX_BYTES {
+pub(super) fn encode_server_payloads_for_transport(
+    envelope: ServerEnvelope,
+    prepared: Option<PreparedServerMessage>,
+    mut emit: impl FnMut(EncodedServerPayload, usize) -> io::Result<()>,
+) -> io::Result<()> {
+    let payload = |payload, segment_id| EncodedServerPayload {
+        segment_id,
+        client_id: envelope.client_id.clone(),
+        stream_id: envelope.stream_id.clone(),
+        seq_id: envelope.seq_id,
+        payload,
+    };
+    let ServerEvent::ServerMessage { message } = &envelope.event else {
+        return emit(
+            payload(
+                serde_json::to_string(&envelope).map_err(io::Error::other)?,
+                envelope.event.segment_id(),
+            ),
+            1,
+        );
+    };
+    let Some(PreparedServerMessage { len, bytes }) = prepared else {
+        return Err(io::Error::new(ErrorKind::InvalidData, "missing remote-control server message length"));
+    };
+    if len > REMOTE_CONTROL_REASSEMBLED_MAX_BYTES {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             "remote-control server envelope exceeds reassembled size limit",
         ));
     }
+    let raw = match bytes {
+        Some(bytes) => bytes,
+        None => {
+            struct ExactMessage {
+                bytes: Vec<u8>,
+                limit: usize,
+            }
+            impl io::Write for ExactMessage {
+                fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                    if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
+                        return Err(io::Error::new(ErrorKind::InvalidData, "remote-control message exceeded its prepared length"));
+                    }
+                    self.bytes.extend_from_slice(bytes);
+                    Ok(bytes.len())
+                }
 
-    // Measure escaped routing metadata once. Base64 is ASCII without JSON
-    // escapes, so every candidate size is exact arithmetic, without allocations.
-    let metadata_len = serde_json::to_vec(&build_chunk_envelope(&envelope, 0, 1, message_size_bytes, &[])?)
+                fn flush(&mut self) -> io::Result<()> {
+                    Ok(())
+                }
+            }
+            let mut raw = ExactMessage { bytes: Vec::with_capacity(len), limit: len };
+            serde_json::to_writer(&mut raw, message)
+                .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+            raw.bytes
+        }
+    };
+    if raw.len() != len {
+        return Err(io::Error::new(ErrorKind::InvalidData, "remote-control message did not match its prepared length"));
+    }
+
+    // Keep the ServerEnvelope wire representation. Serialize the routing
+    // fields with serde, and embed the validated inner JSON without re-encoding.
+    const PREFIX: &str = "{\"type\":\"server_message\",\"message\":";
+    #[derive(serde::Serialize)]
+    struct Routing<'a> {
+        client_id: &'a ClientId,
+        stream_id: &'a StreamId,
+        seq_id: u64,
+    }
+    // Even an empty routing object cannot fit once the body alone exceeds the
+    // frame limit, so don't allocate a full outer envelope for large messages.
+    if len <= REMOTE_CONTROL_SEGMENT_MAX_BYTES {
+        let routing = serde_json::to_string(&Routing {
+            client_id: &envelope.client_id,
+            stream_id: &envelope.stream_id,
+            seq_id: envelope.seq_id,
+        }).map_err(io::Error::other)?;
+        let wire_len = PREFIX.len().saturating_add(len).saturating_add(routing.len());
+        if wire_len <= REMOTE_CONTROL_SEGMENT_MAX_BYTES {
+            let raw = std::str::from_utf8(&raw).map_err(io::Error::other)?;
+            let mut wire = String::with_capacity(wire_len);
+            wire.push_str(PREFIX);
+            wire.push_str(raw);
+            wire.push(',');
+            wire.push_str(&routing[1..]);
+            return emit(payload(wire, None), 1);
+        }
+    }
+
+    // Validate the exact wire-size layout before publishing the first chunk.
+    // Once validated, each chunk can enter bounded replay custody independently.
+    let (chunk_size, segment_count) = segmented_layout(&envelope, len)?;
+    for (segment_id, chunk) in raw.chunks(chunk_size).enumerate() {
+        let chunk = build_chunk_envelope(&envelope, segment_id, segment_count, len, chunk)?;
+        let wire = serde_json::to_string(&chunk).map_err(io::Error::other)?;
+        emit(payload(wire, Some(segment_id)), segment_count)?;
+    }
+    Ok(())
+}
+
+fn segmented_layout(envelope: &ServerEnvelope, message_size_bytes: usize) -> io::Result<(usize, usize)> {
+    // Base64 is ASCII without JSON escapes. Measure routing once and
+    // check candidate sizes with exact arithmetic before writing frames.
+    let metadata_len = serde_json::to_vec(&build_chunk_envelope(envelope, 0, 1, message_size_bytes, &[])?)
         .map_err(io::Error::other)?.len() - 2;
     let chunk_len = |id: usize, count: usize, bytes: usize| {
         metadata_len + decimal_len(id) + decimal_len(count) + bytes.div_ceil(3) * 4
     };
     let minimal_segment_count =
         usize::min(message_size_bytes.max(1), REMOTE_CONTROL_SEGMENT_COUNT_MAX);
-    if chunk_len(0, minimal_segment_count, usize::min(raw.len(), 1))
-        > REMOTE_CONTROL_SEGMENT_MAX_BYTES
+    if message_size_bytes == 0
+        || chunk_len(0, minimal_segment_count, 1) > REMOTE_CONTROL_SEGMENT_MAX_BYTES
     {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
@@ -483,7 +563,7 @@ fn encode_server_envelope_with<T>(
         segment_count = message_size_bytes.div_ceil(chunk_size);
         // All non-final chunks have equal base64 length. Only the decimal
         // segment id changes their wire size, so check the largest full-chunk
-        // id and the possibly shorter final chunk before allocating the batch.
+        // id and the possibly shorter final chunk before allocating a frame.
         let last_id = segment_count - 1;
         if segment_count > REMOTE_CONTROL_SEGMENT_COUNT_MAX {
             return Err(io::Error::new(ErrorKind::InvalidData, "remote-control segment count exceeds maximum"));
@@ -491,24 +571,10 @@ fn encode_server_envelope_with<T>(
         let full_chunks_fit = segment_count == 1
             || chunk_len(last_id - 1, segment_count, chunk_size) <= REMOTE_CONTROL_SEGMENT_MAX_BYTES;
         if full_chunks_fit
-            && chunk_len(last_id, segment_count, raw.len() - last_id * chunk_size)
+            && chunk_len(last_id, segment_count, message_size_bytes - last_id * chunk_size)
                 <= REMOTE_CONTROL_SEGMENT_MAX_BYTES
         {
-            return raw
-                .chunks(chunk_size)
-                .enumerate()
-                .map(|(segment_id, chunk)| {
-                    let chunk = build_chunk_envelope(
-                        &envelope,
-                        segment_id,
-                        segment_count,
-                        message_size_bytes,
-                        chunk,
-                    )?;
-                    let payload = serde_json::to_string(&chunk).map_err(io::Error::other)?;
-                    Ok(encoded(chunk, payload))
-                })
-                .collect();
+            return Ok((chunk_size, segment_count));
         }
         if chunk_size == 1 {
             return Err(io::Error::new(

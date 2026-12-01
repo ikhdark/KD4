@@ -91,6 +91,7 @@ use updates::updates_check;
 
 const OPENAI_BETA_HEADER: &str = "OpenAI-Beta";
 const WEBSOCKET_IMMEDIATE_CLOSE_GRACE: Duration = Duration::from_millis(250);
+const WEBSOCKET_PROBE_REJECTION_DETAIL: &str = "provider error envelope received (payload redacted)";
 const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 const SLOW_CHECK_PROGRESS_THRESHOLD: Duration = Duration::from_secs(2);
 const SLOW_CHECK_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
@@ -2614,6 +2615,9 @@ async fn websocket_reachability_check(
                 "server model present: {}",
                 probe.server_model_present
             ));
+            if probe.rejection_observed {
+                details.push(WEBSOCKET_PROBE_REJECTION_DETAIL.to_string());
+            }
             if let Some(close) = probe.immediate_close {
                 details.push(format!(
                     "immediate close code: {}",
@@ -2638,6 +2642,18 @@ async fn websocket_reachability_check(
                     "Check proxy, VPN, firewall, DNS, custom CA, and WebSocket policy support.",
                 );
             }
+            if probe.rejection_observed {
+                return DoctorCheck::new(
+                    "network.websocket_reachability",
+                    "websocket",
+                    CheckStatus::Warning,
+                    "Responses WebSocket provider reported an error after handshake",
+                )
+                .details(details)
+                .remediation(
+                    "Check the configured provider and account policy for Responses WebSocket support.",
+                );
+            }
             DoctorCheck::new(
                 "network.websocket_reachability",
                 "websocket",
@@ -2651,6 +2667,9 @@ async fn websocket_reachability_check(
                 details.push(format!("handshake result: HTTP {status}"));
             }
             details.push(format!("handshake failure stage: {:?}", err.stage));
+            if err.rejection_observed {
+                details.push(WEBSOCKET_PROBE_REJECTION_DETAIL.to_string());
+            }
             websocket_probe_warning(
                 "Responses WebSocket failed; HTTPS fallback may still work",
                 details,

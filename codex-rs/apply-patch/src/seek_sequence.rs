@@ -140,84 +140,101 @@ fn tier_matches(
     strictness: &str,
     limit: usize,
 ) -> Vec<usize> {
+    match strictness {
+        "trailing-whitespace" => {
+            let pattern = pattern.iter().map(|line| line.trim_end()).collect::<Vec<_>>();
+            bounded_matches(lines, &pattern, search_start, last_start, limit, |line, expected| {
+                line.trim_end() == *expected
+            })
+        }
+        "whitespace" => {
+            let pattern = pattern.iter().map(|line| line.trim()).collect::<Vec<_>>();
+            bounded_matches(lines, &pattern, search_start, last_start, limit, |line, expected| {
+                line.trim() == *expected
+            })
+        }
+        "Unicode-normalized" => {
+            let pattern = pattern
+                .iter()
+                .map(|line| normalise(line).collect::<String>())
+                .collect::<Vec<_>>();
+            bounded_matches(lines, &pattern, search_start, last_start, limit, |line, expected| {
+                normalise(line).eq(expected.chars())
+            })
+        }
+        _ => bounded_matches(lines, pattern, search_start, last_start, limit, |line, expected| {
+            line == expected.as_str()
+        }),
+    }
+}
+
+fn bounded_matches<P: Eq>(
+    lines: &[String],
+    pattern: &[P],
+    search_start: usize,
+    last_start: usize,
+    limit: usize,
+    equal: impl Fn(&str, &P) -> bool,
+) -> Vec<usize> {
     let mut found = Vec::new();
     let mut record = |index| {
         found.push(index);
         found.len() >= limit.max(1)
     };
-    match strictness {
-        "trailing-whitespace" | "whitespace" => {
-            // Borrow trimmed views once per tier instead of trimming each line
-            // pair again for every overlapping candidate.
-            let prepare: fn(&str) -> &str = if strictness == "whitespace" {
-                str::trim
-            } else {
-                str::trim_end
-            };
-            let prepared_lines = lines[search_start..]
+    // The direct pass is cheaper for short patterns and at EOF, and its
+    // overlapping comparisons are bounded when either dimension is small.
+    if pattern.len() <= 4 || last_start - search_start < 4 {
+        for index in search_start..=last_start {
+            if lines[index..index + pattern.len()]
                 .iter()
-                .map(|line| prepare(line))
-                .collect::<Vec<_>>();
-            let prepared_pattern = pattern.iter().map(|line| prepare(line)).collect::<Vec<_>>();
-            for index in search_start..=last_start {
-                let offset = index - search_start;
-                if prepared_lines[offset..offset + pattern.len()] == prepared_pattern[..]
-                    && record(index)
-                {
-                    break;
-                }
-            }
-        }
-        "Unicode-normalized" if !pattern.is_empty() => {
-            let normalized_pattern = pattern
-                .iter()
-                .map(|line| normalise(line).collect::<String>())
-                .collect::<Vec<_>>();
-            // Overlapping candidate windows share one left-to-right pass
-            // (Knuth-Morris-Pratt over normalized lines), so each source line
-            // is compared about once instead of once per window. Comparisons
-            // stay lazy and stop at the first differing character.
-            let mut fallback = vec![0; normalized_pattern.len()];
-            let mut length = 0;
-            for index in 1..normalized_pattern.len() {
-                while length > 0 && normalized_pattern[index] != normalized_pattern[length] {
-                    length = fallback[length - 1];
-                }
-                if normalized_pattern[index] == normalized_pattern[length] {
-                    length += 1;
-                }
-                fallback[index] = length;
-            }
-            let mut matched = 0;
-            for (offset, line) in lines[search_start..last_start + pattern.len()]
-                .iter()
-                .enumerate()
+                .zip(pattern)
+                .all(|(line, expected)| equal(line, expected))
+                && record(index)
             {
-                loop {
-                    if normalise(line).eq(normalized_pattern[matched].chars()) {
-                        matched += 1;
-                        break;
-                    }
-                    if matched == 0 {
-                        break;
-                    }
-                    matched = fallback[matched - 1];
-                }
-                if matched == pattern.len() {
-                    if record(search_start + offset + 1 - pattern.len()) {
-                        break;
-                    }
-                    matched = fallback[matched - 1];
-                }
+                break;
             }
         }
-        // Keep the exact pass allocation-free.
-        _ => {
-            for index in search_start..=last_start {
-                if lines[index..index + pattern.len()] == *pattern && record(index) {
-                    break;
-                }
+        return found;
+    }
+
+    // Knuth-Morris-Pratt over the selected tier's equivalence relation. Share
+    // overlapping candidate prefixes, and resume from the longest proper
+    // prefix on a hit so the next match can overlap it.
+    let mut fallback = vec![0; pattern.len()];
+    let mut prefix = 0;
+    for index in 1..pattern.len() {
+        loop {
+            if pattern[index] == pattern[prefix] {
+                prefix += 1;
+                break;
             }
+            if prefix == 0 {
+                break;
+            }
+            prefix = fallback[prefix - 1];
+        }
+        fallback[index] = prefix;
+    }
+    let mut matched = 0;
+    for (offset, line) in lines[search_start..last_start + pattern.len()]
+        .iter()
+        .enumerate()
+    {
+        loop {
+            if equal(line, &pattern[matched]) {
+                matched += 1;
+                break;
+            }
+            if matched == 0 {
+                break;
+            }
+            matched = fallback[matched - 1];
+        }
+        if matched == pattern.len() {
+            if record(search_start + offset + 1 - pattern.len()) {
+                break;
+            }
+            matched = fallback[matched - 1];
         }
     }
     found

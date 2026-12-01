@@ -19,7 +19,6 @@ use futures::future::BoxFuture;
 use serde_json::Value;
 use tokio::sync::Mutex;
 use tokio::sync::OnceCell;
-use tokio::sync::mpsc;
 use tokio::sync::watch;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -97,7 +96,6 @@ use crate::protocol::FsWalkResponse;
 use crate::protocol::FsWriteFileParams;
 use crate::protocol::FsWriteFileResponse;
 use crate::protocol::HTTP_REQUEST_BODY_DELTA_METHOD;
-use crate::protocol::HttpRequestBodyDeltaNotification;
 use crate::protocol::INITIALIZE_METHOD;
 use crate::protocol::INITIALIZED_METHOD;
 use crate::protocol::InitializeParams;
@@ -128,6 +126,7 @@ pub(crate) use recovery::is_retryable_registry_error;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(10);
 const ENVIRONMENT_INFO_TIMEOUT: Duration = Duration::from_secs(30);
+const CAPABILITY_MANIFEST_TIMEOUT: Duration = Duration::from_secs(30);
 const FILE_READ_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 // Transfer allowance for the unary reads whose single reply frame can be as large
 // as a file payload. It uses the transport's own whole-message floor (64 KiB/s,
@@ -226,12 +225,10 @@ pub(crate) struct Session {
     state: Arc<SessionState>,
 }
 
-/// Routes and undelivered failures share one lock so cleanup is atomic without
-/// cloning either map on each registration or terminal event.
+/// Active routes; each queue retains its terminal outcome after route retirement.
 #[derive(Default)]
 struct HttpBodyStreams {
-    streams: HashMap<String, mpsc::Sender<HttpRequestBodyDeltaNotification>>,
-    terminals: HashMap<String, Result<HttpRequestBodyDeltaNotification, String>>,
+    streams: HashMap<String, Arc<http_client::response_body_stream::HttpBodyQueue>>,
 }
 
 struct UnsupportedFsMethods {
@@ -754,9 +751,17 @@ impl ExecServerClient {
         &self,
     ) -> Result<crate::protocol::CapabilityManifest, ExecServerError> {
         let rpc_client = self.rpc_client().await?;
-        let manifest = self
-            .call_rpc(&rpc_client, crate::protocol::CAPABILITY_MANIFEST_METHOD, &())
-            .await?;
+        // The reply is a small inventory. A live transport (including a relay
+        // that answers Pings) does not guarantee the executor will return it.
+        let manifest = map_rpc_call_result(
+            rpc_client
+                .call_with_timeout(
+                    crate::protocol::CAPABILITY_MANIFEST_METHOD,
+                    &(),
+                    CAPABILITY_MANIFEST_TIMEOUT,
+                )
+                .await,
+        )?;
         rpc_client
             .set_capability_manifest(Some(&manifest))
             .map_err(|message| ExecServerError::Protocol(message.into()))?;
@@ -891,6 +896,19 @@ impl ExecServerClient {
         params: FsReadFileParams,
     ) -> Result<FsReadFileResponse, ExecServerError> {
         self.call(FS_READ_FILE_METHOD, &params).await
+    }
+
+    pub(crate) async fn fs_read_regular_file(
+        &self,
+        params: FsReadFileParams,
+    ) -> Result<Option<FsReadFileResponse>, ExecServerError> {
+        let deadline = file_payload_read_rpc_timeout(MAX_FILE_PAYLOAD_BYTES);
+        self.call_optional_fs(
+            crate::file_read::FS_READ_REGULAR_FILE_METHOD,
+            &params,
+            Some(deadline),
+        )
+        .await
     }
 
     pub async fn fs_read_file_bounded(

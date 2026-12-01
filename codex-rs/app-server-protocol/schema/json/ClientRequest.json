@@ -136,6 +136,7 @@
           "items": {
             "type": "string"
           },
+          "maxItems": 100,
           "type": "array"
         },
         "includeTools": {
@@ -316,6 +317,174 @@
       "type": "object"
     },
     "CommandExecParams": {
+      "allOf": [
+        {
+          "if": {
+            "anyOf": [
+              {
+                "properties": {
+                  "tty": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "tty"
+                ],
+                "title": "TtyCommandExecParams"
+              },
+              {
+                "properties": {
+                  "streamStdin": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "streamStdin"
+                ],
+                "title": "StreamStdinCommandExecParams"
+              },
+              {
+                "properties": {
+                  "streamStdoutStderr": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "streamStdoutStderr"
+                ],
+                "title": "StreamStdoutStderrCommandExecParams"
+              },
+              {
+                "properties": {
+                  "disableTimeout": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "disableTimeout"
+                ],
+                "title": "DisableTimeoutCommandExecParams"
+              }
+            ]
+          },
+          "then": {
+            "properties": {
+              "processId": {
+                "not": {
+                  "type": "null"
+                }
+              }
+            },
+            "required": [
+              "processId"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "disableTimeout": {
+                "const": true
+              }
+            },
+            "required": [
+              "disableTimeout"
+            ]
+          },
+          "then": {
+            "not": {
+              "properties": {
+                "timeoutMs": {
+                  "not": {
+                    "type": "null"
+                  }
+                }
+              },
+              "required": [
+                "timeoutMs"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "disableOutputCap": {
+                "const": true
+              }
+            },
+            "required": [
+              "disableOutputCap"
+            ]
+          },
+          "then": {
+            "not": {
+              "properties": {
+                "outputBytesCap": {
+                  "not": {
+                    "type": "null"
+                  }
+                }
+              },
+              "required": [
+                "outputBytesCap"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "size": {
+                "not": {
+                  "type": "null"
+                }
+              }
+            },
+            "required": [
+              "size"
+            ]
+          },
+          "then": {
+            "properties": {
+              "tty": {
+                "const": true
+              }
+            },
+            "required": [
+              "tty"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "permissionProfile": {
+                "not": {
+                  "type": "null"
+                }
+              }
+            },
+            "required": [
+              "permissionProfile"
+            ]
+          },
+          "then": {
+            "not": {
+              "properties": {
+                "sandboxPolicy": {
+                  "not": {
+                    "type": "null"
+                  }
+                }
+              },
+              "required": [
+                "sandboxPolicy"
+              ]
+            }
+          }
+        }
+      ],
       "description": "Run a standalone command (argv vector) in the server sandbox without creating a thread or turn.\n\nThe final `command/exec` response is deferred until the process exits and is sent only after all `command/exec/outputDelta` notifications for that connection have been emitted.",
       "properties": {
         "command": {
@@ -323,6 +492,7 @@
           "items": {
             "type": "string"
           },
+          "minItems": 1,
           "type": "array"
         },
         "cwd": {
@@ -337,7 +507,7 @@
           "type": "boolean"
         },
         "disableTimeout": {
-          "description": "Disable the timeout entirely for this request.\n\nCannot be combined with `timeoutMs`.",
+          "description": "Disable the timeout entirely for this request.\n\nRequires a client-supplied `processId` so the command can be terminated. Cannot be combined with `timeoutMs`.",
           "type": "boolean"
         },
         "env": {
@@ -370,7 +540,7 @@
           ]
         },
         "processId": {
-          "description": "Optional client-supplied, connection-scoped process id.\n\nRequired for `tty`, `streamStdin`, `streamStdoutStderr`, and follow-up `command/exec/write`, `command/exec/resize`, and `command/exec/terminate` calls. When omitted, buffered execution gets an internal id that is not exposed to the client.",
+          "description": "Optional client-supplied, connection-scoped process id.\n\nRequired for `tty`, `streamStdin`, `streamStdoutStderr`, `disableTimeout`, and follow-up `command/exec/write`, `command/exec/resize`, and `command/exec/terminate` calls. When omitted, buffered execution gets an internal id that is not exposed to the client.",
           "type": [
             "string",
             "null"
@@ -463,7 +633,7 @@
       "description": "Write stdin bytes to a running `command/exec` session, close stdin, or both.",
       "properties": {
         "closeStdin": {
-          "description": "Close input after queued bytes. Unix PTYs drain accepted input and return an error because terminal input cannot be half-closed reliably. No terminal-control bytes are synthesized; use pipe stdin for EOF.",
+          "description": "Close pipe stdin after queued bytes. PTYs reject requests with this flag before accepting any bytes from the same request, even when `deltaBase64` is set. No terminal-control bytes are synthesized.",
           "type": "boolean"
         },
         "deltaBase64": {
@@ -732,7 +902,18 @@
             "description": {
               "type": "string"
             },
-            "inputSchema": true,
+            "inputSchema": {
+              "anyOf": [
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                {
+                  "const": true
+                }
+              ],
+              "description": "JSON Schema object describing the function's arguments. The legacy `true` spelling is accepted and normalized like an empty object."
+            },
             "name": {
               "type": "string"
             },
@@ -765,7 +946,18 @@
             "description": {
               "type": "string"
             },
-            "inputSchema": true,
+            "inputSchema": {
+              "anyOf": [
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                {
+                  "const": true
+                }
+              ],
+              "description": "JSON Schema object describing the function's arguments. The legacy `true` spelling is accepted and normalized like an empty object."
+            },
             "name": {
               "type": "string"
             },
@@ -1590,6 +1782,13 @@
         "query": {
           "type": "string"
         },
+        "queryId": {
+          "description": "Optional client-chosen ID, unique per update within this session. Use it to correlate progress and completion even when query text repeats.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "sessionId": {
           "type": "string"
         }
@@ -1673,7 +1872,7 @@
           "type": "boolean"
         },
         "stdioReattach": {
-          "description": "Opt into a replacement connection when the server retires this stdio connection because its output backlog cannot be admitted. The server then writes one `transport/stdioConnectionRetired` notification and serves a new connection on the same pipes, which must `initialize` again. Without it the retired connection only closes. Ignored on other transports.",
+          "description": "Opt into a replacement connection when the server retires this stdio connection because its output backlog cannot be admitted. The server then writes one `transport/stdioConnectionRetired` control frame (see `StdioConnectionRetiredNotification`). Parse it before application notifications, discard any interrupted line, and `initialize` again on the same pipes. Without opt-in the connection only closes. Ignored on other transports.",
           "type": "boolean"
         }
       },
@@ -1699,6 +1898,51 @@
         "clientInfo"
       ],
       "type": "object"
+    },
+    "InjectedAdditionalTools": {
+      "oneOf": [
+        {
+          "properties": {
+            "id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "role": {
+              "type": "string"
+            },
+            "tools": {
+              "items": true,
+              "type": "array"
+            },
+            "type": {
+              "enum": [
+                "additional_tools"
+              ],
+              "title": "AdditionalToolsInjectedAdditionalToolsType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "role",
+            "tools",
+            "type"
+          ],
+          "title": "AdditionalToolsInjectedAdditionalTools",
+          "type": "object"
+        }
+      ]
+    },
+    "InjectedResponseItem": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ResponseItem"
+        },
+        {
+          "$ref": "#/definitions/InjectedAdditionalTools"
+        }
+      ]
     },
     "InternalChatMessageMetadataPassthrough": {
       "description": "Internal Responses API passthrough metadata copied into underlying chat messages.\n\nResponses API strongly types this payload. Do not modify it without first getting API approval and making the corresponding Responses API change.",
@@ -4054,12 +4298,34 @@
       "type": "object"
     },
     "SkillsConfigWriteParams": {
+      "description": "Supply exactly one non-null selector. The unused selector may be omitted or null.\nA name is trimmed and must not be blank.",
+      "else": {
+        "properties": {
+          "name": {
+            "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ]
+      },
+      "if": {
+        "properties": {
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      },
       "properties": {
         "enabled": {
           "type": "boolean"
         },
         "name": {
-          "description": "Name-based selector.",
+          "description": "Name-based selector. Must not be blank after trimming; omit or set to null when selecting by path.",
           "type": [
             "string",
             "null"
@@ -4074,12 +4340,19 @@
               "type": "null"
             }
           ],
-          "description": "Path-based selector."
+          "description": "Path-based selector. Omit or set to null when selecting by name."
         }
       },
       "required": [
         "enabled"
       ],
+      "then": {
+        "properties": {
+          "name": {
+            "type": "null"
+          }
+        }
+      },
       "type": "object"
     },
     "SkillsExtraRootsSetParams": {
@@ -4434,7 +4707,7 @@
           "type": "boolean"
         },
         "threadId": {
-          "description": "Thread on which a connection-owned out-of-band elicitation lease should be acquired.",
+          "description": "Thread on which a connection-owned out-of-band elicitation lease should be acquired. A new request acquires a distinct lease. If the result cannot be recovered, close the logical connection to release its leases before trying again.",
           "type": "string"
         }
       },
@@ -4446,8 +4719,11 @@
     "ThreadInjectItemsParams": {
       "properties": {
         "items": {
-          "description": "Raw Responses API items to append to the thread's model-visible history.",
-          "items": true,
+          "description": "Supported Responses API items to append to the thread's model-visible history. Submitting the same items in a new request appends them again. Do not retry blindly when the first request may have committed.",
+          "items": {
+            "$ref": "#/definitions/InjectedResponseItem"
+          },
+          "minItems": 1,
           "type": "array"
         },
         "threadId": {
@@ -5073,7 +5349,7 @@
         "numTurns": {
           "description": "The number of turns to drop from the end of the thread. Must be >= 1.\n\nThis only modifies the thread's history and does not revert local file changes that have been made by the agent. Clients are responsible for reverting these changes.",
           "format": "uint32",
-          "minimum": 0.0,
+          "minimum": 1.0,
           "type": "integer"
         },
         "threadId": {
@@ -5611,7 +5887,12 @@
           ]
         },
         "outputSchema": {
-          "description": "Optional JSON Schema used to constrain the final assistant message for this turn."
+          "additionalProperties": true,
+          "description": "Optional JSON Schema object used to constrain the final assistant message for this turn. Omit it or set it to null to leave the answer unconstrained.",
+          "type": [
+            "object",
+            "null"
+          ]
         },
         "permissionProfile": {
           "anyOf": [

@@ -263,8 +263,8 @@ impl Drop for ManagedRootAdmissionReclaimerGuard {
     }
 }
 
-/// The eviction hook can be dropped when a native slot opens or the reclaim
-/// deadline expires. An eviction already handed off must have its own owner.
+/// Reclaim hooks can be dropped when a native slot opens or the reclaim deadline
+/// expires. Any retirement or eviction already handed off must have its own owner.
 pub fn install_managed_root_admission_reclaimer(
     retire_zero_lease_mcp_generations: ManagedRootReclaimHook,
     evict_one_eligible_task: ManagedRootReclaimHook,
@@ -353,7 +353,16 @@ impl ManagedRootProcess {
     }
 
     fn reserve_inner(reclaim_id: Option<u64>, deadline: Option<Instant>) -> io::Result<Self> {
+        Self::reserve_inner_checked(reclaim_id, deadline, || Ok(()))
+    }
+
+    fn reserve_inner_checked(
+        reclaim_id: Option<u64>,
+        deadline: Option<Instant>,
+        before_native_setup: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<Self> {
         let admission = AdmissionReservation::acquire(reclaim_id, deadline)?;
+        before_native_setup()?;
         #[cfg(windows)]
         let job = {
             // Admission observation can take time. Do not begin native setup if the
@@ -394,8 +403,12 @@ impl ManagedRootProcess {
     ) -> io::Result<Self> {
         #[cfg(windows)]
         {
-            run_windows_process_operation(WINDOWS_PROCESS_OPERATION_TIMEOUT, move || {
-                Self::reserve_inner(reclaim_id, deadline)
+            let operation_deadline = Instant::now() + WINDOWS_PROCESS_OPERATION_TIMEOUT;
+            let operation_deadline = deadline.map_or(operation_deadline, |deadline| {
+                deadline.min(operation_deadline)
+            });
+            run_windows_process_operation_before(operation_deadline, move |operation| {
+                Self::reserve_inner_checked(reclaim_id, Some(operation_deadline), || operation.check())
             })
             .await
         }
@@ -412,8 +425,7 @@ impl ManagedRootProcess {
         static NEXT_RECLAIM_REQUEST: AtomicU64 = AtomicU64::new(1);
         let reclaim_id = admission_observer()
             .map(|_| NEXT_RECLAIM_REQUEST.fetch_add(1, Ordering::Relaxed));
-        let reserve = || Self::reserve_on_worker(reclaim_id, deadline);
-        if let Some(root) = reclaimable_reservation(reserve().await)? {
+        if let Some(root) = reclaimable_reservation(Self::reserve_on_worker(reclaim_id, deadline).await)? {
             return Ok(root);
         }
 
@@ -428,14 +440,32 @@ impl ManagedRootProcess {
         };
         check_reservation_deadline(deadline)?;
         observe_reclaim("reclaim_started");
+        let reclaim_deadline = Instant::now() + reclaim_timeout;
+        let reclaim_deadline = deadline.map_or(reclaim_deadline, |deadline| {
+            deadline.min(reclaim_deadline)
+        });
+        let reserve = || Self::reserve_on_worker(reclaim_id, Some(reclaim_deadline));
         let reclaim = async {
-            let _reclaim = ADMISSION_RECLAIM_PERMIT
+            let permit = ADMISSION_RECLAIM_PERMIT
                 .get_or_init(|| tokio::sync::Semaphore::new(1))
-                .acquire()
-                .await
-                .map_err(|error| {
-                    io::Error::other(format!("admission reclaimer closed: {error}"))
-                })?;
+                .acquire();
+            tokio::pin!(permit);
+            let _reclaim = loop {
+                tokio::select! {
+                    biased;
+                    result = &mut permit => {
+                        break result.map_err(|error| {
+                            io::Error::other(format!("admission reclaimer closed: {error}"))
+                        })?;
+                    }
+                    () = wait_for_managed_root_capacity() => {
+                        if let Some(root) = reclaimable_reservation(reserve().await)? {
+                            return Ok(root);
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                }
+            };
             if let Some(root) = reclaimable_reservation(reserve().await)? {
                 return Ok(root);
             }
@@ -451,29 +481,29 @@ impl ManagedRootProcess {
                 .rev()
                 .map(|(_, reclaimer)| reclaimer.clone())
                 .collect::<Vec<_>>();
-            for reclaimer in &reclaimers {
-                check_reservation_deadline(deadline)?;
-                (reclaimer.retire_zero_lease_mcp_generations)().await;
-            }
             if let Some(root) = reclaimable_reservation(reserve().await)? {
                 return Ok(root);
             }
-            for reclaimer in reclaimers {
-                check_reservation_deadline(deadline)?;
-                let eviction = (reclaimer.evict_one_eligible_task)();
-                tokio::pin!(eviction);
+            for hook in reclaimers
+                .iter()
+                .map(|reclaimer| &reclaimer.retire_zero_lease_mcp_generations)
+                .chain(reclaimers.iter().map(|reclaimer| &reclaimer.evict_one_eligible_task))
+            {
+                check_reservation_deadline(Some(reclaim_deadline))?;
+                let work = hook();
+                tokio::pin!(work);
                 loop {
-                    // Durable retirement can keep waiting after actual native cleanup.
-                    // Keep polling the same eviction if another launch takes the slot.
-                    let eviction_finished = tokio::select! {
+                    // Durable retirement can keep waiting after native cleanup.
+                    // Keep polling the same hook if another launch takes the slot.
+                    let finished = tokio::select! {
                         biased;
+                        () = &mut work => true,
                         () = wait_for_managed_root_capacity() => false,
-                        () = &mut eviction => true,
                     };
                     if let Some(root) = reclaimable_reservation(reserve().await)? {
                         return Ok(root);
                     }
-                    if eviction_finished {
+                    if finished {
                         break;
                     }
                     tokio::task::yield_now().await;
@@ -483,17 +513,36 @@ impl ManagedRootProcess {
             reserve().await
         };
 
-        let result = tokio::time::timeout(reclaim_timeout, reclaim)
-            .await
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!(
-                        "managed root process reclamation timed out after {} ms at the hard limit ({MANAGED_ROOT_LIMIT})",
-                        reclaim_timeout.as_millis()
-                    ),
-                )
-            });
+        let timeout_error = || {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "managed root process reclamation timed out after {} ms at the hard limit ({MANAGED_ROOT_LIMIT})",
+                    reclaim_timeout.as_millis()
+                ),
+            )
+        };
+        let result = match tokio::time::timeout_at(reclaim_deadline, reclaim).await {
+            Ok(Err(error)) if error.kind() == io::ErrorKind::TimedOut
+                && Instant::now() >= reclaim_deadline => Err(timeout_error()),
+            Ok(result) => Ok(result),
+            Err(_) => {
+                // A simultaneous capacity release gets one last atomic attempt
+                // only while the effective deadline can still authorize a Job.
+                // Do not start worker/native work once the cutoff has passed.
+                if Instant::now() < reclaim_deadline
+                    && MANAGED_ROOT_COUNT.load(Ordering::Acquire) < MANAGED_ROOT_LIMIT
+                {
+                    match reclaimable_reservation(reserve().await) {
+                        Ok(Some(root)) => Ok(Ok(root)),
+                        Err(error) if error.kind() != io::ErrorKind::TimedOut => Ok(Err(error)),
+                        _ => Err(timeout_error()),
+                    }
+                } else {
+                    Err(timeout_error())
+                }
+            }
+        };
         observe_reclaim(match &result {
             Ok(Ok(_)) => "reclaim_admitted",
             Ok(Err(error)) if error.get_ref().is_some_and(
@@ -555,11 +604,20 @@ impl ManagedRootProcess {
     /// enumeration when the optional native API is unavailable or fails.
     #[cfg(windows)]
     pub fn attach_and_resume(&self, pid: u32) -> io::Result<()> {
+        self.attach_and_resume_checked(pid, || Ok(()))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn attach_and_resume_checked(
+        &self,
+        pid: u32,
+        before_resume: impl Fn() -> io::Result<()>,
+    ) -> io::Result<()> {
         use std::os::windows::io::AsHandle;
         use winapi::um::winnt::PROCESS_SUSPEND_RESUME;
 
         let process = self.attach_with_access(pid, PROCESS_SUSPEND_RESUME)?;
-        resume_process(process.as_handle(), pid, nt_resume_process())
+        resume_process(process.as_handle(), pid, nt_resume_process(), before_resume)
     }
 
     /// Prevent descendant launchers from escaping this root's Windows job.
@@ -590,6 +648,54 @@ impl ManagedRootProcess {
         let job = Arc::clone(&self.job);
         self.admission.observe(RootCustody::ReplayControlCloned, "replay_control_cloned");
         job
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn conpty_job(&self) -> Arc<crate::JobObject> {
+        Arc::clone(&self.job)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn mark_conpty_contained(&self) {
+        self.admission.observe(RootCustody::Contained, "contained");
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn reconcile_unstarted_conpty(self: &Arc<Self>, mut child: crate::win::WinChild) {
+        use portable_pty::Child;
+        use winapi::um::processthreadsapi::TerminateProcess;
+
+        self.admission.observe(RootCustody::CleanupWait, "cleanup_wait");
+        let owner = Arc::clone(self);
+        let mut root_reaped = false;
+        let mut job_empty = false;
+        crate::process::retain_process_reconciliation(
+            "codex-failed-conpty-spawn-cleanup",
+            move || {
+                if !job_empty {
+                    match owner.job.try_terminate() {
+                        Ok(empty) => job_empty = empty,
+                        Err(_) if !root_reaped => {
+                            if let Some(process) = child.as_raw_handle() {
+                                // SAFETY: the retained WinChild owns this process handle.
+                                unsafe { TerminateProcess(process.cast(), 1) };
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if !root_reaped && let Some(_status) = child.try_wait()? {
+                    root_reaped = true;
+                    owner.admission.observe(RootCustody::RootExited, "root_exited");
+                }
+                if root_reaped && job_empty {
+                    Ok(())
+                } else {
+                    Err(io::Error::from(io::ErrorKind::WouldBlock))
+                }
+            },
+            |error| log::error!("could not start suspended ConPTY cleanup; native custody retained: {error}"),
+        );
     }
 
     /// Terminate and reap a child whose containment setup failed.
@@ -624,7 +730,17 @@ impl ManagedRootProcess {
         self,
         child: tokio::process::Child,
     ) -> impl Future<Output = io::Result<()>> {
-        self.cleanup_child(child, /*always_terminate_root*/ false, None, |_| {})
+        self.terminate_and_reap_with_exit_observer(child, |_| {})
+    }
+
+    /// Observe the root being reaped independently of descendant cleanup.
+    #[cfg(windows)]
+    pub fn terminate_and_reap_with_exit_observer(
+        self,
+        child: tokio::process::Child,
+        on_root_exit: impl FnOnce(std::process::ExitStatus) + Send + 'static,
+    ) -> impl Future<Output = io::Result<()>> {
+        self.cleanup_child(child, /*always_terminate_root*/ false, None, on_root_exit)
     }
 
     /// Transfer an observed child to retained cleanup. Pass `attached = true`
@@ -649,71 +765,89 @@ impl ManagedRootProcess {
         on_root_exit: impl FnOnce(std::process::ExitStatus) + Send + 'static,
     ) -> impl Future<Output = io::Result<()>> {
         self.admission.observe(RootCustody::CleanupWait, "cleanup_wait");
-        // Spawn before returning the future: dropping an unpolled caller must
-        // not discard the cleanup owner or release admission before reaping.
-        let runtime = tokio::runtime::Handle::current();
-        let cleanup = tokio::task::spawn_blocking(move || {
-            runtime.block_on(async move {
-                let job_error = self.terminate().err();
-                if let Some(error) = &job_error {
-                    log::warn!("failed to terminate managed process job: {error}");
-                }
-                // Failed attachment always needs a root attempt, even if an empty
-                // job terminates successfully. A contained tree needs that fallback
-                // only when job termination fails.
-                let kill_error = if always_terminate_root || job_error.is_some() {
-                    child.start_kill().err()
-                } else {
-                    None
+        let (finished, completion) = tokio::sync::oneshot::channel();
+        let mut finished = Some(finished);
+        let mut owner = Some(self);
+        let mut on_root_exit = Some(on_root_exit);
+        let mut root_reaped = false;
+        let mut tree_empty = false;
+        let mut warned_job = false;
+        let mut warned_root = false;
+        let mut warned_wait = false;
+
+        // Register before returning the future. Dropping the unpolled observer
+        // does not lose custody. The runtime-independent owner retries one
+        // finite native cleanup step at a time.
+        crate::process::retain_process_reconciliation(
+            "codex-failed-spawn-cleanup",
+            move || {
+                let Some(managed) = &owner else {
+                    return Ok(());
                 };
-                if let Some(error) = &kill_error {
-                    log::warn!("failed to terminate managed root process: {error}");
-                }
-                let root_status = match child.wait().await {
-                    Ok(status) => status,
-                    Err(error) => {
-                        log::warn!(
-                            "failed to wait for managed root process; retaining admission and polling for exit: {error}"
-                        );
-                        // A failed Windows wait or status query does not prove exit.
-                        // Keep ownership until the child returns a real status.
-                        loop {
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                            if let Ok(Some(status)) = child.try_wait() {
-                                break status;
+                let mut job_request_failed = false;
+                if !tree_empty {
+                    match managed.job.try_terminate() {
+                        Ok(empty) => tree_empty = empty,
+                        Err(error) => {
+                            job_request_failed = true;
+                            if !warned_job {
+                                log::warn!("failed to terminate managed process Job; retrying: {error}");
+                                warned_job = true;
                             }
                         }
                     }
-                };
-                self.admission.observe(RootCustody::RootExited, "root_exited");
-                if let Some(observation) = observation {
-                    observation.cleanup_observed("root_reaped; descendants_unknown");
                 }
-                // Reaping the root cannot settle a failed tree termination.
-                // Reuse the runtime-independent reconciler: an indefinitely
-                // failing job must not pin Tokio's blocking pool at shutdown.
-                let cleanup_result = if let Some(error) = job_error {
-                    self.admission.observe(RootCustody::CleanupReconciliation, "cleanup_reconciliation");
-                    crate::process::retain_terminator(Box::new(self));
-                    Err(error)
-                } else {
-                    drop(self);
+                if !root_reaped {
+                    // A failed attachment can leave the root outside the Job.
+                    if (always_terminate_root || job_request_failed)
+                        && let Err(error) = child.start_kill()
+                        && !warned_root
+                    {
+                        log::warn!("failed to terminate managed root process; retrying: {error}");
+                        warned_root = true;
+                    }
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            root_reaped = true;
+                            managed.admission.observe(RootCustody::RootExited, "root_exited");
+                            if let Some(observation) = &observation {
+                                observation.cleanup_observed("root_reaped; descendants_unknown");
+                            }
+                            if let Some(on_root_exit) = on_root_exit.take() {
+                                on_root_exit(status);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) if !warned_wait => {
+                            log::warn!("failed to observe managed root exit; retrying: {error}");
+                            warned_wait = true;
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if root_reaped && tree_empty {
+                    drop(owner.take());
+                    if let Some(finished) = finished.take() {
+                        let _ = finished.send(());
+                    }
                     Ok(())
-                };
-                on_root_exit(root_status);
-                cleanup_result
-            })
-        });
+                } else {
+                    managed.admission.observe(RootCustody::CleanupReconciliation, "cleanup_reconciliation");
+                    Err(io::Error::from(io::ErrorKind::WouldBlock))
+                }
+            },
+            |error| log::error!("could not start failed-spawn cleanup; native custody retained: {error}"),
+        );
         async move {
-            tokio::time::timeout(Duration::from_secs(5), cleanup)
+            tokio::time::timeout(Duration::from_secs(5), completion)
                 .await
                 .map_err(|_| {
                     io::Error::new(
                         io::ErrorKind::TimedOut,
-                        "managed process cleanup did not finish within five seconds; its owner is still waiting for the root process",
+                        "managed process cleanup did not finish within five seconds; its owner is still reconciling native shutdown",
                     )
                 })?
-                .map_err(|error| io::Error::other(format!("managed process cleanup task failed: {error}")))?
+                .map_err(|error| io::Error::other(format!("managed process cleanup owner failed: {error}")))
         }
     }
 
@@ -721,7 +855,7 @@ impl ManagedRootProcess {
     pub fn preserve_descendants(&self) -> io::Result<()> {
         // Callers take this path only after obtaining the root's exit status.
         self.admission.observe(RootCustody::RootExited, "root_exited");
-        self.job.preserve_descendants()
+        self.job.preserve_descendants_or_reconcile()
     }
 }
 
@@ -740,6 +874,38 @@ impl crate::process::ChildTerminator for ManagedRootProcess {
     }
 }
 
+/// A blocking native operation checks this immediately before each commit point.
+/// Once a native call has started, its worker still owns the result and cleanup.
+#[cfg(windows)]
+pub(crate) struct WindowsOperation {
+    deadline: Instant,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(windows)]
+impl WindowsOperation {
+    pub(crate) fn check(&self) -> io::Result<()> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Windows process operation cancelled",
+            ));
+        }
+        if Instant::now() >= self.deadline {
+            return Err(windows_operation_timeout());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn windows_operation_timeout() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "Windows process operation deadline expired",
+    )
+}
+
 /// Run a synchronous Windows process operation on Tokio's blocking pool with
 /// a bounded wait so a stuck loader cannot stall an async worker thread.
 #[cfg(windows)]
@@ -748,27 +914,52 @@ where
     T: Send + 'static,
     F: FnOnce() -> io::Result<T> + Send + 'static,
 {
+    run_windows_process_operation_before(Instant::now() + timeout, move |_| operation()).await
+}
+
+#[cfg(windows)]
+pub(crate) async fn run_windows_process_operation_before<T, E, F>(
+    deadline: Instant,
+    operation: F,
+) -> Result<T, E>
+where
+    T: Send + 'static,
+    E: From<io::Error> + Send + 'static,
+    F: FnOnce(&WindowsOperation) -> Result<T, E> + Send + 'static,
+{
+    struct CancelOnDrop {
+        cancelled: Arc<std::sync::atomic::AtomicBool>,
+        abort: tokio::task::AbortHandle,
+    }
+
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.cancelled.store(true, Ordering::Release);
+            self.abort.abort();
+        }
+    }
+
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let control = WindowsOperation {
+        deadline,
+        cancelled: Arc::clone(&cancelled),
+    };
+    control.check()?;
     let observation = crate::process_observation::ProcessObservationContext::current();
-    tokio::time::timeout(
-        timeout,
-        tokio::task::spawn_blocking(move || {
-            crate::process_observation::ProcessObservationContext::scope_sync(
-                observation,
-                operation,
-            )
-        }),
-    )
-    .await
-    .map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!(
-                "Windows process operation did not return within {} seconds",
-                timeout.as_secs_f64()
-            ),
-        )
-    })?
-    .map_err(|error| io::Error::other(format!("Windows process task failed: {error}")))?
+    let task = tokio::task::spawn_blocking(move || {
+        crate::process_observation::ProcessObservationContext::scope_sync(observation, || {
+            control.check()?;
+            operation(&control)
+        })
+    });
+    let _cancel = CancelOnDrop {
+        cancelled,
+        abort: task.abort_handle(),
+    };
+    tokio::time::timeout_at(deadline, task)
+        .await
+        .map_err(|_| windows_operation_timeout())?
+        .map_err(|error| io::Error::other(format!("Windows process task failed: {error}")))?
 }
 
 #[cfg(windows)]
@@ -806,10 +997,12 @@ fn resume_process(
     process: std::os::windows::io::BorrowedHandle<'_>,
     pid: u32,
     native_resume: Option<NtResumeProcess>,
+    before_resume: impl Fn() -> io::Result<()>,
 ) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
 
     if let Some(native_resume) = native_resume {
+        before_resume()?;
         // SAFETY: The borrowed process handle remains live for this call. Windows
         // checks its access rights; NTSTATUS is successful when nonnegative.
         if unsafe { native_resume(process.as_raw_handle().cast()) } >= 0 {
@@ -818,11 +1011,11 @@ fn resume_process(
     }
     // NtResumeProcess is undocumented: preserve the supported thread APIs as a
     // compatibility path rather than making successful process creation depend on it.
-    resume_process_threads(pid)
+    resume_process_threads(pid, before_resume)
 }
 
 #[cfg(windows)]
-fn resume_process_threads(pid: u32) -> io::Result<()> {
+fn resume_process_threads(pid: u32, before_resume: impl Fn() -> io::Result<()>) -> io::Result<()> {
     use std::mem::size_of;
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::io::FromRawHandle;
@@ -868,6 +1061,7 @@ fn resume_process_threads(pid: u32) -> io::Result<()> {
             // SAFETY: OpenThread returned a non-null owned handle that has no other owning
             // wrapper.
             let thread = unsafe { OwnedHandle::from_raw_handle(raw_thread.cast()) };
+            before_resume()?;
             // SAFETY: thread owns the live handle opened with THREAD_SUSPEND_RESUME access for
             // this call.
             if unsafe { ResumeThread(thread.as_raw_handle().cast()) } == u32::MAX {

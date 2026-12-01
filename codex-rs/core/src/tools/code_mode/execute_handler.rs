@@ -11,6 +11,8 @@ use codex_tools::ToolName;
 use codex_tools::ToolSpec;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::LazyLock;
+use std::sync::Weak;
 
 use super::ExecContext;
 use super::PUBLIC_TOOL_NAME;
@@ -29,13 +31,35 @@ pub struct CodeModeExecuteHandler {
     spec: ToolSpec,
     /// Rendering every nested declaration is most of a router build, and only cells read
     /// it. It runs beside dispatch, so a first request never waits for it.
-    enabled_tools: Arc<std::sync::LazyLock<Arc<[codex_code_mode::ToolDefinition]>, NestedCatalogRender>>,
+    enabled_tools: Arc<LazyLock<Arc<[codex_code_mode::ToolDefinition]>, NestedCatalogRender>>,
     timeout_catalog: std::sync::Mutex<Option<TimeoutCatalog>>,
 }
 
 struct TimeoutCatalog {
-    overrides: Vec<Option<u64>>,
+    key: TimeoutCatalogKey,
     tools: Arc<[codex_code_mode::ToolDefinition]>,
+}
+
+struct TimeoutCatalogKey {
+    // Runtime identity binds the exact server configuration as well as the manager
+    // that issued the catalog revision. Weak identities do not pin either owner.
+    mcp_runtime: Weak<crate::session::McpRuntimeSnapshot>,
+    mcp_tool_revision: Option<u64>,
+    router: Option<Weak<crate::tools::router::ToolRouter>>,
+    terminal_poll_ms: u64,
+}
+
+impl TimeoutCatalogKey {
+    fn matches(&self, other: &Self) -> bool {
+        self.mcp_runtime.ptr_eq(&other.mcp_runtime)
+            && self.mcp_tool_revision == other.mcp_tool_revision
+            && self.terminal_poll_ms == other.terminal_poll_ms
+            && match (&self.router, &other.router) {
+                (Some(left), Some(right)) => left.ptr_eq(right),
+                (None, None) => true,
+                _ => false,
+            }
+    }
 }
 
 pub(super) struct ValidatedDelivery {
@@ -305,13 +329,13 @@ impl CodeModeExecuteHandler {
             }
             enabled_tools.into()
         });
-        let enabled_tools = Arc::new(std::sync::LazyLock::new(render));
+        let enabled_tools = Arc::new(LazyLock::new(render));
         let warm = Arc::clone(&enabled_tools);
         // Best effort: without a thread the first cell renders it.
         let _ = std::thread::Builder::new()
             .name("code-mode-catalog".to_string())
             .spawn(move || {
-                std::sync::LazyLock::force(&warm);
+                LazyLock::force(&warm);
             });
         Self {
             spec,
@@ -320,38 +344,87 @@ impl CodeModeExecuteHandler {
         }
     }
 
-    fn catalog_with_timeouts(
+    async fn catalog_with_timeouts(
         &self,
-        tool_timeouts: &HashMap<ToolName, u64>,
+        step_context: &crate::session::step_context::StepContext,
         terminal_poll_ms: u64,
     ) -> Arc<[codex_code_mode::ToolDefinition]> {
-        let overrides = self
-            .enabled_tools
-            .iter()
-            .map(|tool| {
-                nested_tool_timeout_override(&tool.tool_name, tool_timeouts, terminal_poll_ms)
-            })
-            .collect::<Vec<_>>();
+        // Keep the per-step MCP snapshot and its auth freshness check authoritative,
+        // including the empty projection while discovery or auth is unavailable.
+        let snapshot = step_context.mcp_tool_snapshot().await;
+        let router = step_context.tool_router();
+        let key = TimeoutCatalogKey {
+            mcp_runtime: Arc::downgrade(&step_context.mcp),
+            mcp_tool_revision: (!snapshot.temporarily_unavailable).then_some(snapshot.revision),
+            router: router.map(Arc::downgrade),
+            terminal_poll_ms,
+        };
         {
             let cached = self
                 .timeout_catalog
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(catalog) = cached.as_ref()
-                && catalog.overrides == overrides
+                && catalog.key.matches(&key)
             {
                 return Arc::clone(&catalog.tools);
             }
         }
+
+        // The warm catalog needs no worker hop; a cell that outran initialization
+        // must not make a runtime worker render or wait on the cold LazyLock.
+        if LazyLock::get(&self.enabled_tools).is_none() {
+            let catalog = Arc::clone(&self.enabled_tools);
+            let _ = tokio::task::spawn_blocking(move || {
+                LazyLock::force(&catalog);
+            })
+            .await;
+        }
+
+        let tool_timeouts = snapshot
+            .tools
+            .iter()
+            .map(|tool| {
+                let timeout = step_context
+                    .mcp
+                    .config()
+                    .mcp_server_catalog
+                    .server(&tool.server_name)
+                    .and_then(|server| server.config().tool_timeout_sec)
+                    .unwrap_or(codex_mcp::DEFAULT_TOOL_TIMEOUT);
+                (
+                    tool.canonical_tool_name(),
+                    extended_nested_tool_timeout_ms(
+                        u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                    ),
+                )
+            })
+            .collect::<HashMap<_, _>>();
         // Build the immutable overlay without holding the cache mutex. Active
         // cells retain their old snapshot; a changed timeout cannot mutate it.
         let tools = self
             .enabled_tools
             .iter()
-            .zip(&overrides)
-            .map(|(tool, timeout)| {
+            .map(|tool| {
+                // Native agent waits and CSV batches own their deadlines and cleanup.
+                // Match the registered owner, not an external tool with the same leaf.
+                // Explicit per-call timeouts still override the host-owned zero.
+                let owner_manages_deadline = router.is_some_and(|router| {
+                    let name = &tool.tool_name;
+                    (name.name == "wait_agent"
+                        && router.classify_tool_name(&step_context.turn, name)
+                            == TypedToolClass::AgentCommunication)
+                        || (name.namespace.is_none()
+                            && name.name == "spawn_agents_on_csv"
+                            && router.classify_tool_name(&step_context.turn, name)
+                                == TypedToolClass::RootTaskControl)
+                });
                 let mut tool = tool.clone();
-                tool.default_timeout_ms = *timeout;
+                tool.default_timeout_ms = if owner_manages_deadline {
+                    Some(0)
+                } else {
+                    nested_tool_timeout_override(&tool.tool_name, &tool_timeouts, terminal_poll_ms)
+                };
                 tool
             })
             .collect::<Arc<[_]>>();
@@ -361,12 +434,12 @@ impl CodeModeExecuteHandler {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(catalog) = cached.as_ref()
-                && catalog.overrides == overrides
+                && catalog.key.matches(&key)
             {
                 return Arc::clone(&catalog.tools);
             }
             cached.replace(TimeoutCatalog {
-                overrides,
+                key,
                 tools: Arc::clone(&tools),
             })
         };
@@ -410,64 +483,15 @@ impl CodeModeExecuteHandler {
             .max_output_tokens
             .map(|limit| limit.min(codex_code_mode::MAX_OUTPUT_TOKENS_PER_EXEC_CALL));
         let turn = Arc::clone(&step_context.turn);
-        let mut tool_timeouts = step_context
-            .mcp_tools()
-            .await
-            .iter()
-            .map(|tool| {
-                let timeout = step_context
-                    .mcp
-                    .config()
-                    .mcp_server_catalog
-                    .server(&tool.server_name)
-                    .and_then(|server| server.config().tool_timeout_sec)
-                    .unwrap_or(codex_mcp::DEFAULT_TOOL_TIMEOUT);
-                (
-                    tool.canonical_tool_name(),
-                    extended_nested_tool_timeout_ms(
-                        u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-                    ),
-                )
-            })
-            .collect::<HashMap<_, _>>();
-        // Almost always rendered by now; a cell that outran it must not hold a runtime worker.
-        let catalog = Arc::clone(&self.enabled_tools);
-        let _ = tokio::task::spawn_blocking(move || {
-            std::sync::LazyLock::force(&catalog);
-        })
-        .await;
-        if let Some(router) = step_context.tool_router() {
-            for tool in self.enabled_tools.iter() {
-                if tool.tool_name.name == "wait_agent"
-                    && router.classify_tool_name(&turn, &tool.tool_name)
-                        == TypedToolClass::AgentCommunication
-                {
-                    // Native agent waits own both passive observation and their
-                    // explicit input deadline. A generic wrapper would turn an
-                    // unchanged wait into a spurious model continuation. Match
-                    // the registered owner, not a fixed namespace or an external
-                    // tool with the same leaf name. Explicit call options still
-                    // override this host-owned zero in the runtime callback.
-                    tool_timeouts.insert(tool.tool_name.clone(), 0);
-                } else if tool.tool_name == ToolName::plain("spawn_agents_on_csv")
-                    && router.classify_tool_name(&turn, &tool.tool_name)
-                        == TypedToolClass::RootTaskControl
-                {
-                    // The batch owner enforces worker runtime limits and joins
-                    // cancellation/cleanup. A generic 60-second deadline can
-                    // cancel a healthy batch after only some rows finish.
-                    // Retain native limits and explicit per-call overrides.
-                    tool_timeouts.insert(tool.tool_name.clone(), 0);
-                }
-            }
-        }
-        let enabled_tools = self.catalog_with_timeouts(
-            &tool_timeouts,
-            session
-                .services
-                .unified_exec_manager
-                .max_write_stdin_yield_time_ms(),
-        );
+        let enabled_tools = self
+            .catalog_with_timeouts(
+                &step_context,
+                session
+                    .services
+                    .unified_exec_manager
+                    .max_write_stdin_yield_time_ms(),
+            )
+            .await;
         let exec = ExecContext { session, turn };
         let started_at = std::time::Instant::now();
         let started_cell = exec
@@ -549,10 +573,12 @@ impl CodeModeExecuteHandler {
                 ).await;
             }
         });
-        exec.session
-            .services
-            .code_mode_service
-            .mark_cell_ready_for_dispatch(&cell_id);
+        let code_mode_service = &exec.session.services.code_mode_service;
+        // A later turn can observe this cell, but it never owns the parent wait.
+        code_mode_service
+            .dispatch_broker
+            .bind_cell_parent_timing(&cell_id, &exec.turn.turn_timing_state);
+        code_mode_service.mark_cell_ready_for_dispatch(&cell_id);
         // Early returns before observing the cell release both the dispatch
         // gate and outer-call ownership. Live or uncertain observations instead
         // transfer that lease to a later wait.
@@ -670,24 +696,8 @@ impl CodeModeExecuteHandler {
         if live_cell && !super::runtime_response_is_terminal(&response) {
             dispatch_lease.keep_open();
         }
-        // Preserve the captured response while allowing cancellation to finish
-        // delivery and dispatch cleanup despite an unrelated open dialog.
-        let dialog_wait_started = std::time::Instant::now();
-        tracing::info!(event.name = "codex.code_mode.dialog_delivery_gate_entered",
-            turn_id = %exec.turn.sub_id, runtime_cell_id = %cell_id,
-            parent_tool_call_id = %call_id, scope = "session_wide",
-            "captured cell response entered dialog delivery gate");
-        tokio::select! {
-            biased;
-            _ = cancellation_token.cancelled() => {}
-            _ = exec.session.services.elicitations.wait_until_clear() => {}
-        }
-        tracing::info!(event.name = "codex.code_mode.dialog_delivery_gate",
-            turn_id = %exec.turn.sub_id, runtime_cell_id = %cell_id,
-            parent_tool_call_id = %call_id,
-            dialog_wait_ms = u64::try_from(dialog_wait_started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            cancelled = cancellation_token.is_cancelled(),
-            scope = "session_wide", "captured cell response finished dialog delivery gate");
+        // Approval stays with the nested operation awaiting it. Packaging this
+        // captured observation must not depend on other dialogs in the session.
         // Sequence presentation in its owned task, not ahead of retention or
         // packaging. Even a still-blocked started event must not gate those.
         let completed_publication = exec.session.terminal_tasks.spawn({

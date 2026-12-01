@@ -15,6 +15,9 @@ use serde::Serialize;
 use std::path::PathBuf;
 use ts_rs::TS;
 
+pub const PLUGIN_STARTER_PROMPT_MAX_COUNT: u32 = 3;
+pub const PLUGIN_STARTER_PROMPT_MAX_LENGTH: u32 = 128;
+
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(rename_all = "camelCase", export_to = "v2/")]
@@ -124,6 +127,7 @@ pub struct MarketplaceRemoveResponse {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct MarketplaceUpgradeParams {
+    /// Select one configured Git marketplace by name. Omit or pass null to select all.
     #[ts(optional = nullable)]
     pub marketplace_name: Option<String>,
 }
@@ -132,8 +136,14 @@ pub struct MarketplaceUpgradeParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct MarketplaceUpgradeResponse {
+    /// Selected configured Git marketplace names, including selections that failed.
     pub selected_marketplaces: Vec<String>,
+    /// Activated marketplace roots. The final path component is the marketplace name;
+    /// this array is not positionally aligned with `selectedMarketplaces`.
+    /// Marketplaces that were already current have no entry here.
     pub upgraded_roots: Vec<AbsolutePathBuf>,
+    /// Upgrade and subsequent plugin cache refresh errors. A refresh error does not undo
+    /// a reported activation; it can identify a marketplace, a path, or the whole selection.
     pub errors: Vec<MarketplaceUpgradeErrorInfo>,
 }
 
@@ -199,6 +209,10 @@ pub struct PluginListResponse {
     pub marketplaces: Vec<PluginMarketplaceEntry>,
     #[serde(default)]
     pub marketplace_load_errors: Vec<MarketplaceLoadErrorInfo>,
+    /// Individual remote marketplace failures that did not prevent returning this inventory.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<RemoteMarketplaceLoadErrorInfo>>", optional)]
+    pub remote_marketplace_load_errors: Vec<RemoteMarketplaceLoadErrorInfo>,
     #[serde(default)]
     pub featured_plugin_ids: Vec<String>,
 }
@@ -210,6 +224,10 @@ pub struct PluginInstalledResponse {
     pub marketplaces: Vec<PluginMarketplaceEntry>,
     #[serde(default)]
     pub marketplace_load_errors: Vec<MarketplaceLoadErrorInfo>,
+    /// Individual remote marketplace failures that did not prevent returning this inventory.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<RemoteMarketplaceLoadErrorInfo>>", optional)]
+    pub remote_marketplace_load_errors: Vec<RemoteMarketplaceLoadErrorInfo>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -223,12 +241,34 @@ pub struct MarketplaceLoadErrorInfo {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
+pub struct RemoteMarketplaceLoadErrorInfo {
+    pub remote_marketplace_name: String,
+    pub message: String,
+    pub error: PluginRemoteErrorData,
+}
+
+/// Select exactly one marketplace. The unused selector may be omitted or null.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
 pub struct PluginReadParams {
+    /// Select a local marketplace by its manifest path.
     #[ts(optional = nullable)]
     pub marketplace_path: Option<AbsolutePathBuf>,
+    /// Select a remote marketplace by its name.
     #[ts(optional = nullable)]
     pub remote_marketplace_name: Option<String>,
     pub plugin_name: String,
+}
+
+impl JsonSchema for PluginReadParams {
+    fn schema_name() -> String {
+        "PluginReadParams".to_string()
+    }
+
+    fn json_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+        plugin_target_params_schema(generator)
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -238,12 +278,66 @@ pub struct PluginReadResponse {
     pub plugin: PluginDetail,
 }
 
+fn plugin_target_params_schema(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    use schemars::schema::InstanceType;
+    use schemars::schema::SchemaObject;
+
+    let mut schema = SchemaObject {
+        instance_type: Some(InstanceType::Object.into()),
+        ..Default::default()
+    };
+    schema.metadata().description = Some(
+        "Select exactly one marketplace. The unused selector may be omitted or null.".to_string(),
+    );
+    let fields = schema.object();
+    fields.required.insert("pluginName".to_string());
+    fields
+        .properties
+        .insert("pluginName".to_string(), String::json_schema(generator));
+    fields.properties.insert(
+        "marketplacePath".to_string(),
+        Option::<AbsolutePathBuf>::json_schema(generator),
+    );
+    fields.properties.insert(
+        "remoteMarketplaceName".to_string(),
+        Option::<String>::json_schema(generator),
+    );
+    let selector = |name: &str, kind: InstanceType, required: bool| {
+        let mut selector = SchemaObject::default();
+        let fields = selector.object();
+        if required {
+            fields.required.insert(name.to_string());
+        }
+        fields.properties.insert(
+            name.to_string(),
+            SchemaObject {
+                instance_type: Some(kind.into()),
+                ..Default::default()
+            }
+            .into(),
+        );
+        selector.into()
+    };
+    // Like skills/config/write, preserve the ordinary top-level object shape
+    // for generated clients, and use a conditional rule for selector exclusivity.
+    let rules = schema.subschemas();
+    rules.if_schema = Some(Box::new(selector("marketplacePath", InstanceType::String, true)));
+    rules.then_schema = Some(Box::new(selector("remoteMarketplaceName", InstanceType::Null, false)));
+    rules.else_schema = Some(Box::new(selector("remoteMarketplaceName", InstanceType::String, true)));
+    schema.into()
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct PluginSkillReadParams {
+    #[schemars(length(min = 1))]
     pub remote_marketplace_name: String,
+    #[schemars(length(min = 1))]
     pub remote_plugin_id: String,
+    #[schemars(length(min = 1))]
     pub skill_name: String,
 }
 
@@ -251,6 +345,7 @@ pub struct PluginSkillReadParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct PluginSkillReadResponse {
+    /// Complete skill contents when available. This read is not pinned to a release.
     pub contents: Option<String>,
 }
 
@@ -259,10 +354,18 @@ pub struct PluginSkillReadResponse {
 #[ts(export_to = "v2/")]
 pub struct PluginShareSaveParams {
     pub plugin_path: AbsolutePathBuf,
+    /// Omit or pass null to create a share; supply the remote ID to republish its contents.
     #[ts(optional = nullable)]
+    #[schemars(length(min = 1))]
     pub remote_plugin_id: Option<String>,
+    /// On creation, omit or pass null to leave visibility to the service default.
+    /// On republishing, omit or pass null to leave visibility unchanged; other values are rejected.
     #[ts(optional = nullable)]
     pub discoverability: Option<PluginShareDiscoverability>,
+    /// On creation, omit or pass null to leave targets unspecified, or pass [] to supply
+    /// no explicit targets. UNLISTED still grants workspace link access.
+    /// On republishing, omit or pass null to leave targets unchanged; any array is rejected.
+    /// Identical entries are collapsed; conflicting roles for one principal are rejected.
     #[ts(optional = nullable)]
     pub share_targets: Option<Vec<PluginShareTarget>>,
 }
@@ -279,8 +382,11 @@ pub struct PluginShareSaveResponse {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct PluginShareUpdateTargetsParams {
+    #[schemars(length(min = 1))]
     pub remote_plugin_id: String,
+    /// Supply visibility and targets together; omission does not preserve either value.
     pub discoverability: PluginShareUpdateDiscoverability,
+    /// Identical entries are collapsed; conflicting roles for one principal are rejected.
     pub share_targets: Vec<PluginShareTarget>,
 }
 
@@ -308,6 +414,7 @@ pub struct PluginShareListResponse {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct PluginShareCheckoutParams {
+    #[schemars(length(min = 1))]
     pub remote_plugin_id: String,
 }
 
@@ -328,6 +435,7 @@ pub struct PluginShareCheckoutResponse {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct PluginShareDeleteParams {
+    #[schemars(length(min = 1))]
     pub remote_plugin_id: String,
 }
 
@@ -340,6 +448,7 @@ pub struct PluginShareDeleteResponse {}
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct PluginShareListItem {
+    #[schemars(schema_with = "actionable_plugin_summary_schema")]
     pub plugin: PluginSummary,
     pub local_plugin_path: Option<AbsolutePathBuf>,
 }
@@ -369,7 +478,7 @@ pub enum PluginShareUpdateDiscoverability {
     Private,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, JsonSchema, TS)]
 #[ts(export_to = "v2/")]
 pub enum PluginSharePrincipalType {
     #[serde(rename = "user")]
@@ -631,7 +740,8 @@ pub enum PluginAvailability {
 #[ts(export_to = "v2/")]
 pub struct PluginSummary {
     pub id: String,
-    /// Backend remote plugin identifier when available.
+    /// Backend identifier for remote actions; always present for remote catalog entries.
+    /// The configuration key in `id` is not a substitute.
     pub remote_plugin_id: Option<String>,
     /// Version advertised by the remote marketplace backend when available.
     #[serde(default)]
@@ -654,6 +764,38 @@ pub struct PluginSummary {
     pub interface: Option<PluginInterface>,
     #[serde(default)]
     pub keywords: Vec<String>,
+}
+
+fn actionable_plugin_summary_schema(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    use schemars::schema::InstanceType;
+    use schemars::schema::SchemaObject;
+
+    let required_property = |name: &str, property: SchemaObject| {
+        let mut schema = SchemaObject::default();
+        let object = schema.object();
+        object.required.insert(name.to_string());
+        object.properties.insert(name.to_string(), property.into());
+        schema
+    };
+    let remote = SchemaObject {
+        enum_values: Some(vec![serde_json::Value::String("remote".to_string())]),
+        ..Default::default()
+    };
+    let source = required_property("type", remote);
+    let mut remote_id = SchemaObject {
+        instance_type: Some(InstanceType::String.into()),
+        ..Default::default()
+    };
+    remote_id.string().min_length = Some(1);
+
+    let mut schema = SchemaObject::default();
+    let rules = schema.subschemas();
+    rules.all_of = Some(vec![generator.subschema_for::<PluginSummary>()]);
+    rules.if_schema = Some(Box::new(required_property("source", source).into()));
+    rules.then_schema = Some(Box::new(required_property("remotePluginId", remote_id).into()));
+    schema.into()
 }
 
 impl PluginSummary {
@@ -690,6 +832,7 @@ pub struct PluginShareContext {
 pub struct PluginDetail {
     pub marketplace_name: String,
     pub marketplace_path: Option<AbsolutePathBuf>,
+    #[schemars(schema_with = "actionable_plugin_summary_schema")]
     pub summary: PluginSummary,
     pub share_url: Option<String>,
     pub description: Option<String>,
@@ -758,6 +901,7 @@ pub struct PluginInterface {
     pub terms_of_service_url: Option<String>,
     /// Starter prompts for the plugin. Capped at 3 entries with a maximum of
     /// 128 characters per entry.
+    #[schemars(default, schema_with = "plugin_starter_prompts_schema")]
     pub default_prompt: Option<Vec<String>>,
     pub brand_color: Option<String>,
     /// Local composer icon path, resolved from the installed plugin package.
@@ -776,6 +920,18 @@ pub struct PluginInterface {
     pub screenshots: Vec<AbsolutePathBuf>,
     /// Remote screenshot URLs from the plugin catalog.
     pub screenshot_urls: Vec<String>,
+}
+
+fn plugin_starter_prompts_schema(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    let mut item = String::json_schema(generator).into_object();
+    item.string().max_length = Some(PLUGIN_STARTER_PROMPT_MAX_LENGTH);
+    let mut schema = Option::<Vec<String>>::json_schema(generator).into_object();
+    let array = schema.array();
+    array.max_items = Some(PLUGIN_STARTER_PROMPT_MAX_COUNT);
+    array.items = Some(schemars::schema::SingleOrVec::Single(Box::new(item.into())));
+    schema.into()
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -808,17 +964,93 @@ pub enum PluginSource {
     Remote,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+/// Supply exactly one non-null selector. The unused selector may be omitted or null.
+/// A name is trimmed and must not be blank.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct SkillsConfigWriteParams {
-    /// Path-based selector.
+    /// Path-based selector. Omit or set to null when selecting by name.
     #[ts(optional = nullable)]
     pub path: Option<AbsolutePathBuf>,
-    /// Name-based selector.
+    /// Name-based selector. Must not be blank after trimming; omit or set to null when selecting by path.
     #[ts(optional = nullable)]
     pub name: Option<String>,
     pub enabled: bool,
+}
+
+impl JsonSchema for SkillsConfigWriteParams {
+    fn schema_name() -> String {
+        "SkillsConfigWriteParams".to_string()
+    }
+
+    fn json_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+        use schemars::schema::InstanceType;
+        use schemars::schema::Schema;
+        use schemars::schema::SchemaObject;
+
+        let property = |name: &str, value: Schema, required| {
+            let mut schema = SchemaObject::default();
+            let object = schema.object();
+            object.properties.insert(name.to_string(), value);
+            if required {
+                object.required.insert(name.to_string());
+            }
+            schema.into()
+        };
+        let typed = |kind: InstanceType| SchemaObject {
+            instance_type: Some(kind.into()),
+            ..Default::default()
+        };
+        let described = |schema: Schema, description: &str| {
+            let mut schema = schema.into_object();
+            schema.metadata().description = Some(description.to_string());
+            schema.into()
+        };
+
+        let mut schema = typed(InstanceType::Object);
+        schema.metadata().description = Some(
+            "Supply exactly one non-null selector. The unused selector may be omitted or null.\nA name is trimmed and must not be blank.".to_string(),
+        );
+        let fields = schema.object();
+        fields.required.insert("enabled".to_string());
+        fields
+            .properties
+            .insert("enabled".to_string(), bool::json_schema(generator));
+        fields.properties.insert(
+            "path".to_string(),
+            described(
+                Option::<AbsolutePathBuf>::json_schema(generator),
+                "Path-based selector. Omit or set to null when selecting by name.",
+            ),
+        );
+        fields.properties.insert(
+            "name".to_string(),
+            described(
+                Option::<String>::json_schema(generator),
+                "Name-based selector. Must not be blank after trimming; omit or set to null when selecting by path.",
+            ),
+        );
+
+        let mut nonblank_name = typed(InstanceType::String);
+        // Match Rust str::trim's Unicode whitespace, not a regex engine's \s.
+        nonblank_name.string().pattern = Some(
+            r"[^\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]".to_string(),
+        );
+        let rules = schema.subschemas();
+        rules.if_schema = Some(Box::new(property(
+            "path",
+            typed(InstanceType::String).into(),
+            true,
+        )));
+        rules.then_schema = Some(Box::new(property(
+            "name",
+            typed(InstanceType::Null).into(),
+            false,
+        )));
+        rules.else_schema = Some(Box::new(property("name", nonblank_name.into(), true)));
+        schema.into()
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -828,15 +1060,28 @@ pub struct SkillsConfigWriteResponse {
     pub effective_enabled: bool,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+/// Select exactly one marketplace. The unused selector may be omitted or null.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct PluginInstallParams {
+    /// Select a local marketplace by its manifest path.
     #[ts(optional = nullable)]
     pub marketplace_path: Option<AbsolutePathBuf>,
+    /// Select a remote marketplace by its name.
     #[ts(optional = nullable)]
     pub remote_marketplace_name: Option<String>,
     pub plugin_name: String,
+}
+
+impl JsonSchema for PluginInstallParams {
+    fn schema_name() -> String {
+        "PluginInstallParams".to_string()
+    }
+
+    fn json_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+        plugin_target_params_schema(generator)
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -851,6 +1096,7 @@ pub struct PluginInstallResponse {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct PluginUninstallParams {
+    #[schemars(length(min = 1))]
     pub plugin_id: String,
 }
 

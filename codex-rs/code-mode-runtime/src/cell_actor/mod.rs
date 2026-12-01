@@ -416,6 +416,9 @@ async fn run_cell<H: CellHost>(
                             task_failure_handler.clone(),
                         );
                     }
+                    RuntimeEvent::NestedParentJoined { runtime_tool_call_id, suspended_at, resumed_at } => {
+                        host.nested_parent_joined(&runtime_tool_call_id, suspended_at, resumed_at);
+                    }
                     RuntimeEvent::Result { stored_value_writes, error_text, output_loss } => {
                         runtime_closed = true;
                         yield_timer = None;

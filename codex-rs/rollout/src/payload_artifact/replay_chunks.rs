@@ -10,7 +10,7 @@ const MIB: usize = 1024 * KIB;
 const MAX_BLOCK: usize = 16 * MIB;
 const MAX_STORED: usize = MAX_BLOCK + MIB;
 const MAX_BLOCKS: usize = 90;
-type Block = (String, usize, usize);
+pub(super) type Block = (String, usize, usize);
 
 pub(super) fn manifest(payload: &serde_json::Value) -> io::Result<Option<Vec<Block>>> {
     let Some(value) = payload.get(KEY) else {
@@ -19,20 +19,22 @@ pub(super) fn manifest(payload: &serde_json::Value) -> io::Result<Option<Vec<Blo
     let invalid = || io::Error::other("invalid chunked replay reference");
     let blocks: Vec<Block> = serde_json::from_value(value.clone())?;
     let bytes = payload["bytes"].as_u64().ok_or_else(invalid)?;
-    if payload["item_type"] != "context_replay"
-        || bytes > MAX_PAYLOAD_BYTES
-        || blocks.is_empty()
-        || blocks.len() > MAX_BLOCKS
-        || blocks.iter().any(|(hash, stored, raw)| {
-            !valid_hash(hash)
-                || !(1..=MAX_BLOCK).contains(raw)
-                || !(1..=MAX_STORED).contains(stored)
-        })
-        || blocks.iter().map(|b| b.2 as u64).sum::<u64>() != bytes
-    {
+    if payload["item_type"] != "context_replay" || !valid_manifest(&blocks, bytes) {
         return Err(invalid());
     }
     Ok(Some(blocks))
+}
+
+pub(super) fn valid_manifest(blocks: &[Block], bytes: u64) -> bool {
+    bytes <= MAX_PAYLOAD_BYTES
+        && !blocks.is_empty()
+        && blocks.len() <= MAX_BLOCKS
+        && blocks.iter().all(|(hash, stored, raw)| {
+            valid_hash(hash)
+                && (1..=MAX_BLOCK).contains(raw)
+                && (1..=MAX_STORED).contains(stored)
+        })
+        && blocks.iter().map(|b| b.2 as u64).sum::<u64>() == bytes
 }
 
 fn valid_hash(hash: &str) -> bool {

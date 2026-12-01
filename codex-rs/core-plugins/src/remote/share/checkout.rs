@@ -62,6 +62,11 @@ pub async fn checkout_remote_plugin_share(
         });
     }
 
+    if let Some(mapping_updates) =
+        local_paths::fence_pending_plugin_share_local_path_updates(codex_home)
+    {
+        let _ = mapping_updates.await;
+    }
     let codex_home = codex_home.to_path_buf();
     let remote_plugin_id = remote_plugin_id.to_string();
     let checkout_inputs = (
@@ -69,7 +74,7 @@ pub async fn checkout_remote_plugin_share(
         plugin_name.clone(),
         remote_plugin_id.clone(),
     );
-    let (home, local_plugin_path, already_checked_out) = tokio::task::spawn_blocking(move || {
+    let (home, local_plugin_path, bundle, detail) = tokio::task::spawn_blocking(move || {
         let (codex_home, plugin_name, remote_plugin_id) = checkout_inputs;
         let home = crate::marketplace::home_dir().ok_or_else(|| {
             RemotePluginCatalogError::UnexpectedResponse(
@@ -89,7 +94,28 @@ pub async fn checkout_remote_plugin_share(
             &remote_plugin_id,
             &local_paths,
         )?;
-        Ok::<_, RemotePluginCatalogError>((home, local_plugin_path, already_checked_out))
+        let bundle = if already_checked_out {
+            None
+        } else {
+            let bundle = crate::remote_bundle::validate_remote_plugin_bundle(
+                &remote_plugin_id,
+                &detail.marketplace_name,
+                &plugin_name,
+                detail.release_version.as_deref(),
+                detail.bundle_download_url.as_deref(),
+                /*app_manifest*/ None,
+            )
+            .map_err(|err| {
+                RemotePluginCatalogError::UnexpectedResponse(format!(
+                    "failed to prepare remote plugin bundle checkout: {err}"
+                ))
+            })?;
+            Some(bundle)
+        };
+        if bundle.is_some() {
+            preflight_personal_marketplace(&home, &plugin_name, &local_plugin_path)?;
+        }
+        Ok::<_, RemotePluginCatalogError>((home, local_plugin_path, bundle, detail))
     })
     .await
     .map_err(|err| {
@@ -97,25 +123,6 @@ pub async fn checkout_remote_plugin_share(
             "failed to join plugin share checkout preparation task: {err}"
         ))
     })??;
-
-    let bundle = if already_checked_out {
-        None
-    } else {
-        let bundle = crate::remote_bundle::validate_remote_plugin_bundle(
-            &remote_plugin_id,
-            &detail.marketplace_name,
-            &plugin_name,
-            detail.release_version.as_deref(),
-            detail.bundle_download_url.as_deref(),
-            /*app_manifest*/ None,
-        )
-        .map_err(|err| {
-            RemotePluginCatalogError::UnexpectedResponse(format!(
-                "failed to prepare remote plugin bundle checkout: {err}"
-            ))
-        })?;
-        Some(bundle)
-    };
 
     let checkout_path = local_plugin_path.clone();
     let finalize_checkout = move |created_checkout_path: bool| {
@@ -141,14 +148,13 @@ pub async fn checkout_remote_plugin_share(
             }
         };
 
-        if let Err(err) = local_paths::record_plugin_share_local_path(
+        // Enqueue inside the blocking finalizer so an admitted checkout
+        // still registers its mapping if the async caller is cancelled.
+        let mapping_update = local_paths::enqueue_plugin_share_local_path_update(
             &codex_home,
-            &remote_plugin_id,
-            local_plugin_path.clone(),
-        ) {
-            tracing::warn!(remote_plugin_id = %remote_plugin_id,
-                "failed to record plugin share local path mapping: {err}");
-        }
+            remote_plugin_id.clone(),
+            Some(local_plugin_path.clone()),
+        );
 
         let plugin_id = PluginId::new(plugin_name.clone(), marketplace.name.clone())
             .map_err(|err| {
@@ -158,18 +164,21 @@ pub async fn checkout_remote_plugin_share(
             })?
             .as_key();
 
-        Ok(RemotePluginShareCheckoutResult {
-            remote_plugin_id,
-            plugin_id,
-            plugin_name,
-            plugin_path: local_plugin_path,
-            marketplace_name: marketplace.name,
-            marketplace_path: marketplace.path,
-            remote_version,
-        })
+        Ok((
+            RemotePluginShareCheckoutResult {
+                remote_plugin_id,
+                plugin_id,
+                plugin_name,
+                plugin_path: local_plugin_path,
+                marketplace_name: marketplace.name,
+                marketplace_path: marketplace.path,
+                remote_version,
+            },
+            mapping_update,
+        ))
     };
 
-    if let Some(bundle) = bundle {
+    let finalized = if let Some(bundle) = bundle {
         crate::remote_bundle::download_and_extract_remote_plugin_bundle_to_path(
             bundle,
             checkout_path,
@@ -190,7 +199,10 @@ pub async fn checkout_remote_plugin_share(
                     "failed to join plugin share checkout finalization task: {err}"
                 ))
             })?
-    }
+    };
+    let (checkout, mapping_update) = finalized?;
+    let _ = mapping_update.await;
+    Ok(checkout)
 }
 
 fn is_checkout_supported_share_marketplace(marketplace_name: &str) -> bool {
@@ -314,40 +326,16 @@ fn update_personal_marketplace(
     )?;
     let mut marketplace = read_or_create_personal_marketplace(marketplace_path.as_path())?;
     let original_marketplace = marketplace.clone();
-    let Some(marketplace_object) = marketplace.as_object_mut() else {
-        return Err(invalid_marketplace_file(
-            marketplace_path.as_path(),
-            "personal marketplace file must contain a JSON object",
-        ));
-    };
-    let marketplace_name = marketplace_object
-        .entry("name")
-        .or_insert_with(|| json!(PERSONAL_MARKETPLACE_NAME))
-        .as_str()
-        .ok_or_else(|| {
-            invalid_marketplace_file(
-                marketplace_path.as_path(),
-                "marketplace name must be a string",
-            )
-        })?
-        .to_string();
-    validate_plugin_segment(&marketplace_name, "marketplace name").map_err(|reason| {
-        invalid_marketplace_file(
-            marketplace_path.as_path(),
-            &format!("marketplace name is invalid: {reason}"),
-        )
-    })?;
-
-    let plugins = marketplace_object
-        .entry("plugins")
-        .or_insert_with(|| json!([]))
-        .as_array_mut()
-        .ok_or_else(|| {
-            invalid_marketplace_file(
-                marketplace_path.as_path(),
-                "marketplace plugins must be an array",
-            )
-        })?;
+    let PersonalMarketplaceEntry {
+        marketplace_name,
+        plugins,
+        existing_index,
+    } = prepare_personal_marketplace_entry(
+        &mut marketplace,
+        marketplace_path.as_path(),
+        plugin_name,
+        &relative_plugin_path,
+    )?;
 
     let new_entry = personal_marketplace_plugin_entry(
         plugin_name,
@@ -357,22 +345,8 @@ fn update_personal_marketplace(
         category,
     );
 
-    if let Some(existing_entry) = plugins
-        .iter_mut()
-        .find(|entry| entry.get("name").and_then(JsonValue::as_str) == Some(plugin_name))
-    {
-        let existing_path = existing_entry
-            .get("source")
-            .and_then(|source| source.get("path"))
-            .and_then(JsonValue::as_str);
-        if existing_path != Some(relative_plugin_path.as_str()) {
-            return Err(invalid_marketplace_file(
-                marketplace_path.as_path(),
-                &format!(
-                    "marketplace already contains plugin `{plugin_name}` with a different source path"
-                ),
-            ));
-        }
+    if let Some(index) = existing_index {
+        let existing_entry = &mut plugins[index];
         // Checkout owns these fields; preserve local extensions, including nested ones.
         existing_entry["name"] = new_entry["name"].clone();
         for (object, fields) in [
@@ -412,6 +386,96 @@ fn update_personal_marketplace(
     Ok(PersonalMarketplaceUpdate {
         name: marketplace_name,
         path: marketplace_path,
+    })
+}
+
+fn preflight_personal_marketplace(
+    home: &AbsolutePathBuf,
+    plugin_name: &str,
+    local_plugin_path: &AbsolutePathBuf,
+) -> Result<(), RemotePluginCatalogError> {
+    let marketplace_path = home.join(PERSONAL_MARKETPLACE_RELATIVE_PATH);
+    let relative_plugin_path = personal_marketplace_relative_plugin_path(home, local_plugin_path)?;
+    let mut marketplace = read_or_create_personal_marketplace(marketplace_path.as_path())?;
+    prepare_personal_marketplace_entry(
+        &mut marketplace,
+        marketplace_path.as_path(),
+        plugin_name,
+        &relative_plugin_path,
+    )?;
+    Ok(())
+}
+
+struct PersonalMarketplaceEntry<'a> {
+    marketplace_name: String,
+    plugins: &'a mut Vec<JsonValue>,
+    existing_index: Option<usize>,
+}
+
+// Preflight and locked publication validate the same shape and source identity.
+fn prepare_personal_marketplace_entry<'a>(
+    marketplace: &'a mut JsonValue,
+    marketplace_path: &Path,
+    plugin_name: &str,
+    relative_plugin_path: &str,
+) -> Result<PersonalMarketplaceEntry<'a>, RemotePluginCatalogError> {
+    let Some(marketplace_object) = marketplace.as_object_mut() else {
+        return Err(invalid_marketplace_file(
+            marketplace_path,
+            "personal marketplace file must contain a JSON object",
+        ));
+    };
+    let marketplace_name = marketplace_object
+        .entry("name")
+        .or_insert_with(|| json!(PERSONAL_MARKETPLACE_NAME))
+        .as_str()
+        .ok_or_else(|| {
+            invalid_marketplace_file(
+                marketplace_path,
+                "marketplace name must be a string",
+            )
+        })?
+        .to_string();
+    validate_plugin_segment(&marketplace_name, "marketplace name").map_err(|reason| {
+        invalid_marketplace_file(
+            marketplace_path,
+            &format!("marketplace name is invalid: {reason}"),
+        )
+    })?;
+
+    let plugins = marketplace_object
+        .entry("plugins")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| {
+            invalid_marketplace_file(
+                marketplace_path,
+                "marketplace plugins must be an array",
+            )
+        })?;
+
+    let existing_index = plugins
+        .iter()
+        .position(|entry| entry.get("name").and_then(JsonValue::as_str) == Some(plugin_name));
+    if let Some(index) = existing_index {
+        let existing_entry = &plugins[index];
+        let existing_path = existing_entry
+            .get("source")
+            .and_then(|source| source.get("path"))
+            .and_then(JsonValue::as_str);
+        if existing_path != Some(relative_plugin_path) {
+            return Err(invalid_marketplace_file(
+                marketplace_path,
+                &format!(
+                    "marketplace already contains plugin `{plugin_name}` with a different source path"
+                ),
+            ));
+        }
+    }
+    Ok(PersonalMarketplaceEntry {
+        marketplace_name,
+        plugins,
+        existing_index,
     })
 }
 

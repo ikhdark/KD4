@@ -81,10 +81,9 @@ impl WebSocketConnector {
         // Reject unsupported schemes (including URLs with explicit ports)
         // before proxy discovery or admission of a physical dispatch.
         uri_mode(request.uri())?;
-        let route_url = request.uri().to_string();
-        let proxy_route = self
+        let (proxy_route, route_decision) = self
             .http_client_factory
-            .resolve_proxy_route_async(route_url.clone())
+            .resolve_proxy_route_with_deadline(request.uri().to_string(), None)
             .await
             .map_err(WebSocketError::Io)?;
         tracing::debug!(
@@ -118,7 +117,8 @@ impl WebSocketConnector {
                 // Connection/upgrade setup has not sent a model request. Retire
                 // cached OS routing after failure so the owning setup retry can
                 // observe VPN/proxy changes, without replaying anything here.
-                self.http_client_factory.invalidate_cached_proxy_route(&route_url);
+                self.http_client_factory
+                    .invalidate_cached_proxy_route_if_current(route_decision);
                 return Err(error);
             }
         };

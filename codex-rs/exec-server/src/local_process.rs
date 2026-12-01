@@ -63,7 +63,22 @@ const RETAINED_STDIN_WRITE_IDS_PER_PROCESS: usize = 4096;
 // Accepted but unwritten stdin is bounded by the writer's byte custody in
 // `codex_utils_pty` (8 MiB per process, 32 MiB across processes), not by the
 // writer queue length. IDs retain at most 2 MiB.
-const MAX_STDIN_CHUNK_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_STDIN_CHUNK_BYTES: usize = 1024 * 1024;
+const PENDING_STDIN_BYTES: usize = 32 * 1024 * 1024;
+static PENDING_STDIN: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(PENDING_STDIN_BYTES);
+
+/// Charge executor-owned pre-admission payload retention, separately from
+/// the PTY's accepted bytes. Never block an ingress/control task on capacity.
+pub(crate) fn reserve_pending_stdin(
+    bytes: usize,
+) -> Result<tokio::sync::SemaphorePermit<'static>, JSONRPCErrorError> {
+    let rejected = || {
+        invalid_request("stdin staging capacity is busy; input was not accepted".to_string())
+    };
+    let bytes = u32::try_from(bytes).map_err(|_| rejected())?;
+    PENDING_STDIN.try_acquire_many(bytes).map_err(|_| rejected())
+}
 const MAX_STDIN_WRITE_ID_BYTES: usize = 256;
 const PROCESS_TERMINATION_TIMEOUT: Duration = Duration::from_secs(30);
 static NEXT_LOCAL_STDIN_WRITE_ID: AtomicU64 = AtomicU64::new(1);
@@ -962,10 +977,9 @@ impl LocalProcess {
         let inner = Arc::clone(&self.inner);
         tokio::spawn(async move {
             let worker_session = Arc::clone(&session);
-            tokio::task::spawn_blocking(move || worker_session.request_terminate())
+            let termination = tokio::task::spawn_blocking(move || worker_session.request_terminate())
                 .await
-                .map_err(|error| internal_error(format!("shutdown uncertain: termination worker failed: {error}")))?
-                .map_err(|error| internal_error(format!("shutdown uncertain: failed to confirm process tree cleanup: {error}")))?;
+                .map_err(|error| internal_error(format!("shutdown uncertain: termination worker failed: {error}")))?;
             let running = !session.has_exited();
             maybe_emit_closed(process_id.clone(), Arc::clone(&inner), None).await;
             let closed = {
@@ -973,6 +987,14 @@ impl LocalProcess {
                 matches!(processes.get(&process_id), Some(ProcessEntry::Running(process))
                     if process.closed && Arc::ptr_eq(&process.session, &session))
             };
+            termination.map_err(|error| {
+                internal_error(format!("shutdown uncertain: failed to confirm process tree cleanup: {error}"))
+            })?;
+            if !session.termination_is_confirmed() {
+                return Err(internal_error(
+                    "shutdown uncertain: native cancellation did not confirm tree shutdown".to_string(),
+                ));
+            }
             if closed {
                 session.finish();
             }
@@ -1074,6 +1096,12 @@ impl LocalExecProcess {
     }
 
     async fn write(&self, chunk: Vec<u8>) -> Result<WriteResponse, ExecServerError> {
+        let _staging = if chunk.len() <= MAX_STDIN_CHUNK_BYTES {
+            Some(reserve_pending_stdin(chunk.capacity()).map_err(map_handler_error)?)
+        } else {
+            // Keep the handler's existing invalid-parameter result.
+            None
+        };
         self.backend
             .exec_write_bound(
                 WriteParams {
@@ -1379,11 +1407,8 @@ async fn maybe_emit_closed(
         if process.closed || process.open_streams != 0 || process.signals_in_flight != 0 {
             return;
         }
-        if process.termination_requested.load(Ordering::Acquire)
-            && !process.session.termination_is_confirmed()
-        {
-            return;
-        }
+        // Closed describes root/output settlement, not shutdown proof. The
+        // replay handoff below still refuses active/failed native control.
         if process.exit_code.is_none() {
             return;
         }

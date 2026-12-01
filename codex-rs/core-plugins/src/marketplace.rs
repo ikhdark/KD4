@@ -1,9 +1,11 @@
+use crate::installed_marketplaces::MarketplacePublicationReadBudget;
 use crate::installed_marketplaces::configured_marketplace_entries;
 use crate::installed_marketplaces::marketplace_install_root;
 use crate::installed_marketplaces::resolve_configured_marketplace_root;
 use crate::installed_marketplaces::with_marketplace_publication_read;
 use crate::manifest::PluginManifestInterface;
-use crate::manifest::load_plugin_manifest;
+use crate::manifest::load_plugin_manifest_at_path;
+use crate::manifest::parse_plugin_manifest_value;
 use crate::marketplace_add::normalize_git_url;
 use crate::marketplace_add::normalize_github_shorthand_url;
 use codex_app_server_protocol::PluginAuthPolicy;
@@ -25,6 +27,8 @@ use std::io;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::OnceLock;
 use tracing::warn;
 
 const MARKETPLACE_MANIFEST_RELATIVE_PATHS: &[&str] = &[
@@ -69,43 +73,65 @@ pub struct MarketplaceInterface {
     pub display_name: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MarketplacePluginManifestFallback {
-    contents: String,
+#[derive(Debug, Clone)]
+pub struct MarketplacePluginManifestFallback(Arc<MarketplacePluginManifestFallbackData>);
+
+#[derive(Debug)]
+struct MarketplacePluginManifestFallbackData {
+    manifest: JsonValue,
+    contents: OnceLock<String>,
     has_metadata: bool,
 }
 
+impl PartialEq for MarketplacePluginManifestFallback {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+            || (self.0.has_metadata == other.0.has_metadata && self.contents() == other.contents())
+    }
+}
+
+impl Eq for MarketplacePluginManifestFallback {}
+
 impl MarketplacePluginManifestFallback {
     pub fn contents(&self) -> &str {
-        &self.contents
+        self.0.contents.get_or_init(|| {
+            serde_json::to_string_pretty(&self.0.manifest).unwrap_or_else(|_| {
+                let name = self
+                    .0
+                    .manifest
+                    .get("name")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or_default();
+                format!(r#"{{"name":"{name}"}}"#)
+            })
+        })
+    }
+
+    fn has_metadata(&self) -> bool {
+        self.0.has_metadata
     }
 
     pub(crate) fn contents_if_has_metadata(&self) -> Option<&str> {
-        self.has_metadata.then_some(self.contents())
+        self.has_metadata().then(|| self.contents())
     }
 
     pub(crate) fn parse_for_plugin_root(
         &self,
         plugin_root: &Path,
     ) -> Option<crate::manifest::PluginManifest> {
-        crate::manifest::parse_plugin_manifest(
+        parse_plugin_manifest_value(
             plugin_root,
             &fallback_plugin_manifest_path(plugin_root),
-            &self.contents,
+            &self.0.manifest,
         )
         .ok()
     }
 
-    pub(crate) fn parse_for_listing(&self) -> Option<crate::manifest::PluginManifest> {
-        // Materialized sources have no plugin root before install. Parse against a host-native
-        // synthetic absolute root, then discard path-bearing fields so listings expose metadata only.
+    fn parse_for_listing(&self) -> Option<crate::manifest::PluginManifest> {
+        // Materialized sources have no plugin root before install. Interpret the parsed catalog
+        // metadata against a host-native synthetic root, then omit path-bearing fields.
         let plugin_root = Path::new(if cfg!(windows) { r"C:\" } else { "/" });
-        let mut manifest = crate::manifest::parse_plugin_manifest(
-            plugin_root,
-            &fallback_plugin_manifest_path(plugin_root),
-            &self.contents,
-        )
-        .ok()?;
+        let mut manifest = self.parse_for_plugin_root(plugin_root)?;
         manifest.paths = crate::manifest::PluginManifestPaths {
             skills: Vec::new(),
             mcp_servers: None,
@@ -375,25 +401,78 @@ fn marketplace_root_from_layout(marketplace_path: &Path, relative_path: &str) ->
 }
 
 pub fn load_marketplace(path: &AbsolutePathBuf) -> Result<Marketplace, MarketplaceError> {
-    load_marketplace_with_declared_names(path).map(|(marketplace, _)| marketplace)
+    read_and_expand_marketplace(path, /*selected_plugin*/ None, /*declared_names*/ None)
+}
+
+/// Restricts resolution to matching declarations; catalog source identity is
+/// still checked around the read, as it is for an unrestricted listing.
+pub(crate) fn load_marketplace_for_plugin(
+    path: &AbsolutePathBuf,
+    plugin_name: &str,
+) -> Result<Marketplace, MarketplaceError> {
+    read_and_expand_marketplace(path, Some(plugin_name), /*declared_names*/ None)
 }
 
 pub(crate) fn load_marketplace_with_declared_names(
     path: &AbsolutePathBuf,
 ) -> Result<(Marketplace, Vec<String>), MarketplaceError> {
+    let mut declared_names = Vec::new();
+    let marketplace =
+        read_and_expand_marketplace(path, /*selected_plugin*/ None, Some(&mut declared_names))?;
+    Ok((marketplace, declared_names))
+}
+
+fn read_and_expand_marketplace(
+    path: &AbsolutePathBuf,
+    selected_plugin: Option<&str>,
+    declared_names: Option<&mut Vec<String>>,
+) -> Result<Marketplace, MarketplaceError> {
     let root = marketplace_root_dir(path)?;
-    let source_identity = crate::installed_marketplaces::marketplace_source_identity(root.as_path())
-        .map_err(|message| MarketplaceError::InvalidMarketplaceFile { path: path.to_path_buf(), message })?;
-    let marketplace = load_raw_marketplace_manifest(path)?;
-    // Refresh deletion decisions require the declared inventory, including unusable sources.
-    let declared_names = marketplace
-        .plugins
-        .iter()
-        .map(|plugin| plugin.name.clone())
-        .collect();
+    let source_identity = read_marketplace_source_identity(path, &root)?;
+    let raw = load_raw_marketplace_manifest(path)?;
+    if let Some(declared_names) = declared_names {
+        // Refresh deletion decisions need the declared inventory, including unusable sources.
+        declared_names.extend(raw.plugins.iter().map(|plugin| plugin.name.clone()));
+    }
+    expand_marketplace(path, &root, source_identity, raw, selected_plugin)
+}
+
+fn read_marketplace_source_identity(
+    path: &AbsolutePathBuf,
+    root: &AbsolutePathBuf,
+) -> Result<String, MarketplaceError> {
+    crate::installed_marketplaces::marketplace_source_identity(root.as_path()).map_err(|message| {
+        MarketplaceError::InvalidMarketplaceFile { path: path.to_path_buf(), message }
+    })
+}
+
+fn confirm_marketplace_source_identity(
+    path: &AbsolutePathBuf,
+    root: &AbsolutePathBuf,
+    expected: &str,
+) -> Result<(), MarketplaceError> {
+    if read_marketplace_source_identity(path, root)? != expected {
+        return Err(MarketplaceError::InvalidMarketplaceFile {
+            path: path.to_path_buf(),
+            message: "marketplace source changed during discovery; retry".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn expand_marketplace(
+    path: &AbsolutePathBuf,
+    root: &AbsolutePathBuf,
+    source_identity: String,
+    marketplace: RawMarketplaceManifest,
+    selected_plugin: Option<&str>,
+) -> Result<Marketplace, MarketplaceError> {
     let mut plugins = Vec::new();
 
     for plugin in marketplace.plugins {
+        if selected_plugin.is_some_and(|name| name != plugin.name.as_str()) {
+            continue;
+        }
         let plugin = match resolve_marketplace_plugin_entry(path, &marketplace.name, plugin) {
             Ok(Some(plugin)) => plugin,
             Ok(None) => continue,
@@ -411,8 +490,8 @@ pub(crate) fn load_marketplace_with_declared_names(
 
         let manifest_fallback = plugin
             .manifest_fallback
-            .contents_if_has_metadata()
-            .map(|_| plugin.manifest_fallback.clone());
+            .has_metadata()
+            .then_some(plugin.manifest_fallback);
         let local_version = plugin
             .manifest
             .as_ref()
@@ -435,24 +514,14 @@ pub(crate) fn load_marketplace_with_declared_names(
         });
     }
 
-    if crate::installed_marketplaces::marketplace_source_identity(root.as_path())
-        .map_err(|message| MarketplaceError::InvalidMarketplaceFile { path: path.to_path_buf(), message })? != source_identity
-    {
-        return Err(MarketplaceError::InvalidMarketplaceFile {
-            path: path.to_path_buf(),
-            message: "marketplace source changed during discovery; retry".to_string(),
-        });
-    }
-    Ok((
-        Marketplace {
-            name: marketplace.name,
-            path: path.clone(),
-            source_identity,
-            interface: resolve_marketplace_interface(marketplace.interface),
-            plugins,
-        },
-        declared_names,
-    ))
+    confirm_marketplace_source_identity(path, root, &source_identity)?;
+    Ok(Marketplace {
+        name: marketplace.name,
+        path: path.clone(),
+        source_identity,
+        interface: resolve_marketplace_interface(marketplace.interface),
+        plugins,
+    })
 }
 
 #[doc(hidden)]
@@ -484,15 +553,118 @@ struct MarketplaceListingRoot {
     configured_git: Option<(String, toml::Value)>,
 }
 
+/// Request-local observations shared across scopes. Root selection and policy
+/// admission still run for each scope.
+#[derive(Default)]
+pub(crate) struct MarketplaceDiscoveryCache {
+    snapshots: Option<HashMap<AbsolutePathBuf, MarketplaceSourceSnapshot>>,
+    publication_budget: MarketplacePublicationReadBudget,
+}
+
+impl MarketplaceDiscoveryCache {
+    pub(crate) fn for_scope_count(scope_count: usize) -> Self {
+        Self {
+            snapshots: (scope_count > 1).then(HashMap::new),
+            ..Self::default()
+        }
+    }
+}
+
+struct MarketplaceSourceSnapshot {
+    source_identity: String,
+    catalog: MarketplaceCatalogSnapshot,
+}
+
+enum MarketplaceCatalogSnapshot {
+    Raw(RawMarketplaceManifest),
+    Expanded(Marketplace),
+}
+
+impl MarketplaceCatalogSnapshot {
+    fn name(&self) -> &str {
+        match self {
+            Self::Raw(raw) => &raw.name,
+            Self::Expanded(marketplace) => &marketplace.name,
+        }
+    }
+}
+
+struct MarketplaceListingRead {
+    marketplace: Option<Marketplace>,
+    snapshot: Option<MarketplaceSourceSnapshot>,
+}
+
+fn read_marketplace_listing(
+    path: &AbsolutePathBuf,
+    cached: Option<&MarketplaceSourceSnapshot>,
+    save_snapshot: bool,
+    include: &impl Fn(&AbsolutePathBuf, &str) -> bool,
+) -> Result<MarketplaceListingRead, MarketplaceError> {
+    let root = marketplace_root_dir(path)?;
+    let source_identity = read_marketplace_source_identity(path, &root)?;
+    let raw = if let Some(cached) = cached.filter(|cached| cached.source_identity == source_identity)
+    {
+        if !include(path, cached.catalog.name()) {
+            return Ok(MarketplaceListingRead {
+                marketplace: None,
+                snapshot: None,
+            });
+        }
+        match &cached.catalog {
+            MarketplaceCatalogSnapshot::Expanded(marketplace) => {
+                return Ok(MarketplaceListingRead {
+                    marketplace: Some(marketplace.clone()),
+                    snapshot: None,
+                });
+            }
+            MarketplaceCatalogSnapshot::Raw(raw) => raw.clone(),
+        }
+    } else {
+        let raw = load_raw_marketplace_manifest(path)?;
+        if !include(path, &raw.name) {
+            confirm_marketplace_source_identity(path, &root, &source_identity)?;
+            return Ok(MarketplaceListingRead {
+                marketplace: None,
+                snapshot: save_snapshot.then_some(MarketplaceSourceSnapshot {
+                    source_identity,
+                    catalog: MarketplaceCatalogSnapshot::Raw(raw),
+                }),
+            });
+        }
+        raw
+    };
+
+    let marketplace = expand_marketplace(
+        path,
+        &root,
+        source_identity.clone(),
+        raw,
+        /*selected_plugin*/ None,
+    )?;
+    let snapshot = save_snapshot.then(|| MarketplaceSourceSnapshot {
+        source_identity,
+        catalog: MarketplaceCatalogSnapshot::Expanded(marketplace.clone()),
+    });
+    Ok(MarketplaceListingRead {
+        marketplace: Some(marketplace),
+        snapshot,
+    })
+}
+
 pub(crate) fn list_configured_marketplaces_with_home(
     codex_home: &Path,
     config: &ConfigLayerStack,
     additional_roots: impl IntoIterator<Item = AbsolutePathBuf>,
     home_dir: Option<&Path>,
-    include: impl Fn(&Marketplace) -> bool,
+    include: impl Fn(&AbsolutePathBuf, &str) -> bool,
     mut observations: Option<&mut HashMap<AbsolutePathBuf, ConfiguredMarketplaceRootObservation>>,
     discover: bool,
+    discovery_cache: &mut MarketplaceDiscoveryCache,
 ) -> MarketplaceListOutcome {
+    let MarketplaceDiscoveryCache {
+        snapshots,
+        publication_budget,
+    } = discovery_cache;
     let mut outcome = MarketplaceListOutcome::default();
     let mut seen = HashSet::new();
     let install_root = marketplace_install_root(codex_home);
@@ -557,14 +729,16 @@ pub(crate) fn list_configured_marketplaces_with_home(
             };
             let found_path = listing_path.is_some();
             let listing = listing_path.filter(|path| !seen.contains(path)).map(|path| {
-                let result = load_marketplace(&path)
-                    .map(|marketplace| include(&marketplace).then_some(marketplace));
+                let cached = snapshots.as_ref().and_then(|snapshots| snapshots.get(&path));
+                let result = read_marketplace_listing(&path, cached, snapshots.is_some(), &include);
                 (path, result)
             });
             (observation, found_path, listing)
         };
         let result = match marketplace_publication_name(root.as_path(), &install_root) {
-            Some(name) => with_marketplace_publication_read(&install_root, name, read),
+            Some(name) => {
+                with_marketplace_publication_read(&install_root, name, publication_budget, read)
+            }
             None => Ok(read()),
         };
         // Commit only the final returned observation: lock-file creation can
@@ -578,6 +752,14 @@ pub(crate) fn list_configured_marketplaces_with_home(
                 }
                 if let Some((path, result)) = listing {
                     seen.insert(path.clone());
+                    let result = result.map(|read| {
+                        if let Some(snapshot) = read.snapshot
+                            && let Some(snapshots) = snapshots.as_mut()
+                        {
+                            snapshots.insert(path.clone(), snapshot);
+                        }
+                        read.marketplace
+                    });
                     add_marketplace_listing_result(&mut outcome, path, result);
                 }
                 found_path
@@ -654,16 +836,18 @@ fn discover_marketplace_paths_from_roots(
     home_dir: Option<&Path>,
 ) -> Vec<AbsolutePathBuf> {
     let mut paths = Vec::new();
+    let mut seen = HashSet::new();
 
     if let Some(home) = home_dir
         && let Some(path) = find_marketplace_manifest_path(home)
     {
+        seen.insert(path.clone());
         paths.push(path);
     }
 
     for root in additional_roots {
         if let Some(path) = discover_marketplace_path_from_root(root)
-            && !paths.contains(&path)
+            && seen.insert(path.clone())
         {
             paths.push(path);
         }
@@ -730,20 +914,20 @@ fn resolve_marketplace_plugin_entry(
         return Ok(None);
     };
     let manifest_fallback =
-        marketplace_plugin_manifest_fallback(&name, category.as_deref(), &manifest_fields);
+        marketplace_plugin_manifest_fallback(&name, category.as_deref(), manifest_fields);
 
     let manifest = match &source {
         MarketplacePluginSource::Local { path } => {
-            if codex_plugin::find_plugin_manifest_path(path.as_path()).is_some() {
-                load_plugin_manifest(path.as_path())
-            } else if manifest_fallback.has_metadata {
+            if let Some(manifest_path) = codex_plugin::find_plugin_manifest_path(path.as_path()) {
+                load_plugin_manifest_at_path(path.as_path(), &manifest_path)
+            } else if manifest_fallback.has_metadata() {
                 manifest_fallback.parse_for_plugin_root(path.as_path())
             } else {
                 None
             }
         }
         MarketplacePluginSource::Git { .. } | MarketplacePluginSource::Npm { .. }
-            if manifest_fallback.has_metadata =>
+            if manifest_fallback.has_metadata() =>
         {
             manifest_fallback.parse_for_listing()
         }
@@ -1145,7 +1329,7 @@ pub fn marketplace_root_dir(
     Err(invalid_marketplace_layout_error(marketplace_path))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawMarketplaceManifest {
     name: String,
@@ -1154,14 +1338,14 @@ struct RawMarketplaceManifest {
     plugins: Vec<RawMarketplaceManifestPlugin>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawMarketplaceManifestInterface {
     #[serde(default)]
     display_name: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawMarketplaceManifestPlugin {
     name: String,
@@ -1185,7 +1369,7 @@ struct RawMarketplaceManifestPluginPolicy {
     products: Option<Vec<Product>>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 enum RawMarketplaceManifestPluginSource {
     Path(String),
@@ -1194,7 +1378,7 @@ enum RawMarketplaceManifestPluginSource {
     Unsupported(JsonValue),
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "source", rename_all = "lowercase")]
 enum RawMarketplaceManifestPluginSourceObject {
     Local {
@@ -1242,9 +1426,10 @@ fn fallback_plugin_manifest_path(plugin_root: &Path) -> PathBuf {
 fn marketplace_plugin_manifest_fallback(
     name: &str,
     category: Option<&str>,
-    manifest_fields: &JsonMap<String, JsonValue>,
+    mut manifest: JsonMap<String, JsonValue>,
 ) -> MarketplacePluginManifestFallback {
-    let mut manifest = manifest_fields.clone();
+    let has_metadata = !manifest.is_empty() || category.is_some();
+    let interface = plugin_manifest_interface(&manifest, category);
     manifest.insert("name".to_string(), JsonValue::String(name.to_string()));
     if let Some(category) = category {
         manifest.insert(
@@ -1252,16 +1437,15 @@ fn marketplace_plugin_manifest_fallback(
             JsonValue::String(category.to_string()),
         );
     }
-    if let Some(interface) = plugin_manifest_interface(manifest_fields, category) {
+    if let Some(interface) = interface {
         manifest.insert("interface".to_string(), interface);
     }
 
-    let contents = serde_json::to_string_pretty(&JsonValue::Object(manifest))
-        .unwrap_or_else(|_| format!(r#"{{"name":"{name}"}}"#));
-    MarketplacePluginManifestFallback {
-        contents,
-        has_metadata: !manifest_fields.is_empty() || category.is_some(),
-    }
+    MarketplacePluginManifestFallback(Arc::new(MarketplacePluginManifestFallbackData {
+        manifest: JsonValue::Object(manifest),
+        contents: OnceLock::new(),
+        has_metadata,
+    }))
 }
 
 fn plugin_manifest_interface(

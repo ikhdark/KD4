@@ -1,7 +1,10 @@
 use super::*;
 use crate::context::world_state::WorldStateSnapshot;
 use crate::context_manager::is_user_turn_boundary;
+use codex_conversation::compact::COMPACTION_SUMMARY_ITEM_ID_PREFIX;
+use codex_conversation::compact::is_summary_message;
 use codex_protocol::models::ContentItem;
+use codex_conversation::plan_store::RestoredPlanLineage;
 use codex_protocol::plan_tool::UpdatePlanArgs;
 use codex_protocol::protocol::SessionContextWindow;
 use std::collections::HashSet;
@@ -321,7 +324,7 @@ pub(crate) fn is_unified_exec_resume_invalidation(item: &ResponseItem) -> bool {
 pub(super) struct RolloutReconstruction {
     pub(super) history: Vec<ResponseItem>,
     pub(super) plan: Option<UpdatePlanArgs>,
-    pub(super) plan_lineage: Option<crate::plan_store::PlanLineage>,
+    pub(super) plan_lineage: Option<RestoredPlanLineage>,
 
     pub(super) previous_turn_settings: Option<PreviousTurnSettings>,
     pub(super) reference_context_item: Option<TurnContextItem>,
@@ -603,11 +606,11 @@ struct ActiveReplaySegment<'a> {
     // Outer None: no accepted boundary. Some(None): legacy/unknown provenance.
 
     plan: Option<UpdatePlanArgs>,
-    plan_lineage: Option<crate::plan_store::PlanLineage>,
+    plan_lineage: Option<RestoredPlanLineage>,
     plan_revision: Option<String>,
     // A donor for the already-selected newer projection is held until this
     // segment survives rollback. It need not be this segment's newest plan.
-    plan_lineage_donor: Option<crate::plan_store::PlanLineage>,
+    plan_lineage_donor: Option<RestoredPlanLineage>,
     counts_as_user_turn: bool,
     previous_turn_settings: Option<PreviousTurnSettings>,
     reference_context_item: TurnReferenceContextItem,
@@ -623,14 +626,37 @@ struct ActiveReplaySegment<'a> {
 struct ReplacementCheckpoint<'a> {
     history: &'a [ResponseItem],
     suffix: &'a [RolloutItem],
+    summary: &'a str,
+}
+
+/// Pre-ID local compaction snapshots ended with an untagged summary. Recover
+/// the tag only from that shape and the owning Compacted record, never from
+/// arbitrary turn text. Typed checkpoints and current summary IDs are unchanged.
+fn replay_checkpoint_history(
+    snapshot: &[ResponseItem],
+    summary: &str,
+    record_index: usize,
+) -> Vec<ResponseItem> {
+    let mut history = snapshot.to_vec();
+    if is_summary_message(summary)
+        && let Some(ResponseItem::Message { id, role, content, .. }) = history.last_mut()
+        && id.is_none()
+        && role == "user"
+        && matches!(content.as_slice(), [ContentItem::InputText { text }] if text == summary)
+    {
+        *id = Some(codex_protocol::ResponseItemId::from_server(format!(
+            "{COMPACTION_SUMMARY_ITEM_ID_PREFIX}legacy_replay_{record_index}"
+        )));
+    }
+    history
 }
 
 struct FinalizedReplayState<'items, 'state> {
     plan: &'state mut Option<UpdatePlanArgs>,
 
-    plan_lineage: &'state mut Option<crate::plan_store::PlanLineage>,
+    plan_lineage: &'state mut Option<RestoredPlanLineage>,
     plan_revision: &'state mut Option<String>,
-    base_replacement_history: &'state mut Option<&'items [ResponseItem]>,
+    base_replacement_history: &'state mut Option<ReplacementCheckpoint<'items>>,
     rollout_suffix: &'state mut &'items [RolloutItem],
     discarded_history_effect_indexes: &'state mut HashSet<usize>,
     previous_turn_settings: &'state mut Option<PreviousTurnSettings>,
@@ -706,8 +732,8 @@ fn finalize_active_segment<'a>(
     if base_replacement_history.is_none()
         && let Some(checkpoint) = active_segment.replacement_checkpoint
     {
-        *base_replacement_history = Some(checkpoint.history);
         *rollout_suffix = checkpoint.suffix;
+        *base_replacement_history = Some(checkpoint);
     }
 
     if window.is_none() {
@@ -736,10 +762,12 @@ impl Session {
         &self,
         turn_context: &TurnContext,
         rollout_items: &[RolloutItem],
+        recovery_marker: Option<(usize, &mut ResponseItem)>,
     ) -> RolloutReconstruction {
         Self::reconstruct_rollout(
             rollout_items,
             turn_context.model_info.truncation_policy.into(),
+            recovery_marker,
         )
     }
 
@@ -751,6 +779,7 @@ impl Session {
         Self::reconstruct_rollout(
             rollout_items,
             codex_utils_output_truncation::TruncationPolicy::Bytes(usize::MAX),
+            /*recovery_marker*/ None,
         )
         .history
     }
@@ -758,6 +787,7 @@ impl Session {
     fn reconstruct_rollout(
         rollout_items: &[RolloutItem],
         truncation_policy: codex_utils_output_truncation::TruncationPolicy,
+        recovery_marker: Option<(usize, &mut ResponseItem)>,
     ) -> RolloutReconstruction {
         // A loader diagnostic describes gaps in the entire source, including missing
         // rollback markers. It must not acquire the lifecycle of whichever turn was
@@ -791,7 +821,7 @@ impl Session {
                 .and_then(reconstructed_window_from_session_context_window),
             _ => None,
         });
-        let mut base_replacement_history: Option<&[ResponseItem]> = None;
+        let mut base_replacement_history = None;
         let mut plan = None;
 
 
@@ -812,7 +842,7 @@ impl Session {
         let has_plan_updates = rollout_items.iter().any(|item| {
             matches!(item, RolloutItem::EventMsg(EventMsg::PlanUpdate(_)))
                 || matches!(item, RolloutItem::ResponseItem(response)
-                    if crate::plan_store::plan_snapshot_from_item(response).is_some())
+                    if crate::plan_store::PlanStore::is_rollout_snapshot(response))
         }) || !update_plan_call_ids.is_empty();
         let mut previous_turn_settings = None;
         let mut reference_context_item = TurnReferenceContextItem::NeverSet;
@@ -976,6 +1006,7 @@ impl Session {
                         active_segment.replacement_checkpoint = Some(ReplacementCheckpoint {
                             history: replacement_history,
                             suffix: &rollout_items[index + 1..],
+                            summary: &compacted.message,
                         });
                     }
                 }
@@ -1123,20 +1154,21 @@ impl Session {
                     if let Some(snapshot) =
                         crate::plan_store::plan_snapshot_from_item(response_item)
                     {
+                        let restoration = snapshot.restoration();
                         if plan_lineage.is_none()
                             && active_segment.plan_lineage_donor.is_none()
                             && let Some(selected) = &plan
                             && let Some(revision) = plan_revision.as_deref()
                         {
                             active_segment.plan_lineage_donor =
-                                snapshot.full_lineage_for(selected, Some(revision));
+                                restoration.full_lineage_for(selected, Some(revision));
                         }
                         if active_segment.plan_lineage.is_none() {
                             let selected = active_segment
                                 .plan
                                 .as_ref()
                                 .unwrap_or(&snapshot.current_plan);
-                            if let Some(lineage) = snapshot
+                            if let Some(lineage) = restoration
                                 .full_lineage_for(selected, active_segment.plan_revision.as_deref())
                             {
                                 active_segment.plan = Some(snapshot.current_plan);
@@ -1156,16 +1188,14 @@ impl Session {
                             call_id, output, ..
                         } = response_item
                         && update_plan_call_ids.contains(call_id.as_str())
-                        && let Some(response) =
+                        && let Some((selected, revision, lineage)) =
                             crate::plan_store::plan_response_from_tool_output(output)
                     {
-                        active_segment.plan = Some(response.current_plan);
-                        active_segment.plan_revision =
-                            (!response.revision.is_empty()).then_some(response.revision);
+                        active_segment.plan = Some(selected);
+                        active_segment.plan_revision = revision;
                         // Active projections must not eclipse the full
                         // durable snapshot earlier in this same turn.
-                        active_segment.plan_lineage =
-                            response.lineage_complete.then_some(response.lineage);
+                        active_segment.plan_lineage = lineage;
                     }
                 }
                 RolloutItem::ContextReplay { .. } => {}
@@ -1258,8 +1288,13 @@ impl Session {
 
         let mut history = ContextManager::new();
         let mut saw_legacy_compaction_without_replacement_history = false;
-        if let Some(base_replacement_history) = base_replacement_history {
-            history.replace(base_replacement_history.to_vec());
+        if let Some(checkpoint) = base_replacement_history {
+            let record_index = rollout_items.len() - checkpoint.suffix.len() - 1;
+            history.replace(replay_checkpoint_history(
+                checkpoint.history,
+                checkpoint.summary,
+                record_index,
+            ));
         }
         // Materialize exact history semantics from the replay-derived suffix. The eventual lazy
         // design should keep this same replay shape, but drive it from a resumable reverse source
@@ -1267,6 +1302,7 @@ impl Session {
         let rollout_suffix_start = rollout_items.len().saturating_sub(rollout_suffix.len());
         let mut additional_context_state = None;
         let mut repository_sources = None;
+        let mut recovery_marker_retained = false;
         for (offset, item) in rollout_suffix.iter().enumerate() {
             let index = rollout_suffix_start + offset;
             if discarded_history_effect_indexes.contains(&index) {
@@ -1287,9 +1323,15 @@ impl Session {
                     }
                 }
                 RolloutItem::ResponseItem(response_item) => {
+                    if recovery_marker.as_ref().is_some_and(|(source, _)| *source == index) {
+                        // The resume-only marker is the last response item. Fill
+                        // it after resolving the surviving legacy plan as well.
+                        recovery_marker_retained = true;
+                        continue;
+                    }
                     // Durable plan state is replay metadata, not another model
                     // message or a second tool result.
-                    if crate::plan_store::plan_snapshot_from_item(response_item).is_none()
+                    if !crate::plan_store::PlanStore::is_rollout_snapshot(response_item)
                         && !super::user_decision::is_legacy_snapshot(response_item)
                     {
                         history.record_items(std::iter::once(response_item), truncation_policy);
@@ -1304,7 +1346,11 @@ impl Session {
                     if let Some(replacement_history) = &compacted.replacement_history {
                         // This should actually never happen, because the reverse loop above (to build rollout_suffix)
                         // should stop before any compaction that has Some replacement_history
-                        history.replace(replacement_history.clone());
+                        history.replace(replay_checkpoint_history(
+                            replacement_history,
+                            &compacted.message,
+                            index,
+                        ));
                     } else {
                         saw_legacy_compaction_without_replacement_history = true;
                         // Legacy rollouts without `replacement_history` should rebuild the
@@ -1407,6 +1453,7 @@ impl Session {
         });
         let mut history = history.into_raw_items();
         history.retain(|item| !codex_rollout::is_rollout_reconstruction_notice(item));
+        let recovery_history_index = history.len();
         if let Some(notice) = reconstruction_notice {
             history.push(notice.clone());
         }
@@ -1421,6 +1468,24 @@ impl Session {
                 internal_chat_message_metadata_passthrough: None,
             });
         }
+        // Legacy unsegmented histories recover from their final surviving
+        // history. Checkpoint copies may contain a durable plan snapshot; use
+        // it for restoration, but never pass its JSON on as a developer prompt.
+        if plan.is_none()
+            && let Some((selected, lineage)) = crate::plan_store::PlanStore::reconstruct_from_history(&history)
+        {
+            plan = Some(selected);
+            plan_lineage = Some(lineage);
+        }
+        if recovery_marker_retained && let Some((_, marker)) = recovery_marker {
+            crate::context::append_replayed_work(
+                marker,
+                &history[..recovery_history_index],
+                plan.as_ref(),
+            );
+            history.insert(recovery_history_index, marker.clone());
+        }
+        history.retain(|item| !crate::plan_store::PlanStore::is_rollout_snapshot(item));
         let additional_context = additional_context_state
             .and_then(|state| crate::state::AdditionalContextStore::restore(state, &history))
             .unwrap_or_else(|| crate::state::AdditionalContextStore::from_legacy_history(&history));

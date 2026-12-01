@@ -60,9 +60,22 @@ fn is_dangerous_powershell(command: &[String]) -> bool {
         // Preserve the established best-effort scan outside these lexical forms,
         // including nested commands that the restricted AST parser does not lower.
         PowershellInvocation::InlineCommand { script, .. } => {
-            shlex_split(&mark_statement_newlines(script))
-                .map(|tokens| is_dangerous_powershell_script_tokens(&tokens))
-                .unwrap_or(true)
+            let Some(tokens) = shlex_split(&mark_statement_newlines(script)) else {
+                return true;
+            };
+            if !is_dangerous_powershell_script_tokens(&tokens) {
+                return false;
+            }
+            // Only resolve positive lexical matches in scripts with quoted data.
+            // shlex discarded quote and command position; a complete AST can
+            // distinguish a literal message from an invocation. Keep the
+            // conservative scan when the parser cannot lower the whole script.
+            !script.contains(['\'', '"'])
+                || try_parse_powershell_ast_commands(exe, script).is_none_or(|commands| {
+                    commands
+                        .iter()
+                        .any(|words| is_dangerous_powershell_words(words))
+                })
         }
         PowershellInvocation::Opaque
         | PowershellInvocation::Bare

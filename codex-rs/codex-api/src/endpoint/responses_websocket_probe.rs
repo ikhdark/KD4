@@ -4,6 +4,8 @@ use crate::error::ApiError;
 use codex_client::TransportError;
 use http::HeaderMap;
 use http::StatusCode;
+use serde::Deserialize;
+use tokio_tungstenite::tungstenite::Message;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResponsesWebsocketProbeFailureStage {
@@ -19,6 +21,8 @@ pub struct ResponsesWebsocketProbeError {
     pub error: Box<ApiError>,
     pub stage: ResponsesWebsocketProbeFailureStage,
     pub status: Option<StatusCode>,
+    /// Whether an explicit provider error envelope preceded the read failure.
+    pub rejection_observed: bool,
     /// Only allowlisted tracking headers; values still require caller redaction.
     pub headers: Option<HeaderMap>,
 }
@@ -35,6 +39,7 @@ impl ResponsesWebsocketProbeError {
             error: Box::new(error),
             stage,
             status,
+            rejection_observed: false,
             headers,
         }
     }
@@ -51,8 +56,25 @@ impl std::fmt::Debug for ResponsesWebsocketProbeError {
         f.debug_struct("ResponsesWebsocketProbeError")
             .field("stage", &self.stage)
             .field("status", &self.status)
+            .field("rejection_observed", &self.rejection_observed)
             .finish_non_exhaustive()
     }
+}
+
+/// Reports only the presence of an explicit rejection, never any payload values.
+pub(super) fn is_probe_rejection(message: &Message) -> bool {
+    #[derive(Deserialize)]
+    struct EventKind {
+        #[serde(rename = "type")]
+        kind: String,
+    }
+
+    let Message::Text(text) = message else {
+        return false;
+    };
+    // Require a JSON object: serde structs can also deserialize from positional arrays.
+    text.trim_start().starts_with('{')
+        && serde_json::from_str::<EventKind>(text).is_ok_and(|event| event.kind == "error")
 }
 
 pub(super) fn probe_tracking_headers(source: &HeaderMap) -> HeaderMap {

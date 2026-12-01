@@ -15,8 +15,10 @@ use crate::config_toml::ProjectLookup;
 use crate::config_toml::normalize_project_lookup_key;
 use crate::config_toml::normalized_project_lookup_keys;
 use crate::diagnostics::ConfigError;
+use crate::diagnostics::ConfigPathSegment;
+use crate::diagnostics::config_error_for_layered_path;
 use crate::diagnostics::config_error_from_toml;
-use crate::diagnostics::first_layer_config_error_from_entries as typed_first_layer_config_error_from_entries;
+use crate::diagnostics::deserialize_layered_config;
 use crate::diagnostics::io_error_from_config_error;
 use crate::merge::is_multi_agent_v2_feature_path;
 use crate::merge::merge_toml_values;
@@ -64,10 +66,6 @@ const PROJECT_LOCAL_CONFIG_DENYLIST: &[&str] = &[
     "profiles",
     "otel",
 ];
-
-async fn first_layer_config_error_from_entries(layers: &[ConfigLayerEntry]) -> Option<ConfigError> {
-    typed_first_layer_config_error_from_entries::<ConfigToml>(layers, CONFIG_TOML_FILE).await
-}
 
 /// To build up the set of admin-enforced constraints, requirements layers are
 /// collected in ascending precedence order, matching config layers, and then
@@ -277,47 +275,56 @@ pub async fn load_config_layers_state(
                 merge_toml_values(&mut merged_so_far, cli_overrides_layer);
             }
 
-            let project_root_markers = match project_root_markers_from_config(&merged_so_far) {
-                Ok(markers) => markers.unwrap_or_else(default_project_root_markers),
-                Err(err) => {
-                    if let Some(config_error) = first_layer_config_error_from_entries(&layers).await
+            let project_root_markers = project_root_markers_from_config(&merged_so_far)
+                .map_err(|err| {
+                    let mut path = vec![ConfigPathSegment::Key("project_root_markers")];
+                    if let Some(entries) = merged_so_far
+                        .get("project_root_markers")
+                        .and_then(TomlValue::as_array)
+                        && let Some(index) = entries.iter().position(|entry| !entry.is_str())
                     {
-                        return Err(io_error_from_config_error(
-                            io::ErrorKind::InvalidData,
-                            config_error,
-                            /*source*/ None,
-                        ));
+                        path.push(ConfigPathSegment::Index(index));
                     }
-                    return Err(err);
-                }
+                    match config_error_for_layered_path(
+                        layers.iter().rev(),
+                        cli_overrides_layer.as_ref(),
+                        &path,
+                        "project_root_markers must be an array of strings",
+                        CONFIG_TOML_FILE,
+                    ) {
+                        Some(diagnostic) => io_error_from_config_error(
+                            io::ErrorKind::InvalidData,
+                            diagnostic,
+                            /*source*/ None,
+                        ),
+                        None => err,
+                    }
+                })?
+                .unwrap_or_else(default_project_root_markers);
+            let projects = {
+                let _guard = AbsolutePathBufGuard::new(codex_home);
+                merged_so_far
+                    .get("projects")
+                    .cloned()
+                    .map(|value| {
+                        deserialize_layered_config(
+                            value,
+                            || layers.iter().rev(),
+                            Some("projects"),
+                            cli_overrides_layer.as_ref(),
+                        )
+                    })
+                    .transpose()?
+                    .unwrap_or_default()
             };
-            let project_trust_context = match project_trust_context(
+            let project_trust_context = project_trust_context(
                 fs,
-                &merged_so_far,
+                projects,
                 &cwd,
                 &project_root_markers,
-                codex_home,
                 &active_user_file,
             )
-            .await
-            {
-                Ok(context) => context,
-                Err(err) => {
-                    let source = err
-                        .get_ref()
-                        .and_then(|err| err.downcast_ref::<toml::de::Error>())
-                        .cloned();
-                    if let Some(config_error) = first_layer_config_error_from_entries(&layers).await
-                    {
-                        return Err(io_error_from_config_error(
-                            io::ErrorKind::InvalidData,
-                            config_error,
-                            source,
-                        ));
-                    }
-                    return Err(err);
-                }
-            };
+            .await?;
             let project_layers = load_project_layers(
                 fs,
                 &cwd,
@@ -360,9 +367,13 @@ pub async fn load_config_layers_state(
             cli_needs_merged_validation,
         ))
     };
-    // Keep both acquisitions owned by this load and preserve remote-error precedence.
-    let (thread_layers, local_layers) = tokio::join!(thread_layers_future, local_layers_future);
-    let thread_config_layers = thread_layers.map_err(io::Error::other)?;
+    // A local failure must still wait for the thread result so remote errors keep
+    // precedence. A thread failure, however, can drop pending local discovery.
+    let (thread_config_layers, local_layers) = tokio::try_join!(
+        biased;
+        async { thread_layers_future.await.map_err(io::Error::other) },
+        async { Ok::<_, io::Error>(local_layers_future.await) },
+    )?;
     let (mut layers, startup_warnings, project_discovery, cli_needs_merged_validation) =
         local_layers?;
 
@@ -576,7 +587,8 @@ const REMOVED_FEATURE_KEYS: &[&str] = &[
     "context_management",
 ];
 
-fn migrate_config_toml(value: TomlValue, path: &Path) -> io::Result<TomlValue> {
+/// Apply the same semantic migration used when loading a config file.
+pub fn migrate_config_toml(value: TomlValue, path: &Path) -> io::Result<TomlValue> {
     migrate_config_toml_for_source(value, &path.display().to_string())
 }
 
@@ -614,8 +626,18 @@ pub fn migrate_config_document(
 ) -> io::Result<bool> {
     let original: TomlValue = toml::from_str(&document.to_string())
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    migrate_config_document_from_value(document, &original, path)
+}
+
+/// Apply migrations to a formatted document when its original value has
+/// already been parsed from the same bytes under the config writer lock.
+pub fn migrate_config_document_from_value(
+    document: &mut toml_edit::DocumentMut,
+    original: &TomlValue,
+    path: &Path,
+) -> io::Result<bool> {
     let migrated = migrate_config_toml(original.clone(), path)?;
-    if migration_values_equal(&original, &migrated) {
+    if migration_values_equal(original, &migrated) {
         return Ok(false);
     }
     let canonical = toml::to_string(&migrated)
@@ -1155,7 +1177,7 @@ struct ProjectTrustContext {
     repo_root: Option<AbsolutePathBuf>,
     repo_root_key: Option<String>,
     repo_root_lookup_keys: Option<Vec<String>>,
-    projects_trust: ProjectLookup<TrustLevel>,
+    projects_trust: ProjectLookup<'static, TrustLevel>,
     user_config_file: AbsolutePathBuf,
 }
 
@@ -1319,23 +1341,11 @@ fn project_ignored_config_keys_warning(
 
 async fn project_trust_context(
     fs: &dyn ExecutorFileSystem,
-    merged_config: &TomlValue,
+    projects: std::collections::HashMap<String, ProjectConfig>,
     cwd: &AbsolutePathBuf,
     project_root_markers: &[String],
-    config_base_dir: &Path,
     user_config_file: &AbsolutePathBuf,
 ) -> io::Result<ProjectTrustContext> {
-    let projects: std::collections::HashMap<String, ProjectConfig> = {
-        let _guard = AbsolutePathBufGuard::new(config_base_dir);
-        merged_config
-            .get("projects")
-            .cloned()
-            .map(TomlValue::try_into)
-            .transpose()
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?
-            .unwrap_or_default()
-    };
-
     let mut probes = std::collections::HashMap::new();
     let discovered_root = find_project_root(fs, cwd, project_root_markers, &mut probes).await?;
     let has_project_root_marker = discovered_root.is_some();
@@ -1648,9 +1658,18 @@ async fn load_project_layers(
     for dir in dirs {
         let dot_codex_abs = dir.join(".codex");
         let hooks_config_folder_override = trust_context.root_checkout_hooks_folder_for_dir(&dir);
-        let local_exists = discovery_metadata(fs, &dot_codex_abs)
-            .await?
-            .is_some_and(|metadata| metadata.is_directory);
+        let dot_codex_uri = PathUri::from_abs_path(&dot_codex_abs);
+        let (local_exists, local_missing) = match fs.get_metadata(&dot_codex_uri, None).await {
+            Ok(metadata) => (metadata.is_directory, false),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (false, true),
+            Err(err) if err.kind() == io::ErrorKind::NotADirectory => (false, false),
+            Err(err) => {
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!("Failed to inspect {}: {err}", dot_codex_abs.display()),
+                ));
+            }
+        };
         let hooks_exist = if !local_exists {
             if let Some(folder) = &hooks_config_folder_override {
                 discovery_metadata(fs, folder)
@@ -1668,10 +1687,16 @@ async fn load_project_layers(
 
         let decision = trust_context.decision_for_dir(&dir);
         let disabled_reason = trust_context.disabled_reason_for_decision(&decision);
-        let dot_codex_normalized = fs
-            .canonicalize(&PathUri::from_abs_path(&dot_codex_abs), None)
-            .await
-            .unwrap_or_else(|_| PathUri::from_abs_path(&dot_codex_abs));
+        // A missing worktree-local directory cannot alias CODEX_HOME or
+        // contain config.toml. Keep probing present or non-directory paths
+        // so symlink and read-error behavior is unchanged for those cases.
+        let dot_codex_normalized = if local_missing {
+            dot_codex_uri
+        } else {
+            fs.canonicalize(&dot_codex_uri, None)
+                .await
+                .unwrap_or(dot_codex_uri)
+        };
         if dot_codex_abs == codex_home_abs || dot_codex_normalized == codex_home_normalized {
             continue;
         }
@@ -1685,9 +1710,24 @@ async fn load_project_layers(
             continue;
         }
         let config_file = dot_codex_abs.join(CONFIG_TOML_FILE);
-        let config_file_uri = PathUri::from_abs_path(&config_file);
-        match fs.read_file_text(&config_file_uri, /*sandbox*/ None).await {
-            Ok(contents) => {
+        let contents = if local_missing {
+            None
+        } else {
+            let config_file_uri = PathUri::from_abs_path(&config_file);
+            match fs.read_file_text(&config_file_uri, /*sandbox*/ None).await {
+                Ok(contents) => Some(contents),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                Err(err) => {
+                    let config_file_display = config_file.as_path().display();
+                    return Err(io::Error::new(
+                        err.kind(),
+                        format!("Failed to read project config file {config_file_display}: {err}"),
+                    ));
+                }
+            }
+        };
+        match contents {
+            Some(contents) => {
                 let config: TomlValue = match toml::from_str(&contents) {
                     Ok(config) => config,
                     Err(e) => {
@@ -1754,31 +1794,22 @@ async fn load_project_layers(
                 );
                 layers.push(entry.with_raw_toml(contents, dot_codex_abs.clone()));
             }
-            Err(err) => {
-                if err.kind() == io::ErrorKind::NotFound {
-                    // If there is no config.toml file, record an empty entry
-                    // for this project layer, as this may still have subfolders
-                    // that are significant in the overall ConfigLayerStack.
-                    let config = merge_root_checkout_project_hooks(
-                        fs,
-                        TomlValue::Table(toml::map::Map::new()),
-                        hooks_config_folder_override.as_ref(),
-                        decision.is_trusted(),
-                    )
-                    .await?;
-                    layers.push(project_layer_entry(
-                        &dot_codex_abs,
-                        config,
-                        disabled_reason,
-                        hooks_config_folder_override,
-                    ));
-                } else {
-                    let config_file_display = config_file.as_path().display();
-                    return Err(io::Error::new(
-                        err.kind(),
-                        format!("Failed to read project config file {config_file_display}: {err}"),
-                    ));
-                }
+            None => {
+                // With no config.toml, keep the project layer for inherited
+                // hooks and any subfolders significant to the ConfigLayerStack.
+                let config = merge_root_checkout_project_hooks(
+                    fs,
+                    TomlValue::Table(toml::map::Map::new()),
+                    hooks_config_folder_override.as_ref(),
+                    decision.is_trusted(),
+                )
+                .await?;
+                layers.push(project_layer_entry(
+                    &dot_codex_abs,
+                    config,
+                    disabled_reason,
+                    hooks_config_folder_override,
+                ));
             }
         }
     }

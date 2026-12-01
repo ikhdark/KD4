@@ -283,6 +283,14 @@ fn merge_skill_root_snapshots(snapshots: Vec<Arc<SkillRootSnapshot>>) -> SkillLo
         let key = (skill.path_to_skills_md.clone(), skill.source.clone());
         if let Some(&index) = seen.get(&key) {
             let existing: &mut crate::SkillMetadata = &mut skills[index];
+            if skill.plugin_id.is_some() && skill.plugin_id != existing.plugin_id {
+                tracing::warn!(
+                    path = %skill.path_to_skills_md.display(),
+                    retained_plugin = ?existing.plugin_id,
+                    ignored_plugin = ?skill.plugin_id,
+                    "ignoring duplicate plugin skill ownership"
+                );
+            }
             for path in skill.discovery_paths {
                 if !existing.discovery_paths.contains(&path) {
                     existing.discovery_paths.push(path);

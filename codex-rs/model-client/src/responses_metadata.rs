@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::sync::OnceLock;
 
 use codex_analytics::CompactionImplementation;
 use codex_analytics::CompactionPhase;
@@ -157,7 +156,6 @@ pub struct CodexResponsesMetadata {
     pub workspaces: BTreeMap<String, GitWorkspaceMetadata>,
     pub turn_started_at_unix_ms: Option<i64>,
     pub extra: BTreeMap<String, String>,
-    pub turn_metadata_json_cache: OnceLock<Option<String>>,
 }
 
 impl CodexResponsesMetadata {
@@ -183,7 +181,6 @@ impl CodexResponsesMetadata {
             workspaces: BTreeMap::new(),
             turn_started_at_unix_ms: None,
             extra: BTreeMap::new(),
-            turn_metadata_json_cache: OnceLock::new(),
         }
     }
 
@@ -220,10 +217,9 @@ impl CodexResponsesMetadata {
         self.request_kind.is_some()
     }
 
-    pub fn turn_metadata_json(&self) -> Option<&str> {
-        self.turn_metadata_json_cache
-            .get_or_init(|| to_ascii_json_string(&self.turn_metadata_payload()).ok())
-            .as_deref()
+    pub fn turn_metadata_json(&self) -> Option<String> {
+        // Payload fields are public and may change between projections.
+        to_ascii_json_string(&self.turn_metadata_payload()).ok()
     }
 
     pub fn turn_metadata_value(&self) -> Option<Value> {
@@ -260,7 +256,7 @@ impl CodexResponsesMetadata {
         {
             client_metadata.insert(
                 X_CODEX_TURN_METADATA_HEADER.to_string(),
-                turn_metadata_json.to_string(),
+                turn_metadata_json,
             );
         }
         client_metadata
@@ -277,7 +273,7 @@ impl CodexResponsesMetadata {
             insert_header(
                 &mut headers,
                 X_CODEX_TURN_METADATA_HEADER,
-                turn_metadata_json,
+                &turn_metadata_json,
             );
         }
         if let Some(parent_thread_id) = self.parent_thread_id {

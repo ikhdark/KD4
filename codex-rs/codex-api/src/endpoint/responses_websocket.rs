@@ -4,6 +4,7 @@ use crate::common::ResponseStream;
 use crate::common::ResponsesWsRequest;
 use crate::endpoint::responses_websocket_probe::ResponsesWebsocketProbeError;
 use crate::endpoint::responses_websocket_probe::ResponsesWebsocketProbeFailureStage;
+use crate::endpoint::responses_websocket_probe::is_probe_rejection;
 use crate::endpoint::responses_websocket_probe::probe_tracking_headers;
 use crate::error::ApiError;
 use crate::provider::Provider;
@@ -16,7 +17,7 @@ use crate::responses_stream::json_headers_to_http_headers;
 use crate::telemetry::WebsocketTelemetry;
 use bytes::Bytes;
 use codex_client::TransportError;
-use codex_http_client::HttpClientFactory;
+use codex_http_client::{EncodedJsonBody, HttpClientFactory};
 use codex_websocket_client::WebSocketConnection;
 use codex_websocket_client::WebSocketConnector;
 use futures::SinkExt;
@@ -73,9 +74,11 @@ const WEBSOCKET_CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const WEBSOCKET_INGRESS_OVERFLOW_MESSAGE: &str =
     "responses websocket ingress queue exceeded its bounded capacity";
 
+#[derive(Clone)]
 struct StagedWsMessage {
     message: Message,
     payload_bytes: usize,
+    received_at: Instant,
 }
 
 #[derive(Clone)]
@@ -121,8 +124,8 @@ fn ws_ingress_channel(
 }
 
 impl WsIngressSender {
-    async fn send(&self, message: &Message) -> Result<(), WsIngressSendError> {
-        let payload_bytes = message.len();
+    async fn send(&self, staged: &StagedWsMessage) -> Result<(), WsIngressSendError> {
+        let payload_bytes = staged.payload_bytes;
         if payload_bytes > self.max_queued_bytes {
             return Err(WsIngressSendError::Full);
         }
@@ -146,10 +149,7 @@ impl WsIngressSender {
                 .is_ok()
             {
                 // No await after charging the budget: cancellation cannot leak it.
-                permit.send(StagedWsMessage {
-                    message: message.clone(),
-                    payload_bytes,
-                });
+                permit.send(staged.clone());
                 return Ok(());
             }
             tokio::select! {
@@ -161,20 +161,20 @@ impl WsIngressSender {
 }
 
 impl WsIngressReceiver {
-    async fn recv(&mut self) -> Option<Message> {
+    async fn recv(&mut self) -> Option<StagedWsMessage> {
         let staged = self.rx.recv().await?;
         self.queued_bytes
             .fetch_sub(staged.payload_bytes, Ordering::AcqRel);
         self.capacity_released.notify_waiters();
-        Some(staged.message)
+        Some(staged)
     }
 
-    fn try_recv(&mut self) -> Option<Message> {
+    fn try_recv(&mut self) -> Option<StagedWsMessage> {
         let staged = self.rx.try_recv().ok()?;
         self.queued_bytes
             .fetch_sub(staged.payload_bytes, Ordering::AcqRel);
         self.capacity_released.notify_waiters();
-        Some(staged.message)
+        Some(staged)
     }
 }
 
@@ -274,7 +274,10 @@ impl WsStream {
                     }, if pending_message.is_some() => {
                         match result {
                             Ok(()) => {
-                                if matches!(pending_message.take(), Some(Message::Close(_))) {
+                                if matches!(
+                                    pending_message.take(),
+                                    Some(StagedWsMessage { message: Message::Close(_), .. })
+                                ) {
                                     break;
                                 }
                             }
@@ -318,7 +321,11 @@ impl WsStream {
                                 if matches!(&message, Message::Close(_)) {
                                     pump_retired.store(true, Ordering::Release);
                                 }
-                                pending_message = Some(message);
+                                pending_message = Some(StagedWsMessage {
+                                    payload_bytes: message.len(),
+                                    message,
+                                    received_at: Instant::now(),
+                                });
                             }
                             Err(err) => {
                                 if let Some(tx_failure) = tx_failure.take() {
@@ -386,7 +393,7 @@ impl WsStream {
         })
     }
 
-    async fn next(&mut self) -> Option<Result<Message, WsError>> {
+    async fn next(&mut self) -> Option<Result<StagedWsMessage, WsError>> {
         loop {
             if let Some(error) = self.pending_failure.take() {
                 if let Some(message) = self.rx_message.try_recv() {
@@ -605,6 +612,28 @@ impl ResponsesWebsocketConnection {
         transport_attempt: Option<Arc<dyn Fn() + Send + Sync>>,
         request_telemetry: Option<Arc<dyn WebsocketTelemetry>>,
     ) -> Result<ResponseStream, ApiError> {
+        self.stream_request_with_payload_observer(
+            request, connection_reused, turn_state, response_idle_timeout, queue_started,
+            false, move |bytes, _| dispatch_ready(bytes), stream_established,
+            transport_attempt, request_telemetry,
+        ).await
+    }
+
+    /// Override the connection observer for this physical request only.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stream_request_with_payload_observer(
+        &self,
+        request: &ResponsesWsRequest,
+        connection_reused: bool,
+        turn_state: Option<Arc<OnceLock<String>>>,
+        response_idle_timeout: Option<Duration>,
+        queue_started: impl FnOnce(),
+        capture_digest: bool,
+        dispatch_ready: impl FnOnce(Bytes, Option<String>) + Send + 'static,
+        stream_established: impl FnOnce() + Send + 'static,
+        transport_attempt: Option<Arc<dyn Fn() + Send + Sync>>,
+        request_telemetry: Option<Arc<dyn WebsocketTelemetry>>,
+    ) -> Result<ResponseStream, ApiError> {
         let (tx_event, rx_event) = response_event_channel::<ApiError>(1600);
         let stream = Arc::clone(&self.stream);
         let dispatch_auth = self.dispatch_auth.clone();
@@ -619,7 +648,15 @@ impl ResponsesWebsocketConnection {
         let metadata = self.metadata.clone();
         let upstream_request_id = metadata.upstream_request_id().map(str::to_string);
         let telemetry = request_telemetry.or_else(|| self.telemetry.clone());
-        let request_text = serialize_websocket_request(request)?;
+        let (request_text, digest) = if capture_digest {
+            let (body, digest) = EncodedJsonBody::encode_with_sha256(request)
+                .map_err(|err| ApiError::Stream(format!("failed to encode websocket request: {err}")))?;
+            let text = Utf8Bytes::try_from(body.shared_bytes())
+                .map_err(|err| ApiError::Stream(format!("failed to encode websocket request: {err}")))?;
+            (text, Some(digest))
+        } else {
+            (serialize_websocket_request(request)?, None)
+        };
         let encoded_request: Bytes = request_text.clone().into();
         let (tx_send_complete, rx_send_complete) = oneshot::channel();
         queue_started();
@@ -658,7 +695,7 @@ impl ResponsesWebsocketConnection {
                 // Queue admission may outlive logout/account replacement. Check
                 // after the exclusive socket wait, not when setup was prepared.
                 if let Some(auth) = dispatch_auth
-                    && let Err(err) = auth.try_add_auth_headers(&mut HeaderMap::new())
+                    && let Err(err) = auth.validate_auth_scope()
                 {
                     let _ = tx_send_complete.send(());
                     let _ = tx_event
@@ -670,29 +707,35 @@ impl ResponsesWebsocketConnection {
                     let Some(ws_stream) = guard.as_mut() else {
                         let _ = tx_send_complete.send(());
                         let _ = tx_event
-                            .send(Err(ApiError::Transport(TransportError::PreDispatch(
-                                "websocket connection retired before dispatch".to_string(),
-                            ))))
+                            .send(Err(websocket_closed_before_dispatch()))
                             .await;
                         return;
                     };
 
-                    dispatch_ready(encoded_request);
+                    dispatch_ready(encoded_request, digest);
+                    let mut send_polled = false;
                     let send_result = tokio::select! {
                         biased;
-                        _ = tx_event.closed() => Err(ApiError::Stream(
-                            "response event consumer dropped".to_string(),
-                        )),
-                        result = codex_http_client::with_dispatch_guard(dispatch_guard, async {
-                            codex_http_client::admit_dispatch(send_websocket_request(
-                            ws_stream,
-                            request_text,
-                            idle_timeout,
-                            telemetry.as_ref(),
-                            connection_reused,
-                            transport_attempt.as_deref(),
-                            )).await.map_err(|error| ApiError::Transport(TransportError::Build(error)))?
-                        }) => result,
+                        _ = tx_event.closed() => {
+                            // An unpolled send cannot have reached the pump.
+                            if !send_polled {
+                                return;
+                            }
+                            Err(ApiError::Stream("response event consumer dropped".to_string()))
+                        },
+                        result = async {
+                            send_polled = true;
+                            codex_http_client::with_dispatch_guard(dispatch_guard, async {
+                                codex_http_client::admit_dispatch(send_websocket_request(
+                                    ws_stream,
+                                    request_text,
+                                    idle_timeout,
+                                    telemetry.as_ref(),
+                                    connection_reused,
+                                    transport_attempt.as_deref(),
+                                )).await.map_err(|error| ApiError::Transport(TransportError::Build(error)))?
+                            }).await
+                        } => result,
                     };
                     let send_succeeded = send_result.is_ok();
                     if send_succeeded {
@@ -703,7 +746,7 @@ impl ResponsesWebsocketConnection {
                         Err(err)
                     } else {
                         let initial_events = if ws_stream.handshake_metadata_emitted {
-                            metadata.initial_events_without_rate_limits()
+                            metadata.reused_websocket_initial_events()
                         } else {
                             ws_stream.handshake_metadata_emitted = true;
                             metadata.initial_events()
@@ -784,6 +827,8 @@ pub struct ResponsesWebsocketProbe {
     pub models_etag_present: bool,
     /// Whether the server returned a server-selected model in the upgrade response.
     pub server_model_present: bool,
+    /// Whether an explicit provider error envelope arrived after upgrade.
+    pub rejection_observed: bool,
     /// Close frame received immediately after upgrade, when one arrives quickly.
     pub immediate_close: Option<ResponsesWebsocketClose>,
 }
@@ -803,6 +848,7 @@ impl std::fmt::Debug for ResponsesWebsocketProbe {
             .field("reasoning_included", &self.reasoning_included)
             .field("models_etag_present", &self.models_etag_present)
             .field("server_model_present", &self.server_model_present)
+            .field("rejection_observed", &self.rejection_observed)
             .field("immediate_close", &self.immediate_close)
             .finish_non_exhaustive()
     }
@@ -903,6 +949,7 @@ impl ResponsesWebsocketClient {
         let headers = probe_tracking_headers(connected.response.headers());
         let mut stream = connected.stream;
         let deadline = Instant::now() + immediate_close_timeout;
+        let mut rejection_observed = false;
         let immediate_close = loop {
             if Instant::now() >= deadline {
                 break None;
@@ -914,10 +961,12 @@ impl ResponsesWebsocketClient {
                     ))),
                     stage: ResponsesWebsocketProbeFailureStage::Unknown,
                     status: Some(status),
+                    rejection_observed,
                     headers: Some(headers.clone()),
-                })?,
+                })?.message,
                 Ok(None) | Err(_) => break None,
             };
+            rejection_observed |= is_probe_rejection(&message);
             if let Some(close) = immediate_close_from_message(message) {
                 break Some(close);
             }
@@ -930,6 +979,7 @@ impl ResponsesWebsocketClient {
             reasoning_included: connected.metadata.reasoning_included(),
             models_etag_present: connected.metadata.models_etag_present(),
             server_model_present: connected.metadata.server_model_present(),
+            rejection_observed,
             immediate_close,
         })
     }
@@ -1119,8 +1169,6 @@ struct WrappedWebsocketError {
 
 #[derive(Debug, Deserialize)]
 struct WrappedWebsocketErrorEvent {
-    #[serde(rename = "type")]
-    kind: String,
     #[serde(alias = "status_code")]
     status: Option<u16>,
     #[serde(default)]
@@ -1129,24 +1177,30 @@ struct WrappedWebsocketErrorEvent {
     headers: Option<JsonMap<String, Value>>,
 }
 
-fn parse_wrapped_websocket_error_event(payload: &str) -> Option<WrappedWebsocketErrorEvent> {
-    let event: WrappedWebsocketErrorEvent = serde_json::from_str(payload).ok()?;
-    if event.kind != "error" {
-        return None;
-    }
-    Some(event)
-}
-
 fn map_wrapped_websocket_error_event(
-    event: WrappedWebsocketErrorEvent,
-    original_payload: String,
+    envelope: &Value,
+    original_payload: &str,
+    interpreter: &ResponsesEventInterpreter,
 ) -> Option<ApiError> {
-    let WrappedWebsocketErrorEvent {
-        status,
-        error,
-        headers,
-        ..
-    } = event;
+    // A late error can be the first frame dequeued after a new send. Honor
+    // explicit response identities before granting any replay classification.
+    let mut ids = [
+        envelope.get("response_id"),
+        envelope.get("response").and_then(|response| response.get("id")),
+        envelope.get("error").and_then(|error| error.get("response_id")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str);
+    if let Some(id) = ids.next()
+        && (!interpreter.admits_error_response_id(id) || ids.any(|other| id != other))
+    {
+        return Some(ApiError::invalid_response(
+            "websocket error belongs to a different response",
+        ));
+    }
+    let WrappedWebsocketErrorEvent { status, error, headers } =
+        WrappedWebsocketErrorEvent::deserialize(envelope).ok()?;
     // Nested error headers describe this rejection, not the surrounding frame.
     // Keep top-level headers as a compatibility fallback.
     let mut headers = headers.as_ref().map(json_headers_to_http_headers);
@@ -1196,29 +1250,9 @@ fn map_wrapped_websocket_error_event(
         status,
         url: None,
         headers,
-        body: Some(original_payload),
+        body: Some(original_payload.to_owned()),
         retry_after,
     }))
-}
-
-// Provider observations also support a top-level response_id for metadata.
-// Only a nested ID establishes ownership in the response lifecycle. Check the
-// creation frame's shape without re-decoding any other frame or altering policy.
-fn has_created_response_id(payload: &str, expected_id: &str) -> bool {
-    #[derive(Deserialize)]
-    struct CreatedFrame<'a> {
-        #[serde(borrow)]
-        response: CreatedResponse<'a>,
-    }
-
-    #[derive(Deserialize)]
-    struct CreatedResponse<'a> {
-        #[serde(borrow)]
-        id: std::borrow::Cow<'a, str>,
-    }
-
-    serde_json::from_str::<CreatedFrame<'_>>(payload)
-        .is_ok_and(|frame| frame.response.id.as_ref() == expected_id)
 }
 
 async fn run_websocket_response_stream(
@@ -1255,8 +1289,22 @@ async fn run_websocket_response_stream(
                 idle_timeout.as_millis()
             ))
         });
+        let dequeued_at = Instant::now();
+        let mut raw_ingress_residence = None;
+        let response = response.map(|result| {
+            result.map(|result| {
+                result.map(|staged| {
+                    raw_ingress_residence = Some(dequeued_at.duration_since(staged.received_at));
+                    staged.message
+                })
+            })
+        });
         if let Some(t) = telemetry.as_ref() {
-            t.on_ws_event(&response, poll_start.elapsed());
+            t.on_ws_event_with_ingress(
+                &response,
+                dequeued_at.duration_since(poll_start),
+                raw_ingress_residence,
+            );
         }
         let message = match response {
             Ok(Some(Ok(msg))) => msg,
@@ -1274,22 +1322,19 @@ async fn run_websocket_response_stream(
         match message {
             Message::Text(text) => {
                 received_text = true;
-                let events = match interpreter.process_payload_with_error_mapper(&text, || {
-                    let wrapped_error = parse_wrapped_websocket_error_event(&text)?;
-                    map_wrapped_websocket_error_event(wrapped_error, text.to_string())
-                }, |observation| {
-                    if let Some(t) = telemetry.as_ref() {
-                        // The interpreter invokes this callback for creation only
-                        // after lifecycle validation, before any queue send.
-                        if observation.phase == "created"
-                            && let Some(id) = observation.response_id.as_deref()
-                            && has_created_response_id(&text, id)
-                        {
+                let observe = telemetry.as_ref().map(|t| {
+                    move |observation, created_with_response_id| {
+                        if created_with_response_id {
                             t.on_response_created();
                         }
                         t.on_provider_observation(observation);
                     }
-                }) {
+                });
+                let events = match interpreter.process_payload_with_error_mapper(
+                    &text,
+                    |envelope, interpreter| map_wrapped_websocket_error_event(envelope, &text, interpreter),
+                    observe,
+                ) {
                     Ok(events) => events,
                     Err(ResponsesEventError::Parse(error)) => {
                         debug!(
@@ -1337,7 +1382,7 @@ async fn run_websocket_response_stream(
                     }
                     completed |= is_completed;
                 }
-                if interpreter.take_compaction_progress() {
+                if interpreter.take_model_progress() {
                     progress_deadline = tokio::time::Instant::now() + idle_timeout;
                 }
                 if completed {

@@ -1,3 +1,5 @@
+use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io;
@@ -96,7 +98,8 @@ impl NetworkSandboxPolicy {
 pub enum FileSystemAccessMode {
     Read,
     Write,
-    /// `none` is a legacy input alias retained temporarily for compatibility.
+    /// Use `deny` in schema-validated requests. Runtime decoding also accepts
+    /// `none` as a legacy input alias; responses always serialize as `deny`.
     #[serde(alias = "none")]
     Deny,
 }
@@ -225,9 +228,15 @@ struct FileSystemSemanticSignature {
     unreadable_globs: Vec<String>,
 }
 
+struct ReadDenyRoot {
+    path: AbsolutePathBuf,
+    candidates: Vec<PathBuf>,
+}
+
 /// Runtime matcher for read-deny entries in a filesystem sandbox policy.
 pub struct ReadDenyMatcher {
-    denied_candidates: Vec<Vec<PathBuf>>,
+    denied_roots: Vec<ReadDenyRoot>,
+    readable_entries: Vec<ResolvedFileSystemEntry>,
     deny_read_matchers: Vec<GlobMatcher>,
     invalid_pattern: bool,
 }
@@ -274,14 +283,26 @@ impl ReadDenyMatcher {
             return Ok(None);
         }
 
-        // Exact roots are stored as all meaningful path spellings we can derive
-        // cheaply. This lets direct tool checks catch both a symlink path and
-        // its canonical target without changing the policy entries themselves.
-        let denied_candidates = file_system_sandbox_policy
-            .get_unreadable_roots_with_cwd(cwd)
-            .into_iter()
-            .map(|path| normalized_and_canonical_candidates(path.as_path()))
-            .collect();
+        let mut denied_roots = Vec::new();
+        let mut readable_entries = Vec::new();
+        let mut seen_denied_paths = HashSet::new();
+        for entry in file_system_sandbox_policy.resolved_entries_with_cwd(cwd) {
+            if entry.access.can_read() {
+                readable_entries.push(entry);
+            } else if seen_denied_paths.insert(entry.path.clone()) {
+                // Keep the literal rule for precedence and the effective and
+                // canonical spellings for defensive deny matching. Unlike
+                // downstream deny masks, this matcher can also keep a root deny.
+                let effective_path = normalize_effective_absolute_path(entry.path.clone());
+                let (mut candidates, _) =
+                    normalized_and_canonical_candidates(effective_path.as_path());
+                push_unique(&mut candidates, entry.path.to_path_buf());
+                denied_roots.push(ReadDenyRoot {
+                    path: entry.path,
+                    candidates,
+                });
+            }
+        }
         // Pattern entries stay as policy-level globs. They are matched at read
         // time here instead of being snapshotted to startup filesystem state.
         let mut invalid_pattern = false;
@@ -297,8 +318,17 @@ impl ReadDenyMatcher {
                 },
             }
         }
+        if denied_roots.is_empty() && deny_read_matchers.is_empty() && !invalid_pattern {
+            return Ok(None);
+        }
+
         Ok(Some(Self {
-            denied_candidates,
+            readable_entries: if denied_roots.is_empty() {
+                Vec::new()
+            } else {
+                readable_entries
+            },
+            denied_roots,
             deny_read_matchers,
             invalid_pattern,
         }))
@@ -312,25 +342,62 @@ impl ReadDenyMatcher {
             return true;
         }
 
-        // Check exact roots against each candidate spelling before evaluating
-        // glob matchers. Exact entries are subtree denies; glob entries match
-        // according to the pattern compiler's path-separator rules.
-        let path_candidates = normalized_and_canonical_candidates(path);
-        if self.denied_candidates.iter().any(|denied_candidates| {
-            path_candidates.iter().any(|candidate| {
-                denied_candidates
-                    .iter()
-                    .any(|denied_candidate| path_is_within_denied_root(candidate, denied_candidate))
-            })
+        let (path_candidates, canonical) = normalized_and_canonical_candidates(path);
+        // Globs are unconditional constraints, not specificity-ranked paths.
+        if self.deny_read_matchers.iter().any(|matcher| {
+            path_candidates
+                .iter()
+                .any(|candidate| matcher.is_match(candidate))
         }) {
             return true;
         }
 
-        self.deny_read_matchers.iter().any(|matcher| {
-            path_candidates
-                .iter()
-                .any(|candidate| matcher.is_match(candidate))
+        let allow = OnceCell::new();
+        self.denied_roots.iter().any(|root| {
+            root.candidates.iter().any(|denied_candidate| {
+                path_candidates
+                    .iter()
+                    .any(|candidate| path_is_within_denied_root(candidate, denied_candidate))
+                    && !allow
+                        .get_or_init(|| {
+                            self.matching_read_exception(path, &path_candidates, &canonical)
+                        })
+                        .is_some_and(|entry| {
+                            let allow_path = entry.path.as_path();
+                            is_strict_descendant(allow_path, root.path.as_path())
+                                && is_strict_descendant(allow_path, denied_candidate)
+                        })
+            })
         })
+    }
+
+    fn matching_read_exception(
+        &self,
+        path: &Path,
+        candidates: &[PathBuf],
+        canonical: &io::Result<()>,
+    ) -> Option<&ResolvedFileSystemEntry> {
+        // Grants stay literal: an exception must cover both names rather than
+        // grant access through a symlink into a different subtree.
+        let entry = self
+            .readable_entries
+            .iter()
+            .filter(|entry| {
+                candidates
+                    .iter()
+                    .all(|candidate| candidate.starts_with(entry.path.as_path()))
+            })
+            .max_by_key(|entry| resolved_entry_precedence(entry))?;
+        if canonical.is_ok()
+            || (canonical
+                .as_ref()
+                .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+                && missing_read_path_is_unaliased(path, &candidates[0]))
+        {
+            Some(entry)
+        } else {
+            None
+        }
     }
 }
 
@@ -446,10 +513,16 @@ impl FileSystemSandboxPolicy {
 
     pub fn has_denied_read_restrictions(&self) -> bool {
         matches!(self.kind, FileSystemSandboxKind::Restricted)
-            && self
-                .entries
-                .iter()
-                .any(|entry| entry.access == FileSystemAccessMode::Deny)
+            && self.entries.iter().any(|entry| {
+                entry.access == FileSystemAccessMode::Deny
+                    && !matches!(
+                        &entry.path,
+                        FileSystemPath::Special {
+                            value: FileSystemSpecialPath::Unknown { .. }
+                                | FileSystemSpecialPath::Minimal,
+                        }
+                    )
+            })
     }
 
     pub fn from_legacy_sandbox_policy_preserving_deny_entries(
@@ -614,27 +687,18 @@ impl FileSystemSandboxPolicy {
     /// into split filesystem policy.
     pub fn from_legacy_sandbox_policy_for_cwd(sandbox_policy: &SandboxPolicy, cwd: &Path) -> Self {
         let mut file_system_policy = Self::from(sandbox_policy);
-        if let SandboxPolicy::WorkspaceWrite { writable_roots, .. } = sandbox_policy {
-            if let Ok(cwd_root) = AbsolutePathBuf::from_absolute_path(cwd) {
-                for protected_path in default_read_only_subpaths_for_writable_root(
-                    &cwd_root, /*protect_missing_dot_codex*/ true,
-                ) {
-                    append_default_read_only_path_if_no_explicit_rule(
-                        &mut file_system_policy.entries,
-                        protected_path,
-                    );
-                }
-            }
-            for writable_root in writable_roots {
-                for protected_path in default_read_only_subpaths_for_writable_root(
-                    writable_root,
-                    /*protect_missing_dot_codex*/ false,
-                ) {
-                    append_default_read_only_path_if_no_explicit_rule(
-                        &mut file_system_policy.entries,
-                        protected_path,
-                    );
-                }
+        // workspace_write already expands the explicit roots. Only the cwd
+        // needs the additional expansion that protects a missing .codex.
+        if matches!(sandbox_policy, SandboxPolicy::WorkspaceWrite { .. })
+            && let Ok(cwd_root) = AbsolutePathBuf::from_absolute_path(cwd)
+        {
+            for protected_path in default_read_only_subpaths_for_writable_root(
+                &cwd_root, /*protect_missing_dot_codex*/ true,
+            ) {
+                append_default_read_only_path_if_no_explicit_rule(
+                    &mut file_system_policy.entries,
+                    protected_path,
+                );
             }
         }
 
@@ -689,12 +753,7 @@ impl FileSystemSandboxPolicy {
             return FileSystemAccessMode::Deny;
         };
 
-        self.resolved_entries_with_cwd(cwd)
-            .into_iter()
-            .filter(|entry| path.as_path().starts_with(entry.path.as_path()))
-            .max_by_key(resolved_entry_precedence)
-            .map(|entry| entry.access)
-            .unwrap_or(FileSystemAccessMode::Deny)
+        resolve_access_in_entries(&self.resolved_entries_with_cwd(cwd), path.as_path())
     }
 
     pub fn can_read_path_with_cwd(&self, path: &Path, cwd: &Path) -> bool {
@@ -702,34 +761,17 @@ impl FileSystemSandboxPolicy {
     }
 
     pub fn can_write_path_with_cwd(&self, path: &Path, cwd: &Path) -> bool {
-        if !self.resolve_access_with_cwd(path, cwd).can_write() {
-            return false;
-        }
-        if self.has_full_disk_write_access() {
-            return true;
-        }
-        !self.is_metadata_write_denied(path, cwd)
-    }
-
-    fn is_metadata_write_denied(&self, path: &Path, cwd: &Path) -> bool {
         if !matches!(self.kind, FileSystemSandboxKind::Restricted) {
-            return false;
+            return true;
         }
 
-        let Some(target) = resolve_candidate_path(path, cwd) else {
-            return true;
-        };
-        let Some((protected_metadata_path, _)) =
-            metadata_child_of_writable_root(self, target.as_path(), cwd)
-        else {
+        let Some(path) = resolve_candidate_path(path, cwd) else {
             return false;
         };
-
-        !has_explicit_write_entry_for_metadata_path(
-            self,
-            &protected_metadata_path,
-            target.as_path(),
-            cwd,
+        can_write_resolved_path(
+            &self.resolved_entries_with_cwd(cwd),
+            path.as_path(),
+            || self.has_full_disk_write_access(),
         )
     }
 
@@ -868,12 +910,13 @@ impl FileSystemSandboxPolicy {
             return Vec::new();
         }
 
+        let entries = self.resolved_entries_with_cwd(cwd);
         dedup_absolute_paths(
-            self.resolved_entries_with_cwd(cwd)
-                .into_iter()
+            entries
+                .iter()
                 .filter(|entry| entry.access.can_read())
-                .filter(|entry| self.can_read_path_with_cwd(entry.path.as_path(), cwd))
-                .map(|entry| entry.path)
+                .filter(|entry| resolve_access_in_entries(&entries, entry.path.as_path()).can_read())
+                .map(|entry| entry.path.clone())
                 .collect(),
             /*normalize_effective_paths*/ true,
         )
@@ -887,112 +930,128 @@ impl FileSystemSandboxPolicy {
         }
 
         let resolved_entries = self.resolved_entries_with_cwd(cwd);
-        let writable_entries: Vec<AbsolutePathBuf> = resolved_entries
-            .iter()
-            .filter(|entry| entry.access.can_write())
-            .filter(|entry| self.can_write_path_with_cwd(entry.path.as_path(), cwd))
-            .map(|entry| entry.path.clone())
-            .collect();
-
-        dedup_absolute_paths(
-            writable_entries.clone(),
-            /*normalize_effective_paths*/ true,
-        )
-        .into_iter()
-        .map(|root| {
-            // Filesystem-root policies stay in their effective canonical form
-            // so root-wide aliases do not create duplicate top-level masks.
-            // Example: keep `/var/...` normalized under `/` instead of
-            // materializing both `/var/...` and `/private/var/...`.
-            // Nested symlink paths under a writable root stay logical so
-            // downstream sandboxes can still bind the real target while
-            // masking the user-visible symlink inode when needed.
-            let preserve_raw_carveout_paths = root.as_path().parent().is_some();
-            let raw_writable_roots: Vec<&AbsolutePathBuf> = writable_entries
-                .iter()
-                .filter(|path| normalize_effective_absolute_path((*path).clone()) == root)
-                .collect();
-            let protected_metadata_names =
-                protected_metadata_names_for_writable_root(self, &root, &raw_writable_roots, cwd);
-            let protect_missing_dot_codex = AbsolutePathBuf::from_absolute_path(cwd)
-                .ok()
-                .is_some_and(|cwd| normalize_effective_absolute_path(cwd) == root);
-            let mut read_only_subpaths: Vec<AbsolutePathBuf> =
-                default_read_only_subpaths_for_writable_root(&root, protect_missing_dot_codex)
-                    .into_iter()
-                    .filter(|path| !has_explicit_resolved_path_entry(&resolved_entries, path))
-                    .collect();
-            // Narrower explicit non-write entries carve out broader writable roots.
-            // More specific write entries still remain writable because they appear
-            // as separate WritableRoot values and are checked independently.
-            // Preserve symlink path components that live under the writable root
-            // so the Windows sandbox can still mask the symlink inode itself.
-            // Example: if `<root>/.codex -> <root>/decoy`, the sandbox must still see
-            // `<root>/.codex`, not only the resolved `<root>/decoy`.
-            read_only_subpaths.extend(
-                resolved_entries
-                    .iter()
-                    .filter(|entry| !entry.access.can_write())
-                    .filter(|entry| !self.can_write_path_with_cwd(entry.path.as_path(), cwd))
-                    .filter_map(|entry| {
-                        let effective_path = normalize_effective_absolute_path(entry.path.clone());
-                        // Preserve the literal in-root path whenever the
-                        // carveout itself lives under this writable root, even
-                        // if following symlinks would resolve back to the root
-                        // or escape outside it. Downstream sandboxes need that
-                        // raw path so they can mask the symlink inode itself.
-                        // Examples:
-                        // - `<root>/linked-private -> <root>/decoy-private`
-                        // - `<root>/linked-private -> /tmp/outside-private`
-                        // - `<root>/alias-root -> <root>`
-                        let raw_carveout_path = if preserve_raw_carveout_paths {
-                            if entry.path == root {
-                                None
-                            } else if entry.path.as_path().starts_with(root.as_path()) {
-                                Some(entry.path.clone())
-                            } else {
-                                raw_writable_roots.iter().find_map(|raw_root| {
-                                    let suffix = entry
-                                        .path
-                                        .as_path()
-                                        .strip_prefix(raw_root.as_path())
-                                        .ok()?;
-                                    if suffix.as_os_str().is_empty() {
-                                        return None;
-                                    }
-                                    Some(root.join(suffix))
-                                })
-                            }
-                        } else {
-                            None
-                        };
-
-                        if let Some(raw_carveout_path) = raw_carveout_path {
-                            return Some(raw_carveout_path);
-                        }
-
-                        if effective_path == root
-                            || !effective_path.as_path().starts_with(root.as_path())
-                        {
-                            return None;
-                        }
-
-                        Some(effective_path)
-                    }),
-            );
-            WritableRoot {
-                protected_metadata_names,
-                root,
-                // Preserve literal in-root protected paths like `.git` and
-                // `.codex` so downstream sandboxes can still detect and mask
-                // the symlink itself instead of only its resolved target.
-                read_only_subpaths: dedup_absolute_paths(
-                    read_only_subpaths,
-                    /*normalize_effective_paths*/ false,
-                ),
+        let mut effective_writes = HashMap::new();
+        let mut writable_entries = Vec::new();
+        for entry in resolved_entries.iter().filter(|entry| entry.access.can_write()) {
+            let can_write = *effective_writes.entry(&entry.path).or_insert_with(|| {
+                can_write_resolved_path(&resolved_entries, entry.path.as_path(), || false)
+            });
+            if can_write {
+                writable_entries.push(&entry.path);
             }
-        })
-        .collect()
+        }
+        if writable_entries.is_empty() {
+            return Vec::new();
+        }
+
+        let carveouts: Vec<_> = resolved_entries
+            .iter()
+            .filter(|entry| !entry.access.can_write())
+            .filter_map(|entry| {
+                let can_write = *effective_writes.entry(&entry.path).or_insert_with(|| {
+                    can_write_resolved_path(&resolved_entries, entry.path.as_path(), || false)
+                });
+                (!can_write).then_some(&entry.path)
+            })
+            .collect();
+        let mut normalized_paths = HashMap::new();
+        for &path in writable_entries.iter().chain(&carveouts) {
+            normalized_paths
+                .entry(path)
+                .or_insert_with(|| normalize_effective_absolute_path(path.clone()));
+        }
+
+        // Group the raw aliases by effective path, retaining first-seen root order
+        // and the order of aliases used to rebase logical carveouts.
+        let mut roots: Vec<(&AbsolutePathBuf, Vec<&AbsolutePathBuf>)> = Vec::new();
+        let mut root_indices = HashMap::new();
+        for path in writable_entries {
+            let root = &normalized_paths[path];
+            let index = *root_indices.entry(root).or_insert_with(|| {
+                roots.push((root, Vec::new()));
+                roots.len() - 1
+            });
+            roots[index].1.push(path);
+        }
+        let normalized_cwd = AbsolutePathBuf::from_absolute_path(cwd).ok().map(|cwd| {
+            normalized_paths
+                .get(&cwd)
+                .cloned()
+                .unwrap_or_else(|| normalize_effective_absolute_path(cwd))
+        });
+
+        roots
+            .into_iter()
+            .map(|(root, raw_writable_roots)| {
+                // Filesystem-root policies stay in their effective canonical form
+                // so root-wide aliases do not create duplicate top-level masks.
+                // Example: keep `/var/...` normalized under `/` instead of
+                // materializing both `/var/...` and `/private/var/...`.
+                // Nested symlink paths under a writable root stay logical so
+                // downstream sandboxes can still bind the real target while
+                // masking the user-visible symlink inode when needed.
+                let preserve_raw_carveout_paths = root.as_path().parent().is_some();
+                let protected_metadata_names = protected_metadata_names_for_writable_root(
+                    &resolved_entries,
+                    root,
+                    &raw_writable_roots,
+                );
+                let protect_missing_dot_codex = normalized_cwd.as_ref() == Some(root);
+                let mut read_only_subpaths: Vec<AbsolutePathBuf> =
+                    default_read_only_subpaths_for_writable_root(root, protect_missing_dot_codex)
+                        .into_iter()
+                        .filter(|path| !has_explicit_resolved_path_entry(&resolved_entries, path))
+                        .collect();
+                // Narrower explicit non-write entries carve out broader writable roots.
+                // More specific write entries still remain writable because they appear
+                // as separate WritableRoot values and are checked independently.
+                // Preserve symlink path components that live under the writable root
+                // so the Windows sandbox can still mask the symlink inode itself.
+                // Example: if `<root>/.codex -> <root>/decoy`, the sandbox must still see
+                // `<root>/.codex`, not only the resolved `<root>/decoy`.
+                read_only_subpaths.extend(carveouts.iter().filter_map(|&path| {
+                    // Preserve the literal in-root path whenever the carveout
+                    // itself lives under this writable root, even if following
+                    // symlinks would resolve back to the root or escape outside
+                    // it. Downstream needs the raw path to mask the symlink inode.
+                    // Examples:
+                    // - `<root>/linked-private -> <root>/decoy-private`
+                    // - `<root>/linked-private -> /tmp/outside-private`
+                    // - `<root>/alias-root -> <root>`
+                    if preserve_raw_carveout_paths && path != root {
+                        if path.as_path().starts_with(root.as_path()) {
+                            return Some(path.clone());
+                        }
+                        if let Some(rebased) = raw_writable_roots.iter().find_map(|raw_root| {
+                            let suffix = path.as_path().strip_prefix(raw_root.as_path()).ok()?;
+                            (!suffix.as_os_str().is_empty()).then(|| root.join(suffix))
+                        }) {
+                            return Some(rebased);
+                        }
+                    }
+
+                    let effective_path = &normalized_paths[path];
+                    if effective_path == root
+                        || !effective_path.as_path().starts_with(root.as_path())
+                    {
+                        return None;
+                    }
+
+                    Some(effective_path.clone())
+                }));
+                WritableRoot {
+                    protected_metadata_names,
+                    root: root.clone(),
+                    // Preserve literal in-root protected paths like `.git` and
+                    // `.codex` so downstream sandboxes can still detect and mask
+                    // the symlink itself instead of only its resolved target.
+                    read_only_subpaths: dedup_absolute_paths(
+                        read_only_subpaths,
+                        /*normalize_effective_paths*/ false,
+                    ),
+                }
+            })
+            .collect()
     }
 
     /// Returns explicit unreadable roots resolved against the provided cwd.
@@ -1005,11 +1064,12 @@ impl FileSystemSandboxPolicy {
             .ok()
             .map(|cwd| absolute_root_path_for_cwd(&cwd));
 
+        let entries = self.resolved_entries_with_cwd(cwd);
         dedup_absolute_paths(
-            self.resolved_entries_with_cwd(cwd)
+            entries
                 .iter()
                 .filter(|entry| entry.access == FileSystemAccessMode::Deny)
-                .filter(|entry| !self.can_read_path_with_cwd(entry.path.as_path(), cwd))
+                .filter(|entry| !resolve_access_in_entries(&entries, entry.path.as_path()).can_read())
                 // Restricted policies already deny reads outside explicit allow roots,
                 // so materializing the filesystem root here would erase narrower
                 // readable carveouts when downstream sandboxes apply deny masks last.
@@ -1346,6 +1406,35 @@ fn special_path_matches_absolute_path(
     }
 }
 
+fn resolve_access_in_entries(
+    entries: &[ResolvedFileSystemEntry],
+    path: &Path,
+) -> FileSystemAccessMode {
+    entries
+        .iter()
+        .filter(|entry| path.starts_with(entry.path.as_path()))
+        .max_by_key(|entry| resolved_entry_precedence(entry))
+        .map(|entry| entry.access)
+        .unwrap_or(FileSystemAccessMode::Deny)
+}
+
+fn can_write_resolved_path(
+    entries: &[ResolvedFileSystemEntry],
+    target: &Path,
+    has_full_disk_write_access: impl FnOnce() -> bool,
+) -> bool {
+    if !resolve_access_in_entries(entries, target).can_write() {
+        return false;
+    }
+    if has_full_disk_write_access() {
+        return true;
+    }
+    let Some((protected_metadata_path, _)) = metadata_child_of_writable_root(entries, target) else {
+        return true;
+    };
+    has_explicit_write_entry_for_metadata_path(entries, &protected_metadata_path, target)
+}
+
 /// Orders resolved entries so the most specific path wins first, then applies
 /// the access tie-breaker from [`FileSystemAccessMode`].
 fn resolved_entry_precedence(entry: &ResolvedFileSystemEntry) -> (usize, FileSystemAccessMode) {
@@ -1363,7 +1452,7 @@ fn absolute_root_path_for_cwd(cwd: &AbsolutePathBuf) -> AbsolutePathBuf {
         .unwrap_or_else(|err| panic!("cwd root must be an absolute path: {err}"))
 }
 
-fn normalized_and_canonical_candidates(path: &Path) -> Vec<PathBuf> {
+fn normalized_and_canonical_candidates(path: &Path) -> (Vec<PathBuf>, io::Result<()>) {
     // Compare the lexical absolute form plus the canonical target when it
     // exists. Missing paths still need the lexical candidate so future-created
     // denied paths remain blocked by direct tool checks.
@@ -1375,13 +1464,44 @@ fn normalized_and_canonical_candidates(path: &Path) -> Vec<PathBuf> {
         push_unique(&mut candidates, path.to_path_buf());
     }
 
-    if let Ok(canonical) = path.canonicalize()
-        && let Ok(canonical_absolute) = AbsolutePathBuf::from_absolute_path(canonical)
-    {
-        push_unique(&mut candidates, canonical_absolute.to_path_buf());
-    }
+    let canonical = path
+        .canonicalize()
+        .and_then(AbsolutePathBuf::from_absolute_path)
+        .map(|absolute| push_unique(&mut candidates, absolute.into_path_buf()));
+    (candidates, canonical)
+}
 
-    candidates
+fn is_strict_descendant(path: &Path, root: &Path) -> bool {
+    path != root && path.starts_with(root)
+}
+
+fn missing_read_path_is_unaliased(path: &Path, normalized: &Path) -> bool {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| component == std::path::Component::ParentDir)
+    {
+        return false;
+    }
+    for ancestor in path.ancestors() {
+        match ancestor.symlink_metadata() {
+            Ok(_) => {
+                let Ok(canonical) = ancestor
+                    .canonicalize()
+                    .and_then(AbsolutePathBuf::from_absolute_path)
+                else {
+                    // In particular, a broken symlink is not a missing directory.
+                    return false;
+                };
+                return path
+                    .strip_prefix(ancestor)
+                    .is_ok_and(|suffix| canonical.as_path().join(suffix) == normalized);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 fn push_unique(candidates: &mut Vec<PathBuf>, candidate: PathBuf) {
@@ -1653,12 +1773,10 @@ fn metadata_path_name(name: &OsStr) -> Option<&'static str> {
 }
 
 fn metadata_child_of_writable_root(
-    policy: &FileSystemSandboxPolicy,
+    entries: &[ResolvedFileSystemEntry],
     target: &Path,
-    cwd: &Path,
 ) -> Option<(AbsolutePathBuf, &'static str)> {
-    policy
-        .resolved_entries_with_cwd(cwd)
+    entries
         .iter()
         .filter(|entry| entry.access.can_write())
         .filter_map(|entry| {
@@ -1673,10 +1791,9 @@ fn metadata_child_of_writable_root(
 }
 
 fn protected_metadata_names_for_writable_root(
-    policy: &FileSystemSandboxPolicy,
+    entries: &[ResolvedFileSystemEntry],
     root: &AbsolutePathBuf,
     raw_writable_roots: &[&AbsolutePathBuf],
-    cwd: &Path,
 ) -> Vec<String> {
     let mut protected_names = Vec::new();
     for metadata_name in PROTECTED_METADATA_PATH_NAMES {
@@ -1687,10 +1804,9 @@ fn protected_metadata_names_for_writable_root(
                 .map(|raw_root| raw_root.join(*metadata_name)),
         );
 
-        if metadata_paths
-            .iter()
-            .all(|metadata_path| !policy.can_write_path_with_cwd(metadata_path.as_path(), cwd))
-        {
+        if metadata_paths.iter().all(|metadata_path| {
+            !can_write_resolved_path(entries, metadata_path.as_path(), || false)
+        }) {
             protected_names.push((*metadata_name).to_string());
         }
     }
@@ -1728,12 +1844,11 @@ fn protected_metadata_names_need_direct_runtime_enforcement(
 }
 
 fn has_explicit_write_entry_for_metadata_path(
-    policy: &FileSystemSandboxPolicy,
+    entries: &[ResolvedFileSystemEntry],
     protected_metadata_path: &AbsolutePathBuf,
     target: &Path,
-    cwd: &Path,
 ) -> bool {
-    policy.resolved_entries_with_cwd(cwd).iter().any(|entry| {
+    entries.iter().any(|entry| {
         entry.access.can_write()
             && target.starts_with(entry.path.as_path())
             && entry

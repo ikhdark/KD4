@@ -261,7 +261,7 @@ async fn resume_thread_owned(
         recover_git_compatibility_before_write(store, state_db, params.thread_id, &rollout_path)
             .await?;
     }
-    let (recorder, history) = match params.history {
+    let (recorder, history, loaded_for_writer) = match params.history {
         Some(history) => {
             let recorder = RolloutRecorder::new_with_writer_lease(
                 &config,
@@ -272,7 +272,7 @@ async fn resume_thread_owned(
             .instrument(debug_span!("resume_writer.open"))
             .await
             .map_err(thread_store_io_error)?;
-            (recorder, history)
+            (recorder, history, false)
         }
         None => {
             let (recorder, history) = RolloutRecorder::resume_and_load_with_writer_lease(
@@ -285,12 +285,17 @@ async fn resume_thread_owned(
             .await
             .map_err(thread_store_io_error)?;
             validate_history(&history)?;
-            (recorder, Arc::new(history))
+            (recorder, Arc::new(history), true)
         }
     };
-    repair_resume_discovery_metadata(store, params.thread_id, recorder.rollout_path())
-        .instrument(debug_span!("resume_writer.discovery_repair"))
-        .await;
+    repair_resume_discovery_metadata(
+        store,
+        params.thread_id,
+        recorder.rollout_path(),
+        loaded_for_writer.then_some(history.as_slice()),
+    )
+    .instrument(debug_span!("resume_writer.discovery_repair"))
+    .await;
     let recorder = store
         .insert_live_recorder(params.thread_id, recorder, history_mode)
         .await?;
@@ -307,6 +312,7 @@ async fn repair_resume_discovery_metadata(
     store: &LocalThreadStore,
     id: ThreadId,
     path: &std::path::Path,
+    writer_history: Option<&[RolloutItem]>,
 ) {
     let Some(db) = store.state_db.as_deref() else {
         return;
@@ -319,8 +325,8 @@ async fn repair_resume_discovery_metadata(
                 message: error.to_string(),
             })?;
         let Some(current) = current else {
-            // Resuming does not unarchive: a missing row for an archived
-            // rollout is rebuilt archived, as a metadata update rebuilds it.
+            // A full row rebuild needs file-version reconciliation and rollout
+            // timestamps. It also retains the archived state on resume.
             let archived =
                 super::helpers::rollout_path_is_archived(store.config.codex_home.as_path(), path);
             if !codex_rollout::state_integration::reconcile_rollout(
@@ -347,22 +353,35 @@ async fn repair_resume_discovery_metadata(
         {
             return Ok(());
         }
-        // A caller's cached history is not authority for a missing fact.
-        let (history, actual, _) = RolloutRecorder::load_rollout_items(path)
-            .await
-            .map_err(thread_store_io_error)?;
-        if actual != Some(id) {
+        // Only the writer opener's verified, lease-held observation can
+        // stand in for the canonical read, never the caller's cached history.
+        let loaded;
+        let history = if let Some(history) = writer_history {
+            history
+        } else {
+            let (items, actual, _) = RolloutRecorder::load_rollout_items(path)
+                .await
+                .map_err(thread_store_io_error)?;
+            if actual != Some(id) {
+                return Err(thread_store_io_error(std::io::Error::other(
+                    "resume metadata identity mismatch",
+                )));
+            }
+            loaded = items;
+            &loaded
+        };
+        let Some(builder) = codex_rollout::builder_from_items(history, path) else {
+            return Ok(());
+        };
+        if builder.id != id {
             return Err(thread_store_io_error(std::io::Error::other(
                 "resume metadata identity mismatch",
             )));
         }
-        let Some(builder) = codex_rollout::builder_from_items(&history, path) else {
-            return Ok(());
-        };
         let mut facts = builder.build(&store.config.default_model_provider_id);
         codex_state::apply_rollout_items(
             &mut facts,
-            &history,
+            history,
             &store.config.default_model_provider_id,
         );
         db.patch_existing_thread_metadata(id, |row| {
@@ -477,7 +496,7 @@ async fn persist_recorder(
     recorder: &RolloutRecorder,
 ) -> ThreadStoreResult<()> {
     recorder.persist().await.map_err(thread_store_io_error)?;
-    sync_materialized_rollout_path(store, thread_id).await
+    sync_materialized_rollout_path(store, thread_id, recorder).await
 }
 
 pub(super) async fn flush_thread(
@@ -493,7 +512,7 @@ pub(super) async fn flush_thread(
         recorder.flush().await
     }
     .map_err(thread_store_io_error)?;
-    sync_materialized_rollout_path(store, thread_id).await
+    sync_materialized_rollout_path(store, thread_id, &recorder).await
 }
 
 pub(super) async fn shutdown_thread(
@@ -516,7 +535,7 @@ async fn shutdown_thread_owned(
     let recorder = recorder_before_rollout_write(store, thread_id).await?;
     let rollout_path = recorder.rollout_path().to_path_buf();
     recorder.shutdown().await.map_err(thread_store_io_error)?;
-    sync_materialized_rollout_path(store, thread_id).await?;
+    sync_materialized_rollout_path(store, thread_id, &recorder).await?;
     if let Some(metrics) = codex_otel::global()
         && let Ok(metadata) = tokio::fs::metadata(rollout_path).await
     {
@@ -579,31 +598,38 @@ pub(super) async fn rollout_path(
 async fn sync_materialized_rollout_path(
     store: &LocalThreadStore,
     thread_id: ThreadId,
+    recorder: &RolloutRecorder,
 ) -> ThreadStoreResult<()> {
-    let rollout_path = rollout_path(store, thread_id).await?;
-    if codex_rollout::existing_rollout_path(rollout_path.as_path())
-        .await
-        .is_none()
-    {
+    // Publication order already binds the caller to this writer generation.
+    let rollout_path = recorder.rollout_path();
+    // Preserve the first maintenance trigger, which used to require a
+    // materialized rollout. After it, only a path mismatch can require repair.
+    let first_observation = store.deletion_recovery.get().is_none();
+    if first_observation && codex_rollout::existing_rollout_path(rollout_path).await.is_none() {
         return Ok(());
     }
     let Some(state_db) = store.state_db().await else {
         return Ok(());
     };
     let result: ThreadStoreResult<()> = async {
-        if state_db.thread_rollout_path_matches(thread_id, &rollout_path).await
-            .map_err(|err| ThreadStoreError::Internal {
-                message: format!("failed to update thread metadata for {thread_id}: {err}"),
-            })?
-        {
+        // Read repair and other processes can change the row independently of
+        // this recorder's lifetime; do not memoize the DB comparison.
+        let matches = state_db.thread_rollout_path_matches(thread_id, rollout_path).await;
+        if matches.as_ref().is_ok_and(|matches| *matches) {
             return Ok(());
         }
+        if !first_observation && codex_rollout::existing_rollout_path(rollout_path).await.is_none() {
+            return Ok(());
+        }
+        matches.map_err(|err| ThreadStoreError::Internal {
+            message: format!("failed to update thread metadata for {thread_id}: {err}"),
+        })?;
         state_db
             .patch_existing_thread_metadata(thread_id, |current| {
                 if !rollout_path.exists() && !rollout_path.with_extension("jsonl.zst").exists() {
                     return;
                 }
-                current.rollout_path = rollout_path;
+                current.rollout_path = rollout_path.to_path_buf();
             })
             .await
             .map_err(|err| ThreadStoreError::Internal {

@@ -112,17 +112,30 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
                 mut retry_after,
             } => {
                 let body_text = body.unwrap_or_default();
+                // Only a rejected upgrade retains a ws(s) URL; errors from an
+                // established WebSocket carry no URL.
+                let websocket_upgrade = url.as_deref().is_some_and(|url| {
+                    url.starts_with("ws://") || url.starts_with("wss://")
+                });
+                let retain_status = (websocket_upgrade && status.is_server_error())
+                    || matches!(
+                        status,
+                        http::StatusCode::TOO_MANY_REQUESTS | http::StatusCode::SERVICE_UNAVAILABLE
+                    );
 
                 if let Ok(parsed) = serde_json::from_str::<Value>(&body_text)
                     && let Some(error) = parsed.get("error")
                     && let Some(classified) =
                         crate::responses_stream::classify_provider_error(error)
                 {
-                    // HTTP capacity identity and diagnostics belong to the
-                    // status envelope. Do not refine a 429/503 into a generic
-                    // stream error or discard its request id and body.
-                    if !matches!(status, http::StatusCode::TOO_MANY_REQUESTS | http::StatusCode::SERVICE_UNAVAILABLE)
-                        || !matches!(&classified, ApiError::ServerOverloaded { .. } | ApiError::Retryable { .. })
+                    // Keep transient upgrade rejections in the transport
+                    // retry/fallback path and preserve capacity status metadata.
+                    // Specific provider rejections still take precedence.
+                    if !retain_status
+                        || !matches!(
+                            &classified,
+                            ApiError::ServerOverloaded { .. } | ApiError::Retryable { .. }
+                        )
                     {
                         return map_api_error(classified).with_retry_after(retry_after);
                     }
@@ -145,9 +158,7 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
                     // Upgrade rejections retain their normalized ws(s) URL. Keep them
                     // transport-class so exhausted WebSocket retries can fall back to HTTP;
                     // HTTP responses and established-stream errors remain provider-class.
-                    && !url.as_deref().is_some_and(|url| {
-                        url.starts_with("ws://") || url.starts_with("wss://")
-                    })
+                    && !websocket_upgrade
                 {
                     CodexErr::InternalServerError { retry_after }
                 } else {

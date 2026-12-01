@@ -124,7 +124,7 @@ impl ProcessEventFilter {
             !self.contains.is_empty(), exited,
             receipt["exit_code"].as_i64().and_then(|code| i32::try_from(code).ok()),
             receipt["error"].as_str().or_else(|| (!exited).then_some("retained process outcome is unresolved")),
-            false,
+            None,
         );
         let mut result = matcher.finish(process_id, incarnation);
         result["completion_provenance"] = receipt["completion_provenance"].clone();
@@ -148,6 +148,7 @@ struct Matcher {
     overlap: usize,
     events: Vec<Value>,
     history_complete: bool,
+    output_drained: Option<bool>,
     cursors: [usize; 2],
 }
 
@@ -169,6 +170,7 @@ impl Matcher {
             literals,
             events: Vec::new(),
             history_complete: true,
+            output_drained: None,
             cursors: filter
                 .after
                 .map_or([0, 0], ProcessOutputCursor::positions),
@@ -261,12 +263,15 @@ impl Matcher {
         exited: bool,
         exit_code: Option<i32>,
         failure: Option<&str>,
-        closed: bool,
+        output_drained: Option<bool>,
     ) {
+        self.output_drained = output_drained;
         // A failure stops the reader or loses exit observation, so a literal
         // wait may have missed bytes. Ending on exit or failure while output
         // is still open misses later bytes, even for an exit-only wait.
-        if (failure.is_some() && literal) || ((exited || failure.is_some()) && !closed) {
+        if (failure.is_some() && literal)
+            || ((exited || failure.is_some()) && output_drained != Some(true))
+        {
             self.history_complete = false;
         }
         if let Some(message) = failure {
@@ -297,6 +302,7 @@ impl Matcher {
             "subscription_closed":true,
             "subscription_end":if self.events.is_empty() { "timeout" } else { "events" },
             "history_complete":self.history_complete, "events":self.events,
+            "output_drained":self.output_drained,
             "output_cursor":{
                 "kind":"observed", "session_id":process_id, "incarnation":incarnation,
                 "stdout":{"stream":"stdout", "observed_bytes":self.cursors[0]},
@@ -370,7 +376,7 @@ impl UnifiedExecProcess {
                     current.has_exited,
                     current.exit_code,
                     current.failure_message.as_deref(),
-                    drained,
+                    Some(drained),
                 );
                 return Ok(matcher);
             }
@@ -384,7 +390,7 @@ impl UnifiedExecProcess {
                             /*exited*/ false,
                             /*exit_code*/ None,
                             Some("process state observation closed"),
-                            drained,
+                            Some(drained),
                         );
                         return Ok(matcher);
                     }
@@ -438,7 +444,7 @@ impl UnifiedExecProcessManager {
                 {
                     return Err(CURSOR_BEYOND_OUTPUT.into());
                 }
-                let closed = result.process_output.as_ref().is_some_and(|snapshot| snapshot.output_closed);
+                let output_drained = result.output_drained();
                 // A settled exit-only observation needs lifecycle facts, not a
                 // copy of retained logs under the shared process-store lock.
                 let snapshot = if literal { result.process_output.clone() } else { None };
@@ -465,7 +471,7 @@ impl UnifiedExecProcessManager {
                 let failure = failure.as_deref().or_else(|| {
                     (!literal && !exited).then_some("retired process owner has no confirmed exit observation")
                 });
-                matcher.end(literal, exited, exit_code, failure, closed);
+                matcher.end(literal, exited, exit_code, failure, output_drained);
                 return Ok(matcher.finish(process_id, incarnation));
             }
         };

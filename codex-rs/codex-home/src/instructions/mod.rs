@@ -43,6 +43,7 @@ impl CodexHomeUserInstructionsProvider {
         cached_source: Option<&AbsolutePathBuf>,
     ) -> (LoadedUserInstructions, bool) {
         let mut warnings = Vec::new();
+        // Once the cached source fails, the caller retains it instead of falling back.
         let mut cached_source_failed = false;
         for candidate in [LOCAL_AGENTS_MD_FILENAME, DEFAULT_AGENTS_MD_FILENAME] {
             let path = self.codex_home.join(candidate);
@@ -51,11 +52,14 @@ impl CodexHomeUserInstructionsProvider {
                 Ok(_) => {}
                 Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
                 Err(err) => {
-                    cached_source_failed |= cached_source == Some(&path);
                     warnings.push(format!(
                         "Failed to read global AGENTS.md instructions from `{}`: {err}",
                         path.display()
                     ));
+                    if cached_source == Some(&path) {
+                        cached_source_failed = true;
+                        break;
+                    }
                     continue;
                 }
             }
@@ -63,11 +67,14 @@ impl CodexHomeUserInstructionsProvider {
                 Ok(data) => data,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
                 Err(err) => {
-                    cached_source_failed |= cached_source == Some(&path);
                     warnings.push(format!(
                         "Failed to read global AGENTS.md instructions from `{}`: {err}",
                         path.display()
                     ));
+                    if cached_source == Some(&path) {
+                        cached_source_failed = true;
+                        break;
+                    }
                     continue;
                 }
             };
@@ -82,7 +89,7 @@ impl CodexHomeUserInstructionsProvider {
                         }),
                         warnings,
                     },
-                    cached_source_failed,
+                    false,
                 );
             }
         }

@@ -1,39 +1,171 @@
 use super::*;
 use crate::model::AgentJobItemRow;
+use std::collections::HashMap;
+use std::fs::File;
+use std::fs::OpenOptions;
+use std::fs::TryLockError;
 use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 
 const AGENT_JOB_RUNNER_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const AGENT_JOB_RUNNER_LEASE_TIMEOUT_SECONDS: i64 = 30;
+const AGENT_JOB_RECOVERY_BATCH_SIZE: i64 = 32;
+const AGENT_JOB_RUNNER_LEASE_DIR: &str = "agent-job-runner-leases";
+
+/// A live runtime retains independent custody even if it cannot get the state
+/// database writer for longer than its heartbeat interval or expiry time.
+/// A process exit releases the lock; old runtimes still use the DB timeout.
+struct AgentJobRunnerLease {
+    file: Option<File>,
+    path: PathBuf,
+}
+
+impl AgentJobRunnerLease {
+    async fn acquire(home: &Path, runner_id: &str) -> anyhow::Result<Self> {
+        let directory = home.join(AGENT_JOB_RUNNER_LEASE_DIR);
+        let path = directory.join(runner_id);
+        tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(directory)?;
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)?;
+            let lease = Self { file: Some(file), path };
+            if let Some(file) = &lease.file {
+                file.try_lock()?;
+            }
+            Ok::<_, anyhow::Error>(lease)
+        })
+        .await?
+    }
+}
+
+impl Drop for AgentJobRunnerLease {
+    fn drop(&mut self) {
+        // Close first so this also works on Windows. Runner IDs are unique and
+        // never reused by another runtime.
+        drop(self.file.take());
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+async fn agent_job_runner_holds_lease(home: &Path, runner_id: &str) -> anyhow::Result<bool> {
+    // Runner IDs originate as UUIDs. A legacy/noncanonical row is not a path.
+    let Ok(uuid) = uuid::Uuid::parse_str(runner_id) else {
+        return Ok(false);
+    };
+    if uuid.to_string() != runner_id {
+        return Ok(false);
+    }
+    let path = home.join(AGENT_JOB_RUNNER_LEASE_DIR).join(runner_id);
+    tokio::task::spawn_blocking(move || {
+        let file = match OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                // A stale lease from a crashed runtime is no longer needed.
+                drop(AgentJobRunnerLease { file: Some(file), path });
+                Ok(false)
+            }
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(error)) => Err(error),
+        }
+    })
+    .await?
+    .map_err(Into::into)
+}
 
 // Shared by ordinary settlement and restart recovery. Non-null bytes alone are
 // not a report. A retained current-attempt binding may not name another worker.
 const VALID_RETAINED_REPORT: &str = "status = 'running' AND attempt_count > 0 AND reported_at IS NOT NULL AND CASE WHEN json_valid(result_json) THEN json_type(result_json) = 'object' ELSE 0 END AND NOT EXISTS (SELECT 1 FROM agent_jobs WHERE id = agent_job_items.job_id AND status = 'cancelled') AND NOT EXISTS (SELECT 1 FROM agent_job_attempts a WHERE a.job_id = agent_job_items.job_id AND a.item_id = agent_job_items.item_id AND a.attempt_count = agent_job_items.attempt_count AND agent_job_items.assigned_thread_id IS NOT NULL AND a.thread_id <> agent_job_items.assigned_thread_id)";
 
+/// Repair assignments before deleting the selected worker threads. SQLite
+/// evaluates each CASE against the old running row and its report authority.
+pub(super) async fn repair_agent_job_assignments_for_deleted_threads(
+    conn: &mut SqliteConnection,
+    thread_ids_json: &str,
+    now: i64,
+) -> anyhow::Result<bool> {
+    let result = sqlx::query(&format!(
+        r#"
+WITH affected AS MATERIALIZED (
+    SELECT job_id, item_id,
+           ({VALID_RETAINED_REPORT}) AS settle_report,
+           EXISTS (SELECT 1 FROM agent_jobs
+                   WHERE id = agent_job_items.job_id AND status IN ('pending', 'running')) AS can_retry
+    FROM agent_job_items
+    WHERE assigned_thread_id IN (SELECT value FROM json_each(?))
+)
+UPDATE agent_job_items
+SET status = CASE WHEN affected.settle_report THEN 'completed'
+                  WHEN status = 'running' THEN 'pending' ELSE status END,
+    completed_at = CASE WHEN affected.settle_report THEN ?
+                        WHEN status = 'running' AND affected.can_retry THEN NULL ELSE completed_at END,
+    last_error = CASE WHEN affected.settle_report THEN NULL
+                      WHEN status = 'running' THEN 'assigned thread was deleted' ELSE last_error END,
+    result_json = CASE WHEN status = 'running' AND affected.can_retry AND NOT affected.settle_report
+                       THEN NULL ELSE result_json END,
+    reported_at = CASE WHEN status = 'running' AND affected.can_retry AND NOT affected.settle_report
+                       THEN NULL ELSE reported_at END,
+    assigned_thread_id = NULL,
+    updated_at = ?
+FROM affected
+WHERE agent_job_items.job_id = affected.job_id AND agent_job_items.item_id = affected.item_id
+        "#
+    ))
+    .bind(thread_ids_json)
+    .bind(now)
+    .bind(now)
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected() != 0)
+}
+
 pub(super) async fn register_agent_job_runner_instance(
     pool: &SqlitePool,
     runner_instance_id: &str,
 ) -> anyhow::Result<()> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         r#"
 INSERT INTO agent_job_runner_instances (runner_instance_id, heartbeat_at)
-VALUES (?, ?)
+VALUES (?, unixepoch())
 ON CONFLICT(runner_instance_id) DO UPDATE SET heartbeat_at = excluded.heartbeat_at
         "#,
     )
     .bind(runner_instance_id)
-    .bind(Utc::now().timestamp())
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
-pub(super) fn spawn_agent_job_runner_heartbeat(
+async fn renew_agent_job_runner_heartbeat(
+    pool: &SqlitePool,
+    runner_instance_id: &str,
+) -> anyhow::Result<()> {
+    // Take the writer before sampling the time; waits cannot age this stamp.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query("UPDATE agent_job_runner_instances SET heartbeat_at = unixepoch() WHERE runner_instance_id = ?")
+        .bind(runner_instance_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+fn spawn_agent_job_runner_heartbeat(
     pool: Arc<SqlitePool>,
     runner_instance_id: String,
     mut shutdown_rx: watch::Receiver<bool>,
+    lease: AgentJobRunnerLease,
 ) {
     tokio::spawn(async move {
+        let _lease = lease;
         let mut interval = tokio::time::interval(AGENT_JOB_RUNNER_HEARTBEAT_INTERVAL);
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         interval.tick().await;
@@ -45,14 +177,7 @@ pub(super) fn spawn_agent_job_runner_heartbeat(
                     }
                 }
                 _ = interval.tick() => {
-                    if let Err(error) = sqlx::query(
-                        "UPDATE agent_job_runner_instances SET heartbeat_at = ? WHERE runner_instance_id = ?",
-                    )
-                    .bind(Utc::now().timestamp())
-                    .bind(runner_instance_id.as_str())
-                    .execute(pool.as_ref())
-                    .await
-                    {
+                    if let Err(error) = renew_agent_job_runner_heartbeat(&pool, &runner_instance_id).await {
                         tracing::warn!(%error, %runner_instance_id, "failed to heartbeat agent job runner instance");
                     }
                 }
@@ -98,11 +223,16 @@ impl StateRuntime {
             let mut enrolled = runtime.agent_job_runner_enrollment.lock().await;
             anyhow::ensure!(!*runtime.agent_job_runner_heartbeat_shutdown.borrow(), "state runtime is closing");
             if !*enrolled {
+                let lease = AgentJobRunnerLease::acquire(
+                    runtime.codex_home(),
+                    runtime.agent_job_runner_instance_id(),
+                ).await?;
                 register_agent_job_runner_instance(runtime.pool.as_ref(), runtime.agent_job_runner_instance_id()).await?;
                 spawn_agent_job_runner_heartbeat(
                     Arc::clone(&runtime.pool),
                     runtime.agent_job_runner_instance_id.clone(),
                     runtime.agent_job_runner_heartbeat_shutdown.subscribe(),
+                    lease,
                 );
                 *enrolled = true;
             }
@@ -111,9 +241,13 @@ impl StateRuntime {
     }
 
     pub async fn agent_job_runner_instance_is_live(&self, owner: &str) -> anyhow::Result<bool> {
-        Ok(sqlx::query_scalar::<_, i64>("SELECT EXISTS(SELECT 1 FROM agent_job_runner_instances WHERE runner_instance_id = ? AND heartbeat_at >= ?)")
-            .bind(owner).bind(Utc::now().timestamp().saturating_sub(AGENT_JOB_RUNNER_LEASE_TIMEOUT_SECONDS))
-            .fetch_one(self.pool.as_ref()).await? != 0)
+        let fresh = sqlx::query_scalar::<_, i64>("SELECT EXISTS(SELECT 1 FROM agent_job_runner_instances WHERE runner_instance_id = ? AND heartbeat_at >= unixepoch() - ?)")
+            .bind(owner).bind(AGENT_JOB_RUNNER_LEASE_TIMEOUT_SECONDS)
+            .fetch_one(self.pool.as_ref()).await? != 0;
+        if fresh {
+            return Ok(true);
+        }
+        agent_job_runner_holds_lease(self.codex_home(), owner).await
     }
 
 
@@ -123,7 +257,7 @@ impl StateRuntime {
     pub async fn create_agent_job_with_cancellation(
         &self,
         params: &AgentJobCreateParams,
-        items: &[AgentJobItemCreateParams],
+        items: Vec<AgentJobItemCreateParams>,
         is_cancelled: impl Fn() -> bool + Send + Sync,
     ) -> anyhow::Result<AgentJob> {
         let observed = tracing::enabled!(target: "codex_csv_admission", tracing::Level::DEBUG)
@@ -144,6 +278,15 @@ impl StateRuntime {
             .map(i64::try_from)
             .transpose()
             .map_err(|_| anyhow::anyhow!("invalid max_runtime_seconds value"))?;
+        // The CSV parser already bounds the whole admission. Consume each
+        // materialized value as it is encoded, before taking the SQLite writer.
+        let mut rows = Vec::with_capacity(items.len());
+        for item in items {
+            anyhow::ensure!(!is_cancelled(), "agent job cancelled during setup");
+            let row_json = serde_json::to_string(&item.row_json)?;
+            rows.push((item.item_id, item.row_index, item.source_id, row_json));
+        }
+        anyhow::ensure!(!is_cancelled(), "agent job cancelled during setup");
         self.ensure_agent_job_runner_registered().await?;
         anyhow::ensure!(!is_cancelled(), "agent job cancelled during setup");
         let mut tx = self.pool.begin().await?;
@@ -191,26 +334,22 @@ INSERT INTO agent_jobs (
 
         // Eight bound columns per item, below SQLite's supported variable limit.
         let mut imported_rows = 0usize;
-        for chunk in items.chunks(4_000) {
-            let mut rows = Vec::with_capacity(chunk.len());
-            for item in chunk {
-                if is_cancelled() {
-                    tx.rollback().await?;
-                    tracing::debug!(target: "codex_csv_admission", phase = "import_cancelled",
-                        job_id = %params.id, imported_rows, rolled_back = true,
-                        elapsed_us = observed.as_ref().map_or(0, |started| started.elapsed().as_micros() as u64));
-                    anyhow::bail!("agent job cancelled during setup");
-                }
-                rows.push(serde_json::to_string(&item.row_json)?);
+        for chunk in rows.chunks(4_000) {
+            if is_cancelled() {
+                tx.rollback().await?;
+                tracing::debug!(target: "codex_csv_admission", phase = "import_cancelled",
+                    job_id = %params.id, imported_rows, rolled_back = true,
+                    elapsed_us = observed.as_ref().map_or(0, |started| started.elapsed().as_micros() as u64));
+                anyhow::bail!("agent job cancelled during setup");
             }
             let mut builder = QueryBuilder::<Sqlite>::new(
                 "INSERT INTO agent_job_items (job_id, item_id, row_index, source_id, row_json, status, created_at, updated_at) ",
             );
-            builder.push_values(chunk.iter().zip(&rows), |mut row, (item, row_json)| {
+            builder.push_values(chunk, |mut row, (item_id, row_index, source_id, row_json)| {
                 row.push_bind(params.id.as_str())
-                    .push_bind(item.item_id.as_str())
-                    .push_bind(item.row_index)
-                    .push_bind(item.source_id.as_deref())
+                    .push_bind(item_id.as_str())
+                    .push_bind(*row_index)
+                    .push_bind(source_id.as_deref())
                     .push_bind(row_json)
                     .push_bind(AgentJobItemStatus::Pending.as_str())
                     .push_bind(now)
@@ -219,7 +358,7 @@ INSERT INTO agent_jobs (
             builder.build().execute(&mut *tx).await?;
             imported_rows += chunk.len();
             tracing::debug!(target: "codex_csv_admission", phase = "import_batch",
-                job_id = %params.id, imported_rows, total_rows = items.len());
+                job_id = %params.id, imported_rows, total_rows = rows.len());
         }
 
         if is_cancelled() {
@@ -246,119 +385,163 @@ INSERT INTO agent_jobs (
     pub async fn reconcile_orphaned_agent_jobs_after_restart(
         &self,
     ) -> anyhow::Result<Vec<AgentJob>> {
-        let now = Utc::now().timestamp();
-        let stale_before = now.saturating_sub(AGENT_JOB_RUNNER_LEASE_TIMEOUT_SECONDS);
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let rows = sqlx::query(
-            r#"
-SELECT jobs.id, jobs.runner_instance_id
+        let mut cursor: Option<(i64, String)> = None;
+        let mut job_ids = Vec::new();
+        let mut lease_error = None;
+        loop {
+            // Read and probe the OS leases without holding SQLite's writer.
+            // The keyset advances even when every candidate is still alive.
+            let mut query = QueryBuilder::<Sqlite>::new(
+                r#"
+SELECT jobs.id, jobs.runner_instance_id, jobs.created_at
 FROM agent_jobs AS jobs
-LEFT JOIN agent_job_runner_instances AS runners
-    ON runners.runner_instance_id = jobs.runner_instance_id
-WHERE
-    (jobs.status IN (?, ?) OR EXISTS (
-        SELECT 1 FROM agent_job_items AS items
-        WHERE items.job_id = jobs.id AND items.status = 'running'
-    ))
-    AND jobs.runner_instance_id IS NOT NULL
-    AND jobs.runner_instance_id <> ?
-    AND (runners.runner_instance_id IS NULL OR runners.heartbeat_at < ?)
-ORDER BY jobs.created_at ASC, jobs.id ASC
-            "#,
-        )
-        .bind(AgentJobStatus::Running.as_str())
-        .bind(AgentJobStatus::Pending.as_str())
-        .bind(self.agent_job_runner_instance_id())
-        .bind(stale_before)
-        .fetch_all(&mut *tx)
-        .await?;
-        let candidates = rows
-            .into_iter()
-            .map(|row| -> Result<(String, String), sqlx::Error> {
-                Ok((
-                    row.try_get::<String, _>("id")?,
-                    row.try_get::<String, _>("runner_instance_id")?,
-                ))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+LEFT JOIN agent_job_runner_instances AS runners USING (runner_instance_id)
+WHERE (jobs.status IN ('running', 'pending') OR EXISTS (
+    SELECT 1 FROM agent_job_items AS items
+    WHERE items.job_id = jobs.id AND items.status = 'running'
+))
+AND jobs.runner_instance_id <>
+                "#,
+            );
+            query.push_bind(self.agent_job_runner_instance_id());
+            query.push(" AND (runners.runner_instance_id IS NULL OR runners.heartbeat_at < unixepoch() - ");
+            query.push_bind(AGENT_JOB_RUNNER_LEASE_TIMEOUT_SECONDS);
+            query.push(")");
+            if let Some((created_at, job_id)) = &cursor {
+                query.push(" AND (jobs.created_at, jobs.id) > (");
+                query.push_bind(*created_at);
+                query.push(", ");
+                query.push_bind(job_id);
+                query.push(")");
+            }
+            query.push(" ORDER BY jobs.created_at ASC, jobs.id ASC LIMIT ");
+            query.push_bind(AGENT_JOB_RECOVERY_BATCH_SIZE);
+            let page = query
+                .build_query_as::<(String, String, i64)>()
+                .fetch_all(self.pool.as_ref())
+                .await?;
+            let Some((last_id, _, last_created_at)) = page.last() else {
+                break;
+            };
+            cursor = Some((*last_created_at, last_id.clone()));
 
-        let mut job_ids = Vec::with_capacity(candidates.len());
-        for (job_id, owner_runner_instance_id) in candidates {
-            let updated = sqlx::query(
+            let mut live_owners = HashMap::new();
+            let mut candidates = Vec::new();
+            for (job_id, owner, _) in &page {
+                let alive = if let Some(&alive) = live_owners.get(owner) {
+                    alive
+                } else {
+                    let alive = match agent_job_runner_holds_lease(self.codex_home(), owner).await {
+                        Ok(alive) => alive,
+                        Err(error) => {
+                            // Unknown is not stale. Finish independent owners
+                            // before surfacing the blocked probe to the caller.
+                            lease_error.get_or_insert_with(|| anyhow::anyhow!(
+                                "could not inspect agent job runner lease {owner}: {error}"
+                            ));
+                            true
+                        }
+                    };
+                    live_owners.insert(owner, alive);
+                    alive
+                };
+                if !alive {
+                    candidates.push((job_id, owner));
+                }
+            }
+            if candidates.is_empty() {
+                continue;
+            }
+
+            let candidates = serde_json::to_string(&candidates)?;
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            let now: i64 = sqlx::query_scalar("SELECT unixepoch()")
+                .fetch_one(&mut *tx)
+                .await?;
+            let stale_before = now.saturating_sub(AGENT_JOB_RUNNER_LEASE_TIMEOUT_SECONDS);
+            // Recheck owner, state, and DB heartbeat after reserving the writer.
+            let updated_ids: Vec<String> = sqlx::query_scalar(
                 r#"
 UPDATE agent_jobs
-SET status = CASE WHEN status IN ('pending', 'running') THEN ? ELSE status END,
+SET status = CASE WHEN status IN ('pending', 'running') THEN 'failed' ELSE status END,
     updated_at = ?, completed_at = COALESCE(completed_at, ?),
     last_error = CASE WHEN status IN ('pending', 'running') THEN ? ELSE last_error END
-WHERE
-    id = ?
-    AND (status IN (?, ?) OR EXISTS (
-        SELECT 1 FROM agent_job_items WHERE job_id = agent_jobs.id AND status = 'running'
-    ))
-    AND runner_instance_id = ?
-    AND runner_instance_id <> ?
-    AND NOT EXISTS (
-        SELECT 1
-        FROM agent_job_runner_instances AS runners
-        WHERE runners.runner_instance_id = ? AND runners.heartbeat_at >= ?
-    )
+WHERE (id, runner_instance_id) IN (
+    SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)
+)
+AND (status IN ('pending', 'running') OR EXISTS (
+    SELECT 1 FROM agent_job_items WHERE job_id = agent_jobs.id AND status = 'running'
+))
+AND NOT EXISTS (
+    SELECT 1 FROM agent_job_runner_instances AS runners
+    WHERE runners.runner_instance_id = agent_jobs.runner_instance_id AND runners.heartbeat_at >= ?
+)
+RETURNING id
                 "#,
             )
-            .bind(AgentJobStatus::Failed.as_str())
             .bind(now)
             .bind(now)
             .bind(Self::AGENT_JOB_RESTART_ERROR)
-            .bind(job_id.as_str())
-            .bind(AgentJobStatus::Running.as_str())
-            .bind(AgentJobStatus::Pending.as_str())
-            .bind(owner_runner_instance_id.as_str())
-            .bind(self.agent_job_runner_instance_id())
-            .bind(owner_runner_instance_id.as_str())
+            .bind(candidates)
             .bind(stale_before)
-            .execute(&mut *tx)
+            .fetch_all(&mut *tx)
             .await?;
-            if updated.rows_affected() == 0 {
+            if updated_ids.is_empty() {
+                tx.commit().await?;
                 continue;
             }
-            QueryBuilder::<Sqlite>::new(format!(
+
+            let updated_ids_json = serde_json::to_string(&updated_ids)?;
+            sqlx::query(&format!(
                 r#"
 UPDATE agent_job_items
-SET
-    status = CASE WHEN ({VALID_RETAINED_REPORT}) AND NOT EXISTS (SELECT 1 FROM agent_jobs WHERE id = agent_job_items.job_id AND status = 'cancelled') THEN 'completed' ELSE 'failed' END,
+SET status = CASE WHEN ({VALID_RETAINED_REPORT}) THEN 'completed' ELSE 'failed' END,
     assigned_thread_id = NULL,
     updated_at = ?,
     completed_at = ?,
-    last_error = CASE WHEN ({VALID_RETAINED_REPORT}) AND NOT EXISTS (SELECT 1 FROM agent_jobs WHERE id = agent_job_items.job_id AND status = 'cancelled') THEN NULL ELSE ? END
-WHERE job_id = ? AND (status = ? OR (status = ? AND EXISTS (
+    last_error = CASE WHEN ({VALID_RETAINED_REPORT}) THEN NULL ELSE ? END
+WHERE job_id IN (SELECT value FROM json_each(?))
+  AND (status = 'running' OR (status = 'pending' AND EXISTS (
     SELECT 1 FROM agent_jobs WHERE id = agent_job_items.job_id AND status = 'failed'
     AND last_error = ?
 )))
-                "#,
+                "#
             ))
-            .build()
             .bind(now)
             .bind(now)
             .bind(Self::AGENT_JOB_RESTART_ERROR)
-            .bind(job_id.as_str())
-            .bind(AgentJobItemStatus::Running.as_str())
-            .bind(AgentJobItemStatus::Pending.as_str())
+            .bind(&updated_ids_json)
             .bind(Self::AGENT_JOB_RESTART_ERROR)
             .execute(&mut *tx)
             .await?;
-            sqlx::query("INSERT INTO agent_job_recovery_exports (job_id) VALUES (?) ON CONFLICT(job_id) DO NOTHING")
-                .bind(&job_id).execute(&mut *tx).await?;
-            job_ids.push(job_id);
+            sqlx::query(
+                "INSERT INTO agent_job_recovery_exports (job_id) SELECT value FROM json_each(?) WHERE true ON CONFLICT(job_id) DO NOTHING",
+            )
+            .bind(&updated_ids_json)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            self.notify_agent_job_change();
+            job_ids.push(updated_ids);
         }
-        tx.commit().await?;
-        self.notify_agent_job_change();
 
-        let mut jobs = Vec::with_capacity(job_ids.len());
-        for job_id in job_ids {
-            let job = self
-                .get_agent_job(job_id.as_str())
-                .await?
-                .ok_or_else(|| anyhow::anyhow!("reconciled agent job {job_id} was not found"))?;
-            jobs.push(job);
+        if let Some(error) = lease_error {
+            return Err(error);
+        }
+        let mut jobs = Vec::new();
+        for batch in job_ids {
+            let rows = sqlx::query_as::<_, AgentJobRow>(
+                "SELECT * FROM agent_jobs WHERE id IN (SELECT value FROM json_each(?)) ORDER BY created_at, id",
+            )
+            .bind(serde_json::to_string(&batch)?)
+            .fetch_all(self.pool.as_ref())
+            .await?;
+            if rows.len() != batch.len() {
+                anyhow::bail!("a reconciled agent job was not found");
+            }
+            for row in rows {
+                jobs.push(AgentJob::try_from(row)?);
+            }
         }
         Ok(jobs)
     }
@@ -606,7 +789,10 @@ WHERE job_id =
         builder.push(" ORDER BY row_index ASC");
         if let Some(limit) = limit {
             builder.push(" LIMIT ");
-            builder.push_bind(limit as i64);
+            // A negative SQLite LIMIT disables the retrieval bound.
+            builder.push_bind(i64::try_from(limit).map_err(|_| {
+                anyhow::anyhow!("agent job item list limit exceeds {}", i64::MAX)
+            })?);
         }
         let rows: Vec<AgentJobItemRow> = builder
             .build_query_as::<AgentJobItemRow>()
@@ -650,7 +836,7 @@ WHERE job_id = ? AND item_id = ?
 
     pub async fn mark_agent_job_running(&self, job_id: &str) -> anyhow::Result<()> {
         let now = Utc::now().timestamp();
-        sqlx::query(
+        let result = sqlx::query(
             r#"
 UPDATE agent_jobs
 SET
@@ -669,13 +855,13 @@ WHERE id = ? AND status = ?
         .bind(AgentJobStatus::Pending.as_str())
         .execute(self.pool.as_ref())
         .await?;
-        self.notify_agent_job_change();
+        self.notify_agent_job_rows_changed(result.rows_affected());
         Ok(())
     }
 
     pub async fn mark_agent_job_completed(&self, job_id: &str) -> anyhow::Result<()> {
         let now = Utc::now().timestamp();
-        sqlx::query(
+        let result = sqlx::query(
             r#"
 UPDATE agent_jobs
 SET status = ?, updated_at = ?, completed_at = ?, last_error = NULL
@@ -689,7 +875,7 @@ WHERE id = ? AND status = ?
         .bind(AgentJobStatus::Running.as_str())
         .execute(self.pool.as_ref())
         .await?;
-        self.notify_agent_job_change();
+        self.notify_agent_job_rows_changed(result.rows_affected());
         Ok(())
     }
 
@@ -699,7 +885,7 @@ WHERE id = ? AND status = ?
         error_message: &str,
     ) -> anyhow::Result<()> {
         let now = Utc::now().timestamp();
-        sqlx::query(
+        let result = sqlx::query(
             r#"
 UPDATE agent_jobs
 SET status = ?, updated_at = ?, completed_at = ?, last_error = ?
@@ -715,7 +901,7 @@ WHERE id = ? AND status IN (?, ?)
         .bind(AgentJobStatus::Running.as_str())
         .execute(self.pool.as_ref())
         .await?;
-        self.notify_agent_job_change();
+        self.notify_agent_job_rows_changed(result.rows_affected());
         Ok(())
     }
 
@@ -741,8 +927,7 @@ WHERE id = ? AND status IN (?, ?)
         .bind(AgentJobStatus::Running.as_str())
         .execute(self.pool.as_ref())
         .await?;
-        self.notify_agent_job_change();
-        Ok(result.rows_affected() > 0)
+        Ok(self.notify_agent_job_rows_changed(result.rows_affected()))
     }
 
     pub async fn is_agent_job_cancelled(&self, job_id: &str) -> anyhow::Result<bool> {
@@ -767,6 +952,7 @@ WHERE id = ?
         &self,
         job_id: &str,
         item_id: &str,
+        expected_pending_attempt: i64,
     ) -> anyhow::Result<bool> {
         let now = Utc::now().timestamp();
         let result = sqlx::query(
@@ -776,16 +962,22 @@ SET
     status = ?,
     assigned_thread_id = NULL,
     attempt_count = attempt_count + 1,
+    result_json = NULL,
+    reported_at = NULL,
+    completed_at = NULL,
     updated_at = ?,
     last_error = NULL
 WHERE
     job_id = ?
     AND item_id = ?
     AND status = ?
+    AND attempt_count = ?
+    AND assigned_thread_id IS NULL
     AND EXISTS (
         SELECT 1
         FROM agent_jobs
         WHERE agent_jobs.id = agent_job_items.job_id AND agent_jobs.status = ?
+          AND agent_jobs.runner_instance_id = ?
     )
             "#,
         )
@@ -794,17 +986,19 @@ WHERE
         .bind(job_id)
         .bind(item_id)
         .bind(AgentJobItemStatus::Pending.as_str())
+        .bind(expected_pending_attempt)
         .bind(AgentJobStatus::Running.as_str())
+        .bind(self.agent_job_runner_instance_id())
         .execute(self.pool.as_ref())
         .await?;
-        self.notify_agent_job_change();
-        Ok(result.rows_affected() > 0)
+        Ok(self.notify_agent_job_rows_changed(result.rows_affected()))
     }
 
     pub async fn mark_agent_job_item_running_with_thread(
         &self,
         job_id: &str,
         item_id: &str,
+        expected_pending_attempt: i64,
         thread_id: &str,
     ) -> anyhow::Result<bool> {
         let now = Utc::now().timestamp();
@@ -815,16 +1009,22 @@ SET
     status = ?,
     assigned_thread_id = ?,
     attempt_count = attempt_count + 1,
+    result_json = NULL,
+    reported_at = NULL,
+    completed_at = NULL,
     updated_at = ?,
     last_error = NULL
 WHERE
     job_id = ?
     AND item_id = ?
     AND status = ?
+    AND attempt_count = ?
+    AND assigned_thread_id IS NULL
     AND EXISTS (
         SELECT 1
         FROM agent_jobs
         WHERE agent_jobs.id = agent_job_items.job_id AND agent_jobs.status = ?
+          AND agent_jobs.runner_instance_id = ?
     )
             "#,
         )
@@ -834,47 +1034,56 @@ WHERE
         .bind(job_id)
         .bind(item_id)
         .bind(AgentJobItemStatus::Pending.as_str())
+        .bind(expected_pending_attempt)
         .bind(AgentJobStatus::Running.as_str())
+        .bind(self.agent_job_runner_instance_id())
         .execute(self.pool.as_ref())
         .await?;
-        self.notify_agent_job_change();
-        Ok(result.rows_affected() > 0)
+        Ok(self.notify_agent_job_rows_changed(result.rows_affected()))
     }
 
     pub async fn mark_agent_job_item_pending(
         &self,
         job_id: &str,
         item_id: &str,
+        expected_attempt: i64,
+        expected_thread_id: Option<&str>,
         error_message: Option<&str>,
     ) -> anyhow::Result<bool> {
         let now = Utc::now().timestamp();
-        let result = sqlx::query(
+        let result = sqlx::query(&format!(
             r#"
 UPDATE agent_job_items
 SET
-    status = ?,
+    status = CASE WHEN ({VALID_RETAINED_REPORT}) THEN 'completed' ELSE 'pending' END,
     assigned_thread_id = NULL,
     updated_at = ?,
-    last_error = ?
-WHERE job_id = ? AND item_id = ? AND status = ?
-            "#,
-        )
-        .bind(AgentJobItemStatus::Pending.as_str())
+    completed_at = CASE WHEN ({VALID_RETAINED_REPORT}) THEN ? ELSE NULL END,
+    last_error = CASE WHEN ({VALID_RETAINED_REPORT}) THEN NULL ELSE ? END,
+    result_json = CASE WHEN ({VALID_RETAINED_REPORT}) THEN result_json ELSE NULL END,
+    reported_at = CASE WHEN ({VALID_RETAINED_REPORT}) THEN reported_at ELSE NULL END
+WHERE job_id = ? AND item_id = ? AND status = 'running'
+  AND attempt_count = ? AND assigned_thread_id IS ?
+            "#
+        ))
+        .bind(now)
         .bind(now)
         .bind(error_message)
         .bind(job_id)
         .bind(item_id)
-        .bind(AgentJobItemStatus::Running.as_str())
+        .bind(expected_attempt)
+        .bind(expected_thread_id)
         .execute(self.pool.as_ref())
         .await?;
-        self.notify_agent_job_change();
-        Ok(result.rows_affected() > 0)
+        Ok(self.notify_agent_job_rows_changed(result.rows_affected()))
     }
 
     pub async fn mark_agent_job_item_spawn_failed(
         &self,
         job_id: &str,
         item_id: &str,
+        expected_pending_attempt: i64,
+        spawned_thread_id: Option<&str>,
         error_message: &str,
     ) -> anyhow::Result<bool> {
         let now = Utc::now().timestamp();
@@ -890,11 +1099,13 @@ SET
 WHERE
     job_id = ?
     AND item_id = ?
-    AND status IN (?, ?)
+    AND ((status = 'pending' AND attempt_count = ? AND assigned_thread_id IS NULL)
+         OR (status = 'running' AND attempt_count = ? + 1 AND assigned_thread_id = ?))
     AND EXISTS (
         SELECT 1
         FROM agent_jobs
         WHERE agent_jobs.id = agent_job_items.job_id AND agent_jobs.status = ?
+          AND agent_jobs.runner_instance_id = ?
     )
             "#,
         )
@@ -904,38 +1115,43 @@ WHERE
         .bind(error_message)
         .bind(job_id)
         .bind(item_id)
-        .bind(AgentJobItemStatus::Pending.as_str())
-        .bind(AgentJobItemStatus::Running.as_str())
+        .bind(expected_pending_attempt)
+        .bind(expected_pending_attempt)
+        .bind(spawned_thread_id)
         .bind(AgentJobStatus::Running.as_str())
+        .bind(self.agent_job_runner_instance_id())
         .execute(self.pool.as_ref())
         .await?;
-        self.notify_agent_job_change();
-        Ok(result.rows_affected() > 0)
+        Ok(self.notify_agent_job_rows_changed(result.rows_affected()))
     }
 
     pub async fn set_agent_job_item_thread(
         &self,
         job_id: &str,
         item_id: &str,
+        expected_attempt: i64,
+        expected_thread_id: Option<&str>,
         thread_id: &str,
     ) -> anyhow::Result<bool> {
         let now = Utc::now().timestamp();
         let result = sqlx::query(
             r#"
 UPDATE agent_job_items
-SET assigned_thread_id = ?, updated_at = ?
-WHERE job_id = ? AND item_id = ? AND status = ?
+SET assigned_thread_id = ?, updated_at = ?, result_json = NULL, reported_at = NULL
+WHERE job_id = ? AND item_id = ? AND status = 'running'
+    AND attempt_count = ? AND assigned_thread_id IS ? AND assigned_thread_id IS NOT ?
             "#,
         )
         .bind(thread_id)
         .bind(now)
         .bind(job_id)
         .bind(item_id)
-        .bind(AgentJobItemStatus::Running.as_str())
+        .bind(expected_attempt)
+        .bind(expected_thread_id)
+        .bind(thread_id)
         .execute(self.pool.as_ref())
         .await?;
-        self.notify_agent_job_change();
-        Ok(result.rows_affected() > 0)
+        Ok(self.notify_agent_job_rows_changed(result.rows_affected()))
     }
 
 
@@ -1035,6 +1251,8 @@ WHERE id = ? AND status = ?
         &self,
         job_id: &str,
         item_id: &str,
+        expected_attempt: i64,
+        expected_thread_id: Option<&str>,
     ) -> anyhow::Result<bool> {
         let now = Utc::now().timestamp();
         let result = QueryBuilder::<Sqlite>::new(
@@ -1049,6 +1267,7 @@ WHERE
     job_id = ?
     AND item_id = ?
     AND status = ?
+    AND attempt_count = ? AND assigned_thread_id IS ?
     AND ({VALID_RETAINED_REPORT})
             "#),
         )
@@ -1059,16 +1278,19 @@ WHERE
         .bind(job_id)
         .bind(item_id)
         .bind(AgentJobItemStatus::Running.as_str())
+        .bind(expected_attempt)
+        .bind(expected_thread_id)
         .execute(self.pool.as_ref())
         .await?;
-        self.notify_agent_job_change();
-        Ok(result.rows_affected() > 0)
+        Ok(self.notify_agent_job_rows_changed(result.rows_affected()))
     }
 
     pub async fn mark_agent_job_item_failed(
         &self,
         job_id: &str,
         item_id: &str,
+        expected_attempt: i64,
+        expected_thread_id: Option<&str>,
         error_message: &str,
     ) -> anyhow::Result<bool> {
         let now = Utc::now().timestamp();
@@ -1085,6 +1307,7 @@ WHERE
     job_id = ?
     AND item_id = ?
     AND status = ?
+    AND attempt_count = ? AND assigned_thread_id IS ?
             "#,
         )
         .bind(AgentJobItemStatus::Failed.as_str())
@@ -1094,43 +1317,73 @@ WHERE
         .bind(job_id)
         .bind(item_id)
         .bind(AgentJobItemStatus::Running.as_str())
+        .bind(expected_attempt)
+        .bind(expected_thread_id)
         .execute(self.pool.as_ref())
         .await?;
-        self.notify_agent_job_change();
-        Ok(result.rows_affected() > 0)
+        Ok(self.notify_agent_job_rows_changed(result.rows_affected()))
     }
 
     pub fn subscribe_agent_job_changes(&self) -> watch::Receiver<u64> {
         self.agent_job_updates.subscribe()
     }
 
-    fn notify_agent_job_change(&self) {
+    pub(super) fn notify_agent_job_change(&self) {
         self.agent_job_updates
             .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
+    fn notify_agent_job_rows_changed(&self, rows_affected: u64) -> bool {
+        let changed = rows_affected != 0;
+        if changed {
+            self.notify_agent_job_change();
+        }
+        changed
+    }
+
     pub async fn get_agent_job_progress(&self, job_id: &str) -> anyhow::Result<AgentJobProgress> {
-        // Counts used by final delivery must not certify impossible completions.
-        self.list_agent_job_items(job_id, Some(AgentJobItemStatus::Completed), None).await?;
+        // Count and validate completion provenance in one snapshot. A current
+        // receipt already proves that an object was serialized for this attempt;
+        // check its exact bytes and timestamps without decoding either payload.
+        // Legacy completions without a receipt still get JSON shape validation.
+        // Full item reads and CSV export still decode the actual payloads.
         let row = sqlx::query(
             r#"
 SELECT
     COUNT(*) AS total_items,
-    SUM(CASE WHEN status = ? THEN 1 ELSE 0 END) AS pending_items,
-    SUM(CASE WHEN status = ? THEN 1 ELSE 0 END) AS running_items,
-    SUM(CASE WHEN status = ? THEN 1 ELSE 0 END) AS completed_items,
-    SUM(CASE WHEN status = ? THEN 1 ELSE 0 END) AS failed_items
-FROM agent_job_items
-WHERE job_id = ?
+    SUM(status = 'pending') AS pending_items,
+    SUM(status = 'running') AS running_items,
+    SUM(status = 'completed') AS completed_items,
+    SUM(status = 'failed') AS failed_items,
+    MIN(CASE WHEN i.status = 'completed' AND (
+        typeof(i.attempt_count) <> 'integer' OR i.attempt_count <= 0
+        OR typeof(i.completed_at) <> 'integer' OR i.completed_at NOT BETWEEN ?2 AND ?3
+        OR typeof(i.reported_at) <> 'integer' OR i.reported_at NOT BETWEEN ?2 AND ?3
+        OR typeof(i.created_at) <> 'integer' OR i.created_at NOT BETWEEN ?2 AND ?3
+        OR typeof(i.updated_at) <> 'integer' OR i.updated_at NOT BETWEEN ?2 AND ?3
+        OR typeof(i.row_json) <> 'text'
+        OR CASE WHEN r.job_id IS NOT NULL THEN
+            i.attempt_count <> r.attempt_count OR i.reported_at <> r.reported_at
+            OR i.result_json IS NOT r.result_json
+        ELSE
+            NOT json_valid(i.row_json) OR CASE WHEN json_valid(i.result_json)
+                THEN json_type(i.result_json) <> 'object' ELSE 1 END
+        END
+    ) THEN i.item_id END) AS invalid_completed_item
+FROM agent_job_items AS i
+LEFT JOIN agent_job_report_receipts AS r
+    ON i.status = 'completed' AND r.job_id = i.job_id AND r.item_id = i.item_id
+WHERE i.job_id = ?1
             "#,
         )
-        .bind(AgentJobItemStatus::Pending.as_str())
-        .bind(AgentJobItemStatus::Running.as_str())
-        .bind(AgentJobItemStatus::Completed.as_str())
-        .bind(AgentJobItemStatus::Failed.as_str())
         .bind(job_id)
+        .bind(chrono::DateTime::<Utc>::MIN_UTC.timestamp())
+        .bind(chrono::DateTime::<Utc>::MAX_UTC.timestamp())
         .fetch_one(self.pool.as_ref())
         .await?;
+        if let Some(item_id) = row.try_get::<Option<String>, _>("invalid_completed_item")? {
+            anyhow::bail!("inconsistent_persisted_completion: job {job_id} item {item_id} lacks valid report provenance");
+        }
 
         let total_items: i64 = row.try_get("total_items")?;
         let pending_items: Option<i64> = row.try_get("pending_items")?;

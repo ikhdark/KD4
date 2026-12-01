@@ -3,6 +3,7 @@ use std::future::Future;
 use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
@@ -13,6 +14,7 @@ use codex_api::ImageEditRequest;
 use codex_api::ImageGenerationRequest;
 use codex_api::ImageQuality;
 use codex_api::ImageUrl;
+use codex_conversation::compact::COMPACTION_SUMMARY_ITEM_ID_PREFIX;
 use codex_conversation::context::extension_image_generation_output_hint;
 use codex_tool_artifacts::image_generation_artifact_path;
 use codex_exec_server::CreateDirectoryOptions;
@@ -53,6 +55,9 @@ use codex_utils_image::MAX_PROMPT_IMAGE_SOURCE_BYTES;
 use codex_utils_image::PromptImageMode;
 use codex_utils_image::load_for_prompt_bytes;
 use codex_utils_path_uri::PathUri;
+use futures::StreamExt;
+use futures::TryStreamExt;
+use futures::stream;
 use serde::Deserialize;
 use serde_json::Map;
 use serde_json::Value;
@@ -63,8 +68,11 @@ use crate::backend::CodexImagesBackend;
 
 const IMAGE_MODEL: &str = "gpt-image-2";
 const MAX_EDIT_IMAGES: usize = 5;
-const IMAGE_GENERATION_CANCELLED_MESSAGE: &str = "image generation cancelled";
+const REFERENCE_PREPARATION_TIMEOUT: Duration = Duration::from_secs(60);
+const IMAGE_EVENT_TIMEOUT: Duration = Duration::from_secs(15);
 const IMAGE_OPERATION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const IMAGE_VALIDATION_TIMEOUT: Duration = Duration::from_secs(30);
+const IMAGE_SAVE_TIMEOUT: Duration = Duration::from_secs(30);
 const DROPPED_IMAGE_COMPLETION_GRACE: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
@@ -186,28 +194,71 @@ impl<F: Future + Send + 'static> Drop for ImageCompletion<F> {
     }
 }
 
-async fn run_image_completion<F: Future + Send + 'static>(
+/// Only local continuation work enters this guard; it never owns a provider request.
+async fn run_image_completion(
     call_id: String,
-    completion: F,
-) -> F::Output {
+    cancellation: Option<impl Future<Output = ()>>,
+    completion: impl Future<Output = Result<Box<dyn ToolOutput>, FunctionCallError>> + Send + 'static,
+) -> Result<Box<dyn ToolOutput>, FunctionCallError> {
     let mut completion = ImageCompletion {
         call_id,
         pending: Some(Box::pin(completion)),
     };
-    let result = completion
+    let pending = completion
         .pending
         .as_mut()
-        .expect("image completion future is pending")
-        .await;
+        .expect("image completion future is pending");
+    let result = if let Some(cancellation) = cancellation {
+        tokio::select! {
+            biased;
+            result = pending => result,
+            () = cancellation => {
+                // Keep the exact pending save/publication; the Drop guard takes over.
+                return Err(FunctionCallError::RespondToModel(
+                    "Stopped waiting after the image provider responded. Local image delivery may still finish; do not regenerate automatically.".into(),
+                ));
+            }
+        }
+    } else {
+        pending.await
+    };
     completion.pending = None;
     result
 }
 
-async fn publish_image_completion(emitter: &dyn TurnItemEmitter, item: ImageGenerationItem) {
+async fn bounded_image_phase<T>(
+    phase: &'static str,
+    budget: Duration,
+    work: impl Future<Output = T>,
+) -> Result<T, tokio::time::error::Elapsed> {
+    let start = tokio::time::Instant::now();
+    let result = tokio::time::timeout(budget, work).await;
+    tracing::debug!(
+        phase,
+        elapsed_ms = start.elapsed().as_millis() as u64,
+        timed_out = result.is_err(),
+        "image tool phase settled"
+    );
+    result
+}
+
+async fn publish_image_completion(
+    emitter: &dyn TurnItemEmitter,
+    item: ImageGenerationItem,
+) -> bool {
+    let call_id = item.id.clone();
     let legacy_event = legacy_end_event(&item);
-    emitter
-        .emit_completed(extension_turn_item(item, legacy_event))
-        .await;
+    let published = bounded_image_phase(
+        "publish_terminal",
+        IMAGE_EVENT_TIMEOUT,
+        emitter.emit_completed(extension_turn_item(item, legacy_event)),
+    )
+    .await
+    .is_ok();
+    if !published {
+        tracing::warn!(%call_id, "image terminal publication did not settle before its deadline");
+    }
+    published
 }
 
 impl ToolExecutor<ToolCall> for ImageGenerationTool {
@@ -244,87 +295,117 @@ impl ToolExecutor<ToolCall> for ImageGenerationTool {
 }
 
 impl ImageGenerationTool {
+    #[tracing::instrument(skip_all, fields(call_id = %call.call_id))]
     async fn handle_call(&self, call: ToolCall) -> Result<Box<dyn ToolOutput>, FunctionCallError> {
         let args = parse_args(&call)?;
         let Some(request) = call
             .cancellation_token
-            .run_until_cancelled(request_for_call_args(
-                &args,
-                call.conversation_history.items(),
-                call.primary_environment_id.as_deref(),
-                &call.environments,
+            .run_until_cancelled(bounded_image_phase(
+                "prepare_references",
+                REFERENCE_PREPARATION_TIMEOUT,
+                request_for_call_args(
+                    &args,
+                    call.conversation_history.items(),
+                    call.primary_environment_id.as_deref(),
+                    &call.environments,
+                ),
             ))
             .await
         else {
-            return Err(cancelled_error());
+            return Err(ImageFailure::CANCELLED_BEFORE_REQUEST.model_error());
         };
-        let request = request?;
-        call.turn_item_emitter
-            .emit_started(extension_turn_item(
-                ImageGenerationItem {
-                    id: call.call_id.clone(),
-                    status: "in_progress".to_string(),
-                    revised_prompt: None,
-                    result: None,
-                    error: None,
-                    saved_path: None,
-                    provider_usage: None,
-                },
-                EventMsg::ImageGenerationBegin(ImageGenerationBeginEvent {
-                    call_id: call.call_id.clone(),
-                }),
+        let request = request.map_err(|_| FunctionCallError::RespondToModel(
+            "Image reference preparation timed out after 60 seconds; no provider request was sent.".into(),
+        ))??;
+        if call.cancellation_token.is_cancelled() {
+            return Err(ImageFailure::CANCELLED_BEFORE_REQUEST.model_error());
+        }
+        let start = call
+            .cancellation_token
+            .run_until_cancelled(bounded_image_phase(
+                "publish_start",
+                IMAGE_EVENT_TIMEOUT,
+                call.turn_item_emitter.emit_started(extension_turn_item(
+                    ImageGenerationItem {
+                        id: call.call_id.clone(),
+                        status: "in_progress".to_string(),
+                        revised_prompt: None,
+                        result: None,
+                        error: None,
+                        saved_path: None,
+                        provider_usage: None,
+                    },
+                    EventMsg::ImageGenerationBegin(ImageGenerationBeginEvent {
+                        call_id: call.call_id.clone(),
+                    }),
+                )),
             ))
             .await;
-        let operation = async {
-            let result = match request {
-                ImageRequest::Generate(request) => self.backend.generate(request).await,
-                ImageRequest::Edit(request) => self.backend.edit(request).await,
-            }
-            .map_err(|err| format!("image generation failed: {err}"))?;
-            Ok::<_, String>(result)
-        };
-        // Bound provider setup, headers and complete body collection together.
-        // Dropping a dispatched request cannot establish that generation stopped;
-        // never automatically submit a replacement on deadline expiration.
-        let operation_result = call
-            .cancellation_token
-            .run_until_cancelled(async {
-                tokio::time::timeout(IMAGE_OPERATION_TIMEOUT, operation)
+
+        // Once started, one continuation owns the terminal item even if delivery
+        // of the start was interrupted after writing the canonical event.
+        let operation_result = match start {
+            None => Err((ImageFailure::CANCELLED_BEFORE_REQUEST, None)),
+            Some(Err(_)) => Err((ImageFailure::START_TIMEOUT, None)),
+            Some(Ok(())) => {
+                let operation = async {
+                    match request {
+                        ImageRequest::Generate(request) => self.backend.generate(request).await,
+                        ImageRequest::Edit(request) => self.backend.edit(request).await,
+                    }
+                };
+                // Provider setup, headers and complete body collection share this
+                // deadline. Local cancellation cannot confirm remote cancellation.
+                match call
+                    .cancellation_token
+                    .run_until_cancelled(bounded_image_phase(
+                        "provider",
+                        IMAGE_OPERATION_TIMEOUT,
+                        operation,
+                    ))
                     .await
-                    .unwrap_or_else(|_| {
-                        Err("image generation timed out after 15 minutes; provider completion is unknown if the request was dispatched. No replacement request was submitted automatically.".to_string())
-                    })
-            })
-            .await;
-        let operation_result = operation_result
-            .ok_or_else(cancelled_error)
-            .and_then(|result| result.map_err(FunctionCallError::RespondToModel));
+                {
+                    None => Err((ImageFailure::WAIT_CANCELLED, None)),
+                    Some(Err(_)) => Err((ImageFailure::PROVIDER_TIMEOUT, None)),
+                    Some(Ok(Err(error))) => Err((
+                        ImageFailure::PROVIDER_ERROR,
+                        Some(format!("image generation failed: {error}")),
+                    )),
+                    Some(Ok(Ok(result))) => Ok(result),
+                }
+            }
+        };
         let ToolCall {
             call_id,
             turn_item_emitter,
+            cancellation_token,
             ..
         } = call;
         let save_root = self.save_root.clone();
         let thread_id = self.thread_id.clone();
 
-        // The provider operation is already settled locally. Guard the entire
-        // local continuation, including the one terminal publication it selects.
-        run_image_completion(call_id.clone(), async move {
+        // If there is a provider response, cancellation hands off the same
+        // local continuation. For failures, preserve the specific error for the
+        // caller and give the failed item only its bounded publication window.
+        let cancellation = operation_result
+            .is_ok()
+            .then(|| cancellation_token.cancelled());
+        run_image_completion(call_id.clone(), cancellation, async move {
             let emitter = turn_item_emitter.as_ref();
             let response = match operation_result {
                 Ok(result) => result,
-                Err(error) => {
-                    emit_failed_result(&call_id, emitter, &args.prompt, None).await;
-                    return Err(error);
+                Err((failure, model_message)) => {
+                    emit_failed_result(&call_id, emitter, &args.prompt, None, failure).await;
+                    return Err(model_message
+                        .map_or_else(|| failure.model_error(), FunctionCallError::RespondToModel));
                 }
             };
             let mut usage = response.usage.unwrap_or_default();
             usage.model = Some(IMAGE_MODEL.to_string());
             let Some(data) = response.data.into_iter().next() else {
-                emit_failed_result(&call_id, emitter, &args.prompt, Some(usage)).await;
-                return Err(FunctionCallError::RespondToModel(
-                    "image generation returned no image data".into(),
-                ));
+                let failure = ImageFailure::NO_IMAGE_DATA;
+                emit_failed_result(&call_id, emitter, &args.prompt, Some(usage), failure).await;
+                return Err(failure.model_error());
             };
             complete_image_generation(
                 &call_id,
@@ -350,17 +431,31 @@ async fn complete_image_generation(
     thread_id: &str,
     provider_usage: Option<ImageGenerationUsage>,
 ) -> Result<Box<dyn ToolOutput>, FunctionCallError> {
-    let validation = tokio::task::spawn_blocking(move || validate_generated_image(result))
-        .await
-        .map_err(|error| format!("image validation failed: {error}"))
-        .and_then(|result| result);
+    let validation = bounded_image_phase("validate", IMAGE_VALIDATION_TIMEOUT, async {
+        tokio::task::spawn_blocking(move || validate_generated_image(result))
+            .await
+            .map_err(|error| {
+                (
+                    ImageFailure::VALIDATION_ERROR,
+                    format!("image validation failed: {error}"),
+                )
+            })
+            .and_then(|result| result)
+    })
+    .await;
     let (result, bytes) = match validation {
-        Ok(image) => image,
-        Err(message) => {
-            emit_failed_result(call_id, emitter, &prompt, provider_usage).await;
+        Ok(Ok(image)) => image,
+        Ok(Err((failure, message))) => {
+            emit_failed_result(call_id, emitter, &prompt, provider_usage, failure).await;
             return Err(FunctionCallError::RespondToModel(message));
         }
+        Err(_) => {
+            let failure = ImageFailure::VALIDATION_TIMEOUT;
+            emit_failed_result(call_id, emitter, &prompt, provider_usage, failure).await;
+            return Err(failure.model_error());
+        }
     };
+    let result = Arc::new(result);
     // After validation, preserve the returned bytes even if saving fails.
     // Only report a saved path after the write has returned successfully.
     let (saved_path, delivery_hint) =
@@ -369,52 +464,172 @@ async fn complete_image_generation(
         id: call_id.to_string(),
         status: "completed".to_string(),
         revised_prompt: Some(prompt),
-        result: Some(result.clone()),
+        result: Some(Arc::clone(&result)),
         error: None,
         saved_path: saved_path.clone(),
         provider_usage,
     };
-    publish_image_completion(emitter, item).await;
+    let published = publish_image_completion(emitter, item).await;
     let saved_hint = saved_path.as_ref().and_then(|output_path| {
         let output_dir = output_path.parent()?;
         extension_image_generation_output_hint(output_dir.display(), output_path.display())
     });
-    let output_hint = Some(match saved_hint {
-        Some(hint) => format!("{delivery_hint}\n{hint}"),
-        None => delivery_hint.to_string(),
-    });
+    let mut output_hint = delivery_hint.to_string();
+    if let Some(hint) = saved_hint {
+        output_hint.push('\n');
+        output_hint.push_str(&hint);
+    }
+    if !published {
+        output_hint.push_str("\nThe image is returned here, but its separate completion notification did not settle before the deadline. Do not regenerate automatically.");
+    }
     Ok(Box::new(GeneratedImageOutput {
         result,
-        output_hint,
+        output_hint: Some(output_hint),
     }))
 }
 
 /// Validate provider bytes even when persistence is disabled or fails.
-fn validate_generated_image(result: String) -> Result<(String, Vec<u8>), String> {
-    let result = result.trim();
-    if result.len() > MAX_PROMPT_IMAGE_SOURCE_BYTES.div_ceil(3) * 4 {
-        return Err("generated image exceeds the image byte limit".to_string());
+fn validate_generated_image(
+    mut result: String,
+) -> Result<(String, Vec<u8>), (ImageFailure, String)> {
+    // Most provider results are already trimmed. Keep their original allocation.
+    result.truncate(result.trim_end().len());
+    let leading = result.len() - result.trim_start().len();
+    if leading != 0 {
+        drop(result.drain(..leading));
     }
-    let bytes = BASE64_STANDARD
-        .decode(result)
-        .map_err(|error| format!("generated image contains invalid base64: {error}"))?;
+    if result.len() > MAX_PROMPT_IMAGE_SOURCE_BYTES.div_ceil(3) * 4 {
+        return Err((
+            ImageFailure::IMAGE_TOO_LARGE,
+            ImageFailure::IMAGE_TOO_LARGE.message.to_string(),
+        ));
+    }
+    let bytes = BASE64_STANDARD.decode(&result).map_err(|error| {
+        (
+            ImageFailure::INVALID_BASE64,
+            format!("generated image contains invalid base64: {error}"),
+        )
+    })?;
     if bytes.len() > MAX_PROMPT_IMAGE_SOURCE_BYTES {
-        return Err("generated image exceeds the image byte limit".to_string());
+        return Err((
+            ImageFailure::IMAGE_TOO_LARGE,
+            ImageFailure::IMAGE_TOO_LARGE.message.to_string(),
+        ));
     }
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Err("generated image is not a PNG image".to_string());
+        return Err((
+            ImageFailure::NOT_PNG,
+            ImageFailure::NOT_PNG.message.to_string(),
+        ));
     }
     let image = load_for_prompt_bytes(
         std::path::Path::new("generated.png"),
         bytes,
         PromptImageMode::Original,
     )
-    .map_err(|error| format!("generated image is not a valid PNG: {error}"))?;
-    Ok((result.to_string(), image.bytes.to_vec()))
+    .map_err(|error| {
+        (
+            ImageFailure::INVALID_PNG,
+            format!("generated image is not a valid PNG: {error}"),
+        )
+    })?;
+    Ok((result, image.bytes.to_vec()))
 }
 
-fn cancelled_error() -> FunctionCallError {
-    FunctionCallError::RespondToModel(IMAGE_GENERATION_CANCELLED_MESSAGE.to_string())
+/// Only fixed, bounded diagnostics cross into persisted/client-visible events.
+#[derive(Clone, Copy)]
+struct ImageFailure {
+    code: &'static str,
+    message: &'static str,
+    provider_completion_unknown: bool,
+}
+
+impl ImageFailure {
+    const fn new(
+        code: &'static str,
+        message: &'static str,
+        provider_completion_unknown: bool,
+    ) -> Self {
+        Self {
+            code,
+            message,
+            provider_completion_unknown,
+        }
+    }
+
+    const CANCELLED_BEFORE_REQUEST: Self = Self::new(
+        "cancelled_before_provider",
+        "Image generation cancelled before starting the provider request.",
+        false,
+    );
+    const START_TIMEOUT: Self = Self::new(
+        "start_publication_timeout",
+        "Image start publication timed out; no provider request was sent.",
+        false,
+    );
+    const WAIT_CANCELLED: Self = Self::new(
+        "provider_wait_cancelled",
+        "Image generation stopped waiting locally; provider completion is unknown if the request was dispatched. No replacement request was submitted automatically.",
+        true,
+    );
+    const PROVIDER_TIMEOUT: Self = Self::new(
+        "provider_timeout",
+        "Image generation timed out after 15 minutes; provider completion is unknown if the request was dispatched. No replacement request was submitted automatically.",
+        true,
+    );
+    // Transport and body failures do not prove the provider stopped.
+    const PROVIDER_ERROR: Self = Self::new(
+        "provider_error",
+        "The image provider operation failed locally; provider completion is unknown if the request was dispatched.",
+        true,
+    );
+    const NO_IMAGE_DATA: Self = Self::new(
+        "empty_provider_result",
+        "Image generation returned no image data.",
+        false,
+    );
+    const IMAGE_TOO_LARGE: Self = Self::new(
+        "provider_image_too_large",
+        "Generated image exceeds the image byte limit.",
+        false,
+    );
+    const INVALID_BASE64: Self = Self::new(
+        "invalid_provider_base64",
+        "Generated image contains invalid base64.",
+        false,
+    );
+    const NOT_PNG: Self = Self::new(
+        "provider_image_not_png",
+        "Generated image is not a PNG image.",
+        false,
+    );
+    const INVALID_PNG: Self = Self::new(
+        "invalid_provider_png",
+        "Generated image is not a valid PNG.",
+        false,
+    );
+    const VALIDATION_ERROR: Self = Self::new(
+        "image_validation_error",
+        "Local image validation could not finish.",
+        false,
+    );
+    const VALIDATION_TIMEOUT: Self = Self::new(
+        "image_validation_timeout",
+        "The provider returned an image, but local validation did not settle after 30 seconds.",
+        false,
+    );
+
+    fn model_error(self) -> FunctionCallError {
+        FunctionCallError::RespondToModel(self.message.to_string())
+    }
+
+    fn event_error(self) -> Value {
+        serde_json::json!({
+            "code": self.code,
+            "message": self.message,
+            "providerCompletionUnknown": self.provider_completion_unknown,
+        })
+    }
 }
 
 fn image_history_requirement(payload: &ToolPayload) -> ConversationHistoryRequirement {
@@ -435,17 +650,18 @@ async fn emit_failed_result(
     emitter: &dyn TurnItemEmitter,
     prompt: &str,
     provider_usage: Option<ImageGenerationUsage>,
+    failure: ImageFailure,
 ) {
     let item = ImageGenerationItem {
         id: call_id.to_string(),
         status: "failed".to_string(),
         revised_prompt: Some(prompt.to_string()),
         result: None,
-        error: None,
+        error: Some(failure.event_error()),
         saved_path: None,
         provider_usage,
     };
-    publish_image_completion(emitter, item).await;
+    let _ = publish_image_completion(emitter, item).await;
 }
 
 async fn persist_generated_image(
@@ -457,12 +673,18 @@ async fn persist_generated_image(
 ) -> (Option<AbsolutePathBuf>, &'static str) {
     match save_root {
         Some(save_root) => {
-            match save_image_generation_result(fs, save_root, thread_id, call_id, bytes).await {
-                Ok(path) => (
+            match bounded_image_phase(
+                "save",
+                IMAGE_SAVE_TIMEOUT,
+                save_image_generation_result(fs, save_root, thread_id, call_id, bytes),
+            )
+            .await
+            {
+                Ok(Ok(path)) => (
                     Some(path),
                     "The generated image was saved on the Codex host filesystem. This path may not be accessible in a remote primary environment; use conversation-image selection for subsequent edits there.",
                 ),
-                Err(error) => {
+                Ok(Err(error)) => {
                     let output_path = image_generation_artifact_path(save_root, thread_id, call_id);
                     let output_dir = output_path.parent().unwrap_or_else(|| save_root.clone());
                     tracing::warn!(
@@ -473,6 +695,13 @@ async fn persist_generated_image(
                     (
                         None,
                         "The image was generated successfully, but saving it on the Codex host failed. The returned image remains available; use conversation-image selection to edit it without regenerating it.",
+                    )
+                }
+                Err(_) => {
+                    tracing::warn!(%call_id, "generated image save did not settle before its deadline");
+                    (
+                        None,
+                        "The image was generated, but the host save did not settle; no saved path was confirmed. The returned image remains available.",
                     )
                 }
             }
@@ -543,11 +772,11 @@ async fn request_for_call_args(
                         .to_string(),
                 ));
             };
-            let mut images = Vec::with_capacity(paths.len());
-            for path in paths {
-                images.push(image_url(path, environment).await?);
-            }
-            images
+            // Start the bounded set together, but yield results (and errors) in argument order.
+            stream::iter(paths.iter().map(|path| image_url(path, environment)))
+                .buffered(MAX_EDIT_IMAGES)
+                .try_collect()
+                .await?
         }
         ImageReferences::Recent(count) => {
             // An ordinal must never fall back to an older surviving image when
@@ -577,103 +806,91 @@ async fn request_for_call_args(
     }))
 }
 
+fn is_image_history_boundary(item: &ResponseItem) -> bool {
+    matches!(
+        item,
+        ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
+    ) || matches!(
+        item,
+        ResponseItem::Message { id: Some(id), role, .. }
+            if role == "user" && id.as_str().starts_with(COMPACTION_SUMMARY_ITEM_ID_PREFIX)
+    )
+}
+
 fn recent_images(history: &[ResponseItem], count: usize) -> Vec<ImageUrl> {
-    let boundary = history.iter().rposition(|item| match item {
-        ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. } => true,
-        ResponseItem::Message { content, .. } => content.iter().any(|item| {
-            matches!(item, ContentItem::InputText { text } if text.starts_with(codex_prompts::SUMMARY_PREFIX))
-        }),
-        _ => false,
-    });
-    let history = boundary.map_or(history, |index| &history[index + 1..]);
-    let mut function_call_ids = HashSet::new();
-    let mut custom_tool_call_ids = HashSet::new();
-    for item in history {
-        match item {
-            ResponseItem::FunctionCall { call_id, .. } => {
-                function_call_ids.insert(call_id.as_str());
-            }
-            ResponseItem::CustomToolCall { call_id, .. } => {
-                custom_tool_call_ids.insert(call_id.as_str());
-            }
-            ResponseItem::AdditionalTools { .. }
-            | ResponseItem::Message { .. }
-            | ResponseItem::AgentMessage { .. }
-            | ResponseItem::Reasoning { .. }
-            | ResponseItem::LocalShellCall { .. }
-            | ResponseItem::ToolSearchCall { .. }
-            | ResponseItem::FunctionCallOutput { .. }
-            | ResponseItem::CustomToolCallOutput { .. }
-            | ResponseItem::ToolSearchOutput { .. }
-            | ResponseItem::WebSearchCall { .. }
-            | ResponseItem::ImageGenerationCall { .. }
-            | ResponseItem::Compaction { .. }
-            | ResponseItem::CompactionTrigger { .. }
-            | ResponseItem::ConfigurationUpdate { .. }
-            | ResponseItem::ContextCompaction { .. }
-            | ResponseItem::Other => {}
-        }
-    }
+    // Most recent images come from messages. Walk only as far as needed, and
+    // do not look up tool calls at all unless an output actually has an image.
+    // The independent lookup preserves the old same-suffix pairing rule even
+    // for an output restored out of order. Both cursors move only backwards.
+    let mut calls = history
+        .iter()
+        .rev()
+        .take_while(|item| !is_image_history_boundary(item))
+        .filter_map(|item| match item {
+            ResponseItem::FunctionCall { call_id, .. } => Some((false, call_id.as_str())),
+            ResponseItem::CustomToolCall { call_id, .. } => Some((true, call_id.as_str())),
+            _ => None,
+        });
+    let mut seen_calls = HashSet::new();
 
     let mut images = Vec::with_capacity(count);
-    'history: for item in history.iter().rev() {
+    for item in history.iter().rev() {
+        if is_image_history_boundary(item) {
+            break;
+        }
         let remaining = count - images.len();
-        let mut image_urls = Vec::new();
         match item {
             ResponseItem::Message { content, .. } => {
-                image_urls.extend(
+                images.extend(
                     content
                         .iter()
                         .rev()
                         .filter_map(|item| match item {
                             ContentItem::InputImage { image_url, .. } => Some(image_url),
-                            ContentItem::InputText { .. }
-                            | ContentItem::OutputText { .. }
-                            | ContentItem::Refusal { .. } => None,
+                            _ => None,
                         })
                         .take(remaining)
-                        .cloned(),
+                        .map(|image_url| ImageUrl {
+                            image_url: image_url.clone(),
+                        }),
                 );
             }
             ResponseItem::FunctionCallOutput {
                 call_id, output, ..
-            } if function_call_ids.contains(call_id.as_str()) => {
-                image_urls.extend(output_image_urls(output).take(remaining).cloned());
             }
-            ResponseItem::CustomToolCallOutput {
+            | ResponseItem::CustomToolCallOutput {
                 call_id, output, ..
-            } if custom_tool_call_ids.contains(call_id.as_str()) => {
-                image_urls.extend(output_image_urls(output).take(remaining).cloned());
+            } => {
+                let mut urls = output_image_urls(output).peekable();
+                if urls.peek().is_some() {
+                    let target = (
+                        matches!(item, ResponseItem::CustomToolCallOutput { .. }),
+                        call_id.as_str(),
+                    );
+                    if seen_calls.contains(&target)
+                        || calls.any(|call| {
+                            seen_calls.insert(call);
+                            call == target
+                        })
+                    {
+                        images.extend(urls.take(remaining).map(|image_url| ImageUrl {
+                            image_url: image_url.clone(),
+                        }));
+                    }
+                }
             }
             ResponseItem::ImageGenerationCall {
                 result: Some(result),
                 ..
             } if !result.is_empty() => {
-                image_urls.push(format!("data:image/png;base64,{result}"));
+                images.push(ImageUrl {
+                    image_url: format!("data:image/png;base64,{result}"),
+                });
             }
-            ResponseItem::AdditionalTools { .. }
-            | ResponseItem::Reasoning { .. }
-            | ResponseItem::AgentMessage { .. }
-            | ResponseItem::LocalShellCall { .. }
-            | ResponseItem::FunctionCall { .. }
-            | ResponseItem::ToolSearchCall { .. }
-            | ResponseItem::CustomToolCall { .. }
-            | ResponseItem::FunctionCallOutput { .. }
-            | ResponseItem::CustomToolCallOutput { .. }
-            | ResponseItem::ToolSearchOutput { .. }
-            | ResponseItem::WebSearchCall { .. }
-            | ResponseItem::ImageGenerationCall { .. }
-            | ResponseItem::Compaction { .. }
-            | ResponseItem::CompactionTrigger { .. }
-            | ResponseItem::ConfigurationUpdate { .. }
-            | ResponseItem::ContextCompaction { .. }
-            | ResponseItem::Other => {}
+            _ => {}
         }
-        for image_url in image_urls {
-            images.push(ImageUrl { image_url });
-            if images.len() == count {
-                break 'history;
-            }
+        if images.len() == count {
+            break;
         }
     }
     images.reverse();
@@ -790,7 +1007,7 @@ fn imagegen_tool_spec() -> ToolSpec {
 }
 
 struct GeneratedImageOutput {
-    result: String,
+    result: Arc<String>,
     output_hint: Option<String>,
 }
 

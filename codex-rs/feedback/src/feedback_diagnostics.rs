@@ -1,4 +1,8 @@
 use std::collections::HashSet;
+use std::fmt;
+use std::fmt::Write as _;
+
+use crate::BoundedText;
 
 pub const FEEDBACK_DIAGNOSTICS_ATTACHMENT_FILENAME: &str = "codex-connectivity-diagnostics.txt";
 const PROXY_ENV_VARS: &[&str] = &[
@@ -67,22 +71,23 @@ impl FeedbackDiagnostics {
     }
 
     pub fn attachment_text(&self) -> Option<String> {
+        self.attachment_text_bounded(usize::MAX).ok().flatten()
+    }
+
+    pub(crate) fn attachment_text_bounded(&self, limit: usize) -> Result<Option<String>, fmt::Error> {
         if self.diagnostics.is_empty() {
-            return None;
+            return Ok(None);
         }
 
-        let mut lines = vec!["Connectivity diagnostics".to_string(), String::new()];
+        let mut text = BoundedText::new(limit);
+        text.write_str("Connectivity diagnostics\n")?;
         for diagnostic in &self.diagnostics {
-            lines.push(format!("- {}", diagnostic.headline));
-            lines.extend(
-                diagnostic
-                    .details
-                    .iter()
-                    .map(|detail| format!("  - {detail}")),
-            );
+            write!(text, "\n- {}", diagnostic.headline)?;
+            for detail in &diagnostic.details {
+                write!(text, "\n  - {detail}")?;
+            }
         }
-
-        Some(lines.join("\n"))
+        Ok(Some(text.into_string()))
     }
 }
 

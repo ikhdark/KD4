@@ -1,12 +1,19 @@
 //! Live Windows stdio identity, not client-supplied application metadata.
 
+use std::ffi::OsString;
 use std::io;
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::io::FromRawHandle;
 use std::os::windows::io::OwnedHandle;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Console::*;
@@ -22,18 +29,28 @@ pub struct StdioPeer {
     pub peer_creation_time: u64,
 }
 
-static STDIO_PEER: OnceLock<Option<StdioPeer>> = OnceLock::new();
+static STDIO_PEER: OnceLock<StdioPeer> = OnceLock::new();
+static STDIO_PEER_CAPTURE: Mutex<()> = Mutex::new(());
 
-/// Run before the native stdio workers: querying a synchronous input handle
-/// after its reader starts can wait behind an indefinitely pending ReadFile.
+/// Capture, or retry after a failed capture, before the native stdio workers:
+/// querying a synchronous input handle can wait behind a pending ReadFile.
+/// Once captured, subsequent calls reuse that identity without touching stdio.
 pub fn initialize_stdio_peer() -> io::Result<()> {
-    let result = capture_stdio_peer();
-    let _ = STDIO_PEER.set(result.as_ref().ok().copied());
-    result.map(|_| ())
+    if STDIO_PEER.get().is_some() {
+        return Ok(());
+    }
+    let _capture = STDIO_PEER_CAPTURE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if STDIO_PEER.get().is_none() {
+        let peer = capture_stdio_peer()?;
+        STDIO_PEER.get_or_init(|| peer);
+    }
+    Ok(())
 }
 
 pub fn stdio_peer() -> Option<StdioPeer> {
-    STDIO_PEER.get().copied().flatten()
+    STDIO_PEER.get().copied()
 }
 
 fn process(pid: u32, duplicate: bool) -> io::Result<OwnedHandle> {
@@ -80,9 +97,7 @@ fn image(process: &OwnedHandle) -> io::Result<PathBuf> {
     {
         return Err(io::Error::last_os_error());
     }
-    Ok(PathBuf::from(String::from_utf16_lossy(
-        &buffer[..size as usize],
-    )))
+    Ok(PathBuf::from(OsString::from_wide(&buffer[..size as usize])))
 }
 
 fn pipe_peer(handle: HANDLE, backend_pid: u32) -> io::Result<u32> {
@@ -149,19 +164,67 @@ fn duplicate(process: &OwnedHandle, handle: u64) -> io::Result<OwnedHandle> {
 }
 
 fn matches_path(actual: &Path, expected: &Path) -> bool {
-    let actual = actual
-        .canonicalize()
-        .unwrap_or_else(|_| actual.to_path_buf());
-    let expected = expected
-        .canonicalize()
-        .unwrap_or_else(|_| expected.to_path_buf());
-    actual
-        .to_string_lossy()
-        .eq_ignore_ascii_case(&expected.to_string_lossy())
+    // Let filesystem resolution establish aliases, not case folding. If
+    // either lookup fails, only identical native spellings can match.
+    if let Ok(actual) = actual.canonicalize()
+        && let Ok(expected) = expected.canonicalize()
+    {
+        return actual.as_os_str() == expected.as_os_str();
+    }
+    actual.as_os_str() == expected.as_os_str()
+}
+
+const STDOUT_PEER_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+static STDOUT_PEER_QUERY_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+struct StdoutPeerQuery;
+
+impl Drop for StdoutPeerQuery {
+    fn drop(&mut self) {
+        STDOUT_PEER_QUERY_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+fn live_stdout_peer(output: OwnedHandle, backend_pid: u32) -> io::Result<u32> {
+    STDOUT_PEER_QUERY_ACTIVE
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "a live stdout peer query is still running",
+            )
+        })?;
+    let active = StdoutPeerQuery;
+    let (send, result) = mpsc::channel();
+    // DuplicateHandle shares the synchronous file object. The PID query can
+    // wait behind a write until the client drains stdout. Do not put it on a
+    // worker that the caller or its runtime must join. The worker owns the
+    // duplicate until completion; allow at most one such query per verifier.
+    drop(
+        std::thread::Builder::new()
+            .name("codex-stdout-peer-query".to_string())
+            .spawn(move || {
+                let peer = pipe_peer(output.as_raw_handle(), backend_pid);
+                drop(output);
+                drop(active);
+                let _ = send.send(peer);
+            })?,
+    );
+    match result.recv_timeout(STDOUT_PEER_QUERY_TIMEOUT) {
+        Ok(peer) => peer,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "live stdout peer query timed out",
+        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(io::Error::other("live stdout peer query stopped"))
+        }
+    }
 }
 
 /// Recheck the live output peer, pinned input handle, executable paths and
-/// creation identities. No pipe data is read or written.
+/// creation identities. No pipe data is read or written. If stdout is busy,
+/// the peer check can time out rather than attesting without live evidence.
 pub fn verify_stdio_peer(
     pid: u32,
     binding: StdioPeer,
@@ -182,7 +245,7 @@ pub fn verify_stdio_peer(
     // transport pins this original input for the entire connection lifetime.
     let _input = duplicate(&backend, binding.input_handle)?;
     let output = duplicate(&backend, binding.output_handle)?;
-    if pipe_peer(output.as_raw_handle(), pid)? != binding.peer_pid {
+    if live_stdout_peer(output, pid)? != binding.peer_pid {
         return Err(io::Error::other(
             "live stdio peer does not match the receipt",
         ));

@@ -253,20 +253,8 @@ impl CodeModeWaitHandler {
                         .code_mode_service
                         .cell_parent_call_id(runtime_cell_id);
                 }
-                // The response is already captured. Cancellation releases only
-                // this delivery gate, not the result or unrelated UI leases.
-                let dialog_wait_started = Instant::now();
-                tokio::select! {
-                    biased;
-                    _ = cancellation_token.cancelled() => {}
-                    _ = exec.session.services.elicitations.wait_until_clear() => {}
-                }
-                tracing::info!(event.name = "codex.code_mode.dialog_delivery_gate",
-                    turn_id = %exec.turn.sub_id, runtime_cell_id = %cell_id,
-                    tool_call_id = %call_id,
-                    dialog_wait_ms = u64::try_from(dialog_wait_started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                    cancelled = cancellation_token.is_cancelled(),
-                    scope = "session_wide", "captured cell response finished dialog delivery gate");
+                // An already captured response does not need session-wide dialog
+                // clearance. Pending approvals remain owned by their operations.
                 if let codex_code_mode::WaitOutcome::LiveCell(response) = &wait_response {
                     let owner = exec
                         .session

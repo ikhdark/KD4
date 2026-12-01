@@ -13,9 +13,14 @@ const MAX_PENDING_BYTES: usize = 1024 * 1024;
 #[derive(Default)]
 pub(crate) struct OrderedCiphertextFrames {
     next_seq: u32,
-    pending: BTreeMap<u32, Vec<u8>>,
+    pending: BTreeMap<u32, PendingCiphertext>,
     pending_bytes: usize,
     gap_deadline: Option<tokio::time::Instant>,
+}
+
+struct PendingCiphertext {
+    payload: Vec<u8>,
+    received_at: tokio::time::Instant,
 }
 
 impl OrderedCiphertextFrames {
@@ -48,9 +53,16 @@ impl OrderedCiphertextFrames {
                     "Noise relay pending ciphertext buffer is full".to_string(),
                 ));
             }
+            let received_at = tokio::time::Instant::now();
             self.gap_deadline
-                .get_or_insert_with(|| tokio::time::Instant::now() + CIPHERTEXT_GAP_TIMEOUT);
-            self.pending.insert(seq, payload);
+                .get_or_insert(received_at + CIPHERTEXT_GAP_TIMEOUT);
+            self.pending.insert(
+                seq,
+                PendingCiphertext {
+                    payload,
+                    received_at,
+                },
+            );
             self.pending_bytes = pending_bytes;
             return Ok(Vec::new());
         }
@@ -58,14 +70,18 @@ impl OrderedCiphertextFrames {
         // Release the expected record and anything now contiguous behind it.
         let mut ready = vec![payload];
         self.advance()?;
-        while let Some(payload) = self.pending.remove(&self.next_seq) {
-            self.pending_bytes -= payload.len();
-            ready.push(payload);
+        while let Some(pending) = self.pending.remove(&self.next_seq) {
+            self.pending_bytes -= pending.payload.len();
+            ready.push(pending.payload);
             self.advance()?;
         }
-        if self.pending.is_empty() {
-            self.gap_deadline = None;
-        }
+        // Only records still ahead of the new head can be evidence of this gap.
+        self.gap_deadline = self
+            .pending
+            .values()
+            .map(|pending| pending.received_at)
+            .min()
+            .map(|received_at| received_at + CIPHERTEXT_GAP_TIMEOUT);
         Ok(ready)
     }
 

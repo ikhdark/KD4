@@ -2,8 +2,14 @@
 use async_channel::Sender;
 use codex_protocol::protocol::Event;
 
-pub const EVENT_QUEUE_CAPACITY: usize = 1024;
+const REQUIRED_EVENT_QUEUE_CAPACITY: usize = 1024;
+/// One extra slot keeps optional progress from reducing required event capacity.
+pub const EVENT_QUEUE_CAPACITY: usize = REQUIRED_EVENT_QUEUE_CAPACITY + 1;
 pub const MAX_EVENT_BYTES: usize = 256 * 1024;
+
+// Serialize the empty-check and optional offer across all MCP senders. Required
+// senders never take this lock; contended optional offers can simply be dropped.
+static OPTIONAL_EVENT_ADMISSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Count serialized payload without allocating another representation.
 pub fn event_fits_budget(event: &Event) -> bool {
@@ -44,31 +50,43 @@ pub fn try_send_event(
         .map_err(Box::new)
 }
 
+/// At most one optional event can be waiting in a queue, and a busy queue
+/// never waits for optional traffic. Keeping it in the same FIFO preserves the
+/// order of accepted progress relative to required events.
+pub(crate) fn offer_optional_event(sender: &Sender<Event>, event: Event) {
+    if !sender.is_empty() || sender.capacity() == Some(1) || !event_fits_budget(&event) {
+        return;
+    }
+    let Ok(_admission) = OPTIONAL_EVENT_ADMISSION.try_lock() else {
+        return;
+    };
+    if sender.is_empty() {
+        let _ = sender.try_send(event);
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SendEventError {
+    #[error("sending into a closed channel")]
+    Closed,
+    #[error("required event queue remained full until the send deadline")]
+    TimedOut,
+}
+
 /// Ordinary required events may backpressure briefly; a frozen consumer cannot
 /// hold pipe drains, startup or cancellation progress indefinitely. Required
 /// events are never refused for size: resumed-session startup history, image
 /// results and large diffs legitimately exceed the live-publication budget.
-pub async fn send_event(
-    sender: &Sender<Event>,
-    event: Event,
-) -> Result<(), Box<async_channel::SendError<Event>>> {
+pub async fn send_event(sender: &Sender<Event>, event: Event) -> Result<(), SendEventError> {
     match sender.try_send(event) {
         Ok(()) => Ok(()),
-        Err(async_channel::TrySendError::Closed(event)) => {
-            Err(Box::new(async_channel::SendError(event)))
-        }
+        Err(async_channel::TrySendError::Closed(_)) => Err(SendEventError::Closed),
         Err(async_channel::TrySendError::Full(event)) => {
-            // Keep the original for an honest failure result if the bounded wait expires.
-            match tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                sender.send(event.clone()),
-            )
-            .await
-            {
-                Ok(result) => result.map_err(Box::new),
+            match tokio::time::timeout(std::time::Duration::from_secs(5), sender.send(event)).await {
+                Ok(result) => result.map_err(|_| SendEventError::Closed),
                 Err(_) => {
                     sender.close();
-                    Err(Box::new(async_channel::SendError(event)))
+                    Err(SendEventError::TimedOut)
                 }
             }
         }

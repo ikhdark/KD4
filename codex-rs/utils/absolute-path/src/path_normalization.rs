@@ -7,43 +7,21 @@ pub fn normalize_for_path_comparison(path: impl AsRef<Path>) -> std::io::Result<
 
 /// Compare paths after applying Codex's filesystem normalization.
 ///
-/// If either path cannot be normalized, compare native path components. Only
-/// the Windows fallback folds ASCII case and simplifies safe verbatim prefixes.
+/// If either path cannot be canonicalized, compare native components after
+/// simplifying safe Windows verbatim prefixes. Do not fold case in this
+/// fallback: a Windows directory can distinguish names by case.
 pub fn paths_match_after_normalization(left: impl AsRef<Path>, right: impl AsRef<Path>) -> bool {
-    if left.as_ref() == right.as_ref() {
+    let left = left.as_ref();
+    let right = right.as_ref();
+    if left == right {
         return true;
     }
-    if let (Ok(left), Ok(right)) = (
-        normalize_for_path_comparison(left.as_ref()),
-        normalize_for_path_comparison(right.as_ref()),
-    ) {
-        return left == right;
+    if let Ok(canonical_left) = normalize_for_path_comparison(left)
+        && let Ok(canonical_right) = normalize_for_path_comparison(right)
+    {
+        return canonical_left == canonical_right;
     }
-    path_values_equal(
-        crate::normalize_path_for_platform(left.as_ref()).as_ref(),
-        crate::normalize_path_for_platform(right.as_ref()).as_ref(),
-        cfg!(windows),
-    )
-}
-
-fn path_values_equal(left: &Path, right: &Path, case_insensitive: bool) -> bool {
-    if case_insensitive {
-        let mut left = left.components();
-        let mut right = right.components();
-        loop {
-            match (left.next(), right.next()) {
-                (Some(left), Some(right))
-                    if left
-                        .as_os_str()
-                        .as_encoded_bytes()
-                        .eq_ignore_ascii_case(right.as_os_str().as_encoded_bytes()) => {}
-                (None, None) => return true,
-                _ => return false,
-            }
-        }
-    } else {
-        left == right
-    }
+    crate::normalize_path_for_platform(left) == crate::normalize_path_for_platform(right)
 }
 
 pub fn normalize_for_native_workdir(path: impl AsRef<Path>) -> PathBuf {

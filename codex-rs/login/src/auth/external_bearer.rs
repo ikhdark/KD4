@@ -9,6 +9,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -26,60 +28,73 @@ impl BearerTokenRefresher {
         }
     }
 
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "external bearer cache misses intentionally hold cached_token across the provider command to avoid duplicate refreshes"
-    )]
     async fn resolve(&self) -> io::Result<CodexAuth> {
-        let access_token = {
-            let mut cached = self.state.cached_token.lock().await;
-            if let Some(cached_token) = cached.as_ref() {
-                let should_use_cached_token = match self.state.config.refresh_interval() {
-                    Some(refresh_interval) => cached_token.fetched_at.elapsed() < refresh_interval,
-                    None => true,
-                };
-                if should_use_cached_token {
-                    return Ok(CodexAuth::from_api_key(cached_token.access_token.as_str()));
-                }
-            }
+        self.acquire(/*forced*/ false).await
+    }
 
-            let access_token = run_provider_auth_command(&self.state.config).await?;
-            *cached = Some(CachedExternalBearerToken {
-                access_token: access_token.clone(),
-                fetched_at: Instant::now(),
-            });
-            access_token
-        };
-        Ok(CodexAuth::from_api_key(access_token.as_str()))
+    async fn refresh(&self, _context: ExternalAuthRefreshContext) -> io::Result<CodexAuth> {
+        self.acquire(/*forced*/ true).await
     }
 
     #[expect(
         clippy::await_holding_invalid_type,
-        reason = "forced refreshes share the existing per-provider cache lock with TTL refreshes"
+        reason = "one bounded provider command owns the cache and publishes its success or failure to waiters"
     )]
-    async fn refresh(&self, _context: ExternalAuthRefreshContext) -> io::Result<CodexAuth> {
-        let started = Instant::now();
-        let mut cached = self.state.cached_token.lock().await;
-        if let Some(token) = cached.as_ref()
-            && token.fetched_at > started
-            && self
-                .state
-                .config
-                .refresh_interval()
-                .is_none_or(|interval| token.fetched_at.elapsed() < interval)
+    async fn acquire(&self, forced: bool) -> io::Result<CodexAuth> {
+        let caller = self.state.callers.fetch_add(1, Ordering::Relaxed);
+        let mut cache = self.state.cache.lock().await;
+        if let Some(failure) = cache.failure.as_ref()
+            && caller < failure.joined_callers
         {
-            // Only reuse an acquisition completed while this refresh waited.
-            // A subsequent rejection must still run the provider command.
-            return Ok(CodexAuth::from_api_key(token.access_token.as_str()));
+            return Err(io::Error::new(failure.kind, failure.message.clone()));
         }
-        // Failed or cancelled refreshes must not expose the rejected token.
-        *cached = None;
-        let access_token = run_provider_auth_command(&self.state.config).await?;
-        *cached = Some(CachedExternalBearerToken {
-            access_token: access_token.clone(),
-            fetched_at: Instant::now(),
-        });
-        Ok(CodexAuth::from_api_key(access_token.as_str()))
+        if let Some(token) = cache.token.as_ref()
+            && (caller < token.joined_callers
+                || (!forced
+                    && self.state.config.refresh_interval()
+                        .is_none_or(|interval| token.fetched_at.elapsed() < interval)))
+        {
+            return Ok(CodexAuth::from_command_bearer(
+                &token.access_token,
+                &self.state.authority,
+                token.acquisition,
+            ));
+        }
+
+        // Once a forced refresh starts, neither its failure nor cancellation
+        // can expose the rejected cached bearer. Dropping the command future
+        // still kills its child; an overlapping waiter can then take over.
+        if forced {
+            cache.token = None;
+        }
+        let result = run_provider_auth_command(&self.state.config).await;
+        let joined_callers = self.state.callers.load(Ordering::Relaxed);
+        let acquisition = self.state.authority.fetch_add(1, Ordering::Release) + 1;
+        match result {
+            Ok(access_token) => {
+                let auth = CodexAuth::from_command_bearer(
+                    &access_token,
+                    &self.state.authority,
+                    acquisition,
+                );
+                cache.token = Some(CachedExternalBearerToken {
+                    access_token,
+                    fetched_at: Instant::now(),
+                    joined_callers,
+                    acquisition,
+                });
+                cache.failure = None;
+                Ok(auth)
+            }
+            Err(error) => {
+                cache.failure = Some(ExternalBearerFailure {
+                    joined_callers,
+                    kind: error.kind(),
+                    message: error.to_string(),
+                });
+                Err(error)
+            }
+        }
     }
 }
 
@@ -102,21 +117,39 @@ impl fmt::Debug for BearerTokenRefresher {
 
 struct ExternalBearerAuthState {
     config: ModelProviderAuthInfo,
-    cached_token: Mutex<Option<CachedExternalBearerToken>>,
+    authority: Arc<AtomicU64>,
+    callers: AtomicU64,
+    cache: Mutex<ExternalBearerCache>,
 }
 
 impl ExternalBearerAuthState {
     fn new(config: ModelProviderAuthInfo) -> Self {
         Self {
             config,
-            cached_token: Mutex::new(None),
+            authority: Arc::new(AtomicU64::new(0)),
+            callers: AtomicU64::new(0),
+            cache: Mutex::default(),
         }
     }
+}
+
+#[derive(Default)]
+struct ExternalBearerCache {
+    token: Option<CachedExternalBearerToken>,
+    failure: Option<ExternalBearerFailure>,
+}
+
+struct ExternalBearerFailure {
+    joined_callers: u64,
+    kind: io::ErrorKind,
+    message: String,
 }
 
 struct CachedExternalBearerToken {
     access_token: String,
     fetched_at: Instant,
+    joined_callers: u64,
+    acquisition: u64,
 }
 
 async fn run_provider_auth_command(config: &ModelProviderAuthInfo) -> io::Result<String> {

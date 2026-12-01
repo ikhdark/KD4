@@ -7,11 +7,12 @@
 
 use crate::config::AgentRoleConfig;
 use crate::config::Config;
+use codex_config::config_toml::DEFAULT_AGENT_ROLE_DESCRIPTION;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 /// The role name used when a caller omits `agent_type`.
-pub const DEFAULT_ROLE_NAME: &str = "default";
+pub use codex_config::config_toml::DEFAULT_AGENT_ROLE_NAME as DEFAULT_ROLE_NAME;
 
 pub(crate) fn resolve_role_config<'a>(
     config: &'a Config,
@@ -33,7 +34,7 @@ mod built_in {
             BTreeMap::from([(
                 DEFAULT_ROLE_NAME.to_string(),
                 AgentRoleConfig {
-                    description: Some("Default agent.".to_string()),
+                    description: Some(DEFAULT_AGENT_ROLE_DESCRIPTION.to_owned()),
                     config_file: None,
                     nickname_candidates: None,
                 },

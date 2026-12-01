@@ -19,6 +19,8 @@ pub use compact::SUMMARY_PREFIX;
 pub use compact::UNRESOLVED_WORK_HEADING;
 pub use permissions_instructions::ApprovalPromptContext;
 pub use permissions_instructions::PermissionsInstructions;
+pub use review_exit::IncompleteReviewStatus;
+pub use review_exit::render_review_exit_incomplete;
 pub use review_exit::render_review_exit_interrupted;
 pub use review_exit::render_review_exit_success;
 pub use review_request::REVIEW_PROMPT;

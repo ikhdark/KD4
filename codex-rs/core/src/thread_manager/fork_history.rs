@@ -8,6 +8,7 @@ use crate::tasks::InterruptedTurnHistoryMarker;
 use crate::tasks::interrupted_turn_history_marker;
 use codex_app_server_protocol::ThreadHistoryBuilder;
 use codex_app_server_protocol::TurnStatus;
+use codex_protocol::models::MessagePhase;
 use codex_protocol::protocol::DiagnosticOrigins;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::InitialHistory;
@@ -56,18 +57,22 @@ impl From<usize> for ForkSnapshot {
 fn truncate_before_nth_user_message(
     history: InitialHistory,
     n: usize,
-    snapshot_state: &SnapshotTurnState,
     origins: &mut DiagnosticOrigins,
 ) -> InitialHistory {
     let items = history.get_rollout_items();
+    // A later rollback can remove an earlier user message, so resolve the
+    // effective boundaries before deciding whether this is an in-range cut.
     let user_positions = truncation::user_message_positions_in_rollout(items);
-    let cut = if snapshot_state.ends_mid_turn && n >= user_positions.len() {
+    if let Some(&cut) = user_positions.get(n) {
+        return truncate_owned_initial_history(history, cut, origins);
+    }
+
+    let snapshot_state = snapshot_turn_state(&history);
+    let cut = if snapshot_state.ends_mid_turn {
         snapshot_state
             .active_turn_start_index
             .or_else(|| user_positions.last().copied())
             .unwrap_or(items.len())
-    } else if n < user_positions.len() {
-        user_positions[n]
     } else {
         items.len()
     };
@@ -82,14 +87,15 @@ struct SnapshotTurnState {
 }
 
 /// The turn a persisted rollout ends inside when the process stopped before
-/// recording a completion or an interruption, as `Some(explicit turn id)`.
+/// recording a completion or an interruption, with its ID (when explicit)
+/// and the first rollout item belonging to that turn.
 ///
 /// Unlike fork snapshots, a resumed rollout with only response items and no
 /// lifecycle events is treated as finished: older rollouts recorded completed
 /// exchanges that way, and no evidence says the last request was cut short.
 pub(crate) fn resumed_rollout_unfinished_turn(
     rollout_items: &[RolloutItem],
-) -> Option<Option<String>> {
+) -> Option<(Option<String>, usize)> {
     let mut builder = ThreadHistoryBuilder::new();
     for item in rollout_items {
         builder.handle_rollout_item(item);
@@ -97,18 +103,17 @@ pub(crate) fn resumed_rollout_unfinished_turn(
     if !builder.has_active_turn() {
         return None;
     }
+    let start = builder.active_turn_start_index()?;
     let active_turn_id = builder.active_turn_id_if_explicit();
     if active_turn_id.is_some() {
         let finished = builder
             .active_turn_snapshot()
             .as_ref()
             .is_some_and(|turn| turn.status != TurnStatus::InProgress);
-        return (!finished).then_some(active_turn_id);
+        return (!finished).then_some((active_turn_id, start));
     }
-    builder
-        .active_turn_start_index()
-        .filter(|index| implicit_legacy_turn_is_unfinished(rollout_items, *index))
-        .map(|_| None)
+    (implicit_legacy_turn_is_unfinished(rollout_items, start) == Some(true))
+        .then_some((None, start))
 }
 
 fn snapshot_turn_state(history: &InitialHistory) -> SnapshotTurnState {
@@ -139,12 +144,13 @@ fn snapshot_turn_state(history: &InitialHistory) -> SnapshotTurnState {
 
     if builder.has_active_turn()
         && let Some(active_turn_start_index) = builder.active_turn_start_index()
-        && implicit_legacy_turn_is_unfinished(rollout_items, active_turn_start_index)
+        && let Some(unfinished) =
+            implicit_legacy_turn_is_unfinished(rollout_items, active_turn_start_index)
     {
         return SnapshotTurnState {
-            ends_mid_turn: true,
+            ends_mid_turn: unfinished,
             active_turn_id: None,
-            active_turn_start_index: Some(active_turn_start_index),
+            active_turn_start_index: unfinished.then_some(active_turn_start_index),
         };
     }
 
@@ -181,7 +187,7 @@ fn snapshot_turn_state(history: &InitialHistory) -> SnapshotTurnState {
 fn implicit_legacy_turn_is_unfinished(
     rollout_items: &[RolloutItem],
     active_turn_start_index: usize,
-) -> bool {
+) -> Option<bool> {
     // Legacy input opens the implicit turn itself, or joins the raw user item
     // that opened it as that item's mirror.
     let has_legacy_input = match rollout_items.get(active_turn_start_index) {
@@ -196,16 +202,19 @@ fn implicit_legacy_turn_is_unfinished(
         _ => false,
     };
     if !has_legacy_input {
-        return false;
+        return None;
     }
 
-    !rollout_items[active_turn_start_index + 1..]
+    // Unknown phase preserves the original untagged legacy convention.
+    // Explicit progress is not turn completion.
+    let completed = rollout_items[active_turn_start_index + 1..]
         .iter()
         .any(|item| {
             matches!(
                 item,
                 RolloutItem::EventMsg(EventMsg::AgentMessage(message))
                     if !message.message.is_empty()
+                        && matches!(message.phase, None | Some(MessagePhase::FinalAnswer))
             ) || matches!(
                 item,
                 RolloutItem::EventMsg(
@@ -214,7 +223,8 @@ fn implicit_legacy_turn_is_unfinished(
                         | EventMsg::ImportedTurnClosed(_)
                 )
             )
-        })
+        });
+    Some(!completed)
 }
 
 /// Reconstruct the client-visible history of an interrupted fork without
@@ -238,8 +248,7 @@ pub(super) fn fork_history_from_snapshot(
     match snapshot {
         ForkSnapshot::TruncateToLastSamplingBoundary => truncate_to_last_sampling_boundary(history, origins),
         ForkSnapshot::TruncateBeforeNthUserMessage(nth_user_message) => {
-            let snapshot_state = snapshot_turn_state(&history);
-            truncate_before_nth_user_message(history, nth_user_message, &snapshot_state, origins)
+            truncate_before_nth_user_message(history, nth_user_message, origins)
         }
         ForkSnapshot::Interrupted => {
             let snapshot_state = snapshot_turn_state(&history);

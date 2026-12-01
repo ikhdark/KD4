@@ -4,12 +4,15 @@ use super::ControlReserveSender;
 use super::TransportEvent;
 use super::enqueue_incoming_message_with_admission;
 use super::next_connection_id;
+use super::reject_malformed_rpc;
 use crate::outgoing_message::ConnectionId;
 use crate::outgoing_message::OutgoingMessage;
 use crate::outgoing_message::QueuedOutgoingMessage;
 use codex_app_server_protocol_types::InitializeParams;
 use codex_app_server_protocol_types::JSONRPCMessage;
 use codex_app_server_protocol_types::JSONRPCRequest;
+use codex_app_server_protocol_types::StdioConnectionRetiredNotification;
+use codex_app_server_protocol_types::StdioConnectionRetiredReason;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::io::BufRead;
@@ -27,11 +30,14 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+use tokio::time::Duration;
+use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::debug;
 use tracing::error;
 use tracing::info;
+use tracing::warn;
 
 // Bound allocation before JSON parsing and request-queue admission can run.
 const MAX_STDIN_LINE_BYTES: usize = 32 * 1024 * 1024;
@@ -39,11 +45,8 @@ const STDIN_READ_AHEAD: usize = 1;
 const MAX_STDOUT_BATCH_MESSAGES: usize = 64;
 const STDOUT_BATCH_TARGET_BYTES: usize = 64 * 1024;
 const STDOUT_STREAM_CHUNK_BYTES: usize = 64 * 1024;
-
-/// Notification written on stdout between a stdio connection that the server
-/// retired for output backlog and the connection that replaces it on the same
-/// pipes. Only a client that set `capabilities.stdioReattach` receives it.
-const STDIO_CONNECTION_RETIRED_METHOD: &str = "transport/stdioConnectionRetired";
+const STDIO_CONNECTION_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
+const STDIO_REATTACH_NOTICE_TIMEOUT: Duration = Duration::from_secs(30);
 
 // The outbound router retires a connection by cancelling a token that the
 // processor and shutdown cancel too. Only an output-backlog retirement keeps the
@@ -82,6 +85,7 @@ pub async fn start_stdio_connection(
     transport_event_tx: ControlReserveSender<TransportEvent>,
     stdio_handles: &mut Vec<JoinHandle<()>>,
     initialize_client_name_tx: oneshot::Sender<String>,
+    shutdown_token: CancellationToken,
 ) -> IoResult<oneshot::Receiver<ConnectionId>> {
     #[cfg(windows)]
     if let Err(error) = codex_utils_build_info::windows_process::initialize_stdio_peer() {
@@ -91,6 +95,7 @@ pub async fn start_stdio_connection(
         transport_event_tx,
         stdio_handles,
         initialize_client_name_tx,
+        shutdown_token,
         spawn_stdin_line_reader()?,
         NativeStdout::new()?,
     )
@@ -313,8 +318,6 @@ fn read_stdin_lines(
                 }
                 let line = String::from_utf8(bytes)
                     .map_err(|error| std::io::Error::new(ErrorKind::InvalidData, error));
-                // Invalid UTF-8 is a malformed frame. Its newline was consumed, so the
-                // next frame can still be handled without corrupting valid input.
                 if line_tx.blocking_send(line).is_err() {
                     break;
                 }
@@ -331,17 +334,19 @@ async fn start_stdio_connection_with_io<W>(
     transport_event_tx: ControlReserveSender<TransportEvent>,
     stdio_handles: &mut Vec<JoinHandle<()>>,
     initialize_client_name_tx: oneshot::Sender<String>,
+    shutdown_token: CancellationToken,
     stdin_lines: StdinLines,
     stdout: W,
 ) -> IoResult<oneshot::Receiver<ConnectionId>>
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let connection = open_stdio_connection(&transport_event_tx).await?;
+    let connection = open_stdio_connection(&transport_event_tx, &shutdown_token).await?;
     let (drain_tx, drain_rx) = oneshot::channel();
     stdio_handles.push(tokio::spawn(serve_stdio_connections(
         transport_event_tx,
         initialize_client_name_tx,
+        shutdown_token,
         stdin_lines,
         stdout,
         connection,
@@ -360,21 +365,31 @@ struct OpenStdioConnection {
 
 async fn open_stdio_connection(
     transport_event_tx: &ControlReserveSender<TransportEvent>,
+    shutdown_token: &CancellationToken,
 ) -> IoResult<OpenStdioConnection> {
     let connection_id = next_connection_id();
     let state = Arc::new(StdioConnectionState::register(connection_id));
-    let cancellation = CancellationToken::new();
+    let cancellation = shutdown_token.child_token();
     let (writer_tx, writer_rx) = mpsc::channel::<QueuedOutgoingMessage>(CHANNEL_CAPACITY);
     let writer_tx_for_reader = writer_tx.clone();
-    transport_event_tx
-        .send_unreserved(TransportEvent::ConnectionOpened {
+    let publication = timeout(
+        STDIO_CONNECTION_OPEN_TIMEOUT,
+        transport_event_tx.send_unreserved(TransportEvent::ConnectionOpened {
             connection_id,
             origin: ConnectionOrigin::Stdio,
             writer: writer_tx,
             disconnect_sender: Some(cancellation.clone()),
-        })
-        .await
-        .map_err(|_| std::io::Error::new(ErrorKind::BrokenPipe, "processor unavailable"))?;
+        }),
+    );
+    tokio::select! {
+        biased;
+        _ = shutdown_token.cancelled() => {
+            return Err(std::io::Error::new(ErrorKind::Interrupted, "stdio transport shutting down"));
+        }
+        result = publication => result
+            .map_err(|_| std::io::Error::new(ErrorKind::TimedOut, "stdio connection registration timed out"))?
+            .map_err(|_| std::io::Error::new(ErrorKind::BrokenPipe, "processor unavailable"))?,
+    }
     Ok(OpenStdioConnection {
         connection_id,
         cancellation,
@@ -384,11 +399,9 @@ async fn open_stdio_connection(
     })
 }
 
-/// Close publication and reattachment state shared by the two halves of one
-/// stdio connection.
+/// Reattachment state shared by the two halves of one stdio connection.
 struct StdioConnectionState {
     connection_id: ConnectionId,
-    closed: AtomicBool,
     // The peer or the processor is gone, or a frame failed; the pipes are not reused.
     transport_ended: AtomicBool,
 }
@@ -401,7 +414,6 @@ impl StdioConnectionState {
             .insert(connection_id, false);
         Self {
             connection_id,
-            closed: AtomicBool::new(false),
             transport_ended: AtomicBool::new(false),
         }
     }
@@ -445,6 +457,7 @@ struct StdioWriterEnd<W> {
 async fn serve_stdio_connections<W>(
     transport_event_tx: ControlReserveSender<TransportEvent>,
     initialize_client_name_tx: oneshot::Sender<String>,
+    shutdown_token: CancellationToken,
     mut stdin_lines: StdinLines,
     mut stdout: W,
     mut connection: OpenStdioConnection,
@@ -463,7 +476,7 @@ async fn serve_stdio_connections<W>(
             state,
         } = connection;
         // Aborting this owner must stop both halves, as when they were tracked directly.
-        let reader = AbortOnDropHandle::new(spawn_stdio_reader(
+        let mut reader = AbortOnDropHandle::new(spawn_stdio_reader(
             stdin_lines,
             initialize_client_name_tx,
             transport_event_tx.clone(),
@@ -472,27 +485,57 @@ async fn serve_stdio_connections<W>(
             cancellation.clone(),
             Arc::clone(&state),
         ));
-        let writer = AbortOnDropHandle::new(spawn_stdio_writer(
+        let mut writer = AbortOnDropHandle::new(spawn_stdio_writer(
             stdout,
             writer_rx,
-            transport_event_tx.clone(),
-            connection_id,
             cancellation.clone(),
             Arc::clone(&state),
         ));
-        let (reader_end, writer_end) = tokio::join!(reader, writer);
-        let (Ok(reader_end), Ok(writer_end)) = (reader_end, writer_end) else {
-            // A half was aborted or panicked and took its pipe with it.
-            close_stdio_connection(&transport_event_tx, connection_id, &cancellation, &state.closed)
+        let ends = tokio::select! {
+            result = &mut reader => match result {
+                Ok(reader_end) => writer.await.map(|writer_end| (reader_end, writer_end)),
+                Err(error) => {
+                    cancellation.cancel();
+                    writer.abort();
+                    let _ = writer.await;
+                    Err(error)
+                }
+            },
+            result = &mut writer => match result {
+                Ok(writer_end) => reader.await.map(|reader_end| (reader_end, writer_end)),
+                Err(error) => {
+                    cancellation.cancel();
+                    reader.abort();
+                    let _ = reader.await;
+                    Err(error)
+                }
+            },
+        };
+        let (reader_end, writer_end) = match ends {
+            Ok(ends) => ends,
+            Err(error) => {
+                warn!(?connection_id, %error, "stdio transport task failed");
+                close_stdio_connection(
+                    &transport_event_tx,
+                    connection_id,
+                    &cancellation,
+                    &shutdown_token,
+                )
                 .await;
-            return;
+                return;
+            }
         };
         initialize_client_name_tx = reader_end.initialize_client_name_tx;
         let (Some(kept_stdin_lines), Some((kept_stdout, frame_interrupted))) =
             (reader_end.stdin_lines, writer_end.kept_stdout)
         else {
-            close_stdio_connection(&transport_event_tx, connection_id, &cancellation, &state.closed)
-                .await;
+            close_stdio_connection(
+                &transport_event_tx,
+                connection_id,
+                &cancellation,
+                &shutdown_token,
+            )
+            .await;
             if reader_end.normal_eof
                 && writer_end.drained
                 && !reattached
@@ -509,19 +552,69 @@ async fn serve_stdio_connections<W>(
         stdout = kept_stdout;
         // Register the replacement before the retired connection closes, so a
         // server whose only client is this one never counts zero connections.
-        let replacement = open_stdio_connection(&transport_event_tx).await;
-        close_stdio_connection(&transport_event_tx, connection_id, &cancellation, &state.closed)
-            .await;
-        let Ok(replacement) = replacement else {
-            return;
+        let replacement = match open_stdio_connection(&transport_event_tx, &shutdown_token).await {
+            Ok(replacement) => replacement,
+            Err(error) => {
+                warn!(?connection_id, %error, "failed to register replacement stdio connection");
+                drop(stdin_lines);
+                drop(stdout);
+                close_stdio_connection(
+                    &transport_event_tx,
+                    connection_id,
+                    &cancellation,
+                    &shutdown_token,
+                )
+                .await;
+                return;
+            }
         };
-        if let Err(err) = write_stdio_retired_notice(&mut stdout, frame_interrupted).await {
-            error!("Failed to announce the replacement stdio connection: {err}");
+        let mut retired_close_finished = false;
+        let announce = async {
+            // Preserve open -> old close -> notice order, but a full ingress queue
+            // must not keep the pipes alive past replacement cancellation or timeout.
             close_stdio_connection(
                 &transport_event_tx,
-                replacement.connection_id,
-                &replacement.cancellation,
-                &AtomicBool::new(false),
+                connection_id,
+                &cancellation,
+                &shutdown_token,
+            )
+            .await;
+            retired_close_finished = true;
+            write_stdio_retired_notice(&mut stdout, frame_interrupted).await
+        };
+        let notice = tokio::select! {
+            biased;
+            _ = replacement.cancellation.cancelled() => {
+                Err(std::io::Error::new(ErrorKind::Interrupted, "replacement stdio connection cancelled"))
+            }
+            result = timeout(STDIO_REATTACH_NOTICE_TIMEOUT, announce) => result.unwrap_or_else(|_| {
+                Err(std::io::Error::new(ErrorKind::TimedOut, "stdio reattachment notice timed out"))
+            }),
+        };
+        if let Err(error) = notice {
+            warn!(%error, "failed to announce replacement stdio connection");
+            let replacement_id = replacement.connection_id;
+            let replacement_cancellation = replacement.cancellation.clone();
+            replacement_cancellation.cancel();
+            drop(replacement);
+            drop(stdin_lines);
+            drop(stdout);
+            if !retired_close_finished {
+                // The interrupted channel send cannot have published its event.
+                // Keep normal dispatcher cleanup ordered after releasing the pipes.
+                close_stdio_connection(
+                    &transport_event_tx,
+                    connection_id,
+                    &cancellation,
+                    &shutdown_token,
+                )
+                .await;
+            }
+            close_stdio_connection(
+                &transport_event_tx,
+                replacement_id,
+                &replacement_cancellation,
+                &shutdown_token,
             )
             .await;
             return;
@@ -549,10 +642,9 @@ async fn write_stdio_retired_notice<W: AsyncWrite + Unpin>(
     }
     serde_json::to_writer(
         &mut notice,
-        &serde_json::json!({
-            "method": STDIO_CONNECTION_RETIRED_METHOD,
-            "params": { "reason": "outputBacklog" },
-        }),
+        &StdioConnectionRetiredNotification::Retired {
+            reason: StdioConnectionRetiredReason::OutputBacklog,
+        },
     )
     .map_err(std::io::Error::other)?;
     notice.push(b'\n');
@@ -583,8 +675,20 @@ fn spawn_stdio_reader(
                         Ok(message) => message,
                         Err(err) => {
                             faulted = true;
-                            error!("Failed to deserialize JSONRPCMessage: {err}");
-                            continue;
+                            // Empty stdio separators do not have an RPC caller;
+                            // keep accepting valid frames after them.
+                            if line.trim_matches([' ', '\t', '\r', '\n']).is_empty()
+                                || reject_malformed_rpc(
+                                    &transport_event_tx_for_reader,
+                                    connection_id,
+                                    &line,
+                                    &err,
+                                )
+                            {
+                                continue;
+                            }
+                            state.transport_ended.store(true, Ordering::Release);
+                            break;
                         }
                     };
                     let initialize = stdio_initialize_params(&message);
@@ -611,10 +715,9 @@ fn spawn_stdio_reader(
                 Some(Err(err)) => {
                     faulted = true;
                     error!("Failed reading stdin: {err}");
-                    if err.kind() != ErrorKind::InvalidData {
-                        state.transport_ended.store(true, Ordering::Release);
-                        break;
-                    }
+                    // Invalid UTF-8 cannot supply a safely correlatable RPC ID.
+                    state.transport_ended.store(true, Ordering::Release);
+                    break;
                 }
                 None => {
                     normal_eof = !faulted
@@ -626,25 +729,15 @@ fn spawn_stdio_reader(
             }
         }
 
+        cancellation_for_reader.cancel();
         if state.keeps_pipes() {
             // The owner publishes this close once the replacement is registered.
-            cancellation_for_reader.cancel();
             return StdioReaderEnd {
                 stdin_lines: Some(stdin_lines),
                 initialize_client_name_tx,
                 normal_eof: false,
             };
         }
-        // Either half may win close publication. Release native input admission
-        // before that publication can wait behind an already admitted message.
-        drop(stdin_lines);
-        close_stdio_connection(
-            &transport_event_tx_for_reader,
-            connection_id,
-            &cancellation_for_reader,
-            &state.closed,
-        )
-        .await;
         debug!("stdin reader finished (EOF)");
         StdioReaderEnd {
             stdin_lines: None,
@@ -658,8 +751,6 @@ fn spawn_stdio_reader(
 fn spawn_stdio_writer<W>(
     mut stdout: W,
     mut writer_rx: mpsc::Receiver<QueuedOutgoingMessage>,
-    transport_event_tx: ControlReserveSender<TransportEvent>,
-    connection_id: crate::outgoing_message::ConnectionId,
     cancellation_for_writer: CancellationToken,
     state: Arc<StdioConnectionState>,
 ) -> JoinHandle<StdioWriterEnd<W>>
@@ -816,21 +907,14 @@ where
         // Release blocked router sends before close publication waits on ingress.
         // The processor may itself be waiting for that router to consume output.
         drop(writer_rx);
+        cancellation_for_writer.cancel();
         if state.keeps_pipes() {
             // The owner publishes this close once the replacement is registered.
-            cancellation_for_writer.cancel();
             return StdioWriterEnd {
                 kept_stdout: Some((stdout, frame_interrupted)),
                 drained: false,
             };
         }
-        close_stdio_connection(
-            &transport_event_tx,
-            connection_id,
-            &cancellation_for_writer,
-            &state.closed,
-        )
-        .await;
         info!("stdout writer exited (channel closed)");
         StdioWriterEnd {
             kept_stdout: None,
@@ -922,13 +1006,20 @@ async fn close_stdio_connection(
     transport_event_tx: &ControlReserveSender<TransportEvent>,
     connection_id: crate::outgoing_message::ConnectionId,
     cancellation: &CancellationToken,
-    connection_closed: &AtomicBool,
+    shutdown_token: &CancellationToken,
 ) {
     cancellation.cancel();
-    if !connection_closed.swap(true, Ordering::AcqRel) {
-        let _ = transport_event_tx
-            .send_unreserved(TransportEvent::ConnectionClosed { connection_id })
-            .await;
+    // Only the owner publishes close, after the pipes are released or the
+    // replacement is registered. Keep normal cleanup reliable under pressure,
+    // but do not wait for ingress once the host may have stopped consuming it.
+    if let Err(mpsc::error::TrySendError::Full(event)) =
+        transport_event_tx.try_send_unreserved(TransportEvent::ConnectionClosed { connection_id })
+    {
+        tokio::select! {
+            biased;
+            _ = shutdown_token.cancelled() => {}
+            _ = transport_event_tx.send_unreserved(event) => {}
+        }
     }
 }
 

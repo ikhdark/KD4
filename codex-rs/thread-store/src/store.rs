@@ -170,6 +170,23 @@ pub trait ThreadStore: Any + Send + Sync {
         params: ReadThreadByRolloutPathParams,
     ) -> ThreadStoreFuture<'_, StoredThread>;
 
+    /// Resolve a path-addressed request to the same identity used by a full read.
+    /// This is an admission hint; callers must still revalidate before acting.
+    fn thread_id_at_rollout_path(
+        &self,
+        rollout_path: std::path::PathBuf,
+    ) -> ThreadStoreFuture<'_, ThreadId> {
+        Box::pin(async move {
+            self.read_thread_by_rollout_path(ReadThreadByRolloutPathParams {
+                rollout_path,
+                include_archived: true,
+                include_history: false,
+            })
+            .await
+            .map(|thread| thread.thread_id)
+        })
+    }
+
     /// Whether this store supports durable host-owned projects.
     fn supports_projects(&self) -> bool {
         false

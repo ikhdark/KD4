@@ -161,6 +161,12 @@ pub(crate) fn build_router() -> RpcRouter<ExecServerHandler> {
         },
     );
     router.request(
+        crate::file_read::FS_READ_REGULAR_FILE_METHOD,
+        |handler: Arc<ExecServerHandler>, params: FsReadFileParams| async move {
+            handler.fs_read_regular_file(params).await
+        },
+    );
+    router.request(
         crate::protocol::FS_READ_FILE_RANGE_METHOD,
         |handler: Arc<ExecServerHandler>, params: crate::protocol::FsReadFileRangeParams| async move {
             handler.fs_read_file_range(params).await

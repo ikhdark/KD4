@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::sync::Arc;
 use tokio::sync::Mutex;
 
 #[path = "plan_store_legacy.rs"]
@@ -23,6 +24,7 @@ pub enum PlanUpdateEffect {
     Initial,
     StructuralRevision,
     StatusOnly,
+    ExplanationOnly,
     NoOp,
     AlreadySatisfied,
 }
@@ -32,14 +34,16 @@ impl PlanUpdateEffect {
         match self {
             Self::Initial => "initial",
             Self::StructuralRevision => "structural_revision",
-            Self::StatusOnly => "status_only",
+            // Keep the existing wire effect and use no_progress to separate an
+            // explanation edit that leaves all rows and obligations unchanged.
+            Self::StatusOnly | Self::ExplanationOnly => "status_only",
             Self::NoOp => "no_op",
             Self::AlreadySatisfied => "already_satisfied",
         }
     }
 
     pub fn is_no_progress(self) -> bool {
-        matches!(self, Self::NoOp | Self::AlreadySatisfied)
+        matches!(self, Self::ExplanationOnly | Self::NoOp | Self::AlreadySatisfied)
     }
 }
 
@@ -47,7 +51,7 @@ impl PlanUpdateEffect {
 pub struct PlanStoreUpdate {
     pub current: UpdatePlanArgs,
     pub effect: PlanUpdateEffect,
-    pub lineage: PlanLineage,
+    pub lineage: Arc<PlanLineage>,
 }
 
 /// Original obligations survive checklist replacements and renamed steps.
@@ -202,7 +206,7 @@ impl PlanLineage {
     /// Summary prose is not a transition. Only the checklist owner can retire
     /// an identified or unambiguous legacy anchor, including authorized supersession.
     pub fn compaction_anchor_closed(&self, anchor: &str, superseded: bool) -> bool {
-        let anchor = anchor.trim().trim_start_matches("- ");
+        let anchor = anchor.trim().trim_start_matches("- ").trim();
         let (id, requirement) = if anchor.starts_with('[') {
             let Some((id, text)) = anchor.strip_prefix('[').and_then(|rest| rest.split_once(']')) else {
                 return false;
@@ -210,16 +214,16 @@ impl PlanLineage {
             let Some(requirement) = self.requirements.get(id) else {
                 return false;
             };
-            if text.trim() != requirement.text {
+            if text.trim() != requirement.text.trim() {
                 return false;
             }
             (id, requirement)
         } else {
-            // Older checkpoints did not carry IDs. Bind only a unique exact
-            // text match to this same owner; never guess between requirements
+            // Older checkpoints did not carry IDs. Match only unique text
+            // after trimming display whitespace; never guess between requirements
             // or accept summary prose as a completion/scope-change transition.
             let mut matches = self.requirements.iter()
-                .filter(|(_, requirement)| requirement.text == anchor);
+                .filter(|(_, requirement)| requirement.text.trim() == anchor);
             let Some((id, requirement)) = matches.next() else {
                 return false;
             };
@@ -259,35 +263,56 @@ impl PlanLineage {
     }
 
     pub fn step_id(&self, text: &str) -> String {
-        let key = plan_step_id(text);
         // Preserve IDs published by older builds, including renamed steps.
         let legacy = hex::encode(Sha256::digest(text.as_bytes()));
-        self.step_identities
-            .get(&key)
-            .or_else(|| self.step_identities.get(&legacy))
-            .cloned()
-            .or_else(|| {
-                self.step_requirements
-                    .contains_key(&legacy)
-                    .then_some(legacy)
-            })
-            .unwrap_or(key)
+        let key = &legacy[..16];
+        if let Some(id) = self.step_identities.get(key).or_else(|| self.step_identities.get(&legacy)) {
+            id.clone()
+        } else if self.step_requirements.contains_key(&legacy) {
+            legacy
+        } else {
+            key.to_owned()
+        }
+    }
+
+    /// Current CAS token for a stable step ID; unchanged original steps start at zero.
+    pub fn step_revision(&self, step_id: &str) -> u64 {
+        self.step_revisions.get(step_id).copied().unwrap_or_default()
     }
 
     /// Nontrivial scope not already carried by display rows or pinned requirements.
     pub fn remaining_requirements(&self, plan: &UpdatePlanArgs) -> BTreeMap<String, String> {
-        self.obligation_summary(plan).unresolved.into_iter().filter_map(|id| {
-            let requirement = self.requirements.get(&id)?;
+        if self.requirements.is_empty() {
+            return BTreeMap::new();
+        }
+        let represented = std::cell::OnceCell::new();
+        self.requirements.iter().filter_map(|(id, requirement)| {
+            let superseded = requirement.superseded_reason.is_some();
+            let closed = if superseded {
+                self.accepted_supersessions.contains_key(id)
+            } else {
+                requirement.status == StepStatus::Completed
+            };
             // Both consumers project pins and inventory separately.
-            if requirement.source.is_some() || requirement.inventory.is_some() {
-                return None;
-            }
-            (!plan.plan.iter().any(|step| {
-                step.step == requirement.text
-                    && self.step_requirements.get(&self.step_id(&step.step))
-                        .is_some_and(|ids| ids.contains(&id))
-            })).then(|| (id, requirement.text.clone()))
+            (!closed && requirement.source.is_none() && requirement.inventory.is_none()
+                && !represented.get_or_init(|| self.represented_requirement_ids(plan)).contains(id.as_str()))
+                .then(|| (id.clone(), requirement.text.clone()))
         }).collect()
+    }
+
+    fn represented_requirement_ids(&self, plan: &UpdatePlanArgs) -> HashSet<&str> {
+        let mut represented = HashSet::new();
+        for step in &plan.plan {
+            let id = self.step_id(&step.step);
+            for requirement_id in self.step_requirements.get(&id).into_iter().flatten() {
+                if self.requirements.get(requirement_id)
+                    .is_some_and(|requirement| requirement.text == step.step)
+                {
+                    represented.insert(requirement_id.as_str());
+                }
+            }
+        }
+        represented
     }
 
     pub fn pinned_requirements(&self) -> BTreeMap<String, serde_json::Value> {
@@ -357,7 +382,7 @@ impl PlanLineage {
     fn reconcile_inventory(
         &mut self, update: InventoryUpdate,
         validated_receipts: &BTreeMap<String, Result<Vec<String>, String>>,
-        verified_worker_proof: Option<VerifiedPlanWorkerProof>,
+        verified_worker_proofs: &[VerifiedPlanWorkerProof],
     ) -> Result<(), String> {
         fn obligation_id(id: &str) -> Result<String, String> {
             if id.is_empty() || id.len() > 128
@@ -374,6 +399,7 @@ impl PlanLineage {
             return Err("inventory requires at least one required entry or disposition; no changes were made".into());
         }
         let mut seen = HashSet::new();
+        let mut declared_here = HashSet::new();
         for InventoryEntry { id, requirement, validation_argv, worker_evidence } in update.required {
             if id.starts_with(DELEGATION_ID_PREFIX) {
                 return Err("host delegation inventory IDs are registered by the harness; no changes were made".into());
@@ -400,6 +426,7 @@ impl PlanLineage {
                 }
                 continue;
             }
+            declared_here.insert(key.clone());
             self.requirements.insert(key, PlanRequirement {
                 text: requirement,
                 status: StepStatus::Pending,
@@ -408,7 +435,7 @@ impl PlanLineage {
                 inventory: Some(InventoryItem { validation_argv, worker_evidence, disposition: None }),
             });
         }
-        let declared_here = std::mem::take(&mut seen);
+        seen.clear();
         for InventoryDispositionUpdate { id, status, evidence, validation_receipt_id, worker_proof } in update.dispositions {
             let key = obligation_id(&id)?;
             if !valid_text(&evidence) || !seen.insert(key.clone()) {
@@ -424,8 +451,8 @@ impl PlanLineage {
                 (Some(expected), InventoryStatus::Verified, Some(target))
                     if !declared_here.contains(&key) && validation_receipt_id.is_none() =>
                 {
-                    let proof = verified_worker_proof.as_ref()
-                        .filter(|proof| proof.target == target && expected.matches(proof))
+                    let proof = verified_worker_proofs.iter()
+                        .find(|proof| proof.target == target && expected.matches(proof))
                         .ok_or_else(|| format!("inventory ID {id:?}: the current worker proof does not match the declared criterion; no changes were made"))?;
                     Some(proof.clone())
                 }
@@ -481,8 +508,8 @@ impl PlanLineage {
 
     }
 
-    pub fn compact_for_plan(&self, plan: &UpdatePlanArgs) -> Self {
-        let mut compact = self.clone();
+    fn reconstructible_requirement_ids(&self, plan: &UpdatePlanArgs) -> HashSet<String> {
+        let mut omit = HashSet::new();
         let mut references = HashMap::<&str, usize>::new();
         for ids in self.step_requirements.values() {
             for id in ids {
@@ -504,13 +531,10 @@ impl PlanLineage {
                         && requirement.source.is_none()
                 })
             {
-                compact.requirements.remove(&id);
-                compact.step_requirements.remove(&id);
-                compact.resolved_requirements.remove(&id);
+                omit.insert(id);
             }
         }
-        compact.workflow.clear();
-        compact
+        omit
     }
 
 
@@ -527,10 +551,10 @@ impl PlanLineage {
     }
 
 
-    fn orphan(&self, id: &str) -> Option<&PlanRequirement> {
+    fn orphan(&self, id: &str, mapped: &HashSet<&str>) -> Option<&PlanRequirement> {
         self.requirements.get(id).filter(|requirement| {
             (requirement.status != StepStatus::Completed || requirement.superseded_reason.is_some())
-                && !self.step_requirements.values().any(|ids| ids.iter().any(|mapped| mapped == id))
+                && !mapped.contains(id)
         })
     }
 
@@ -629,14 +653,15 @@ impl PlanLineage {
             }
             self.accepted_supersessions.remove(id);
         }
+        let mapped = (!superseded.is_empty())
+            .then(|| mapped_requirement_ids(&self.step_requirements));
         for dropped in superseded {
             let ids = previous
                 .get(&dropped.step_id)
-                .cloned()
-                .unwrap_or_else(|| vec![dropped.step_id.clone()]);
-            for id in &ids {
+                .map_or_else(|| std::slice::from_ref(&dropped.step_id), Vec::as_slice);
+            for id in ids {
                 // A split requirement may still be represented by another step.
-                if !self.step_requirements.values().any(|ids| ids.contains(id))
+                if !mapped.as_ref().is_some_and(|mapped| mapped.contains(id.as_str()))
                     && let Some(requirement) = self.requirements.get_mut(id)
                 {
                     requirement.superseded_reason = Some(dropped.reason.trim().to_string());
@@ -740,15 +765,21 @@ impl PlanLineage {
     }
 }
 
+fn mapped_requirement_ids(step_requirements: &BTreeMap<String, Vec<String>>) -> HashSet<&str> {
+    step_requirements.values().flatten().map(String::as_str).collect()
+}
+
 #[derive(Debug, Clone, Default)]
 struct PlanState {
     plan: Option<UpdatePlanArgs>,
-    lineage: PlanLineage,
+    lineage: Arc<PlanLineage>,
     durably_published: bool,
     derived: std::sync::Arc<PlanDerived>,
     /// The sampling step that made every change since its fence was captured,
-    /// each with a status-only effect on the checklist. Any other change clears it.
+    /// each with a status-only effect on the checklist, ignoring hidden delegation coverage.
     sampling_owner: Option<std::sync::Arc<()>>,
+    /// Changes on every visible edit, but not on hidden delegation coverage.
+    checklist_observation: std::sync::Arc<()>,
     /// Exact closure accepted from the immediately preceding revision and still
     /// owned by this live state. Never reconstructed from rollout prose.
     last_closure: Option<[u8; 32]>,
@@ -767,7 +798,9 @@ const MAX_DELEGATION_PREDECESSORS: usize = 16;
 #[derive(Debug, Default)]
 struct PlanDerived {
     revision: std::sync::OnceLock<String>,
-    execution: std::sync::OnceLock<Option<PlanExecutionSnapshot>>,
+    // The execution projection excludes description changes. Its full CAS
+    // revision is filled from the current owner when returning the snapshot.
+    execution: std::sync::Arc<std::sync::OnceLock<Option<PlanExecutionSnapshot>>>,
 
 }
 
@@ -776,17 +809,24 @@ struct PlanDerived {
 /// The second identity names the capturing step: two steps that sampled the
 /// same unchanged plan share the first and differ in this one.
 #[derive(Debug, Clone)]
-pub struct PlanSamplingRevision(std::sync::Arc<PlanDerived>, std::sync::Arc<()>);
+pub struct PlanSamplingRevision {
+    state: std::sync::Arc<PlanDerived>,
+    step: std::sync::Arc<()>,
+    checklist: std::sync::Arc<()>,
+}
 
 impl PlanSamplingRevision {
     /// Whether both fences were captured by the same sampling step.
     pub fn same_step(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.1, &other.1)
+        std::sync::Arc::ptr_eq(&self.step, &other.step)
     }
 
     /// The same plan observation without the capturing step's identity.
     pub fn without_step(&self) -> Self {
-        Self(std::sync::Arc::clone(&self.0), std::sync::Arc::new(()))
+        Self {
+            step: std::sync::Arc::new(()),
+            ..self.clone()
+        }
     }
 }
 
@@ -803,9 +843,9 @@ pub struct PlanExecutionSnapshot {
     pub revision: String,
     /// Checklist and original obligations, excluding the model's explanation.
     pub progress_revision: String,
-    pub obligations: PlanObligationSummary,
+    pub obligations: Arc<PlanObligationSummary>,
     /// Exact owner text for terminal diagnostics, including pinned obligations.
-    pub requirement_texts: BTreeMap<String, String>,
+    pub requirement_texts: Arc<BTreeMap<String, String>>,
     pub has_steps: bool,
     /// Historical claims. The acceptance owner must verify them against the live inputs.
     pub validation_receipts: std::sync::Arc<[PlanValidationReceipt]>,
@@ -827,9 +867,11 @@ impl PlanExecutionSnapshot {
         let Err(index) = self.obligations.unresolved.binary_search(&receipt.obligation_id) else {
             return;
         };
-        self.obligations.completed -= 1;
-        self.obligations.unresolved.insert(index, receipt.obligation_id.clone());
-        self.requirement_texts.insert(receipt.obligation_id.clone(), receipt.requirement.clone());
+        let obligations = Arc::make_mut(&mut self.obligations);
+        obligations.completed -= 1;
+        obligations.unresolved.insert(index, receipt.obligation_id.clone());
+        Arc::make_mut(&mut self.requirement_texts)
+            .insert(receipt.obligation_id.clone(), receipt.requirement.clone());
         self.stale_validation_ids.insert(receipt.obligation_id.clone());
     }
 }
@@ -842,7 +884,7 @@ pub struct PlanStatusUpdate {
     status: StepStatus,
 }
 
-/// Exactly one of plan, set, a nonempty pin or inventory is supplied.
+/// One checklist action, or explicit resolution against the current stored checklist.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanToolArgs {
@@ -860,7 +902,7 @@ pub struct PlanToolArgs {
     #[serde(skip)]
     pub validated_receipts: BTreeMap<String, Result<Vec<String>, String>>,
     #[serde(skip)]
-    pub verified_worker_proof: Option<VerifiedPlanWorkerProof>,
+    pub verified_worker_proofs: Vec<VerifiedPlanWorkerProof>,
     expected_step_revisions: Option<BTreeMap<String, u64>>,
     #[serde(default)]
     pub superseded: Vec<SupersededStep>,
@@ -884,7 +926,7 @@ pub struct SupersededStep {
     reason: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanInputReference {
     input_id: String,
@@ -1008,21 +1050,26 @@ impl PlanScopeInputs {
     /// Pins authenticated by the plan owner remain citeable after their source
     /// leaves the model window, but do not become the latest accepted input.
     fn include_retained_sources(&mut self, lineage: &PlanLineage) {
+        let mut sources = lineage.requirements.values().filter_map(|r| r.source.as_ref()).peekable();
+        if sources.peek().is_none() {
+            return;
+        }
+        let retained = {
+            let mut seen = self.references.iter().collect::<HashSet<_>>();
+            sources.filter(|source| seen.insert(*source)).collect::<Vec<_>>()
+        };
+        if retained.is_empty() {
+            return;
+        }
         let mut hash = Sha256::new();
         hash.update(self.revision.as_bytes());
-        let mut added = false;
-        for source in lineage.requirements.values().filter_map(|r| r.source.as_ref()) {
-            if !self.references.contains(source) {
-                self.references.push(source.clone());
-                hash.update((source.input_id.len() as u64).to_le_bytes());
-                hash.update(source.input_id.as_bytes());
-                hash.update(source.sha256.as_bytes());
-                added = true;
-            }
+        for source in retained {
+            self.references.push(source.clone());
+            hash.update((source.input_id.len() as u64).to_le_bytes());
+            hash.update(source.input_id.as_bytes());
+            hash.update(source.sha256.as_bytes());
         }
-        if added {
-            self.revision = hex::encode(hash.finalize());
-        }
+        self.revision = hex::encode(hash.finalize());
     }
 
     fn permits(&self, reference: &PlanInputReference, reviewed: Option<&str>) -> bool {
@@ -1053,12 +1100,127 @@ impl PlanScopeInputs {
         })
     }
 
-    fn reconciliation(&self) -> String {
-        self.reconciliation_value().to_string()
+    /// Errors prioritize the attempted citation and recent accepted input,
+    /// while authentication and the reviewed revision still use the full set.
+    fn reconciliation(&self, input_id: Option<&str>, sha256: Option<&str>) -> String {
+        const MAX_REFERENCES: usize = 24;
+        const MAX_REFERENCE_BYTES: usize = 4096;
+        let recent = self.references.iter().rev();
+        let directly_relevant = |reference: &&PlanInputReference| {
+            (input_id.is_some() || sha256.is_some())
+                && input_id.is_none_or(|id| id == reference.input_id)
+                && sha256.is_none_or(|hash| hash == reference.sha256)
+        };
+        let mut references = Vec::new();
+        let mut retained_bytes = 0;
+        for reference in recent.clone().filter(directly_relevant)
+            .chain(recent.clone().filter(|reference| {
+                input_id == Some(reference.input_id.as_str())
+                    || sha256 == Some(reference.sha256.as_str())
+                    || self.latest.as_deref() == Some(reference.input_id.as_str())
+            }))
+            .chain(recent)
+        {
+            if references.contains(&reference) {
+                continue;
+            }
+            let encoded_bytes = serde_json::json!(reference).to_string().len() + 1;
+            if retained_bytes + encoded_bytes <= MAX_REFERENCE_BYTES {
+                references.push(reference);
+                retained_bytes += encoded_bytes;
+            }
+            if references.len() == MAX_REFERENCES || retained_bytes == MAX_REFERENCE_BYTES {
+                break;
+            }
+        }
+        serde_json::json!({
+            "scope_change_refs": references,
+            "scope_change_reviewed_revision": self.revision,
+            "scope_change_ref_occurrences": self.references.len(),
+            "scope_change_refs_partial": references.len() < self.references.len(),
+        }).to_string()
+    }
+}
+
+/// An individual error section is capped by serialized bytes. Exact identities
+/// are never truncated; the enclosing view gives counts for omitted rows.
+#[derive(Serialize)]
+struct PlanRepairRows {
+    rows: Vec<serde_json::Value>,
+    #[serde(skip)]
+    remaining: usize,
+    omitted: usize,
+}
+
+impl Default for PlanRepairRows {
+    fn default() -> Self {
+        // Rows cost their payload plus a separator; reserve the final bracket.
+        Self { rows: Vec::new(), remaining: 4095, omitted: 0 }
+    }
+}
+
+impl PlanRepairRows {
+    fn push_lazy(&mut self, row: impl FnOnce() -> serde_json::Value) {
+        if self.rows.len() == 24 {
+            self.omitted += 1;
+        } else {
+            self.push(row());
+        }
+    }
+
+    fn push(&mut self, row: serde_json::Value) {
+        if self.rows.len() < 24
+            && let Some(remaining) = self.remaining.checked_sub(row.to_string().len() + 1)
+        {
+            self.rows.push(row);
+            self.remaining = remaining;
+        } else {
+            self.omitted += 1;
+        }
     }
 }
 
 impl PlanToolArgs {
+    /// Keep the handler's early preflight and the owner's validation identical.
+    pub fn validate_full_plan_in_progress(plan: &[PlanStepArg]) -> Result<(), String> {
+        let active = || plan.iter().enumerate()
+            .filter(|(_, item)| item.status == StepStatus::InProgress);
+        if active().take(2).count() < 2 {
+            return Ok(());
+        }
+        let mut repair = PlanRepairRows::default();
+        for (index, item) in active() {
+            repair.push_lazy(|| serde_json::json!({"index": index, "step_preview": quoted_step(&item.step)}));
+        }
+        Err(format!(
+            "update_plan permits at most one in_progress step at a time; no changes were made. Keep exactly one and mark every other in_progress step completed if finished or pending if unfinished. Check the submitted plan for omitted rows: {}",
+            serde_json::json!(repair)
+        ))
+    }
+
+    fn primary_action_count(&self) -> usize {
+        usize::from(self.plan.is_some())
+            + usize::from(self.set.is_some())
+            + usize::from(!self.pin.is_empty())
+            + usize::from(self.inventory.is_some())
+    }
+
+    pub fn validate_operation(&self) -> Result<(), String> {
+        match self.primary_action_count() {
+            1 if self.inventory.is_some() && !self.resolve.is_empty() => {
+                Err("inventory reconciliation is separate from checklist resolve; no changes were made".into())
+            }
+            1 => Ok(()),
+            0 if !self.resolve.is_empty() => {
+                if self.explanation.is_some() || self.expected_step_revisions.is_some() {
+                    return Err("resolve-only cannot edit the explanation or use expected_step_revisions; no changes were made".into());
+                }
+                Ok(())
+            }
+            _ => Err("provide exactly one of plan, set, a nonempty pin or inventory, or use resolve with the current expected_revision; no changes were made".into()),
+        }
+    }
+
     pub fn bind_closure_scope(&mut self, turn_id: &str, intent_epoch: u64, mutation_revision: u64) {
         self.closure_scope = Some((turn_id.to_owned(), intent_epoch, mutation_revision));
     }
@@ -1086,6 +1248,7 @@ impl PlanToolArgs {
                         && requested.continues.len() == 1
                         && requested.continues[0] == current.lineage.step_id(&prior.step)
                 }) => {}
+            (None, None) if self.primary_action_count() == 0 && !self.resolve.is_empty() => {}
             (None, Some(inventory)) if inventory.required.is_empty()
                 && !inventory.dispositions.is_empty()
                 && inventory.dispositions.iter().all(|row| {
@@ -1171,34 +1334,64 @@ pub struct PlanToolResponse {
     pub no_progress: bool,
 }
 
+/// Canonical lineage already prepared for the matching restored checklist.
+#[derive(Debug)]
+pub struct RestoredPlanLineage(Arc<PlanLineage>);
+
+pub struct PlanSnapshotRestoration<'a> {
+    response: &'a PlanToolResponse,
+    canonical: std::cell::OnceCell<Arc<PlanLineage>>,
+    matches_revision: std::cell::OnceCell<bool>,
+}
+
 impl PlanToolResponse {
+    pub fn restoration(&self) -> PlanSnapshotRestoration<'_> {
+        PlanSnapshotRestoration {
+            response: self,
+            canonical: Default::default(),
+            matches_revision: Default::default(),
+        }
+    }
+}
+
+impl PlanSnapshotRestoration<'_> {
     /// A projection can borrow authority only from the same canonical revision.
     pub fn full_lineage_for(
         &self,
         plan: &UpdatePlanArgs,
         revision: Option<&str>,
-    ) -> Option<PlanLineage> {
-        if !self.lineage_complete || self.current_plan != *plan {
-            return None;
-        }
-        let lineage = self.lineage.clone().reconcile_restored(Some(plan));
-        // Authenticate the saved representation before retiring executable
-        // workflow metadata. Compact snapshots need their reconstructible rows
-        // restored, but their historical workflow still participates in CAS.
-        let mut historical = lineage.clone();
-        historical.workflow = self.lineage.workflow.clone();
-        historical.legacy_metadata = self.lineage.legacy_metadata.clone();
-        if let Some(revision) = revision
-            && (self.revision != revision
-                || (plan_revision_with_lineage(Some(plan), &lineage) != revision
-                    && plan_revision_with_lineage(Some(plan), &self.lineage) != revision
-                    && plan_revision_with_lineage(Some(plan), &historical) != revision
-                    && legacy::revision(plan, &self.lineage).as_deref() != Some(revision)
-                    && legacy::revision(plan, &historical).as_deref() != Some(revision)))
+    ) -> Option<RestoredPlanLineage> {
+        let response = self.response;
+        if !response.lineage_complete || response.current_plan != *plan
+            || revision.is_some_and(|revision| response.revision != revision)
         {
             return None;
         }
-        Some(lineage)
+        let canonical = self.canonical.get_or_init(|| {
+            Arc::new(response.lineage.clone().reconcile_restored(Some(plan)))
+        });
+        if let Some(revision) = revision {
+            let matches = self.matches_revision.get_or_init(|| {
+                if plan_revision_with_lineage(Some(plan), canonical) == revision
+                    || plan_revision_with_lineage(Some(plan), &response.lineage) == revision
+                {
+                    return true;
+                }
+                // Only compatibility fallback needs to recreate the historical
+                // workflow view. Its metadata participates in authentication but
+                // never in the installed state.
+                let mut historical = canonical.as_ref().clone();
+                historical.workflow.clone_from(&response.lineage.workflow);
+                historical.legacy_metadata.clone_from(&response.lineage.legacy_metadata);
+                plan_revision_with_lineage(Some(plan), &historical) == revision
+                    || legacy::revision(plan, &response.lineage).as_deref() == Some(revision)
+                    || legacy::revision(plan, &historical).as_deref() == Some(revision)
+            });
+            if !*matches {
+                return None;
+            }
+        }
+        Some(RestoredPlanLineage(Arc::clone(canonical)))
     }
 }
 
@@ -1206,8 +1399,10 @@ fn complete_lineage() -> bool {
     true
 }
 
+const CHECKLIST_COMPLETION_AUTHORITY: &str = "checklist_only";
+
 pub fn checklist_completion_authority() -> String {
-    "checklist_only".to_string()
+    CHECKLIST_COMPLETION_AUTHORITY.to_string()
 }
 
 fn plan_revision(plan: Option<&UpdatePlanArgs>) -> String {
@@ -1223,7 +1418,17 @@ pub fn plan_revision_with_lineage(
     plan: Option<&UpdatePlanArgs>,
     lineage: &PlanLineage,
 ) -> String {
-    if lineage.is_empty() || *lineage == PlanLineage::from_plan(plan) {
+    // Default checklist lineage never contains retained history or versioned
+    // identities. Skip rebuilding it when any of those fields rule out equality.
+    let could_be_default = lineage.step_identities.is_empty()
+        && lineage.workflow.is_empty()
+        && lineage.resolved_requirements.is_empty()
+        && lineage.step_revisions.is_empty()
+        && lineage.accepted_supersessions.is_empty()
+        && lineage.legacy_metadata.is_empty()
+        && lineage.requirements.values().all(|requirement| requirement.source.is_none()
+            && requirement.superseded_reason.is_none() && requirement.inventory.is_none());
+    if lineage.is_empty() || (could_be_default && *lineage == PlanLineage::from_plan(plan)) {
         return plan_revision(plan);
     }
     #[expect(
@@ -1240,23 +1445,24 @@ fn plan_step_id(step: &str) -> String {
 
 pub fn plan_response_from_tool_output(
     output: &FunctionCallOutputPayload,
-) -> Option<PlanToolResponse> {
+) -> Option<(UpdatePlanArgs, Option<String>, Option<RestoredPlanLineage>)> {
     if output.success == Some(false) {
         return None;
     }
     let FunctionCallOutputBody::Text(text) = &output.body else {
         return None;
     };
-    let mut response = serde_json::from_str::<PlanToolResponse>(text).ok()?;
-    let restored = response.lineage.clone().reconcile_restored(Some(&response.current_plan));
-    // Compact model results omit lineage. They must not eclipse the durable
-    // snapshot carrying the same revision's original scope and authorization.
-    if !response.revision.is_empty()
-        && response.revision != plan_revision_with_lineage(Some(&response.current_plan), &restored)
-    {
-        response.lineage_complete = false;
-    }
-    Some(response)
+    let response = serde_json::from_str::<PlanToolResponse>(text).ok()?;
+    let plan = response.current_plan;
+    let revision = (!response.revision.is_empty()).then_some(response.revision);
+    // Compact model projections may select the latest checklist, but only
+    // authenticated full lineage can be installed or replace a durable donor.
+    let lineage = response.lineage_complete.then(|| {
+        response.lineage.reconcile_restored(Some(&plan))
+    }).filter(|lineage| {
+        revision.as_ref().is_none_or(|revision| plan_revision_with_lineage(Some(&plan), lineage) == *revision)
+    }).map(|lineage| RestoredPlanLineage(Arc::new(lineage)));
+    Some((plan, revision, lineage))
 }
 
 const PLAN_SNAPSHOT_PREFIX: &str = "<codex_plan_state_v1>\n";
@@ -1264,19 +1470,110 @@ const PLAN_SNAPSHOT_SUFFIX: &str = "\n</codex_plan_state_v1>";
 
 /// Rollout-only metadata. Unlike ordinary tool output, this also survives
 /// nested calls and cancellation after a state commit.
-pub fn plan_snapshot_item(response: &serde_json::Value) -> ResponseItem {
+pub fn plan_snapshot_item(response: &impl Serialize) -> ResponseItem {
+    #[expect(clippy::expect_used, reason = "the durable plan view contains only JSON-compatible fields")]
+    let json = serde_json::to_string(response).expect("plan snapshot serializes");
     ResponseItem::Message {
         id: None,
         role: "developer".into(),
         content: vec![codex_protocol::models::ContentItem::InputText {
-            text: format!("{PLAN_SNAPSHOT_PREFIX}{response}{PLAN_SNAPSHOT_SUFFIX}"),
+            text: format!("{PLAN_SNAPSHOT_PREFIX}{json}{PLAN_SNAPSHOT_SUFFIX}"),
         }],
         phase: None,
         internal_chat_message_metadata_passthrough: None,
     }
 }
 
-pub fn plan_snapshot_from_item(item: &ResponseItem) -> Option<PlanToolResponse> {
+/// Serialize only durable fields, borrowing the staged lineage rather than
+/// copying its retained history under the publication lock.
+struct CompactPlanLineage<'a> {
+    lineage: &'a PlanLineage,
+    omit: HashSet<String>,
+}
+
+impl CompactPlanLineage<'_> {
+    fn is_empty(&self) -> bool {
+        let lineage = self.lineage;
+        lineage.requirements.len() == self.omit.len()
+            && lineage.step_requirements.len() == self.omit.len()
+            && lineage.resolved_requirements.iter().all(|id| self.omit.contains(id))
+            && lineage.step_identities.is_empty()
+            && lineage.step_revisions.is_empty()
+            && lineage.accepted_supersessions.is_empty()
+            && lineage.legacy_metadata.is_empty()
+    }
+}
+
+struct SnapshotMap<'a, V> {
+    values: &'a BTreeMap<String, V>,
+    omit: &'a HashSet<String>,
+}
+
+impl<V: Serialize> Serialize for SnapshotMap<'_, V> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.values.iter().filter(|(id, _)| !self.omit.contains(*id)))
+    }
+}
+
+struct SnapshotSet<'a> {
+    values: &'a BTreeSet<String>,
+    omit: &'a HashSet<String>,
+}
+
+impl Serialize for SnapshotSet<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.values.iter().filter(|id| !self.omit.contains(*id)))
+    }
+}
+
+impl Serialize for CompactPlanLineage<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+
+        let lineage = self.lineage;
+        let omit = &self.omit;
+        let mut map = serializer.serialize_map(None)?;
+        if lineage.requirements.len() != omit.len() {
+            map.serialize_entry("requirements", &SnapshotMap { values: &lineage.requirements, omit })?;
+        }
+        if lineage.step_requirements.len() != omit.len() {
+            map.serialize_entry("step_requirements", &SnapshotMap { values: &lineage.step_requirements, omit })?;
+        }
+        if !lineage.step_identities.is_empty() {
+            map.serialize_entry("step_identities", &lineage.step_identities)?;
+        }
+        if lineage.resolved_requirements.iter().any(|id| !omit.contains(id)) {
+            map.serialize_entry("resolved_requirements", &SnapshotSet { values: &lineage.resolved_requirements, omit })?;
+        }
+        if !lineage.step_revisions.is_empty() {
+            map.serialize_entry("step_revisions", &lineage.step_revisions)?;
+        }
+        if !lineage.accepted_supersessions.is_empty() {
+            map.serialize_entry("accepted_supersessions", &lineage.accepted_supersessions)?;
+        }
+        for (key, value) in &lineage.legacy_metadata {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
+}
+
+#[derive(Serialize)]
+struct DurablePlanResponse<'a> {
+    current_plan: &'a UpdatePlanArgs,
+    obligations: PlanObligationSummary,
+    completion_authority: &'a str,
+    #[serde(skip_serializing_if = "CompactPlanLineage::is_empty")]
+    lineage: CompactPlanLineage<'a>,
+    lineage_complete: bool,
+    revision: &'a str,
+    step_ids: Vec<String>,
+    message: &'a str,
+    effect: &'a str,
+    no_progress: bool,
+}
+
+fn plan_snapshot_text(item: &ResponseItem) -> Option<&str> {
     let ResponseItem::Message { role, content, .. } = item else {
         return None;
     };
@@ -1286,9 +1583,11 @@ pub fn plan_snapshot_from_item(item: &ResponseItem) -> Option<PlanToolResponse> 
     if role != "developer" {
         return None;
     }
-    let json = text
-        .strip_prefix(PLAN_SNAPSHOT_PREFIX)?
-        .strip_suffix(PLAN_SNAPSHOT_SUFFIX)?;
+    text.strip_prefix(PLAN_SNAPSHOT_PREFIX)
+}
+
+pub fn plan_snapshot_from_item(item: &ResponseItem) -> Option<PlanToolResponse> {
+    let json = plan_snapshot_text(item)?.strip_suffix(PLAN_SNAPSHOT_SUFFIX)?;
     serde_json::from_str(json).ok()
 }
 
@@ -1340,20 +1639,33 @@ impl StagedPlanUpdate<'_> {
         }
     }
 
+    pub fn revision(&self) -> &str {
+        self.next.as_ref().unwrap_or(&*self.current).revision()
+    }
+
     pub fn snapshot_item(&self) -> ResponseItem {
+        plan_snapshot_item(&self.durable_response(
+            "Plan updated", self.update.effect == PlanUpdateEffect::ExplanationOnly,
+        ))
+    }
+
+    pub fn durable_response<'b>(&'b self, message: &'b str, no_progress: bool) -> impl Serialize + 'b {
         let PlanStoreUpdate { current, lineage, effect } = &self.update;
-        plan_snapshot_item(&serde_json::json!(PlanToolResponse {
-            current_plan: current.clone(),
+        DurablePlanResponse {
+            current_plan: current,
             obligations: lineage.obligation_summary(current),
-            completion_authority: checklist_completion_authority(),
-            lineage: lineage.compact_for_plan(current),
+            completion_authority: CHECKLIST_COMPLETION_AUTHORITY,
+            lineage: CompactPlanLineage {
+                lineage,
+                omit: lineage.reconstructible_requirement_ids(current),
+            },
             lineage_complete: true,
-            revision: plan_revision_with_lineage(Some(current), lineage),
+            revision: self.revision(),
             step_ids: current.plan.iter().map(|step| lineage.step_id(&step.step)).collect(),
-            message: "Plan updated".into(),
-            effect: effect.as_str().into(),
-            no_progress: false,
-        }))
+            message,
+            effect: effect.as_str(),
+            no_progress,
+        }
     }
 
     pub fn commit_published(mut self) -> PlanStoreUpdate {
@@ -1375,10 +1687,12 @@ impl StagedPlanUpdate<'_> {
 
 impl PlanStore {
     pub async fn sampling_revision(&self) -> PlanSamplingRevision {
-        PlanSamplingRevision(
-            std::sync::Arc::clone(&self.current.lock().await.derived),
-            std::sync::Arc::new(()),
-        )
+        let current = self.current.lock().await;
+        PlanSamplingRevision {
+            state: std::sync::Arc::clone(&current.derived),
+            step: std::sync::Arc::new(()),
+            checklist: std::sync::Arc::clone(&current.checklist_observation),
+        }
     }
 
     pub async fn publication_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
@@ -1417,7 +1731,7 @@ impl PlanStore {
                     fallback = PlanLineage::from_plan(Some(plan));
                     &fallback
                 } else {
-                    &current.lineage
+                    current.lineage.as_ref()
                 };
                 let obligations = lineage.obligation_summary(plan);
                 let requirement_texts = obligations.unresolved.iter().filter_map(|id| {
@@ -1429,8 +1743,8 @@ impl PlanStore {
                 Some(PlanExecutionSnapshot {
                     revision: current.revision().to_string(),
                     progress_revision: hex::encode(Sha256::digest(progress_bytes)),
-                    obligations,
-                    requirement_texts,
+                    obligations: Arc::new(obligations),
+                    requirement_texts: Arc::new(requirement_texts),
                     has_steps: !plan.plan.is_empty(),
                     validation_receipts: lineage.completed_validation_receipts()
                         .map(|(id, requirement, argv, artifact_id)| PlanValidationReceipt {
@@ -1444,23 +1758,27 @@ impl PlanStore {
                 })
             })
             .clone()
+            .map(|mut snapshot| {
+                if snapshot.revision != current.revision() {
+                    snapshot.revision = current.revision().to_owned();
+                }
+                snapshot
+            })
     }
 
 
     pub async fn snapshot_with_lineage(&self) -> Option<(UpdatePlanArgs, PlanLineage)> {
         let current = self.current.lock().await;
-        Some((current.plan.clone()?, current.lineage.clone()))
+        let (plan, lineage) = (current.plan.clone()?, Arc::clone(&current.lineage));
+        drop(current);
+        Some((plan, lineage.as_ref().clone()))
     }
 
-    /// Replace checklist, lineage and input authority under the same owner lock.
-    /// Missing trustworthy provenance must clear an old in-process register.
-    pub async fn restore_reconstructed(
-        &self,
-        plan: Option<UpdatePlanArgs>,
-        lineage: Option<PlanLineage>,
-
+    /// Select the newest recoverable plan from surviving history, before
+    /// rollout-only markers are stripped from that history.
+    pub fn reconstruct_from_history(
         items: &[ResponseItem],
-    ) -> bool {
+    ) -> Option<(UpdatePlanArgs, RestoredPlanLineage)> {
         let update_call_ids = items
             .iter()
             .filter_map(|item| match item {
@@ -1473,34 +1791,57 @@ impl PlanStore {
                 _ => None,
             })
             .collect::<HashSet<_>>();
-        let restored = plan
-            .map(|plan| (plan, lineage.unwrap_or_default()))
-            .or_else(|| {
-                items.iter().rev().find_map(|item| {
-                    let ResponseItem::FunctionCallOutput {
-                        call_id, output, ..
-                    } = item
-                    else {
-                        return None;
-                    };
-                    if !update_call_ids.contains(call_id.as_str()) {
-                        return None;
-                    }
-                    plan_response_from_tool_output(output)
-                        .map(|response| (response.current_plan, response.lineage))
-                })
-            });
-        let found = restored.is_some();
+        let mut items = items.iter().rev();
+        let (plan, revision, lineage) = items.find_map(|item| {
+            if let ResponseItem::FunctionCallOutput { call_id, output, .. } = item
+                && update_call_ids.contains(call_id.as_str())
+            {
+                return plan_response_from_tool_output(output);
+            }
+            let snapshot = plan_snapshot_from_item(item)?;
+            let revision = (!snapshot.revision.is_empty()).then_some(snapshot.revision.as_str());
+            let lineage = snapshot.restoration().full_lineage_for(&snapshot.current_plan, revision);
+            let revision = revision.map(str::to_owned);
+            Some((snapshot.current_plan, revision, lineage))
+        })?;
+        let lineage = lineage.or_else(|| {
+            // An older state may donate lineage for the exact latest revision;
+            // it may not replace the selected plan.
+            let revision = revision.as_deref()?;
+            items.filter_map(plan_snapshot_from_item)
+                .find_map(|snapshot| snapshot.restoration().full_lineage_for(&plan, Some(revision)))
+        })?;
+        Some((plan, lineage))
+    }
+
+    /// Identifies the rollout-only envelope independently of JSON validity.
+    pub fn is_rollout_snapshot(item: &ResponseItem) -> bool {
+        plan_snapshot_text(item).is_some()
+    }
+
+    /// Replace checklist, lineage and input authority under the same owner lock.
+    /// Missing trustworthy provenance must clear an old in-process register.
+    pub async fn restore_reconstructed(
+        &self,
+        plan: Option<UpdatePlanArgs>,
+        lineage: Option<RestoredPlanLineage>,
+    ) -> bool {
+        let found = plan.is_some();
         let mut current = self.current.lock().await;
-        *current = restored
-            .map(|(plan, lineage)| {
-                let lineage = lineage.reconcile_restored(Some(&plan));
+        *current = plan
+            .map(|plan| {
+                // Plan-only historical events have no authenticated lineage.
+                let lineage = lineage.map_or_else(
+                    || Arc::new(PlanLineage::default().reconcile_restored(Some(&plan))),
+                    |RestoredPlanLineage(lineage)| lineage,
+                );
                 PlanState {
                     plan: Some(plan),
                     lineage,
                     durably_published: false,
                     derived: Default::default(),
                     sampling_owner: None,
+                    checklist_observation: std::sync::Arc::new(()),
                     last_closure: None,
                     delegation_predecessors: Vec::new(),
                 }
@@ -1528,10 +1869,10 @@ impl PlanStore {
         // user's original scope, including parts not assigned to any worker.
         for pin in inputs.initial_pins {
             if let Some(source) = pin.source {
-                next.lineage.retain_input(pin.text, source)?;
+                Arc::make_mut(&mut next.lineage).retain_input(pin.text, source)?;
             }
         }
-        let requirement = next.lineage.requirements.entry(key).or_insert_with(|| PlanRequirement {
+        let requirement = Arc::make_mut(&mut next.lineage).requirements.entry(key).or_insert_with(|| PlanRequirement {
             text: format!(
                 "Reconcile delegation from call {call_id:?}: the parent still owns unassigned work and any work left by failed, partial, or canceled attempts."
             ),
@@ -1579,7 +1920,11 @@ impl PlanStore {
             plan: Vec::new(),
         }).clone();
         next.derived = Default::default();
-        next.sampling_owner = None;
+        if current.plan.is_none() {
+            // An implicit first plan is visible structure, not an unchanged checklist.
+            next.checklist_observation = std::sync::Arc::new(());
+            next.sampling_owner = None;
+        }
         next.last_closure = None;
         let update = PlanStoreUpdate {
             current: plan,
@@ -1603,7 +1948,7 @@ impl PlanStore {
         let mut next = current.clone();
         for pin in inputs.initial_pins {
             if let Some(source) = pin.source {
-                next.lineage.retain_input(pin.text, source)?;
+                Arc::make_mut(&mut next.lineage).retain_input(pin.text, source)?;
             }
         }
         if next.lineage == current.lineage {
@@ -1614,6 +1959,7 @@ impl PlanStore {
         next.sampling_owner = None;
         next.last_closure = None;
         // Steering is new user scope, not delegation bookkeeping.
+        next.checklist_observation = std::sync::Arc::new(());
         next.delegation_predecessors.clear();
         let update = PlanStoreUpdate {
             current: plan,
@@ -1625,6 +1971,8 @@ impl PlanStore {
 
     /// Prepare an update without publishing the plan or its revision.
     pub async fn stage_tool(&self, args: PlanToolArgs) -> Result<StagedPlanUpdate<'_>, String> {
+        args.validate_operation()?;
+        let resolve_only = args.primary_action_count() == 0;
         let guard = self.current.lock().await;
         let anchor_input = guard.plan.is_none() || args.anchors_new_work(&guard);
         let closure = args.closure_fingerprint(&guard);
@@ -1638,7 +1986,7 @@ impl PlanStore {
             pin,
             inventory,
             validated_receipts,
-            verified_worker_proof,
+            verified_worker_proofs,
             expected_step_revisions,
             superseded,
             scope_change_instructions,
@@ -1648,13 +1996,6 @@ impl PlanStore {
             scope_inputs,
             anchor_work_input: _,
         } = args;
-        if usize::from(plan.is_some()) + usize::from(statuses.is_some())
-            + usize::from(!pin.is_empty()) + usize::from(inventory.is_some()) != 1 {
-            return Err("provide exactly one of plan, set, a nonempty pin or inventory; no changes were made".into());
-        }
-        if inventory.is_some() && !resolve.is_empty() {
-            return Err("inventory reconciliation is separate from checklist resolve; no changes were made".into());
-        }
         // A reviewed input revision authorizes nothing by itself: only pin
         // sources and structural retirement read it. Like a structural
         // replacement without retirement, set/resolve ignore a bare one
@@ -1667,15 +2008,19 @@ impl PlanStore {
         let revision = guard.revision().to_string();
         let unchanged_since_sampling = sampling_revision
             .as_ref()
-            .is_some_and(|sampled| std::sync::Arc::ptr_eq(&sampled.0, &guard.derived));
+            .is_some_and(|sampled| std::sync::Arc::ptr_eq(&sampled.state, &guard.derived));
+        let status_only = statuses.is_some() && resolve.is_empty();
+        let same_checklist_observation = status_only && sampling_revision.as_ref().is_some_and(
+            |sampled| std::sync::Arc::ptr_eq(&sampled.checklist, &guard.checklist_observation),
+        );
         // Status-only updates leave positions and step IDs where this sample
         // read them, so its own earlier ones do not make its later status
         // updates stale. Replacements and resolve keep the strict fence.
         let own_status_updates_only = sampling_revision
             .as_ref()
             .zip(guard.sampling_owner.as_ref())
-            .is_some_and(|(sampled, owner)| std::sync::Arc::ptr_eq(&sampled.1, owner));
-        if verified_worker_proof.is_some() && expected_revision.as_deref() != Some(revision.as_str()) {
+            .is_some_and(|(sampled, owner)| std::sync::Arc::ptr_eq(&sampled.step, owner));
+        if !verified_worker_proofs.is_empty() && expected_revision.as_deref() != Some(revision.as_str()) {
             return Err(format!("worker proof requires the exact current plan revision {revision}; no changes were made"));
         }
         let missing_revision =
@@ -1687,13 +2032,15 @@ impl PlanStore {
         // current one, so the checklist the caller read is intact and its
         // status-only update is not stale. Replacements, pins, inventory and
         // resolve keep the strict fence.
-        let delegation_only_since_expected = statuses.is_some()
-            && resolve.is_empty()
+        let delegation_only_since_expected = status_only
             && expected_revision.as_ref().is_some_and(|expected| {
                 guard.delegation_predecessors.contains(expected)
             });
+        let missing_resolve_revision = !resolve.is_empty()
+            && expected_revision.is_none()
+            && (resolve_only || !unchanged_since_sampling);
         if missing_revision
-            || (!resolve.is_empty() && expected_revision.is_none() && !unchanged_since_sampling)
+            || missing_resolve_revision
             || (expected_revision
                 .as_deref()
                 .is_some_and(|expected| expected != revision)
@@ -1713,20 +2060,13 @@ impl PlanStore {
                 };
                 return Ok(StagedPlanUpdate { current: guard, next: None, update });
             }
-            let mut reconciliation = serde_json::json!({
-                "revision": revision,
-                "current_plan": guard.plan,
-                "step_ids": guard.plan.iter().flat_map(|plan| &plan.plan)
-                    .map(|step| guard.lineage.step_id(&step.step)).collect::<Vec<_>>(),
-                "lineage": guard.lineage.checklist_metadata(),
-                "pinned_requirements": guard.lineage.pinned_requirements(),
-                "completion_authority": checklist_completion_authority(),
-            });
-            let current_inventory = guard.lineage.inventory();
-            if !current_inventory.is_empty() {
-                reconciliation["inventory"] = serde_json::json!(current_inventory);
-            }
-            let reason = if !resolve.is_empty() && expected_revision.is_none() && !unchanged_since_sampling {
+            let reconciliation = Self::conflict_view(
+                &guard, &revision, plan.as_deref(), statuses.as_deref(),
+                inventory.as_ref(), &resolve, &superseded,
+            );
+            let reason = if resolve_only && missing_resolve_revision {
+                "resolve-only requires the exact current expected_revision"
+            } else if missing_resolve_revision {
                 "resolving original requirements requires expected_revision when no unchanged sampling fence is available"
             } else if missing_revision && inventory.is_some() {
                 "inventory updates require expected_revision when the plan changed since sampling or no sampling fence is available"
@@ -1739,6 +2079,9 @@ impl PlanStore {
                 "{reason}; no changes were made. Reconcile against: {reconciliation}"
             ));
         }
+        if resolve_only && guard.plan.is_none() {
+            return Err("resolve-only requires a stored plan; no changes were made".into());
+        }
         let status_next = if let Some(statuses) = statuses {
             Some(Self::status_plan(
                 &guard.plan,
@@ -1748,7 +2091,8 @@ impl PlanStore {
                 // The fence that admits a replacement also proves the indexes
                 // and statuses this sample read are still current; after its own
                 // status updates the sample knows every change made since.
-                expected_revision.is_some() || unchanged_since_sampling || own_status_updates_only,
+                expected_revision.is_some() || unchanged_since_sampling || own_status_updates_only
+                    || same_checklist_observation,
                 expected_step_revisions.as_ref(),
                 &revision,
             )?)
@@ -1772,14 +2116,14 @@ impl PlanStore {
             });
         }
         let mut current = guard.clone();
-        let mut lineage = current.lineage.clone();
+        let mut lineage = std::mem::take(&mut current.lineage);
         // Anchor a checklist to the authentic request, not to its summary.
         // A replacement can start new work after a plan persisted across turns.
         // Retirement still requires the existing scope-authorization path.
         if anchor_input && let Some(inputs) = &scope_inputs {
             for pinned in &inputs.initial_pins {
                 if let Some(source) = &pinned.source {
-                    lineage.retain_input(pinned.text.clone(), source.clone())
+                    Arc::make_mut(&mut lineage).retain_input(pinned.text.clone(), source.clone())
                         .map_err(|error| format!("could not identify accepted requirement: {error}"))?;
                 }
             }
@@ -1793,19 +2137,22 @@ impl PlanStore {
                     return Err("pinned requirement text cannot be empty; no changes were made".into());
                 }
                 let source = pinned.source.or_else(|| inputs.latest_source());
-                let source = source.filter(|reference| inputs.permits(
+                let source = source.as_ref().filter(|reference| inputs.permits(
                     reference, scope_change_reviewed_revision.as_deref(),
                 )).ok_or_else(|| format!(
                     "pin source must cite authentic accepted user text, reconciled with later input; no changes were made. Available input provenance: {}",
-                    inputs.reconciliation()
+                    inputs.reconciliation(
+                        source.as_ref().map(|reference| reference.input_id.as_str()),
+                        source.as_ref().map(|reference| reference.sha256.as_str()),
+                    )
                 ))?;
-                lineage.retain_input(pinned.text, source)
+                Arc::make_mut(&mut lineage).retain_input(pinned.text, source.clone())
                     .map_err(|error| format!("could not identify pinned requirement: {error}"))?;
             }
         }
         let inventory_changed = if let Some(inventory) = inventory {
-            lineage.reconcile_inventory(inventory, &validated_receipts, verified_worker_proof)?;
-            lineage != current.lineage
+            Arc::make_mut(&mut lineage).reconcile_inventory(inventory, &validated_receipts, &verified_worker_proofs)?;
+            lineage != guard.lineage
         } else {
             false
         };
@@ -1819,27 +2166,39 @@ impl PlanStore {
                     "plan steps must have distinct text so their stable IDs are unambiguous".into(),
                 );
             }
+            PlanToolArgs::validate_full_plan_in_progress(&plan)?;
             let structural = current.plan.as_ref().is_none_or(|previous| {
                 previous.plan.len() != plan.len()
                     || previous.plan.iter().zip(&plan).any(|(old, new)| old.step != new.step)
             }) || plan.iter().any(|step| !step.continues.is_empty()) || !superseded.is_empty();
             if structural {
+                let mapped = if superseded.is_empty() && plan.iter().all(|step| step.continues.is_empty()) {
+                    HashSet::new()
+                } else {
+                    mapped_requirement_ids(&lineage.step_requirements)
+                };
                 let explanation = account_for_removed_steps(
-                    current.plan.as_ref(), &lineage, &plan, &superseded, explanation,
+                    current.plan.as_ref(), &lineage, &mapped, &plan, &superseded, explanation,
                 )?;
                 Self::authorize_scope_changes(
-                    &lineage, &superseded, scope_change_instructions,
+                    &lineage, &mapped, &superseded, scope_change_instructions,
                     &mut scope_change_refs, scope_change_reviewed_revision.as_deref(),
                     scope_inputs.as_ref(),
                 )?;
-                let previous_requirements = lineage.step_requirements.clone();
+                let previous_requirements = scope_change_refs.keys().map(|step_id| {
+                    let ids = lineage.step_requirements.get(step_id).cloned()
+                        .unwrap_or_else(|| vec![step_id.clone()]);
+                    (step_id.clone(), ids)
+                }).collect::<HashMap<_, _>>();
+                let lineage = Arc::make_mut(&mut lineage);
                 lineage.revise(current.plan.as_ref(), &plan, &superseded);
-                for (step_id, reference) in scope_change_refs {
-                    for id in previous_requirements.get(&step_id).cloned()
-                        .unwrap_or_else(|| vec![step_id.clone()])
-                    {
-                        if !lineage.step_requirements.values().any(|ids| ids.contains(&id)) {
-                            lineage.accepted_supersessions.insert(id, serde_json::json!(reference));
+                if !scope_change_refs.is_empty() {
+                    let mapped = mapped_requirement_ids(&lineage.step_requirements);
+                    for (step_id, reference) in scope_change_refs {
+                        for id in previous_requirements.get(&step_id).into_iter().flatten() {
+                            if !mapped.contains(id.as_str()) {
+                                lineage.accepted_supersessions.insert(id.clone(), serde_json::json!(reference));
+                            }
                         }
                     }
                 }
@@ -1874,51 +2233,53 @@ impl PlanStore {
             }
             next
         };
-        for id in resolve {
-            if lineage.requirements.get(&id).is_some_and(|r| r.inventory.is_some()) {
-                return Err(format!("inventory ID {id:?} requires an explicit disposition; no changes were made"));
+        if !resolve.is_empty() {
+            let lineage = Arc::make_mut(&mut lineage);
+            let mut descendants_completed = HashMap::<&str, bool>::new();
+            for step in &next.plan {
+                let step_id = lineage.step_id(&step.step);
+                for id in lineage.step_requirements.get(&step_id).into_iter().flatten() {
+                    *descendants_completed.entry(id).or_insert(true) &= step.status == StepStatus::Completed;
+                }
             }
-            let mut descendants = next.plan.iter().filter(|step| {
-                lineage.step_requirements.get(&lineage.step_id(&step.step))
-                    .is_some_and(|ids| ids.contains(&id))
-            });
-            let pinned = lineage.requirements.get(&id).is_some_and(|r| r.source.is_some());
-            if !lineage.requirements.contains_key(&id) || (descendants.next().is_none() && !pinned)
-                || next.plan.iter().any(|step| {
-                    step.status != StepStatus::Completed
-                        && lineage.step_requirements.get(&lineage.step_id(&step.step))
-                            .is_some_and(|ids| ids.contains(&id))
-                })
-            {
-                return Err(format!("resolve requires a known pinned requirement or original requirement with descendants, and all descendant steps completed: {id}; no changes were made"));
+            for id in resolve {
+                if lineage.requirements.get(&id).is_some_and(|r| r.inventory.is_some()) {
+                    return Err(format!("inventory ID {id:?} requires an explicit disposition; no changes were made"));
+                }
+                let pinned = lineage.requirements.get(&id).is_some_and(|r| r.source.is_some());
+                if !lineage.requirements.contains_key(&id)
+                    || !descendants_completed.get(id.as_str()).copied().unwrap_or(pinned)
+                {
+                    return Err(format!("resolve requires a known pinned requirement or original requirement with descendants, and all descendant steps completed: {id}; no changes were made"));
+                }
+                lineage.resolved_requirements.insert(id.clone());
+                if let Some(requirement) = lineage.requirements.get_mut(&id) {
+                    requirement.status = StepStatus::Completed;
+                    requirement.superseded_reason = None;
+                }
+                lineage.accepted_supersessions.remove(&id);
             }
-            lineage.resolved_requirements.insert(id.clone());
-            if let Some(requirement) = lineage.requirements.get_mut(&id) {
-                requirement.status = StepStatus::Completed;
-                requirement.superseded_reason = None;
-            }
-            lineage.accepted_supersessions.remove(&id);
         }
         if let Some(previous) = &current.plan {
             let previous_steps = previous
                 .plan
                 .iter()
-                .map(|step| (current.lineage.step_id(&step.step), step))
+                .map(|step| (guard.lineage.step_id(&step.step), step))
                 .collect::<HashMap<_, _>>();
             for step in &next.plan {
                 let id = lineage.step_id(&step.step);
                 if previous_steps.get(&id).is_some_and(|old| {
                     *old != step
-                        || current.lineage.step_requirements.get(&id)
+                        || guard.lineage.step_requirements.get(&id)
                             != lineage.step_requirements.get(&id)
                 }) {
-                    let version = current
+                    let version = guard
                         .lineage
                         .step_revisions
                         .get(&id)
                         .copied()
                         .unwrap_or_default();
-                    lineage.step_revisions.insert(
+                    Arc::make_mut(&mut lineage).step_revisions.insert(
                         id,
                         version
                             .checked_add(1)
@@ -1930,16 +2291,18 @@ impl PlanStore {
         // Checklist equality does not imply graph equality: a retained pending
         // step can acquire a resolved requirement without changing any row.
         // Visible changes are normalized by commit; avoid aggregating twice.
-        if current.plan.as_ref() == Some(&next) && current.lineage != lineage {
-            lineage.update_statuses(&next);
+        if current.plan.as_ref().is_some_and(|prior| prior.plan == next.plan)
+            && guard.lineage != lineage
+        {
+            Arc::make_mut(&mut lineage).update_statuses(&next);
         }
-        let lineage_changed = current.lineage != lineage;
+        let lineage_changed = guard.lineage != lineage;
         if lineage_changed {
             current.derived = Default::default();
         }
         current.lineage = lineage;
         let mut update = Self::commit(&mut current, next);
-        if (lineage_changed && update.effect == PlanUpdateEffect::NoOp)
+        if (lineage_changed && update.effect.is_no_progress())
             || (inventory_changed && update.effect == PlanUpdateEffect::StatusOnly)
         {
             update.effect = PlanUpdateEffect::StructuralRevision;
@@ -1947,6 +2310,9 @@ impl PlanStore {
         if !std::sync::Arc::ptr_eq(&current.derived, &guard.derived) {
             // Earlier revisions no longer describe this checklist.
             current.delegation_predecessors.clear();
+            if update.effect != PlanUpdateEffect::ExplanationOnly {
+                current.checklist_observation = std::sync::Arc::new(());
+            }
             current.last_closure = closure.filter(|_| {
                 guard.plan.as_ref().is_some_and(|prior| {
                     !guard.lineage.obligation_summary(prior).unresolved.is_empty()
@@ -1955,9 +2321,10 @@ impl PlanStore {
             current.sampling_owner = sampling_revision
                 .filter(|_| {
                     update.effect == PlanUpdateEffect::StatusOnly
-                        && (unchanged_since_sampling || own_status_updates_only)
+                        && (unchanged_since_sampling || own_status_updates_only
+                            || same_checklist_observation)
                 })
-                .map(|sampled| sampled.1);
+                .map(|sampled| sampled.step);
         }
         Ok(StagedPlanUpdate {
             current: guard,
@@ -1966,8 +2333,135 @@ impl PlanStore {
         })
     }
 
+    fn conflict_view(
+        state: &PlanState,
+        revision: &str,
+        replacement: Option<&[PlanStepArg]>,
+        statuses: Option<&[PlanStatusUpdate]>,
+        inventory: Option<&InventoryUpdate>,
+        resolve: &[String],
+        superseded: &[SupersededStep],
+    ) -> serde_json::Value {
+        let requested_steps = replacement.into_iter().flatten()
+            .flat_map(|row| row.continues.iter().map(String::as_str))
+            .chain(superseded.iter().map(|row| row.step_id.as_str()))
+            .collect::<HashSet<_>>();
+        let resolved = resolve.iter().map(String::as_str).collect::<BTreeSet<_>>();
+        let statuses = statuses.unwrap_or_default();
+        let requested_indices = statuses.iter().filter_map(|row| row.index).collect::<HashSet<_>>();
+        let requested_ids = statuses.iter().filter_map(|row| row.step_id.as_deref())
+            .collect::<HashSet<_>>();
+        let activates = statuses.iter().any(|row| row.status == StepStatus::InProgress);
+        let mut steps = PlanRepairRows::default();
+        let mut other_steps = PlanRepairRows::default();
+        let mut represented = HashSet::new();
+        for (index, row) in state.plan.iter().flat_map(|plan| &plan.plan).enumerate() {
+            let id = state.lineage.step_id(&row.step);
+            for requirement_id in state.lineage.step_requirements.get(&id).into_iter().flatten() {
+                if state.lineage.requirements.get(requirement_id)
+                    .is_some_and(|requirement| requirement.text == row.step)
+                {
+                    represented.insert(requirement_id.as_str());
+                }
+            }
+            let is_requested = requested_steps.contains(id.as_str())
+                || requested_indices.contains(&index)
+                || requested_ids.contains(id.as_str())
+                || id.char_indices().map(|(len, _)| len).filter(|len| *len >= 8)
+                    .any(|len| requested_ids.contains(&id[..len]))
+                || (!resolved.is_empty() && state.lineage.step_requirements.get(&id).is_some_and(
+                    |ids| ids.iter().any(|id| resolved.contains(id.as_str())),
+                ))
+                || (activates && row.status == StepStatus::InProgress);
+            if is_requested || replacement.is_some() {
+                let version = state.lineage.step_revision(&id);
+                let mut view = serde_json::json!({
+                    "index": index, "step_id": id, "step_revision": version, "status": row.status,
+                });
+                if row.step.len() <= 160 {
+                    view["step"] = serde_json::json!(row.step);
+                } else {
+                    view["step_preview"] = serde_json::json!(quoted_step(&row.step));
+                }
+                if is_requested {
+                    steps.push(view);
+                } else {
+                    other_steps.push(view);
+                }
+            } else {
+                other_steps.omitted += 1;
+            }
+        }
+        let mut obligations = PlanRepairRows::default();
+        let mut requested = resolved;
+        requested.extend(superseded.iter().map(|row| row.step_id.as_str()));
+        for id in &requested {
+            if let Some(row) = state.lineage.requirements.get(*id) {
+                obligations.push(serde_json::json!({
+                    "id": id, "status": row.status, "source": row.source,
+                    "superseded": state.lineage.accepted_supersessions.contains_key(*id),
+                }));
+            }
+        }
+        if let Some(inventory) = inventory {
+            let mut seen = HashSet::new();
+            for id in inventory.required.iter().map(|row| row.id.as_str())
+                .chain(inventory.dispositions.iter().map(|row| row.id.as_str()))
+            {
+                if !seen.insert(id) || id.len() > 128 {
+                    continue;
+                }
+                let key = format!("{INVENTORY_ID_PREFIX}{id}");
+                if let Some(row) = state.lineage.requirements.get(&key) {
+                    let disposition = row.inventory.as_ref().and_then(|item| item.disposition.as_ref());
+                    obligations.push(serde_json::json!({
+                        "inventory_id": id, "active": row.superseded_reason.is_none(), "status": row.status,
+                        "disposition_status": disposition.map(|value| value.status),
+                    }));
+                }
+            }
+        }
+        let summary = state.plan.as_ref().map(|plan| state.lineage.obligation_summary(plan))
+            .unwrap_or_default();
+        let mut carried = PlanRepairRows::default();
+        for id in &summary.unresolved {
+            let Some(requirement) = state.lineage.requirements.get(id)
+                .filter(|row| row.source.is_none() && row.inventory.is_none()
+                    && !represented.contains(id.as_str()))
+            else {
+                continue;
+            };
+            let mut row = serde_json::json!({"id": id, "status": requirement.status});
+            if requirement.text.len() <= 160 {
+                row["requirement"] = serde_json::json!(requirement.text);
+            } else {
+                row["requirement_preview"] = serde_json::json!(quoted_step(&requirement.text));
+            }
+            carried.push(row);
+        }
+        let mut other_open = PlanRepairRows::default();
+        if replacement.is_some() {
+            for id in summary.unresolved.iter().filter(|id| !requested.contains(id.as_str())) {
+                other_open.push(serde_json::json!(id));
+            }
+        }
+        serde_json::json!({
+            "revision": revision, "steps": steps.rows, "other_steps": other_steps.rows,
+            "repair_steps_omitted": steps.omitted, "other_steps_omitted": other_steps.omitted,
+            "obligations": {
+                "unresolved_count": summary.unresolved.len(),
+                "completed": summary.completed, "superseded": summary.superseded,
+                "requested": obligations.rows, "requested_omitted": obligations.omitted,
+                "carried": carried.rows, "carried_omitted": carried.omitted,
+                "other_open_ids": other_open.rows, "other_open_omitted": other_open.omitted,
+            },
+            "completion_authority": checklist_completion_authority(),
+        })
+    }
+
     fn authorize_scope_changes(
         lineage: &PlanLineage,
+        mapped: &HashSet<&str>,
         superseded: &[SupersededStep],
         instructions: BTreeMap<String, String>,
         references: &mut BTreeMap<String, PlanInputReference>,
@@ -1984,20 +2478,21 @@ impl PlanStore {
                 reference.sha256 == sha256 && inputs.permits(reference, reviewed)
             }).ok_or_else(|| format!(
                 "scope change must cite exact accepted user text, reconciled with later input; no changes were made. Available input provenance: {}",
-                inputs.reconciliation()
+                inputs.reconciliation(None, Some(&sha256))
             ))?;
             if references.get(&id).is_some_and(|existing| existing != reference) {
                 return Err("conflicting scope change text and reference; no changes were made".into());
             }
             references.insert(id, reference.clone());
         }
+        let superseded_ids = superseded.iter().map(|entry| entry.step_id.as_str()).collect::<HashSet<_>>();
         for (id, reference) in references.iter() {
-            if !superseded.iter().any(|entry| &entry.step_id == id)
+            if !superseded_ids.contains(id.as_str())
                 || !inputs.permits(reference, reviewed)
             {
                 return Err(format!(
                     "scope change references must name superseded entries and authentic accepted input, reconciled with later input; no changes were made. Available input provenance: {}",
-                    inputs.reconciliation()
+                    inputs.reconciliation(Some(&reference.input_id), Some(&reference.sha256))
                 ));
             }
         }
@@ -2005,11 +2500,11 @@ impl PlanStore {
             if !references.contains_key(&entry.step_id) {
                 return Err(format!(
                     "superseded {} requires scope_change_instructions or scope_change_refs citing user authorization; no changes were made. Available input provenance: {}",
-                    entry.step_id, inputs.reconciliation()
+                    quoted_step(&entry.step_id), inputs.reconciliation(None, None)
                 ));
             }
             if !lineage.step_requirements.contains_key(&entry.step_id)
-                && lineage.orphan(&entry.step_id).is_none()
+                && lineage.orphan(&entry.step_id, mapped).is_none()
             {
                 return Err(format!("unknown scope ID {}; no changes were made", entry.step_id));
             }
@@ -2026,9 +2521,8 @@ impl PlanStore {
         expected_step_revisions: Option<&BTreeMap<String, u64>>,
         revision: &str,
     ) -> Result<UpdatePlanArgs, String> {
-        let mut next = current
-            .clone()
-            .ok_or("create a plan before updating statuses")?;
+        let current = current.as_ref().ok_or("create a plan before updating statuses")?;
+        let mut next = current.clone();
         if updates.is_empty() {
             return Err("set must contain at least one status update".to_string());
         }
@@ -2043,36 +2537,51 @@ impl PlanStore {
         let mut seen = HashSet::new();
         let mut activated = HashSet::new();
         let mut by_step_id = false;
+        // A single ID lookup is already one scan. In a batch, resolve and sort
+        // identities once so every exact or abbreviated lookup reuses them.
+        let step_index = (updates.iter().filter(|update| update.step_id.is_some()).take(2).count() == 2)
+            .then(|| {
+                let mut steps = next.plan.iter().enumerate()
+                    .map(|(index, step)| (lineage.step_id(&step.step), index))
+                    .collect::<Vec<_>>();
+                steps.sort_unstable();
+                steps
+            });
         for update in updates {
             by_step_id |= update.step_id.is_some();
             let index = match (update.index, update.step_id.as_deref()) {
                 (Some(index), None) => index,
                 (None, Some(id)) => {
-                    let matches = next
-                        .plan
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, item)| {
-                            let current_id = lineage.step_id(&item.step);
-                            current_id == id || (id.len() >= 8 && current_id.starts_with(id))
-                        })
-                        .map(|(index, _)| index)
-                        .collect::<Vec<_>>();
+                    let matches_id = |current_id: &str| {
+                        current_id == id || (id.len() >= 8 && current_id.starts_with(id))
+                    };
+                    let matches = if let Some(steps) = &step_index {
+                        let start = steps.partition_point(|(current_id, _)| current_id.as_str() < id);
+                        steps[start..].iter()
+                            .take_while(|(current_id, _)| matches_id(current_id))
+                            .map(|(_, index)| *index)
+                            .take(2).collect::<Vec<_>>()
+                    } else {
+                        next.plan.iter().enumerate()
+                            .filter(|(_, item)| matches_id(&lineage.step_id(&item.step)))
+                            .map(|(index, _)| index)
+                            .take(2).collect()
+                    };
                     if matches.len() != 1 {
-                        let valid = next
-                            .plan
-                            .iter()
-                            .map(|item| {
-                                format!(
-                                    "{}: {}",
-                                    lineage.step_id(&item.step),
-                                    quoted_step(&item.step)
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n");
+                        let mut repair = PlanRepairRows::default();
+                        for (index, item) in next.plan.iter().enumerate() {
+                            let current_id = lineage.step_id(&item.step);
+                            if matches.is_empty() || matches_id(&current_id) {
+                                repair.push_lazy(|| serde_json::json!({
+                                    "index": index, "step_revision": lineage.step_revision(&current_id),
+                                    "step_id": current_id, "step_preview": quoted_step(&item.step),
+                                    "status": current.plan[index].status,
+                                }));
+                            }
+                        }
                         return Err(format!(
-                            "unknown, too short, or ambiguous plan step ID {id}; use a full ID or a unique prefix of at least 8 characters. Current steps:\n{valid}\nNo changes were made."
+                            "unknown, too short, or ambiguous plan step ID {}; use a full ID or a unique prefix of at least 8 characters. No changes were made. Current repair rows at revision {revision} (consult the latest full_v1 plan receipt for omitted rows): {}",
+                            quoted_step(id), serde_json::json!(repair)
                         ));
                     }
                     matches[0]
@@ -2087,7 +2596,7 @@ impl PlanStore {
                 .get_mut(index)
                 .ok_or_else(|| format!("plan index {index} is out of range"))?;
             let id = lineage.step_id(&item.step);
-            let version = lineage.step_revisions.get(&id).copied().unwrap_or_default();
+            let version = lineage.step_revision(&id);
             let expected = expected_step_revisions.and_then(|versions| versions.get(&id));
             if expected.is_some_and(|expected| *expected != version)
                 || (!revision_checked
@@ -2104,17 +2613,10 @@ impl PlanStore {
             }
             item.status = update.status;
         }
-        let active = next
-            .plan
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| item.status == StepStatus::InProgress)
-            .map(|(index, item)| (index, lineage.step_id(&item.step), quoted_step(&item.step)))
-            .collect::<Vec<_>>();
-        if active.len() > 1 {
+        if next.plan.iter().filter(|item| item.status == StepStatus::InProgress).take(2).count() > 1 {
             // Never infer that the earlier step finished: completion is the
-            // caller's claim. Name the conflict and the exact repair instead.
-            return Err(in_progress_conflict(&active, &activated, by_step_id));
+            // caller's claim. Name the conflict and how to repair it instead.
+            return Err(in_progress_conflict(&next, lineage, &activated, by_step_id, revision));
         }
         if explanation.is_some() {
             next.explanation = explanation;
@@ -2126,15 +2628,23 @@ impl PlanStore {
         let effect = match current.plan.as_ref() {
             None => PlanUpdateEffect::Initial,
             Some(previous) if previous == &next => PlanUpdateEffect::NoOp,
+            Some(previous) if previous.plan == next.plan => PlanUpdateEffect::ExplanationOnly,
             Some(previous) if same_structure(previous, &next) => PlanUpdateEffect::StatusOnly,
             Some(_) => PlanUpdateEffect::StructuralRevision,
         };
-        if effect != PlanUpdateEffect::NoOp {
-            current.lineage.update_statuses(&next);
+        if !effect.is_no_progress() {
+            Arc::make_mut(&mut current.lineage).update_statuses(&next);
         }
         if effect != PlanUpdateEffect::NoOp {
             current.durably_published = false;
-            current.derived = Default::default();
+            current.derived = if effect == PlanUpdateEffect::ExplanationOnly {
+                std::sync::Arc::new(PlanDerived {
+                    revision: Default::default(),
+                    execution: std::sync::Arc::clone(&current.derived.execution),
+                })
+            } else {
+                Default::default()
+            };
         }
         current.plan = Some(next.clone());
         PlanStoreUpdate {
@@ -2166,6 +2676,7 @@ fn same_item_structure(left: &PlanItemArg, right: &PlanItemArg) -> bool {
 fn account_for_removed_steps(
     previous: Option<&UpdatePlanArgs>,
     lineage: &PlanLineage,
+    mapped: &HashSet<&str>,
     next: &[PlanStepArg],
     superseded: &[SupersededStep],
     explanation: Option<String>,
@@ -2189,7 +2700,7 @@ fn account_for_removed_steps(
             if lineage.requirements.get(id).is_some_and(|r| r.inventory.is_some()) {
                 return Err(format!("inventory ID {id:?} cannot be carried by a checklist row; no changes were made"));
             }
-            if !previous_by_id.contains_key(id.as_str()) && lineage.orphan(id).is_none() {
+            if !previous_by_id.contains_key(id.as_str()) && lineage.orphan(id, mapped).is_none() {
                 return Err(format!(
                     "step {} continues unknown step or unresolved orphan ID {id}; use step_ids or lineage from the previous result. No changes were made.",
                     quoted_step(&item.step)
@@ -2201,7 +2712,7 @@ fn account_for_removed_steps(
     let mut dropped = HashSet::new();
     let mut records = Vec::new();
     for entry in superseded {
-        if let Some(orphan) = lineage.orphan(&entry.step_id) {
+        if let Some(orphan) = lineage.orphan(&entry.step_id, mapped) {
             let reason = entry.reason.trim();
             if reason.is_empty()
                 || !dropped.insert(entry.step_id.as_str())
@@ -2239,20 +2750,19 @@ fn account_for_removed_steps(
             quoted_step(&original.step)
         ));
     }
-    let unaccounted = previous_steps
-        .iter()
-        .filter(|(id, item)| {
-            item.status != StepStatus::Completed
-                && !retained.contains(item.step.as_str())
-                && !continued.contains(id.as_str())
-                && !dropped.contains(id.as_str())
-        })
-        .map(|(id, item)| format!("{id} {}", quoted_step(&item.step)))
-        .collect::<Vec<_>>();
-    if !unaccounted.is_empty() {
+    let mut unaccounted = PlanRepairRows::default();
+    for (id, item) in previous_steps.iter().filter(|(id, item)| {
+        item.status != StepStatus::Completed
+            && !retained.contains(item.step.as_str())
+            && !continued.contains(id.as_str())
+            && !dropped.contains(id.as_str())
+    }) {
+        unaccounted.push_lazy(|| serde_json::json!({"step_id": id, "step_preview": quoted_step(&item.step), "status": item.status}));
+    }
+    if !unaccounted.rows.is_empty() || unaccounted.omitted != 0 {
         return Err(format!(
-            "every unfinished step a plan revision removes must be carried forward or superseded; no changes were made. Unaccounted: {}. Add its step ID to `continues` on the step that carries its remaining obligations, or list it in `superseded` with the user-authorized reason.",
-            unaccounted.join("; ")
+            "every unfinished step a plan revision removes must be carried forward or superseded; no changes were made. Add each ID to `continues` on the step that carries its obligations, or list it in `superseded` with the user-authorized reason. Compare with the latest full_v1 plan receipt for omitted rows: {}",
+            serde_json::json!(unaccounted)
         ));
     }
     if records.is_empty() {
@@ -2280,44 +2790,47 @@ pub fn quoted_step(step: &str) -> String {
 }
 
 /// Explains a status update that would leave several steps `in_progress`.
-/// A bare rule statement sent callers into repeated rejected updates, so name
-/// each active step and show the single-call repair.
 fn in_progress_conflict(
-    active: &[(usize, String, String)],
+    plan: &UpdatePlanArgs,
+    lineage: &PlanLineage,
     activated: &HashSet<usize>,
     by_step_id: bool,
+    revision: &str,
 ) -> String {
-    let keep = active
-        .iter()
-        .map(|(index, _, _)| *index)
-        .find(|index| activated.contains(index))
-        .or_else(|| active.first().map(|(index, _, _)| *index));
-    let mut steps = Vec::with_capacity(active.len());
-    let mut repair = Vec::with_capacity(active.len());
-    for (index, id, step) in active {
-        let origin = if activated.contains(index) {
-            "set by this call"
-        } else {
-            "already in_progress"
-        };
-        steps.push(format!("index {index} {step} (step_id {id}, {origin})"));
-        let status = if Some(*index) == keep {
-            "in_progress"
-        } else if activated.contains(index) {
-            "pending"
-        } else {
-            "completed"
-        };
+    let active = || plan.plan.iter().enumerate()
+        .filter(|(_, item)| item.status == StepStatus::InProgress);
+    let keep = active().find(|(index, _)| activated.contains(index))
+        .or_else(|| active().next());
+    let mut repair = PlanRepairRows::default();
+    let mut push = |index: usize, item: &PlanItemArg, status: &str| repair.push_lazy(|| {
+        let id = lineage.step_id(&item.step);
         let address = if by_step_id {
-            format!("\"step_id\":\"{id}\"")
+            serde_json::json!({"step_id": id, "status": status})
         } else {
-            format!("\"index\":{index}")
+            serde_json::json!({"index": index, "status": status})
         };
-        repair.push(format!("{{{address},\"status\":\"{status}\"}}"));
+        serde_json::json!({
+            "index": index, "step_revision": lineage.step_revision(&id), "step_id": id,
+            "step_preview": quoted_step(&item.step), "set_by_this_call": activated.contains(&index),
+            "suggested_update": address,
+        })
+    });
+    // Show the proposed kept row and the previously active rows first.
+    if let Some((index, item)) = keep {
+        push(index, item, "in_progress");
+    }
+    for (index, item) in active().filter(|(index, _)| keep.is_none_or(|(kept, _)| *index != kept)
+        && !activated.contains(index))
+    {
+        push(index, item, "pending");
+    }
+    for (index, item) in active().filter(|(index, _)| keep.is_none_or(|(kept, _)| *index != kept)
+        && activated.contains(index))
+    {
+        push(index, item, "pending");
     }
     format!(
-        "update_plan permits at most one in_progress step at a time; no changes were made. In progress after this update: {}. In the same call, mark each other step completed if it is finished or pending to pause it, for example \"set\":[{}]",
-        steps.join("; "),
-        repair.join(",")
+        "update_plan permits at most one in_progress step at a time; no changes were made. In the corrected call, mark each other step completed only if finished or pending to pause it. Consult the latest full_v1 plan receipt and the submitted set for omitted rows. Repair rows at revision {revision}: {}",
+        serde_json::json!(repair)
     )
 }

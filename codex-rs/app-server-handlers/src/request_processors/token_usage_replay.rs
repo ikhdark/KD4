@@ -93,6 +93,15 @@ impl TokenUsageReplay {
         }
     }
 
+    fn prune_rolled_back_owners(&mut self, builder: &ThreadHistoryBuilder) {
+        let last = builder.active_turn_position();
+        self.snapshots.retain(|(owner, _)| {
+            owner.as_ref().is_some_and(|owner| {
+                owner.position.is_some_and(|position| last.is_some_and(|last| position <= last))
+            })
+        });
+    }
+
     pub(super) fn into_snapshot(self, turns: &[Turn]) -> Option<TokenUsageReplaySnapshot> {
         let (owner, info) = self.snapshots.into_iter().last()?;
         Some(TokenUsageReplaySnapshot {
@@ -115,6 +124,41 @@ impl TokenUsageTurnOwner {
     }
 }
 
+pub(super) fn snapshot_from_history(
+    rollout_items: &[RolloutItem],
+    active_turn: Option<&Turn>,
+) -> Option<TokenUsageReplaySnapshot> {
+    let mut replay = TokenUsageReplay::default();
+    let mut turns = codex_app_server_protocol_projection::build_turns_from_rollout_items_with_observer(
+        rollout_items.iter().filter(|item| is_persisted_rollout_item(item, ThreadHistoryMode::Legacy)),
+        codex_app_server_protocol_types::TurnItemsView::NotLoaded,
+        |builder, item, applied| {
+            if !applied {
+                replay.observe_rollout_item(builder, item);
+            } else if matches!(item, RolloutItem::EventMsg(EventMsg::ThreadRolledBack(_))) {
+                replay.prune_rolled_back_owners(builder);
+            }
+        },
+    );
+    if let Some(active) = active_turn {
+        turns.retain(|turn| turn.id != active.id);
+        // Only id/order are observable to token attribution.
+        turns.push(Turn {
+            id: active.id.clone(),
+            items: Vec::new(),
+            items_view: codex_app_server_protocol_types::TurnItemsView::NotLoaded,
+            error: None,
+            status: active.status.clone(),
+            started_at: None,
+            completed_at: None,
+            duration_ms: None,
+            timing: None,
+            surfaced_result: None,
+        });
+    }
+    replay.into_snapshot(&turns)
+}
+
 pub(super) fn build_turns_with_token_usage_replay(
     rollout_items: &[RolloutItem],
 ) -> (Vec<Turn>, TokenUsageReplay) {
@@ -128,13 +172,7 @@ pub(super) fn build_turns_with_token_usage_replay(
             if matches!(item, RolloutItem::EventMsg(EventMsg::ThreadRolledBack(_))) {
                 // A removed turn's position may be reused by a later turn.
                 // Prune before reuse, retaining only attributable survivors.
-                token_usage_replay.snapshots.retain(|(owner, _)| {
-                    owner.as_ref().is_some_and(|owner| {
-                        owner.position.is_some_and(|position| {
-                            builder.active_turn_position().is_some_and(|last| position <= last)
-                        })
-                    })
-                });
+                token_usage_replay.prune_rolled_back_owners(&builder);
             }
         }
     }

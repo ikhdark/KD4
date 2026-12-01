@@ -104,14 +104,30 @@ impl AmazonBedrockModelProvider {
         api_provider_info.to_api_provider(/*auth_mode*/ None)
     }
 
+    fn base_url_for_region(&self, region: &str) -> Result<String> {
+        match self.endpoint {
+            BedrockEndpoint::Mantle => mantle::base_url(region),
+            BedrockEndpoint::Runtime => Ok(runtime::base_url(region)),
+        }
+    }
+
     async fn runtime_base_url(&self) -> Result<Option<String>> {
         let managed_auth = self.managed_auth();
         let method = self.resolve_auth_method(managed_auth.as_ref()).await?;
-        let base_url = match self.endpoint {
-            BedrockEndpoint::Mantle => mantle::base_url(method.region())?,
-            BedrockEndpoint::Runtime => runtime::base_url(method.region()),
-        };
-        Ok(Some(base_url))
+        self.base_url_for_region(method.region()).map(Some)
+    }
+
+    async fn api_setup(
+        &self,
+        managed_auth: Option<&BedrockApiKeyAuth>,
+    ) -> Result<(Provider, SharedAuthProvider)> {
+        let method = self.resolve_auth_method(managed_auth).await?;
+        let mut info = self.info.clone();
+        info.base_url = Some(self.base_url_for_region(method.region())?);
+        Ok((
+            info.to_api_provider(None)?,
+            method.into_provider(self.endpoint),
+        ))
     }
 
     async fn api_auth(&self) -> Result<SharedAuthProvider> {
@@ -224,22 +240,26 @@ impl ModelProvider for AmazonBedrockModelProvider {
         Box::pin(AmazonBedrockModelProvider::api_auth(self))
     }
 
+    fn resolve_unscoped_client_setup(
+        &self,
+    ) -> ModelProviderFuture<'_, Result<(Provider, SharedAuthProvider)>> {
+        Box::pin(async move {
+            let managed_auth = self.managed_auth();
+            self.api_setup(managed_auth.as_ref()).await
+        })
+    }
+
     fn resolve_client_setup(
         &self,
         _scope: ProviderAuthScope,
     ) -> ModelProviderFuture<'_, Result<ResolvedModelProviderClientSetup>> {
         Box::pin(async move {
             let managed_auth = self.managed_auth();
-            let method = self.resolve_auth_method(managed_auth.as_ref()).await?;
-            let mut info = self.info.clone();
-            info.base_url = Some(match self.endpoint {
-                BedrockEndpoint::Mantle => mantle::base_url(method.region())?,
-                BedrockEndpoint::Runtime => runtime::base_url(method.region()),
-            });
+            let (api_provider, auth) = self.api_setup(managed_auth.as_ref()).await?;
             Ok(ResolvedModelProviderClientSetup {
                 auth: managed_auth.map(CodexAuth::BedrockApiKey),
-                api_provider: info.to_api_provider(None)?,
-                resolved_auth: ResolvedProviderAuth::new(method.into_provider(self.endpoint)),
+                api_provider,
+                resolved_auth: ResolvedProviderAuth::new(auth),
             })
         })
     }

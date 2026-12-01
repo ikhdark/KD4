@@ -4,14 +4,19 @@ use codex_conversation::context::PromptProvenanceSidecar;
 use codex_conversation::stable_context::StableContextManifest;
 use codex_conversation::tool_history::ToolHistorySubstitution;
 pub use codex_api::ResponseEvent;
+use codex_api::TextControls;
 use codex_api::response_event_channel::ResponseEventReceiver;
+use codex_protocol::config_types::Verbosity;
 use codex_protocol::error::Result;
+use codex_protocol::items::project_hook_prompt_messages_for_model;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_turn_timing::TurnTimingState;
 use futures::Stream;
 use serde_json::Value;
+use sha2::Digest;
+use sha2::Sha256;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -167,7 +172,7 @@ pub struct Prompt {
     pub base_instructions: Arc<str>,
 
     /// Optional the output schema for the model's response.
-    pub output_schema: Option<Value>,
+    pub output_schema: Option<Arc<RequestOutputSchema>>,
 
     /// Whether the Responses API should strictly validate `output_schema`.
     pub output_schema_strict: bool,
@@ -206,14 +211,40 @@ impl Default for Prompt {
 }
 
 impl Prompt {
+    pub fn set_output_schema(&mut self, schema: Option<Value>) {
+        self.output_schema = schema.map(|schema| {
+            Arc::new(RequestOutputSchema::new(schema, self.output_schema_strict))
+        });
+    }
+
+    fn output_schema_representation(&self) -> Option<&OutputSchemaRepresentation> {
+        self.output_schema
+            .as_deref()
+            .map(|schema| schema.representation(self.output_schema_strict))
+    }
+
+    pub(crate) fn request_output_schema_identity(&self) -> serde_json::Result<Option<[u8; 32]>> {
+        self.output_schema_representation()
+            .map(OutputSchemaRepresentation::identity)
+            .transpose()
+    }
+
+    pub(crate) fn request_text_controls(&self, verbosity: Option<Verbosity>) -> Option<TextControls> {
+        let verbosity = verbosity.map(Into::into);
+        let format = self
+            .output_schema_representation()
+            .and_then(|schema| schema.text.format.clone());
+        (verbosity.is_some() || format.is_some()).then_some(TextControls { verbosity, format })
+    }
+
     /// One content-based recipe for admission and calibration. Images use the
     /// shared modality estimator, never the size of their wire base64 strings.
     pub fn budget_tokens_for_input(&self, input: &[ResponseItem]) -> i64 {
+        let schema_tokens = self
+            .output_schema_representation()
+            .map_or(0, OutputSchemaRepresentation::tokens);
         self.budget_tokens_without_output_schema(input)
-            .saturating_add(output_schema_tokens(
-                self.output_schema.as_ref(),
-                self.output_schema_strict,
-            ))
+            .saturating_add(schema_tokens)
     }
 
     fn budget_tokens_without_output_schema(&self, input: &[ResponseItem]) -> i64 {
@@ -265,11 +296,19 @@ impl Prompt {
         input_start: usize,
     ) -> PromptCalibrationBasis {
         let input_start = input_start.min(input.len());
-        let output_schema_wire =
-            serialize_output_schema(self.output_schema.as_ref(), self.output_schema_strict).ok();
+        let schema = self.output_schema_representation();
+        let output_schema_wire = match schema {
+            None => CalibrationSchemaWire::Absent,
+            Some(schema) => schema
+                .wire
+                .as_ref()
+                .map_or(CalibrationSchemaWire::Unknown, |wire| {
+                    CalibrationSchemaWire::Present(Arc::clone(&wire.bytes))
+                }),
+        };
         let local_tokens = self
             .budget_tokens_without_output_schema(&input[input_start..])
-            .saturating_add(schema_wire_tokens(output_schema_wire.as_deref()));
+            .saturating_add(schema.map_or(0, OutputSchemaRepresentation::tokens));
         PromptCalibrationBasis {
             local_tokens,
             input,
@@ -322,9 +361,9 @@ impl Prompt {
         }
         // Work only on the selected, complete request. Never persist references
         // based on a previous prompt: retirement/fallback may remove its owner.
-        let mut input = repeated_bodies::deduplicate(source);
-        if use_lite && has_image_details(&input) {
-            strip_image_details(Arc::make_mut(&mut input));
+        let mut input = project_hook_prompt_messages_for_model(repeated_bodies::deduplicate(source));
+        if use_lite {
+            strip_lite_image_details(&mut input);
         }
         let mut cached = self.formatted_inputs.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -398,22 +437,105 @@ impl Prompt {
     }
 }
 
-/// Final response format is prompt input, unlike internal tool output metadata.
-pub fn output_schema_tokens(schema: Option<&Value>, strict: bool) -> i64 {
-    schema_wire_tokens(serialize_output_schema(schema, strict).ok().as_deref())
+/// Immutable provider format shared by prompt admission, calibration and dispatch.
+#[derive(Debug)]
+pub struct RequestOutputSchema {
+    strict: bool,
+    original: OutputSchemaRepresentation,
+    alternative_strictness: OnceLock<OutputSchemaRepresentation>,
 }
 
-fn serialize_output_schema(schema: Option<&Value>, strict: bool) -> serde_json::Result<Vec<u8>> {
-    match codex_api::create_text_param_for_request(None, &schema.cloned(), strict) {
-        Some(text) => serde_json::to_vec(&text),
-        None => Ok(Vec::new()),
+impl RequestOutputSchema {
+    pub fn new(schema: Value, strict: bool) -> Self {
+        let text = codex_api::create_text_param_for_request(None, &Some(schema), strict)
+            .expect("an output schema always produces text controls");
+        Self {
+            strict,
+            original: OutputSchemaRepresentation::new(text),
+            alternative_strictness: OnceLock::new(),
+        }
+    }
+
+    /// Final response format is prompt input, unlike internal tool output metadata.
+    pub fn tokens(&self) -> i64 {
+        self.original.tokens()
+    }
+
+    fn representation(&self, strict: bool) -> &OutputSchemaRepresentation {
+        if strict == self.strict {
+            &self.original
+        } else {
+            // Prompt strictness is independently configurable. Reuse its
+            // alternate form without recanonicalizing an unchanged schema.
+            self.alternative_strictness.get_or_init(|| {
+                let mut text = self.original.text.clone();
+                if let Some(format) = &mut text.format {
+                    format.strict = strict;
+                }
+                OutputSchemaRepresentation::new(text)
+            })
+        }
     }
 }
 
-fn schema_wire_tokens(wire: Option<&[u8]>) -> i64 {
-    wire.map_or(0, |bytes| {
-        i64::try_from(bytes.len().div_ceil(4)).unwrap_or(i64::MAX)
-    })
+#[derive(Debug)]
+struct OutputSchemaRepresentation {
+    text: TextControls,
+    wire: Option<MeasuredOutputSchemaWire>,
+}
+
+#[derive(Debug)]
+struct MeasuredOutputSchemaWire {
+    bytes: Arc<[u8]>,
+    digest: [u8; 32],
+    tokens: i64,
+}
+
+impl OutputSchemaRepresentation {
+    fn new(text: TextControls) -> Self {
+        let wire = serde_json::to_vec(&text).ok().map(|bytes| MeasuredOutputSchemaWire {
+            digest: Sha256::digest(&bytes).into(),
+            tokens: i64::try_from(bytes.len().div_ceil(4)).unwrap_or(i64::MAX),
+            bytes: bytes.into(),
+        });
+        Self { text, wire }
+    }
+
+    fn tokens(&self) -> i64 {
+        self.wire.as_ref().map_or(0, |wire| wire.tokens)
+    }
+
+    fn identity(&self) -> serde_json::Result<[u8; 32]> {
+        match &self.wire {
+            Some(wire) => Ok(wire.digest),
+            // Keep calibration fail-open but retain the dispatch error path.
+            None => serde_json::to_vec(&self.text).map(|bytes| Sha256::digest(bytes).into()),
+        }
+    }
+}
+
+/// Final response format is prompt input, unlike internal tool output metadata.
+pub fn output_schema_tokens(schema: Option<&Value>, strict: bool) -> i64 {
+    schema.map_or(0, |schema| RequestOutputSchema::new(schema.clone(), strict).tokens())
+}
+
+#[derive(Clone, Debug)]
+enum CalibrationSchemaWire {
+    Absent,
+    Unknown,
+    Present(Arc<[u8]>),
+}
+
+impl CalibrationSchemaWire {
+    fn matches(&self, previous: &Self) -> bool {
+        match (self, previous) {
+            (Self::Absent, Self::Absent) => true,
+            (Self::Present(current), Self::Present(previous)) => {
+                Arc::ptr_eq(current, previous) || current == previous
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -423,31 +545,42 @@ pub struct PromptCalibrationBasis {
     input_start: usize,
     tools: [u8; 32],
     base_instructions: Arc<str>,
-    output_schema_wire: Option<Vec<u8>>,
+    output_schema_wire: CalibrationSchemaWire,
     strict: bool,
 }
 
 impl PromptCalibrationBasis {
     pub fn extends(&self, previous: &Self) -> bool {
+        let observe = std::env::var_os("CODEX_KDR_COMPACTION_BUDGET_OBSERVE").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+        let tools_match = self.tools == previous.tools;
+        let instructions_match = (observe || tools_match)
+            && self.base_instructions == previous.base_instructions;
         // Equivalent schema syntax uses one basis, but a changed output
         // property order is provider-visible. Unknown wire state cannot match.
-        let schema_matches = self.output_schema_wire.is_some()
-            && self.output_schema_wire == previous.output_schema_wire;
-        if std::env::var_os("CODEX_KDR_COMPACTION_BUDGET_OBSERVE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        let schema_matches = (observe || (tools_match && instructions_match))
+            && self.output_schema_wire.matches(&previous.output_schema_wire);
+        let strict_matches = self.strict == previous.strict;
+        let settings_match = tools_match && instructions_match && schema_matches && strict_matches;
+        let prefix_matches = (observe || settings_match)
+            && self.input[self.input_start..].starts_with(&previous.input[previous.input_start..]);
+        if observe {
             eprintln!("kdr_compaction_budget {}", serde_json::json!({
-                "phase": "calibration_extension", "tools": self.tools == previous.tools,
-                "instructions": self.base_instructions == previous.base_instructions,
-                "schema": schema_matches, "strict": self.strict == previous.strict,
-                "prefix": self.input[self.input_start..].starts_with(&previous.input[previous.input_start..]),
+                "phase": "calibration_extension", "tools": tools_match,
+                "instructions": instructions_match,
+                "schema": schema_matches, "strict": strict_matches,
+                "prefix": prefix_matches,
                 "input_items": self.input.len() - self.input_start,
                 "previous_items": previous.input.len() - previous.input_start,
             }));
         }
-        self.tools == previous.tools
-            && self.base_instructions == previous.base_instructions
-            && schema_matches
-            && self.strict == previous.strict
-            && self.input[self.input_start..].starts_with(&previous.input[previous.input_start..])
+        settings_match && prefix_matches
+    }
+}
+
+pub(crate) fn strip_lite_image_details(input: &mut Arc<[ResponseItem]>) {
+    if has_image_details(input) {
+        strip_image_details(Arc::make_mut(input));
     }
 }
 
@@ -480,7 +613,7 @@ fn has_image_details(items: &[ResponseItem]) -> bool {
     })
 }
 
-fn strip_image_details(items: &mut [ResponseItem]) {
+pub(crate) fn strip_image_details(items: &mut [ResponseItem]) {
     for item in items {
         match item {
             ResponseItem::Message { content, .. } => {

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::ThreadId;
 use crate::dynamic_tools::DynamicToolCallRequest;
 use crate::items::AgentMessageContent;
@@ -426,7 +428,7 @@ impl ImageGenerationItem {
             call_id: self.id.clone(),
             status: self.status.clone(),
             revised_prompt: self.revised_prompt.clone(),
-            result: self.result.clone(),
+            result: self.result.clone().map(Arc::new),
             error: self.error.clone(),
             saved_path: self.saved_path.clone(),
         })

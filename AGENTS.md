@@ -25,9 +25,16 @@ the cause in its owner, and verify the affected path.
 
 ## Work through the complete request
 
-- Unless explicitly read-only, reproduce, fix and verify every confirmed
-  defect and affected valid behavior within the request, applicable owner
-  contracts and reliable verification, including older, secondary and
+- Own implementation decisions and proceed without asking for routine approval
+  on authorized work. Build for correctness first and pursue demonstrable
+  improvements in reliability, performance, usability, and maintainability.
+  Solve the complete in-scope problem: fix the cause at its owner, cover
+  affected paths, and verify the result rather than stopping at diagnosis or
+  a partial fix.
+- A request solely to find, list, or review findings authorizes reporting, not
+  edits. When implementation is authorized, reproduce, fix and verify every
+  confirmed defect and affected valid behavior within the request, applicable
+  owner contracts and reliable verification, including older, secondary and
   same-cause sites during proposal work. Prioritize blockers, regressions and
   unreliable verification without dropping requirements. For each required
   failure mode, obtain a repair or demonstrate no defect or non-applicability.

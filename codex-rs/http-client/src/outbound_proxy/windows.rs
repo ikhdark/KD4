@@ -1,21 +1,27 @@
 //! Windows system proxy resolution through WinHTTP.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::time::Duration;
 
-use super::ParsedProxyListDecision;
 use super::OutboundProxyRoute;
+use super::ParsedProxyListDecision;
 use super::RequestOrigin;
 use super::RouteFailureClass;
 use super::SystemProxyDecision;
 use super::no_proxy_matches_origin;
-use super::proxy_list_tokens;
-use super::parse_proxy_token;
 use super::parse_static_proxy_list;
+use super::validate_native_proxy_url;
 use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+use windows_sys::Win32::Foundation::ERROR_IO_PENDING;
+use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::Foundation::FALSE;
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Foundation::GlobalFree;
@@ -24,6 +30,7 @@ use windows_sys::Win32::Networking::WinHttp::ERROR_WINHTTP_AUTODETECTION_FAILED;
 use windows_sys::Win32::Networking::WinHttp::ERROR_WINHTTP_BAD_AUTO_PROXY_SCRIPT;
 use windows_sys::Win32::Networking::WinHttp::ERROR_WINHTTP_INVALID_URL;
 use windows_sys::Win32::Networking::WinHttp::ERROR_WINHTTP_LOGIN_FAILURE;
+use windows_sys::Win32::Networking::WinHttp::ERROR_WINHTTP_OPERATION_CANCELLED;
 use windows_sys::Win32::Networking::WinHttp::ERROR_WINHTTP_SCRIPT_EXECUTION_ERROR;
 use windows_sys::Win32::Networking::WinHttp::ERROR_WINHTTP_SECURE_CERT_CN_INVALID;
 use windows_sys::Win32::Networking::WinHttp::ERROR_WINHTTP_SECURE_CERT_DATE_INVALID;
@@ -38,25 +45,49 @@ use windows_sys::Win32::Networking::WinHttp::ERROR_WINHTTP_TIMEOUT;
 use windows_sys::Win32::Networking::WinHttp::ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT;
 use windows_sys::Win32::Networking::WinHttp::ERROR_WINHTTP_UNHANDLED_SCRIPT_TYPE;
 use windows_sys::Win32::Networking::WinHttp::ERROR_WINHTTP_UNRECOGNIZED_SCHEME;
-use windows_sys::Win32::Networking::WinHttp::WINHTTP_ACCESS_TYPE_NAMED_PROXY;
 use windows_sys::Win32::Networking::WinHttp::WINHTTP_ACCESS_TYPE_NO_PROXY;
+use windows_sys::Win32::Networking::WinHttp::WINHTTP_ASYNC_RESULT;
 use windows_sys::Win32::Networking::WinHttp::WINHTTP_AUTO_DETECT_TYPE_DHCP;
 use windows_sys::Win32::Networking::WinHttp::WINHTTP_AUTO_DETECT_TYPE_DNS_A;
 use windows_sys::Win32::Networking::WinHttp::WINHTTP_AUTOPROXY_AUTO_DETECT;
 use windows_sys::Win32::Networking::WinHttp::WINHTTP_AUTOPROXY_CONFIG_URL;
 use windows_sys::Win32::Networking::WinHttp::WINHTTP_AUTOPROXY_OPTIONS;
+use windows_sys::Win32::Networking::WinHttp::WINHTTP_CALLBACK_FLAG_GETPROXYFORURL_COMPLETE;
+use windows_sys::Win32::Networking::WinHttp::WINHTTP_CALLBACK_FLAG_REQUEST_ERROR;
+use windows_sys::Win32::Networking::WinHttp::WINHTTP_CALLBACK_STATUS_GETPROXYFORURL_COMPLETE;
+use windows_sys::Win32::Networking::WinHttp::WINHTTP_CALLBACK_STATUS_REQUEST_ERROR;
 use windows_sys::Win32::Networking::WinHttp::WINHTTP_CURRENT_USER_IE_PROXY_CONFIG;
-use windows_sys::Win32::Networking::WinHttp::WINHTTP_PROXY_INFO;
+use windows_sys::Win32::Networking::WinHttp::WINHTTP_FLAG_ASYNC;
+use windows_sys::Win32::Networking::WinHttp::WINHTTP_INTERNET_SCHEME_HTTP;
+use windows_sys::Win32::Networking::WinHttp::WINHTTP_INTERNET_SCHEME_HTTPS;
+use windows_sys::Win32::Networking::WinHttp::WINHTTP_PROXY_RESULT;
 use windows_sys::Win32::Networking::WinHttp::WinHttpCloseHandle;
+use windows_sys::Win32::Networking::WinHttp::WinHttpCreateProxyResolver;
+use windows_sys::Win32::Networking::WinHttp::WinHttpFreeProxyResult;
 use windows_sys::Win32::Networking::WinHttp::WinHttpGetIEProxyConfigForCurrentUser;
-use windows_sys::Win32::Networking::WinHttp::WinHttpGetProxyForUrl;
+use windows_sys::Win32::Networking::WinHttp::WinHttpGetProxyForUrlEx;
+use windows_sys::Win32::Networking::WinHttp::WinHttpGetProxyResult;
 use windows_sys::Win32::Networking::WinHttp::WinHttpOpen;
+use windows_sys::Win32::Networking::WinHttp::WinHttpSetStatusCallback;
 use windows_sys::core::PWSTR;
 
-static WINHTTP_SESSION: LazyLock<Mutex<Option<Arc<WinHttpSession>>>> =
+static WINHTTP_SESSION: LazyLock<Mutex<Option<Arc<WinHttpHandle>>>> =
     LazyLock::new(|| Mutex::new(None));
 
-pub(super) fn resolve(request_url: &str, origin: &RequestOrigin) -> SystemProxyDecision {
+type ProxyCompletion = Result<(), u32>;
+static PROXY_COMPLETIONS: LazyLock<Mutex<HashMap<usize, mpsc::SyncSender<ProxyCompletion>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static NEXT_PROXY_CONTEXT: AtomicUsize = AtomicUsize::new(1);
+const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+pub(super) fn resolve(
+    request_url: &str,
+    origin: &RequestOrigin,
+    is_cancelled: &dyn Fn() -> bool,
+) -> SystemProxyDecision {
+    if is_cancelled() {
+        return cancelled_decision();
+    }
     let ie_config = match current_user_ie_proxy_config() {
         Ok(config) => config,
         Err(failure) => {
@@ -68,14 +99,17 @@ pub(super) fn resolve(request_url: &str, origin: &RequestOrigin) -> SystemProxyD
     // a generic discovery failure must not erase a PAC TLS/timeout diagnostic.
     let mut failure = RouteFailureClass::ProxyResolutionUnavailable;
     if let Some(pac_url) = ie_config.auto_config_url.as_deref() {
-        match resolve_with_pac_url(request_url, origin, pac_url) {
+        match resolve_with_pac_url(request_url, pac_url, is_cancelled) {
             SystemProxyDecision::Unavailable { failure: reason } => failure = reason,
             decision => return decision,
         }
     }
 
+    if is_cancelled() {
+        return cancelled_decision();
+    }
     if ie_config.auto_detect {
-        match resolve_with_auto_detect(request_url, origin) {
+        match resolve_with_auto_detect(request_url, is_cancelled) {
             SystemProxyDecision::Unavailable { failure: reason } => {
                 if failure == RouteFailureClass::ProxyResolutionUnavailable {
                     failure = reason;
@@ -83,6 +117,10 @@ pub(super) fn resolve(request_url: &str, origin: &RequestOrigin) -> SystemProxyD
             }
             decision => return decision,
         }
+    }
+
+    if is_cancelled() {
+        return cancelled_decision();
     }
 
     if let Some(proxy) = ie_config.static_proxy.as_deref() {
@@ -110,10 +148,14 @@ pub(super) fn resolve(request_url: &str, origin: &RequestOrigin) -> SystemProxyD
     }
 }
 
+fn cancelled_decision() -> SystemProxyDecision {
+    SystemProxyDecision::Unavailable { failure: RouteFailureClass::ConnectTimeout }
+}
+
 fn resolve_with_pac_url(
     request_url: &str,
-    origin: &RequestOrigin,
     pac_url: &str,
+    is_cancelled: &dyn Fn() -> bool,
 ) -> SystemProxyDecision {
     let pac_url = wide_null(pac_url);
     let options = WINHTTP_AUTOPROXY_OPTIONS {
@@ -124,10 +166,13 @@ fn resolve_with_pac_url(
         dwReserved: 0,
         fAutoLogonIfChallenged: TRUE,
     };
-    resolve_with_winhttp_options(request_url, origin, options)
+    resolve_with_winhttp_options(request_url, options, is_cancelled)
 }
 
-fn resolve_with_auto_detect(request_url: &str, origin: &RequestOrigin) -> SystemProxyDecision {
+fn resolve_with_auto_detect(
+    request_url: &str,
+    is_cancelled: &dyn Fn() -> bool,
+) -> SystemProxyDecision {
     let options = WINHTTP_AUTOPROXY_OPTIONS {
         dwFlags: WINHTTP_AUTOPROXY_AUTO_DETECT,
         dwAutoDetectFlags: WINHTTP_AUTO_DETECT_TYPE_DHCP | WINHTTP_AUTO_DETECT_TYPE_DNS_A,
@@ -136,49 +181,125 @@ fn resolve_with_auto_detect(request_url: &str, origin: &RequestOrigin) -> System
         dwReserved: 0,
         fAutoLogonIfChallenged: FALSE,
     };
-    resolve_with_winhttp_options(request_url, origin, options)
+    resolve_with_winhttp_options(request_url, options, is_cancelled)
 }
 
 fn resolve_with_winhttp_options(
     request_url: &str,
-    origin: &RequestOrigin,
     mut options: WINHTTP_AUTOPROXY_OPTIONS,
+    is_cancelled: &dyn Fn() -> bool,
 ) -> SystemProxyDecision {
     let request_url = wide_null(request_url);
-    let mut proxy_info = WINHTTP_PROXY_INFO {
-        dwAccessType: WINHTTP_ACCESS_TYPE_NO_PROXY,
-        lpszProxy: ptr::null_mut(),
-        lpszProxyBypass: ptr::null_mut(),
-    };
     let result = with_shared_winhttp_session(|session| {
         resolve_with_auto_logon_fallback(options.fAutoLogonIfChallenged != FALSE, |auto_logon| {
             options.fAutoLogonIfChallenged = if auto_logon { TRUE } else { FALSE };
-            // SAFETY: the session stays owned for this call, request_url is a live
-            // NUL-terminated UTF-16 buffer, and both output structures are writable.
-            // Any PAC URL referenced by options stays alive in the synchronous caller.
-            let ok = unsafe {
-                WinHttpGetProxyForUrl(
-                    session.raw_handle(),
-                    request_url.as_ptr(),
-                    &mut options,
-                    &mut proxy_info,
-                )
-            };
-            if ok == FALSE {
-                Err(last_error())
-            } else {
-                Ok(())
-            }
+            winhttp_proxy_result(session, &request_url, &options, is_cancelled)
         })
     });
-    if let Err(error) = result {
-        return SystemProxyDecision::Unavailable {
-            failure: classify_winhttp_error(error),
-        };
+    match result {
+        Ok(result) => result.decision(),
+        Err(error) => SystemProxyDecision::Unavailable { failure: classify_winhttp_error(error) },
+    }
+}
+
+fn winhttp_proxy_result(
+    session: &WinHttpHandle,
+    request_url: &[u16],
+    options: &WINHTTP_AUTOPROXY_OPTIONS,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<ProxyResult, u32> {
+    if is_cancelled() {
+        return Err(ERROR_WINHTTP_OPERATION_CANCELLED);
+    }
+    let resolver = session.create_resolver()?;
+    let (registration, receiver) = ProxyCallbackRegistration::new();
+    if is_cancelled() {
+        return Err(ERROR_WINHTTP_OPERATION_CANCELLED);
+    }
+    // SAFETY: the resolver and both terminated input strings remain valid for this
+    // operation. The callback token indexes Rust-owned storage; it is not a pointer.
+    let status = unsafe {
+        WinHttpGetProxyForUrlEx(resolver.raw_handle(), request_url.as_ptr(), options, registration.0)
+    };
+    match status {
+        ERROR_IO_PENDING => loop {
+            if is_cancelled() {
+                // Dropping this operation's resolver handle cancels it without
+                // closing the shared WinHTTP session or affecting another URL.
+                return Err(ERROR_WINHTTP_OPERATION_CANCELLED);
+            }
+            match receiver.recv_timeout(CANCELLATION_POLL_INTERVAL) {
+                Ok(result) => {
+                    result?;
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(ERROR_WINHTTP_OPERATION_CANCELLED),
+            }
+        },
+        ERROR_SUCCESS => {}
+        error => return Err(error),
+    }
+    if is_cancelled() {
+        return Err(ERROR_WINHTTP_OPERATION_CANCELLED);
     }
 
-    let proxy_info = ProxyInfo::from_raw(proxy_info);
-    proxy_info_decision(&proxy_info, origin)
+    let mut raw = WINHTTP_PROXY_RESULT::default();
+    // SAFETY: WinHTTP signalled completion and the resolver and result out-pointer are valid.
+    let status = unsafe { WinHttpGetProxyResult(resolver.raw_handle(), &mut raw) };
+    if status != ERROR_SUCCESS {
+        return Err(status);
+    }
+    Ok(ProxyResult(raw))
+}
+
+struct ProxyCallbackRegistration(usize);
+
+impl ProxyCallbackRegistration {
+    fn new() -> (Self, mpsc::Receiver<ProxyCompletion>) {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let mut completions = PROXY_COMPLETIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Zero is WinHTTP's no-context value. Never reuse a token, as WinHTTP
+        // can deliver a final notification after close has returned.
+        let id = NEXT_PROXY_CONTEXT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .expect("WinHTTP proxy callback tokens exhausted");
+        completions.insert(id, sender);
+        (Self(id), receiver)
+    }
+}
+
+impl Drop for ProxyCallbackRegistration {
+    fn drop(&mut self) {
+        PROXY_COMPLETIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.0);
+    }
+}
+
+unsafe extern "system" fn proxy_status_callback(
+    _handle: *mut c_void,
+    context: usize,
+    status: u32,
+    info: *mut c_void,
+    info_len: u32,
+) {
+    let result = match status {
+        WINHTTP_CALLBACK_STATUS_GETPROXYFORURL_COMPLETE => Ok(()),
+        WINHTTP_CALLBACK_STATUS_REQUEST_ERROR => {
+            if info.is_null() || (info_len as usize) < std::mem::size_of::<WINHTTP_ASYNC_RESULT>() {
+                return;
+            }
+            // SAFETY: WinHTTP supplies a WINHTTP_ASYNC_RESULT for REQUEST_ERROR
+            // and keeps its buffer readable during this callback.
+            Err(unsafe { info.cast::<WINHTTP_ASYNC_RESULT>().read_unaligned().dwError })
+        }
+        _ => return,
+    };
+    let completions = PROXY_COMPLETIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(sender) = completions.get(&context) {
+        // A callback may race cancellation. No borrowed memory or resolver handle
+        // is used after the callback returns, and a full channel must never block.
+        let _ = sender.try_send(result);
+    }
 }
 
 fn resolve_with_auto_logon_fallback<T>(
@@ -194,48 +315,74 @@ fn resolve_with_auto_logon_fallback<T>(
     }
 }
 
-fn proxy_info_decision(proxy_info: &ProxyInfo, origin: &RequestOrigin) -> SystemProxyDecision {
-    if proxy_info.access_type == WINHTTP_ACCESS_TYPE_NO_PROXY {
-        return SystemProxyDecision::Direct;
-    }
-    if proxy_info.access_type != WINHTTP_ACCESS_TYPE_NAMED_PROXY {
-        return SystemProxyDecision::Unavailable {
-            failure: RouteFailureClass::ProxyResolutionUnavailable,
-        };
-    }
-    if proxy_info
-        .proxy_bypass
-        .as_deref()
-        .is_some_and(|bypass| proxy_bypass_matches_origin(bypass, origin))
-    {
-        return SystemProxyDecision::Direct;
-    }
-    let Some(proxy) = proxy_info.proxy.as_deref() else {
-        return SystemProxyDecision::Unavailable {
-            failure: RouteFailureClass::ProxyResolutionUnavailable,
-        };
-    };
-    proxy_list_decision(proxy, origin)
-}
+struct ProxyResult(WINHTTP_PROXY_RESULT);
 
-fn proxy_list_decision(proxy_list: &str, origin: &RequestOrigin) -> SystemProxyDecision {
-    let mut routes = Vec::new();
-    let mut saw_unsupported = false;
-    for token in proxy_list_tokens(proxy_list) {
-        match parse_proxy_token(token, &origin.scheme) {
-            ParsedProxyListDecision::Direct => routes.push(OutboundProxyRoute::Direct),
-            ParsedProxyListDecision::Proxy(url) => routes.push(OutboundProxyRoute::Proxy { url, no_proxy: None }),
-            ParsedProxyListDecision::UnsupportedScheme => saw_unsupported = true,
-            ParsedProxyListDecision::Unavailable => {},
+impl ProxyResult {
+    fn decision(&self) -> SystemProxyDecision {
+        if self.0.cEntries == 0 || self.0.pEntries.is_null() {
+            return proxy_list_result_decision(ParsedProxyListDecision::Unavailable);
+        }
+        // SAFETY: a successful WinHttpGetProxyResult owns this many entries
+        // until WinHttpFreeProxyResult is called in Drop.
+        let entries = unsafe {
+            std::slice::from_raw_parts(self.0.pEntries, self.0.cEntries as usize)
+        };
+        let mut routes = Vec::new();
+        let mut saw_unsupported = false;
+        for entry in entries {
+            if entry.fProxy == FALSE {
+                // Both an exception (fBypass) and a DIRECT PAC candidate mean
+                // direct routing; preserve their order relative to proxies.
+                routes.push(OutboundProxyRoute::Direct);
+                continue;
+            }
+            let scheme = match entry.ProxyScheme {
+                WINHTTP_INTERNET_SCHEME_HTTP => "http",
+                WINHTTP_INTERNET_SCHEME_HTTPS => "https",
+                _ => {
+                    saw_unsupported = true;
+                    continue;
+                }
+            };
+            if entry.pwszProxy.is_null() {
+                continue;
+            }
+            // SAFETY: the entry's terminated string belongs to the live result.
+            let host = unsafe { wide_ptr_to_string(entry.pwszProxy) };
+            if host.is_empty() {
+                continue;
+            }
+            let host = if host.contains(':') && !host.starts_with('[') {
+                format!("[{host}]")
+            } else {
+                host
+            };
+            let url = if entry.ProxyPort != 0 {
+                format!("{scheme}://{host}:{}", entry.ProxyPort)
+            } else {
+                format!("{scheme}://{host}")
+            };
+            if validate_native_proxy_url(&url).is_ok() {
+                routes.push(OutboundProxyRoute::Proxy { url, no_proxy: None });
+            }
+        }
+        match routes.as_slice() {
+            [] => proxy_list_result_decision(if saw_unsupported {
+                ParsedProxyListDecision::UnsupportedScheme
+            } else {
+                ParsedProxyListDecision::Unavailable
+            }),
+            [OutboundProxyRoute::Direct] => SystemProxyDecision::Direct,
+            [OutboundProxyRoute::Proxy { url, .. }] => SystemProxyDecision::Proxy { url: url.clone() },
+            _ => SystemProxyDecision::Fallback { routes },
         }
     }
-    match routes.as_slice() {
-        [] => proxy_list_result_decision(if saw_unsupported {
-            ParsedProxyListDecision::UnsupportedScheme
-        } else { ParsedProxyListDecision::Unavailable }),
-        [OutboundProxyRoute::Direct] => SystemProxyDecision::Direct,
-        [OutboundProxyRoute::Proxy { url, .. }] => SystemProxyDecision::Proxy { url: url.clone() },
-        _ => SystemProxyDecision::Fallback { routes },
+}
+
+impl Drop for ProxyResult {
+    fn drop(&mut self) {
+        // SAFETY: this owner exists only after a successful WinHttpGetProxyResult.
+        unsafe { WinHttpFreeProxyResult(&mut self.0) };
     }
 }
 
@@ -294,22 +441,6 @@ struct IeProxyConfig {
     proxy_bypass: Option<String>,
 }
 
-struct ProxyInfo {
-    access_type: u32,
-    proxy: Option<String>,
-    proxy_bypass: Option<String>,
-}
-
-impl ProxyInfo {
-    fn from_raw(raw: WINHTTP_PROXY_INFO) -> Self {
-        Self {
-            access_type: raw.dwAccessType,
-            proxy: GlobalWideString::from_raw(raw.lpszProxy).into_string(),
-            proxy_bypass: GlobalWideString::from_raw(raw.lpszProxyBypass).into_string(),
-        }
-    }
-}
-
 struct GlobalWideString(PWSTR);
 
 impl GlobalWideString {
@@ -344,10 +475,10 @@ impl Drop for GlobalWideString {
     }
 }
 
-struct WinHttpSession(usize);
+struct WinHttpHandle(usize);
 
-impl WinHttpSession {
-    fn open() -> Result<Self, u32> {
+impl WinHttpHandle {
+    fn open_session() -> Result<Self, u32> {
         let agent = wide_null("Codex");
         // SAFETY: agent is a live NUL-terminated UTF-16 buffer; null proxy
         // parameters are valid for WINHTTP_ACCESS_TYPE_NO_PROXY.
@@ -357,14 +488,38 @@ impl WinHttpSession {
                 WINHTTP_ACCESS_TYPE_NO_PROXY,
                 ptr::null(),
                 ptr::null(),
-                0,
+                WINHTTP_FLAG_ASYNC,
             )
         };
         if handle.is_null() {
-            Err(last_error())
-        } else {
-            Ok(Self(handle as usize))
+            return Err(last_error());
         }
+        let session = Self(handle as usize);
+        // SAFETY: the newly opened session is live. Resolver handles inherit
+        // the process-lifetime callback and each passes its own opaque ID.
+        let previous = unsafe {
+            WinHttpSetStatusCallback(
+                session.raw_handle(),
+                Some(proxy_status_callback),
+                WINHTTP_CALLBACK_FLAG_REQUEST_ERROR | WINHTTP_CALLBACK_FLAG_GETPROXYFORURL_COMPLETE,
+                0,
+            )
+        };
+        // WINHTTP_INVALID_STATUS_CALLBACK is the SDK's (callback)-1 sentinel.
+        if previous.is_some_and(|callback| callback as usize == usize::MAX) {
+            return Err(last_error());
+        }
+        Ok(session)
+    }
+
+    fn create_resolver(&self) -> Result<Self, u32> {
+        let mut resolver = ptr::null_mut();
+        // SAFETY: self is a live WinHTTP session and resolver points to writable storage.
+        let status = unsafe { WinHttpCreateProxyResolver(self.raw_handle(), &mut resolver) };
+        if status != ERROR_SUCCESS {
+            return Err(status);
+        }
+        Ok(Self(resolver as usize))
     }
 
     fn raw_handle(&self) -> *mut c_void {
@@ -372,30 +527,25 @@ impl WinHttpSession {
     }
 }
 
-impl Drop for WinHttpSession {
+impl Drop for WinHttpHandle {
     fn drop(&mut self) {
         let handle = self.raw_handle();
         if !handle.is_null() {
-            // SAFETY: WinHttpSession owns the successful WinHttpOpen handle;
-            // the final Arc drop closes it after all operations release ownership.
-            unsafe {
-                WinHttpCloseHandle(handle);
-            }
+            // SAFETY: the owner closes each successful WinHTTP handle exactly once.
+            unsafe { WinHttpCloseHandle(handle) };
         }
     }
 }
 
 fn with_shared_winhttp_session<T>(
-    operation: impl FnOnce(&WinHttpSession) -> Result<T, u32>,
+    operation: impl FnOnce(&WinHttpHandle) -> Result<T, u32>,
 ) -> Result<T, u32> {
     let session = {
-        let mut shared = WINHTTP_SESSION
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut shared = WINHTTP_SESSION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(session) = shared.as_ref() {
             Arc::clone(session)
         } else {
-            let session = Arc::new(WinHttpSession::open()?);
+            let session = Arc::new(WinHttpHandle::open_session()?);
             *shared = Some(Arc::clone(&session));
             session
         }
@@ -443,7 +593,7 @@ fn last_error() -> u32 {
 
 fn classify_winhttp_error(code: u32) -> RouteFailureClass {
     match code {
-        ERROR_WINHTTP_TIMEOUT => RouteFailureClass::ConnectTimeout,
+        ERROR_WINHTTP_TIMEOUT | ERROR_WINHTTP_OPERATION_CANCELLED => RouteFailureClass::ConnectTimeout,
         ERROR_WINHTTP_LOGIN_FAILURE => RouteFailureClass::ProxyAuthenticationRequired,
         ERROR_WINHTTP_AUTODETECTION_FAILED
         | ERROR_WINHTTP_BAD_AUTO_PROXY_SCRIPT

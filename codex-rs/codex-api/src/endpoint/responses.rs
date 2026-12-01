@@ -70,6 +70,18 @@ impl<T: HttpTransport> ResponsesClient<T> {
             .await
     }
 
+    /// Calls `dispatch_ready` after encoding but before transport dispatch.
+    pub async fn stream_request_with_dispatch_ready(
+        &self,
+        request: &ResponsesApiRequest,
+        options: ResponsesOptions,
+        dispatch_ready: impl FnOnce(Bytes),
+    ) -> Result<ResponseStream, ApiError> {
+        self.stream_request_with_payload_observer(request, options, false, |bytes, _| {
+            dispatch_ready(bytes);
+        }).await
+    }
+
     /// Calls `dispatch_ready` after JSON serialization and header construction,
     /// before request preparation, authentication, or transport I/O. This does
     /// not confirm dispatch.
@@ -83,11 +95,12 @@ impl<T: HttpTransport> ResponsesClient<T> {
             api.path = "responses"
         )
     )]
-    pub async fn stream_request_with_dispatch_ready(
+    pub async fn stream_request_with_payload_observer(
         &self,
         request: &ResponsesApiRequest,
         options: ResponsesOptions,
-        dispatch_ready: impl FnOnce(Bytes),
+        capture_digest: bool,
+        dispatch_ready: impl FnOnce(Bytes, Option<String>),
     ) -> Result<ResponseStream, ApiError> {
         let ResponsesOptions {
             session_id,
@@ -98,8 +111,11 @@ impl<T: HttpTransport> ResponsesClient<T> {
             turn_state,
         } = options;
 
-        let body = EncodedJsonBody::encode(&request)
-            .map_err(|e| ApiError::Stream(format!("failed to encode responses request: {e}")))?;
+        let (body, digest) = if capture_digest {
+            EncodedJsonBody::encode_with_sha256(request).map(|(body, digest)| (body, Some(digest)))
+        } else {
+            EncodedJsonBody::encode(request).map(|body| (body, None))
+        }.map_err(|e| ApiError::Stream(format!("failed to encode responses request: {e}")))?;
         let encoded_request = body.shared_bytes();
 
         let mut headers = extra_headers;
@@ -111,7 +127,7 @@ impl<T: HttpTransport> ResponsesClient<T> {
             insert_header(&mut headers, "x-openai-subagent", &subagent);
         }
 
-        dispatch_ready(encoded_request);
+        dispatch_ready(encoded_request, digest);
         self.stream_encoded(body, headers, compression, turn_state)
             .await
     }
@@ -180,7 +196,8 @@ impl<T: HttpTransport> ResponsesClient<T> {
             .await?;
 
         Ok(spawn_response_stream_with_dialect(
-            stream_response,
+            stream_response.response,
+            stream_response.timing,
             self.session.provider().stream_idle_timeout,
             self.sse_telemetry.clone(),
             turn_state,

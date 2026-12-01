@@ -5,13 +5,14 @@ use std::collections::BTreeMap;
 use ts_rs::TS;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export_to = "v2/")]
 pub struct ExperimentalFeatureListParams {
     /// Opaque pagination cursor returned by a previous call.
     #[ts(optional = nullable)]
     pub cursor: Option<String>,
-    /// Optional page size; defaults to a reasonable server-side value.
+    /// Maximum items on this page. Omit or pass null for all remaining features.
+    /// Zero is treated as one; limits above the remaining count return the remainder.
     #[ts(optional = nullable)]
     pub limit: Option<u32>,
     /// Optional loaded thread id. Pass this when showing feature state for an

@@ -89,7 +89,7 @@ pub fn parse_rate_limit_for_limit(
         &format!("{prefix}-secondary-reset-at"),
     );
 
-    let normalized_limit_id = normalize_limit_id(normalized_limit);
+    let normalized_limit_id = normalize_limit_id(&normalized_limit);
     let credits = parse_credits_snapshot(headers);
     let limit_name_header = format!("{prefix}-limit-name");
     let parsed_limit_name = parse_header_str(headers, &limit_name_header)
@@ -119,8 +119,8 @@ struct RateLimitEventWindow {
 
 #[derive(Debug, Deserialize)]
 struct RateLimitEventDetails {
-    primary: Option<RateLimitEventWindow>,
-    secondary: Option<RateLimitEventWindow>,
+    primary: Option<Value>,
+    secondary: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -142,25 +142,43 @@ pub(crate) struct RateLimitEventBody {
 pub(crate) fn rate_limit_snapshot_from_event(
     event: RateLimitEventBody,
 ) -> Option<RateLimitSnapshot> {
-    let plan_type: Option<PlanType> = parse_optional_event_field(event.plan_type)?;
-    let rate_limits: Option<RateLimitEventDetails> = parse_optional_event_field(event.rate_limits)?;
-    let credits: Option<RateLimitEventCredits> = parse_optional_event_field(event.credits)?;
-    let metered_limit_name: Option<String> = parse_optional_event_field(event.metered_limit_name)?;
-    let limit_name: Option<String> = parse_optional_event_field(event.limit_name)?;
-    let (primary, secondary) = if let Some(details) = rate_limits.as_ref() {
+    let mut malformed = false;
+    let plan_type: Option<PlanType> = parse_event_field(event.plan_type, &mut malformed);
+    let details: Option<RateLimitEventDetails> = parse_event_field(event.rate_limits, &mut malformed);
+    let credits: Option<RateLimitEventCredits> = parse_event_field(event.credits, &mut malformed);
+    let metered_limit_name: Option<String> = parse_event_field(event.metered_limit_name, &mut malformed);
+    let limit_name: Option<String> = parse_event_field(event.limit_name, &mut malformed);
+    let (primary, secondary) = if let Some(details) = details {
         (
-            map_event_window(details.primary.as_ref()),
-            map_event_window(details.secondary.as_ref()),
+            map_event_window(parse_event_field(details.primary, &mut malformed)),
+            map_event_window(parse_event_field(details.secondary, &mut malformed)),
         )
     } else {
         (None, None)
     };
+    let limit_id = [metered_limit_name.as_deref(), limit_name.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|name| !name.is_empty())
+        .map(normalize_limit_id);
+
+    // Do not let a wholly unusable update select an unrelated default bucket.
+    if malformed
+        && primary.is_none()
+        && secondary.is_none()
+        && credits.is_none()
+        && plan_type.is_none()
+        && limit_id.is_none()
+    {
+        return None;
+    }
+
     let credits = credits.map(|credits| CreditsSnapshot {
         has_credits: credits.has_credits,
         unlimited: credits.unlimited,
         balance: credits.balance,
     });
-    let limit_id = metered_limit_name.or(limit_name).map(normalize_limit_id);
     Some(RateLimitSnapshot {
         limit_id: Some(limit_id.unwrap_or_else(|| "codex".to_string())),
         limit_name: None,
@@ -174,14 +192,17 @@ pub(crate) fn rate_limit_snapshot_from_event(
     })
 }
 
-fn parse_optional_event_field<T: DeserializeOwned>(value: Option<Value>) -> Option<Option<T>> {
-    match value {
-        Some(value) => serde_json::from_value(value).ok().map(Some),
-        None => Some(None),
+fn parse_event_field<T: DeserializeOwned>(value: Option<Value>, malformed: &mut bool) -> Option<T> {
+    match serde_json::from_value(value?) {
+        Ok(parsed) => Some(parsed),
+        Err(_) => {
+            *malformed = true;
+            None
+        }
     }
 }
 
-fn map_event_window(window: Option<&RateLimitEventWindow>) -> Option<RateLimitWindow> {
+fn map_event_window(window: Option<RateLimitEventWindow>) -> Option<RateLimitWindow> {
     let window = window?;
     Some(RateLimitWindow {
         used_percent: window.used_percent,
@@ -274,10 +295,10 @@ fn header_name_to_limit_id(header_name: &str) -> Option<String> {
         .strip_suffix("-primary-used-percent")
         .or_else(|| header_name.strip_suffix("-secondary-used-percent"))?;
     let limit = prefix.strip_prefix("x-")?;
-    Some(normalize_limit_id(limit.to_string()))
+    Some(normalize_limit_id(limit))
 }
 
-fn normalize_limit_id(name: impl Into<String>) -> String {
-    name.into().trim().to_ascii_lowercase().replace('-', "_")
+fn normalize_limit_id(name: &str) -> String {
+    name.trim().to_ascii_lowercase().replace('-', "_")
 }
 

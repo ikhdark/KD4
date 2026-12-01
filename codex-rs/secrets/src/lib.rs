@@ -141,6 +141,17 @@ impl SecretsManager {
         self.backend.get(scope, name)
     }
 
+    /// Returns input-ordered values from one snapshot of this namespace.
+    pub fn get_many(&self, keys: &[(&SecretScope, &SecretName)]) -> Result<Vec<Option<String>>> {
+        self.backend.get_many(keys)
+    }
+
+    /// Applies all nonempty updates in one transaction. The last value for a
+    /// repeated key wins.
+    pub fn set_many(&self, updates: &[(&SecretScope, &SecretName, &str)]) -> Result<()> {
+        self.backend.set_many(updates)
+    }
+
     pub fn delete(&self, scope: &SecretScope, name: &SecretName) -> Result<bool> {
         self.backend.delete(scope, name)
     }

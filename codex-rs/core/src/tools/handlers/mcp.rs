@@ -11,6 +11,7 @@ use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::flat_tool_name;
+use crate::tools::handlers::parse_function_argument_value;
 use crate::tools::hook_names::HookToolName;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::PostToolUsePayload;
@@ -21,6 +22,7 @@ use crate::tools::registry::ToolTelemetryTags;
 use codex_mcp::MCP_TOOL_NAME_DELIMITER;
 use codex_mcp::ToolInfo;
 use codex_protocol::mcp::CallToolResult;
+use codex_protocol::openai_models::InputModality;
 use codex_tools::ResponsesApiNamespace;
 use codex_tools::ResponsesApiNamespaceTool;
 use codex_tools::ToolName;
@@ -44,10 +46,8 @@ pub(crate) struct McpDeferredJobs {
 impl McpDeferredJobs {
     /// Include the turn-scoped call ID: distinct requested actions may have identical
     /// arguments and must not be silently merged.
-    pub(crate) fn job_key(tool_info: &ToolInfo, arguments: &str, call_id: &str) -> String {
-        let canonical = serde_json::from_str::<Value>(arguments)
-            .map(|value| canonical_json(&value))
-            .unwrap_or_else(|_| arguments.trim().to_string());
+    fn job_key(tool_info: &ToolInfo, arguments: &Value, call_id: &str) -> String {
+        let canonical = canonical_json(arguments);
         serde_json::json!([
             tool_info.server_name,
             tool_info.tool.name,
@@ -81,14 +81,15 @@ impl McpDeferredJobs {
 
     /// Join an identical in-flight call before dispatch. Keep the actual typed
     /// result on the original tool future; code mode owns yielding and cancellation.
-    async fn execute<F>(
+    async fn execute<C, F>(
         self: &Arc<Self>,
         key: String,
         input: Value,
         cancellation: CancellationToken,
-        call: F,
+        call: C,
     ) -> Arc<HandledMcpToolCall>
     where
+        C: FnOnce(Value) -> F,
         F: Future<Output = HandledMcpToolCall>,
     {
         let (owner, mut receiver) = self.reserve(key.clone());
@@ -98,7 +99,7 @@ impl McpDeferredJobs {
                 key,
                 input,
             };
-            let result = Arc::new(call.await);
+            let result = Arc::new(call(lease.input.clone()).await);
             {
                 let inner = self
                     .inner
@@ -325,9 +326,7 @@ impl McpHandler {
 
         // This is after hook rewrites and before reserving/dispatching remote work.
         // The advertised schema may be simplified; never validate against it alone.
-        let tool_input_value = serde_json::from_str::<Value>(&payload).map_err(|error| {
-            FunctionCallError::structured(codex_protocol::tool_failure::ToolFailure::invalid_json(error.line(), error.column()))
-        })?;
+        let tool_input_value = parse_function_argument_value(&payload)?;
         if !tool_input_value.is_object() {
             return Err(FunctionCallError::structured(codex_protocol::tool_failure::ToolFailure::no_effects(
                 codex_protocol::tool_failure::ToolFailureCode::InvalidInput,
@@ -345,7 +344,7 @@ impl McpHandler {
         let started = Instant::now();
         let jobs = session_deferred_jobs(&session);
         let logical_call_id = format!("{}/{call_id}", turn.sub_id);
-        let job_key = McpDeferredJobs::job_key(&self.tool_info, &payload, &logical_call_id);
+        let job_key = McpDeferredJobs::job_key(&self.tool_info, &tool_input_value, &logical_call_id);
         // TODO(sayan): Use StepContext for MCP file arguments when MCP follows dynamic environments.
         let call = {
             let session = Arc::clone(&session);
@@ -353,13 +352,13 @@ impl McpHandler {
             let tool_info = self.tool_info.clone();
             let call_id = call_id.clone();
             let cancellation_token = cancellation_token.clone();
-            async move {
+            move |arguments| async move {
                 handle_mcp_tool_call(
                     session,
                     &step_context,
                     call_id,
                     &tool_info,
-                    payload,
+                    arguments,
                     cancellation_token,
                 )
                 .await
@@ -377,6 +376,7 @@ impl McpHandler {
             result.result.clone(),
             result.tool_input.clone(),
             started.elapsed(),
+            turn.model_info.input_modalities.contains(&InputModality::Image),
             can_request_original_image_detail(&turn.model_info),
             turn.model_info.truncation_policy.into(),
         );

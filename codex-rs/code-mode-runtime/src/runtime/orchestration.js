@@ -928,7 +928,7 @@
           const evidence = {
             initial,
             pages: [],
-            file_complete: selectors === undefined && initial.file_complete === true,
+            file_complete: initial.file_complete === true,
             consistency: {
               kind: revision !== undefined ? "git_commit" : expected.size ? "declared_identities" : "independent",
               status: "unknown",

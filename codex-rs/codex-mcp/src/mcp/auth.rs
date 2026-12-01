@@ -16,6 +16,8 @@ use codex_rmcp_client::determine_streamable_http_auth_status_with_http_client;
 use codex_rmcp_client::discover_streamable_http_oauth;
 use codex_rmcp_client::discover_streamable_http_oauth_with_http_client;
 use futures::FutureExt;
+use futures::future::BoxFuture;
+use futures::future::Shared;
 use futures::future::join_all;
 use tracing::warn;
 
@@ -55,6 +57,13 @@ pub struct ResolvedMcpOAuthScopes {
 pub struct McpAuthStatusEntry {
     pub config: Option<McpServerConfig>,
     pub auth_state: McpAuthState,
+}
+
+impl McpAuthStatusEntry {
+    pub fn auth_error(&self) -> Option<&'static str> {
+        (self.auth_state == McpAuthState::Unknown)
+            .then_some("MCP authentication status check failed; current status is unavailable")
+    }
 }
 
 pub async fn oauth_login_support(transport: &McpServerTransportConfig) -> McpOAuthLoginSupport {
@@ -243,55 +252,71 @@ where
     I: IntoIterator<Item = (&'a String, &'a EffectiveMcpServer)>,
 {
     let futures = servers.into_iter().map(|(name, server)| {
-        let name = name.clone();
-        let codex_home = codex_home.to_path_buf();
-        let config = server.configured_config().cloned();
-        let runtime_context = runtime_context.clone();
-        let has_runtime_auth = config
-            .as_ref()
-            .is_some_and(|config| matches!(&config.auth, McpServerAuth::ChatGpt))
-            && auth.is_some_and(CodexAuth::uses_codex_backend)
-            && config.as_ref().is_some_and(|config| {
-                matches!(
+        let check = auth_status_check(
+            name, server, codex_home, store_mode, keyring_backend_kind, auth, runtime_context, discover,
+        );
+        async move { check.await.map(|entry| (name.clone(), entry)) }
+    });
+    join_all(futures).await.into_iter().flatten().collect()
+}
+
+pub(crate) type McpStatusAuthCheck = Shared<BoxFuture<'static, Option<McpAuthStatusEntry>>>;
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn auth_status_check(
+    name: &str,
+    server: &EffectiveMcpServer,
+    codex_home: &Path,
+    store_mode: OAuthCredentialsStoreMode,
+    keyring_backend_kind: AuthKeyringBackendKind,
+    auth: Option<&CodexAuth>,
+    runtime_context: &McpRuntimeContext,
+    discover: bool,
+) -> BoxFuture<'static, Option<McpAuthStatusEntry>> {
+    let name = name.to_owned();
+    let codex_home = codex_home.to_path_buf();
+    let config = server.configured_config().cloned();
+    let runtime_context = runtime_context.clone();
+    let has_runtime_auth = auth.is_some_and(CodexAuth::uses_codex_backend)
+        && config.as_ref().is_some_and(|config| {
+            matches!(&config.auth, McpServerAuth::ChatGpt)
+                && matches!(
                     &config.transport,
                     McpServerTransportConfig::StreamableHttp {
                         bearer_token_env_var: None,
                         ..
                     }
                 )
-            });
-        async move {
-            let auth_state = match config.as_ref() {
-                Some(config) => {
-                    match compute_auth_status(
-                        &name,
-                        &codex_home,
-                        config,
-                        store_mode,
-                        keyring_backend_kind,
-                        has_runtime_auth,
-                        &runtime_context,
-                        discover,
-                    )
-                    .await
-                    {
-                        Ok(status) => status,
-                        Err(error) => {
-                            warn!(
-                                "failed to determine auth status for MCP server `{name}`: {error:?}"
-                            );
-                            Some(McpAuthState::Unsupported)
-                        }
+        });
+    async move {
+        let auth_state = match config.as_ref() {
+            Some(config) => {
+                match compute_auth_status(
+                    &name,
+                    &codex_home,
+                    config,
+                    store_mode,
+                    keyring_backend_kind,
+                    has_runtime_auth,
+                    &runtime_context,
+                    discover,
+                )
+                .await
+                {
+                    Ok(status) => status,
+                    Err(error) => {
+                        warn!(
+                            "failed to determine auth status for MCP server `{name}`: {error:?}"
+                        );
+                        Some(McpAuthState::Unknown)
                     }
                 }
-                None => Some(McpAuthState::Unsupported),
-            }?;
-            let entry = McpAuthStatusEntry { config, auth_state };
-            Some((name, entry))
-        }
-    });
-
-    join_all(futures).await.into_iter().flatten().collect()
+            }
+            None => Some(McpAuthState::Unsupported),
+        }?;
+        Some(McpAuthStatusEntry { config, auth_state })
+    }
+    .boxed()
 }
 
 #[allow(clippy::too_many_arguments)]

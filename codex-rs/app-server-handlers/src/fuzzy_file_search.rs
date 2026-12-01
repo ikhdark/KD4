@@ -1,15 +1,20 @@
+use std::future::poll_fn;
 use std::num::NonZero;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::task::Poll;
 
+use codex_app_server_protocol_types::FuzzyFileSearchIncompletenessDetail;
+use codex_app_server_protocol_types::FuzzyFileSearchIncompletenessReason;
 use codex_app_server_protocol_types::FuzzyFileSearchMatchType;
 use codex_app_server_protocol_types::FuzzyFileSearchResponse;
 use codex_app_server_protocol_types::FuzzyFileSearchResult;
 use codex_app_server_protocol_types::FuzzyFileSearchSessionCompletedNotification;
 use codex_app_server_protocol_types::FuzzyFileSearchSessionUpdatedNotification;
+use codex_app_server_protocol_types::FuzzyFileSearchWalkLimit;
 use codex_app_server_protocol_types::ServerNotification;
 use codex_file_search as file_search;
 use tokio::sync::Notify;
@@ -30,6 +35,8 @@ pub(crate) async fn run_fuzzy_file_search(
     if roots.is_empty() || query.is_empty() {
         return Ok(FuzzyFileSearchResponse {
             walk_complete: roots.is_empty(),
+            incompleteness_reasons: (!roots.is_empty())
+                .then(|| vec![FuzzyFileSearchIncompletenessReason::SkippedEmptyQuery]),
             ..Default::default()
         });
     }
@@ -64,6 +71,8 @@ pub(crate) async fn run_fuzzy_file_search(
         total_match_count: result.total_match_count,
         scanned_file_count: result.scanned_file_count,
         walk_complete: result.walk_complete,
+        incompleteness_reasons: collect_incompleteness_reasons(&result.incompleteness_reasons),
+        incompleteness_details: collect_incompleteness_details(&result.incompleteness_details),
     })
 }
 
@@ -74,7 +83,7 @@ pub(crate) struct FuzzyFileSearchSession {
 }
 
 impl FuzzyFileSearchSession {
-    pub(crate) fn update_query(&self, query: String) {
+    pub(crate) fn update_query(&self, query: String, query_id: Option<String>) {
         if self.shared.canceled.load(Ordering::Relaxed) {
             return;
         }
@@ -82,7 +91,11 @@ impl FuzzyFileSearchSession {
             #[expect(clippy::unwrap_used)]
             let mut latest_query = self.shared.latest_query.lock().unwrap();
             let generation = self.session.update_query(&query);
-            *latest_query = (query, generation);
+            *latest_query = SessionQuery {
+                text: query,
+                generation,
+                id: query_id,
+            };
             self.shared.query_changed.notify_waiters();
         }
     }
@@ -90,7 +103,15 @@ impl FuzzyFileSearchSession {
 
 impl Drop for FuzzyFileSearchSession {
     fn drop(&mut self) {
-        self.shared.canceled.store(true, Ordering::Relaxed);
+        {
+            // Stop and replacement take the same fence as notification admission.
+            let _latest_query = self
+                .shared
+                .latest_query
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.shared.canceled.store(true, Ordering::Relaxed);
+        }
         self.delivery_relay.cancel();
     }
 }
@@ -115,7 +136,7 @@ pub(crate) fn start_fuzzy_file_search_session(
     let shared = Arc::new(SessionShared {
         connection_id,
         session_id,
-        latest_query: Mutex::new((String::new(), 0)),
+        latest_query: Mutex::new(SessionQuery::default()),
         outgoing,
         pending_deliveries: Mutex::new(PendingDeliveries::default()),
         delivery_ready: Notify::new(),
@@ -151,7 +172,7 @@ pub(crate) fn start_fuzzy_file_search_session(
 struct SessionShared {
     connection_id: ConnectionId,
     session_id: String,
-    latest_query: Mutex<(String, usize)>,
+    latest_query: Mutex<SessionQuery>,
     outgoing: Arc<OutgoingMessageSender>,
     pending_deliveries: Mutex<PendingDeliveries>,
     delivery_ready: Notify,
@@ -159,6 +180,19 @@ struct SessionShared {
     completion_ready: Notify,
     delivery_cancellation: CancellationToken,
     canceled: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Default)]
+struct SessionQuery {
+    text: String,
+    generation: usize,
+    id: Option<String>,
+}
+
+impl SessionQuery {
+    fn matches(&self, query: &str, generation: usize) -> bool {
+        self.text == query && self.generation == generation
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -247,7 +281,7 @@ impl SessionShared {
     fn query_is_current(&self, query: &str, generation: usize) -> bool {
         #[expect(clippy::unwrap_used)]
         let latest_query = self.latest_query.lock().unwrap();
-        query == latest_query.0 && generation == latest_query.1
+        latest_query.matches(query, generation)
     }
 }
 
@@ -276,6 +310,7 @@ impl Drop for DeliveryRelay {
 }
 
 async fn run_delivery_relay(shared: Arc<SessionShared>) {
+    let mut last_progress = None;
     loop {
         let notified = shared.delivery_ready.notified();
         let delivery = {
@@ -295,16 +330,50 @@ async fn run_delivery_relay(shared: Arc<SessionShared>) {
         if shared.canceled.load(Ordering::Relaxed) || !shared.query_is_current(&delivery.query, delivery.generation) {
             continue;
         }
+        // A new count alone does not warrant sending the same files again.
+        // Compare to the last send, not a snapshot the relay may have superseded.
+        let progress = if let ServerNotification::FuzzyFileSearchSessionUpdated(update) =
+            &delivery.notification
+        {
+            if last_progress.as_ref().is_some_and(|(generation, files, walk_complete)| {
+                *generation == delivery.generation
+                    && files == &update.files
+                    && *walk_complete == update.walk_complete
+            }) {
+                continue;
+            }
+            Some((delivery.generation, update.files.clone(), update.walk_complete))
+        } else {
+            None
+        };
         let recipients = [shared.connection_id];
+        let mut send = shared
+            .outgoing
+            .send_server_notification_to_connections(&recipients, delivery.notification);
+        let send_if_current = poll_fn(|cx| {
+            #[expect(clippy::unwrap_used)]
+            let latest_query = shared.latest_query.lock().unwrap();
+            if shared.canceled.load(Ordering::Relaxed)
+                || !latest_query.matches(&delivery.query, delivery.generation)
+            {
+                return Poll::Ready(false);
+            }
+
+            // The sender admits the envelope synchronously during a poll.
+            // Share this fence with update and stop until that poll returns,
+            // but never hold it while waiting for transport capacity.
+            send.as_mut().poll(cx).map(|()| true)
+        });
         tokio::select! {
             biased;
             _ = shared.delivery_cancellation.cancelled() => return,
             _ = query_changed => continue,
             _ = shared.progress_superseded(delivery.generation), if delivery.kind == DeliveryKind::Update => continue,
-            _ = shared.outgoing.send_server_notification_to_connections(
-                &recipients,
-                delivery.notification,
-            ) => {}
+            attempted = send_if_current => {
+                if attempted && let Some(progress) = progress {
+                    last_progress = Some(progress);
+                }
+            }
         }
     }
 }
@@ -314,18 +383,21 @@ struct SessionReporterImpl {
 }
 
 impl SessionReporterImpl {
-    fn send_snapshot(&self, snapshot: &file_search::FileSearchSnapshot) {
+    fn current_query(&self, snapshot: &file_search::FileSearchSnapshot) -> Option<SessionQuery> {
         if self.shared.canceled.load(Ordering::Relaxed) {
-            return;
+            return None;
         }
+        #[expect(clippy::unwrap_used)]
+        let latest = self.shared.latest_query.lock().unwrap();
+        latest
+            .matches(&snapshot.query, snapshot.generation)
+            .then(|| latest.clone())
+    }
 
-        let (query, generation) = {
-            #[expect(clippy::unwrap_used)]
-            self.shared.latest_query.lock().unwrap().clone()
-        };
-        if snapshot.query != query || snapshot.generation != generation {
+    fn send_snapshot(&self, snapshot: &file_search::FileSearchSnapshot) {
+        let Some(SessionQuery { text: query, id, .. }) = self.current_query(snapshot) else {
             return;
-        }
+        };
 
         let files = if query.is_empty() {
             Vec::new()
@@ -337,6 +409,7 @@ impl SessionReporterImpl {
             FuzzyFileSearchSessionUpdatedNotification {
                 session_id: self.shared.session_id.clone(),
                 query: query.clone(),
+                query_id: id,
                 files,
                 total_match_count: if query.is_empty() {
                     0
@@ -354,22 +427,14 @@ impl SessionReporterImpl {
     }
 
     fn send_complete(&self, snapshot: &file_search::FileSearchSnapshot) {
-        let query = snapshot.query.as_str();
-        if self.shared.canceled.load(Ordering::Relaxed) {
+        let Some(SessionQuery { text: query, id, .. }) = self.current_query(snapshot) else {
             return;
-        }
-        {
-            #[expect(clippy::unwrap_used)]
-            let latest_query = self.shared.latest_query.lock().unwrap();
-            if query != latest_query.0 || snapshot.generation != latest_query.1 {
-                return;
-            }
-        }
-        let query = query.to_string();
+        };
         let notification = ServerNotification::FuzzyFileSearchSessionCompleted(
             FuzzyFileSearchSessionCompletedNotification {
                 session_id: self.shared.session_id.clone(),
                 query: query.clone(),
+                query_id: id,
                 results: Some(FuzzyFileSearchResponse {
                     files: if query.is_empty() {
                         Vec::new()
@@ -385,6 +450,12 @@ impl SessionReporterImpl {
                     walk_complete: snapshot.walk_complete
                         && snapshot.match_complete
                         && !snapshot.cancelled,
+                    incompleteness_reasons: collect_incompleteness_reasons(
+                        &snapshot.incompleteness_reasons,
+                    ),
+                    incompleteness_details: collect_incompleteness_details(
+                        &snapshot.incompleteness_details,
+                    ),
                 }),
                 cancelled: snapshot.cancelled,
             },
@@ -404,6 +475,48 @@ impl file_search::SessionReporter for SessionReporterImpl {
     fn on_complete_snapshot(&self, snapshot: &file_search::FileSearchSnapshot) {
         self.send_complete(snapshot);
     }
+}
+
+fn collect_incompleteness_reasons(
+    reasons: &[file_search::FileSearchIncompletenessReason],
+) -> Option<Vec<FuzzyFileSearchIncompletenessReason>> {
+    (!reasons.is_empty()).then(|| reasons.iter().copied().map(incompleteness_reason).collect())
+}
+
+fn incompleteness_reason(
+    reason: file_search::FileSearchIncompletenessReason,
+) -> FuzzyFileSearchIncompletenessReason {
+    use file_search::FileSearchIncompletenessReason as Reason;
+    match reason {
+        Reason::WalkLimit => FuzzyFileSearchIncompletenessReason::WalkLimit,
+        Reason::TraversalError => FuzzyFileSearchIncompletenessReason::TraversalError,
+        Reason::IgnoreFileError => FuzzyFileSearchIncompletenessReason::IgnoreFileError,
+        Reason::UnsupportedPath => FuzzyFileSearchIncompletenessReason::UnsupportedPath,
+        Reason::Cancelled => FuzzyFileSearchIncompletenessReason::Cancelled,
+    }
+}
+
+fn collect_incompleteness_details(
+    details: &[file_search::FileSearchIncompletenessDetail],
+) -> Option<Vec<FuzzyFileSearchIncompletenessDetail>> {
+    use file_search::FileSearchWalkLimit as Limit;
+    (!details.is_empty()).then(|| {
+        details
+            .iter()
+            .map(|detail| FuzzyFileSearchIncompletenessDetail {
+                reason: incompleteness_reason(detail.reason),
+                walk_limit: detail.walk_limit.map(|limit| match limit {
+                    Limit::Depth => FuzzyFileSearchWalkLimit::Depth,
+                    Limit::Directories => FuzzyFileSearchWalkLimit::Directories,
+                    Limit::Entries => FuzzyFileSearchWalkLimit::Entries,
+                    Limit::RawEntries => FuzzyFileSearchWalkLimit::RawEntries,
+                }),
+                occurrences: detail.occurrences,
+                path: detail.path.clone(),
+                message: detail.message.clone(),
+            })
+            .collect()
+    })
 }
 
 fn collect_files(matches: &[file_search::FileMatch]) -> Vec<FuzzyFileSearchResult> {

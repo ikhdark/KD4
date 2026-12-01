@@ -22,7 +22,7 @@ use codex_core::exec::ExecExpiration;
 use codex_core::exec::ExecExpirationOutcome;
 use codex_core::exec::IO_DRAIN_TIMEOUT_MS;
 use codex_exec_server::EnvironmentManager;
-use codex_protocol::exec_output::bytes_to_string_smart;
+use codex_protocol::exec_output::bytes_to_string_smart_with_truncation;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_pty::DEFAULT_OUTPUT_BYTES_CAP;
 use codex_utils_pty::ProcessHandle;
@@ -723,12 +723,12 @@ async fn run_process(params: RunProcessParams) {
         tokio::select! {
             biased;
             exit = &mut native_exit => {
-                break if matches!(expiration_outcome, Some(ExecExpirationOutcome::TimedOut)) {
+                break exit.map(|code| if matches!(expiration_outcome, Some(ExecExpirationOutcome::TimedOut)) {
                     EXEC_TIMEOUT_EXIT_CODE
-                } else { exit };
+                } else { code });
             }
             outcome = &mut expiration, if expiration_outcome.is_none() => {
-                if let Some(code) = session.exit_code() { break code; }
+                if let Some(code) = session.exit_code() { break Ok(code); }
                 expiration_outcome = Some(outcome);
                 termination_retry = Some(tokio::time::Instant::now() + Duration::from_secs(1));
                 if let Err(error) = request_terminate_off_runtime(&session).await {
@@ -771,7 +771,7 @@ async fn run_process(params: RunProcessParams) {
                     Some(ProcessControlRequest { control, response_tx }) => {
                         let result = match control {
                             ProcessControl::Resize { size } => {
-                                handle_process_resize(&session, size)
+                                handle_process_resize(&session, size).await
                             }
                             ProcessControl::Kill => request_terminate_off_runtime(&session)
                                 .await
@@ -823,29 +823,38 @@ async fn run_process(params: RunProcessParams) {
 
     // Keep the client handle reserved until the terminal is accepted or its
     // connection explicitly fails; a successor must not overtake this result.
+    let notification = match exit_code {
+        Ok(exit_code) => ServerNotification::ProcessExited(ProcessExitedNotification {
+            process_handle,
+            exit_code,
+            stdout_base64: stdout.base64,
+            stderr_base64: stderr.base64,
+            stdout_capture: Some(codex_app_server_protocol_types::ProcessOutputCaptureState {
+                reached_eof: stdout.reached_eof && session.output_capture().stdout_complete(),
+                cap_reached: stdout.cap_reached,
+                drain_timed_out: stdout.drain_timed_out,
+            }),
+            stderr_capture: Some(codex_app_server_protocol_types::ProcessOutputCaptureState {
+                reached_eof: stderr.reached_eof && session.output_capture().stderr_complete(),
+                cap_reached: stderr.cap_reached,
+                drain_timed_out: stderr.drain_timed_out,
+            }),
+            stdout: stdout.text,
+            stdout_cap_reached: stdout.cap_reached,
+            stderr: stderr.text,
+            stderr_cap_reached: stderr.cap_reached,
+        }),
+        Err(message) => ServerNotification::Warning(
+            codex_app_server_protocol_types::WarningNotification {
+                thread_id: None,
+                message: format!("process {process_handle}: {message}"),
+            },
+        ),
+    };
     let delivered = outgoing
         .send_server_notification_to_connection_bounded(
             request_id.connection_id,
-            ServerNotification::ProcessExited(ProcessExitedNotification {
-                process_handle,
-                exit_code,
-                stdout_base64: stdout.base64,
-                stderr_base64: stderr.base64,
-                stdout_capture: Some(codex_app_server_protocol_types::ProcessOutputCaptureState {
-                    reached_eof: stdout.reached_eof && session.output_capture().stdout_complete(),
-                    cap_reached: stdout.cap_reached,
-                    drain_timed_out: stdout.drain_timed_out,
-                }),
-                stderr_capture: Some(codex_app_server_protocol_types::ProcessOutputCaptureState {
-                    reached_eof: stderr.reached_eof && session.output_capture().stderr_complete(),
-                    cap_reached: stderr.cap_reached,
-                    drain_timed_out: stderr.drain_timed_out,
-                }),
-                stdout: stdout.text,
-                stdout_cap_reached: stdout.cap_reached,
-                stderr: stderr.text,
-                stderr_cap_reached: stderr.cap_reached,
-            }),
+            notification,
             &connection_cancellation,
         )
         .await;
@@ -968,18 +977,19 @@ fn collect_spawn_process_output(
             reached_eof,
             base64: (streaming_requested && !buffer.is_empty()).then(|| STANDARD.encode(&buffer)),
             drain_timed_out,
-            text: bytes_to_string_smart(&buffer),
+            text: bytes_to_string_smart_with_truncation(&buffer, cap.truncated() || !reached_eof),
             cap_reached: cap.truncated(),
         }
     })
 }
 
-fn handle_process_resize(
-    session: &ProcessHandle,
+async fn handle_process_resize(
+    session: &Arc<ProcessHandle>,
     size: TerminalSize,
 ) -> Result<(), JSONRPCErrorError> {
     session
-        .resize(size)
+        .resize_async(size)
+        .await
         .map_err(|err| invalid_request(format!("failed to resize PTY: {err}")))
 }
 

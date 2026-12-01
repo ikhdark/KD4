@@ -138,7 +138,7 @@ pub(crate) struct ExecCommandRequest {
     pub attempt_key: CommandAttemptKey,
     pub managed_build_wait_key: Option<ManagedBuildWaitKey>,
     pub raw_output_artifact: RawOutputArtifact,
-    pub shell_type: ShellType,
+    pub shell_type: Option<ShellType>,
     pub shell_wrapper_is_owned: bool,
     pub hook_command: String,
     pub process_id: u32,
@@ -446,8 +446,9 @@ impl ProcessStore {
                 request.process_id,
             ))));
         }
+        // Keep the closed owner snapshot for lifecycle facts and opt-in stream
+        // recovery. remember_finished already removed the consumed ranges.
         let mut response = response.clone();
-        response.process_output = None;
         response.truncation_policy = request.truncation_policy;
         response.max_output_tokens = request.max_output_tokens;
         Some(Ok(response))

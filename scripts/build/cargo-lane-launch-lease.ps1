@@ -1,9 +1,28 @@
 # Shared launch-generation protocol. The worker lock remains cleanup authority.
 function Invoke-CargoMaintenanceLaunchLease {
-    param([string]$LanesRoot, [string]$ReleaseToken = "")
+    param([string]$LanesRoot, [string]$ReleaseToken = "", [switch]$WaitForGuard)
     $guard = $null
     try {
-        $guard = [IO.File]::Open((Join-Path $LanesRoot ".maintenance-launch.lock"), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        # Only the worker, already holding the cleanup lock, waits for
+        # handoff. Launchers still make nonblocking claims and rollbacks.
+        $wait = if ($WaitForGuard -and $ReleaseToken) { [Diagnostics.Stopwatch]::StartNew() }
+        $guardPath = Join-Path $LanesRoot ".maintenance-launch.lock"
+        $windows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+        while ($null -eq $guard) {
+            try {
+                $guard = [IO.File]::Open($guardPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+            } catch {
+                $cause = $_.Exception
+                while ($null -ne $cause.InnerException) { $cause = $cause.InnerException }
+                # Windows exposes sharing/lock violations as Win32 codes.
+                # On other hosts .NET can report file-share contention as a
+                # generic IOException; bound that retry rather than guess.
+                if ($null -eq $wait -or $cause -isnot [IO.IOException] -or
+                    ($windows -and ($cause.HResult -band 0xffff) -notin @(32, 33)) -or
+                    $wait.ElapsedMilliseconds -ge 5000) { throw }
+                Start-Sleep -Milliseconds 50
+            }
+        }
         $path = Join-Path $LanesRoot ".maintenance-launch.json"
         $current = $null
         if (Test-Path -LiteralPath $path) {
@@ -20,7 +39,7 @@ function Invoke-CargoMaintenanceLaunchLease {
         }
         if ($ReleaseToken) {
             if ($null -ne $current -and $current.generation -ceq $ReleaseToken) {
-                Remove-Item -LiteralPath $path -Force
+                Remove-Item -LiteralPath $path -Force -ErrorAction Stop
                 return $true
             }
             return $false
@@ -35,5 +54,8 @@ function Invoke-CargoMaintenanceLaunchLease {
         $record = @{ generation = $token; launcher_pid = $PID; expires_at = $now + 60 }
         [IO.File]::WriteAllText($path, ($record | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
         return $token
-    } catch { return $null } finally { if ($null -ne $guard) { $guard.Dispose() } }
+    } catch {
+        if ($WaitForGuard) { throw }
+        return $null
+    } finally { if ($null -ne $guard) { $guard.Dispose() } }
 }

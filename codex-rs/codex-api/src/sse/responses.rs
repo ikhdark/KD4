@@ -212,6 +212,7 @@ fn bound_sse_events(stream: ByteStream, limit: usize) -> ByteStream {
 
 pub(crate) fn spawn_response_stream_with_dialect(
     stream_response: StreamResponse,
+    timing: codex_http_client::TransportTimingHandoff,
     idle_timeout: Duration,
     telemetry: Option<Arc<dyn SseTelemetry>>,
     turn_state: Option<Arc<OnceLock<String>>>,
@@ -223,7 +224,7 @@ pub(crate) fn spawn_response_stream_with_dialect(
     let upstream_request_id = metadata.upstream_request_id().map(str::to_string);
     let (tx_event, rx_event) = response_event_channel::<ApiError>(1600);
     tokio::spawn(
-        codex_http_client::with_transport_timing(async move {
+        timing.scope(async move {
             for event in metadata.initial_events() {
                 if tx_event.send(Ok(event)).await.is_err() {
                     return;
@@ -270,29 +271,35 @@ async fn process_sse_with_metadata(
     let mut received_events = 0_u64;
     let mut received_payload_bytes = 0_usize;
     let mut progress_deadline = Instant::now() + idle_timeout;
+    let release_carrier = |stream, outcome| {
+        // Error delivery and provider polling are separate phases. Non-success
+        // paths do not drain; their cleanup is only releasing the carrier.
+        let release_start = telemetry.as_ref().map(|_| Instant::now());
+        drop(stream);
+        if let Some((t, start)) = telemetry.as_ref().zip(release_start) {
+            t.on_sse_cleanup(outcome, start.elapsed());
+        }
+    };
 
     loop {
         let poll_started = Instant::now();
         if poll_started >= progress_deadline {
-            if let Some(t) = telemetry.as_ref() {
-                t.on_sse_cleanup(SseCleanupOutcome::IdleTimeout, Duration::ZERO);
-            }
             let _ = tx_event
                 .send(Err(ApiError::Stream(
                     "model progress timeout waiting for SSE".into(),
                 )))
                 .await;
+            release_carrier(stream, SseCleanupOutcome::IdleTimeout);
             return;
         }
         let start = telemetry.as_ref().map(|_| poll_started);
         let response = tokio::select! {
-            _ = tx_event.closed() => {
-                if let Some((t, start)) = telemetry.as_ref().zip(start) {
-                    t.on_sse_cleanup(SseCleanupOutcome::ConsumerCancelled, start.elapsed());
-                }
-                return;
-            }
-            response = tokio::time::timeout_at(progress_deadline.min(Instant::now() + idle_timeout), stream.next()) => response,
+            _ = tx_event.closed() => None,
+            response = tokio::time::timeout_at(progress_deadline.min(Instant::now() + idle_timeout), stream.next()) => Some(response),
+        };
+        let Some(response) = response else {
+            release_carrier(stream, SseCleanupOutcome::ConsumerCancelled);
+            return;
         };
         if let Some((t, start)) = telemetry.as_ref().zip(start) {
             let poll_duration = start.elapsed();
@@ -347,9 +354,7 @@ async fn process_sse_with_metadata(
                 };
                 debug!("SSE Error: {error:#}");
                 let _ = tx_event.send(Err(error)).await;
-                if let Some((t, start)) = telemetry.as_ref().zip(start) {
-                    t.on_sse_cleanup(outcome, start.elapsed());
-                }
+                release_carrier(stream, outcome);
                 return;
             }
             Ok(None) => {
@@ -358,12 +363,7 @@ async fn process_sse_with_metadata(
                         "stream closed before response.completed (received {received_events} SSE events, {received_payload_bytes} payload bytes)"
                     ))))
                     .await;
-                if let Some((t, start)) = telemetry.as_ref().zip(start) {
-                    t.on_sse_cleanup(
-                        SseCleanupOutcome::CarrierEofBeforeCompleted,
-                        start.elapsed(),
-                    );
-                }
+                release_carrier(stream, SseCleanupOutcome::CarrierEofBeforeCompleted);
                 return;
             }
             Err(_) => {
@@ -373,9 +373,7 @@ async fn process_sse_with_metadata(
                         idle_timeout.as_millis()
                     ))))
                     .await;
-                if let Some((t, start)) = telemetry.as_ref().zip(start) {
-                    t.on_sse_cleanup(SseCleanupOutcome::IdleTimeout, start.elapsed());
-                }
+                release_carrier(stream, SseCleanupOutcome::IdleTimeout);
                 return;
             }
         };
@@ -391,11 +389,10 @@ async fn process_sse_with_metadata(
         trace!(event = %event_name, payload_bytes = sse.data.len(), "SSE event");
 
         let interpretation_start = telemetry.as_ref().map(|_| Instant::now());
-        let events = match interpreter.process_payload(&sse.data, |observation| {
-            if let Some(t) = telemetry.as_ref() {
-                t.on_provider_observation(observation);
-            }
-        }) {
+        let observe = telemetry
+            .as_ref()
+            .map(|t| move |observation| t.on_provider_observation(observation));
+        let events = match interpreter.process_payload(&sse.data, observe) {
             Ok(events) => {
                 if let Some((t, start)) = telemetry.as_ref().zip(interpretation_start) {
                     t.on_sse_event(event_name, start.elapsed(), None);
@@ -416,9 +413,7 @@ async fn process_sse_with_metadata(
                 }
                 debug!(event = %event_name, payload_bytes = sse.data.len(), error = %safe_error, "Failed to parse SSE event");
                 let _ = tx_event.send(Err(safe_error)).await;
-                if let Some((t, start)) = telemetry.as_ref().zip(start) {
-                    t.on_sse_cleanup(SseCleanupOutcome::ProtocolError, start.elapsed());
-                }
+                release_carrier(stream, SseCleanupOutcome::ProtocolError);
                 return;
             }
             Err(ResponsesEventError::Api(error)) => {
@@ -426,9 +421,7 @@ async fn process_sse_with_metadata(
                     t.on_sse_event(event_name, start.elapsed(), Some(&error));
                 }
                 let _ = tx_event.send(Err(error)).await;
-                if let Some((t, start)) = telemetry.as_ref().zip(start) {
-                    t.on_sse_cleanup(SseCleanupOutcome::ResponseError, start.elapsed());
-                }
+                release_carrier(stream, SseCleanupOutcome::ResponseError);
                 return;
             }
         };
@@ -444,9 +437,7 @@ async fn process_sse_with_metadata(
                     SseCleanupOutcome::ConsumerCancelled
                 };
                 let _ = tx_event.send(Err(error)).await;
-                if let Some((t, start)) = telemetry.as_ref().zip(start) {
-                    t.on_sse_cleanup(outcome, start.elapsed());
-                }
+                release_carrier(stream, outcome);
                 return;
             }
             if advances {
@@ -485,7 +476,7 @@ async fn process_sse_with_metadata(
                 return;
             }
         }
-        if interpreter.take_compaction_progress() {
+        if interpreter.take_model_progress() {
             progress_deadline = Instant::now() + idle_timeout;
         }
     }

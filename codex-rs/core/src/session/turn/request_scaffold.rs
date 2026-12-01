@@ -483,7 +483,7 @@ pub(super) fn build_projected_prompt_from_scaffold(
             .turn
             .final_output_json_schema
             .as_ref()
-            .map(|schema| schema.original().clone()),
+            .map(|schema| Arc::clone(schema.request_schema())),
         output_schema_strict: true,
         stream_progress_timeout: None,
     }

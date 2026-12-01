@@ -20,8 +20,8 @@ command: Array<string>,
 /**
  * Optional client-supplied, connection-scoped process id.
  *
- * Required for `tty`, `streamStdin`, `streamStdoutStderr`, and follow-up
- * `command/exec/write`, `command/exec/resize`, and
+ * Required for `tty`, `streamStdin`, `streamStdoutStderr`, `disableTimeout`,
+ * and follow-up `command/exec/write`, `command/exec/resize`, and
  * `command/exec/terminate` calls. When omitted, buffered execution gets an
  * internal id that is not exposed to the client.
  */
@@ -61,6 +61,7 @@ disableOutputCap?: boolean,
 /**
  * Disable the timeout entirely for this request.
  *
+ * Requires a client-supplied `processId` so the command can be terminated.
  * Cannot be combined with `timeoutMs`.
  */
 disableTimeout?: boolean,

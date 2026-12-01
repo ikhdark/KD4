@@ -65,6 +65,7 @@ struct ClientManagementResponse {
     status: axum::http::StatusCode,
     headers: HeaderMap,
     body: Vec<u8>,
+    retry_at: Option<OffsetDateTime>,
 }
 
 
@@ -92,8 +93,9 @@ pub(super) async fn list_remote_control_clients_with_client(
         status,
         headers,
         body,
+        retry_at,
     } = response;
-    ensure_success_response(status, &headers, &url, &body, "client list")?;
+    ensure_success_response(status, &headers, &url, &body, retry_at, "client list")?;
     let response = serde_json::from_slice::<ListRemoteControlClientsResponse>(&body).map_err(
         |err| {
             let err = super::enroll::format_remote_control_decode_error(&err);
@@ -182,8 +184,9 @@ pub(super) async fn revoke_remote_control_client_with_client(
         status,
         headers,
         body,
+        retry_at,
     } = response;
-    ensure_success_response(status, &headers, &url, &body, "client revoke")?;
+    ensure_success_response(status, &headers, &url, &body, retry_at, "client revoke")?;
     Ok(RemoteControlClientsRevokeResponse {})
 }
 
@@ -261,6 +264,7 @@ async fn send_client_management_request_once(
     action: &str,
 ) -> io::Result<ClientManagementResponse> {
     let auth_headers = auth.request_headers()?;
+    let needs_success_body = matches!(request, ClientManagementRequest::List { .. });
     let request = match request {
         ClientManagementRequest::List { url, params } => {
             let mut query = Vec::new();
@@ -294,14 +298,20 @@ async fn send_client_management_request_once(
         .map_err(|err| io::Error::other(format!("failed to {action}: {err}")))?;
     let headers = response.headers().clone();
     let status = response.status();
-    request_state.record_retry_after(status, &headers);
-    let body = super::enroll::read_remote_control_response_body_for_status(response)
-        .await
-        .map_err(|err| io::Error::other(format!("failed to read {action} response: {err}")))?;
+    let retry_at = request_state.record_retry_after(status, &headers);
+    // A successful DELETE has no response fields to consume.
+    let body = if status.is_success() && !needs_success_body {
+        Vec::new()
+    } else {
+        super::enroll::read_remote_control_response_body_for_status(response)
+            .await
+            .map_err(|err| io::Error::other(format!("failed to read {action} response: {err}")))?
+    };
     Ok(ClientManagementResponse {
         status,
         headers,
         body,
+        retry_at,
     })
 }
 
@@ -310,14 +320,19 @@ fn ensure_success_response(
     headers: &HeaderMap,
     url: &Url,
     body: &[u8],
+    retry_at: Option<OffsetDateTime>,
     response_kind: &str,
 ) -> io::Result<()> {
     if status.is_success() {
         return Ok(());
     }
-    if status.as_u16() == 429 || status.is_server_error() {
-        let retry_at = super::server_api::parse_retry_after(headers, time::OffsetDateTime::now_utc());
-        return Err(io::Error::other(super::RemoteControlServiceDeferred(retry_at)));
+    let diagnostic = format!(
+        "remote control {response_kind} failed at `{url}`: HTTP {status}, {}, body: {}",
+        format_headers(headers),
+        preview_remote_control_response_body(body)
+    );
+    if super::server_api::is_retryable_service_status(status) {
+        return Err(super::RemoteControlServiceDeferred::from_response(retry_at, diagnostic));
     }
     let error_kind = match status.as_u16() {
         400 => ErrorKind::InvalidInput,
@@ -325,14 +340,7 @@ fn ensure_success_response(
         404 => ErrorKind::NotFound,
         _ => ErrorKind::Other,
     };
-    Err(io::Error::new(
-        error_kind,
-        format!(
-            "remote control {response_kind} failed at `{url}`: HTTP {status}, {}, body: {}",
-            format_headers(headers),
-            preview_remote_control_response_body(body)
-        ),
-    ))
+    Err(io::Error::new(error_kind, diagnostic))
 }
 
 fn environment_clients_url(remote_control_url: &str, environment_id: &str) -> io::Result<Url> {

@@ -9,6 +9,7 @@ use codex_protocol::timing::TurnTimingBlockingInterval;
 use codex_protocol::timing::TurnTimingDependencyEdge;
 
 use super::TurnTimingState;
+use super::detail_archive::{ArchiveEvent, ArchiveProducer};
 
 const MAX_BLOCKING_INTERVALS: usize = 2_048;
 const MAX_DEPENDENCIES: usize = 8_192;
@@ -40,6 +41,7 @@ impl BlockingGuard<'_> {
         let index = self.index.take();
         let overflow = self.overflow.take();
         if index.is_none() && overflow.is_none() { return; }
+        let mut archive = ArchiveProducer::default();
         let mut state = self.timing.state();
         // A terminal snapshot already froze this open interval as censored.
         if state.completed_snapshot.is_some() {
@@ -66,10 +68,7 @@ impl BlockingGuard<'_> {
         if let Some(mut interval) = overflow {
             interval.end_ns = Some(u64::try_from(end).unwrap_or(u64::MAX).max(interval.start_ns));
             interval.cancelled = cancelled;
-            state.archive_record(
-                serde_json::json!({"kind":"blocking_interval", "interval":interval}),
-                true,
-            );
+            state.archive_record(&mut archive, true, || ArchiveEvent::BlockingInterval { interval });
         }
     }
 }
@@ -81,8 +80,10 @@ impl Drop for BlockingGuard<'_> {
 }
 
 impl TurnTimingState {
-    /// Observes only a future that actually suspends. No extra task, retry,
-    /// admission attempt or lock acquisition is introduced around that future.
+    /// Observes only a future that actually suspends. Resource intervals run
+    /// from a Pending result to the next poll (or cancellation). They include
+    /// scheduler wake-to-poll latency, but never run through resumed polling.
+    /// Dependency waits retain their single pending-to-completion envelope.
     pub async fn observe_wait<F: Future>(
         &self,
         dependent: &str,
@@ -96,74 +97,84 @@ impl TurnTimingState {
             index: None,
             overflow: None,
         };
+        let segment_resource_wait = matches!(category, TurnTimingBlockingCategory::ResourceContention);
         let mut observed = false;
-        std::future::poll_fn(|cx| match future.as_mut().poll(cx) {
-            Poll::Ready(value) => {
+        std::future::poll_fn(|cx| {
+            if segment_resource_wait {
                 guard.finish(false);
-                Poll::Ready(value)
             }
-            Poll::Pending => {
-                if !observed {
-                    observed = true;
-                    let mut state = self.state();
-                    let now = self.clock.sample().time.monotonic_ns;
-                    state.advance(now);
-                    let mut dropped_edge = None;
-                    let mut dropped_interval = None;
-                    if state.completed_snapshot.is_none()
-                        && let Some(start) = state.elapsed_since_start(now)
-                        && let Some(evidence) = state.activity_timeline.blocking.as_mut()
-                    {
-                        if evidence.intervals.len() < MAX_BLOCKING_INTERVALS {
-                            let index = evidence.intervals.len();
-                            evidence.intervals.push(TurnTimingBlockingInterval {
-                                id: index as u64,
-                                dependent: dependent.to_string(),
-                                prerequisite: prerequisite.to_string(),
-                                category,
-                                start_ns: u64::try_from(start).unwrap_or(u64::MAX),
-                                end_ns: None,
-                                cancelled: false,
-                            });
-                            dropped_edge = record_dependency(
-                                evidence,
-                                dependent.to_string(),
-                                prerequisite.to_string(),
-                                "awaits",
-                            );
-                            guard.index = Some(index);
-                        } else {
-                            // Its awaits edge is skipped with the interval.
-                            evidence.dropped_intervals =
-                                evidence.dropped_intervals.saturating_add(1);
-                            evidence.dropped_dependencies =
-                                evidence.dropped_dependencies.saturating_add(1);
-                            let interval = TurnTimingBlockingInterval {
-                                id: MAX_BLOCKING_INTERVALS as u64 + evidence.dropped_intervals - 1,
-                                dependent: dependent.into(), prerequisite: prerequisite.into(), category,
-                                start_ns: u64::try_from(start).unwrap_or(u64::MAX), end_ns: None, cancelled: false,
-                            };
-                            guard.overflow = Some(interval.clone());
-                            dropped_interval = Some(interval);
-                            dropped_edge = Some(TurnTimingDependencyEdge {
-                                dependent: dependent.into(), prerequisite: prerequisite.into(), relation: "awaits".into(),
-                            });
+            match future.as_mut().poll(cx) {
+                Poll::Ready(value) => {
+                    if !segment_resource_wait {
+                        guard.finish(false);
+                    }
+                    Poll::Ready(value)
+                }
+                Poll::Pending => {
+                    if !observed || segment_resource_wait {
+                        let first_segment = !observed;
+                        observed = true;
+                        let mut archive = ArchiveProducer::default();
+                        let mut state = self.state();
+                        let now = self.clock.sample().time.monotonic_ns;
+                        state.advance(now);
+                        let mut dropped_edge = None;
+                        let mut dropped_interval = None;
+                        if state.completed_snapshot.is_none()
+                            && let Some(start) = state.elapsed_since_start(now)
+                            && let Some(evidence) = state.activity_timeline.blocking.as_mut()
+                        {
+                            if evidence.intervals.len() < MAX_BLOCKING_INTERVALS {
+                                let index = evidence.intervals.len();
+                                evidence.intervals.push(TurnTimingBlockingInterval {
+                                    id: index as u64,
+                                    dependent: dependent.to_string(),
+                                    prerequisite: prerequisite.to_string(),
+                                    category,
+                                    start_ns: u64::try_from(start).unwrap_or(u64::MAX),
+                                    end_ns: None,
+                                    cancelled: false,
+                                });
+                                if first_segment {
+                                    dropped_edge = record_dependency(
+                                        evidence,
+                                        dependent.to_string(),
+                                        prerequisite.to_string(),
+                                        "awaits",
+                                    );
+                                }
+                                guard.index = Some(index);
+                            } else {
+                                evidence.dropped_intervals =
+                                    evidence.dropped_intervals.saturating_add(1);
+                                if first_segment {
+                                    // Its awaits edge was not retained with the first segment.
+                                    evidence.dropped_dependencies =
+                                        evidence.dropped_dependencies.saturating_add(1);
+                                    dropped_edge = Some(TurnTimingDependencyEdge {
+                                        dependent: dependent.into(),
+                                        prerequisite: prerequisite.into(),
+                                        relation: "awaits".into(),
+                                    });
+                                }
+                                let interval = TurnTimingBlockingInterval {
+                                    id: MAX_BLOCKING_INTERVALS as u64 + evidence.dropped_intervals - 1,
+                                    dependent: dependent.into(), prerequisite: prerequisite.into(), category,
+                                    start_ns: u64::try_from(start).unwrap_or(u64::MAX), end_ns: None, cancelled: false,
+                                };
+                                guard.overflow = Some(interval.clone());
+                                dropped_interval = Some(interval);
+                            }
+                        }
+                        if let Some(edge) = dropped_edge {
+                            state.archive_record(&mut archive, true, || ArchiveEvent::Dependency { edge });
+                        }
+                        if let Some(interval) = dropped_interval {
+                            state.archive_record(&mut archive, true, || ArchiveEvent::BlockingInterval { interval });
                         }
                     }
-                    if let Some(edge) = dropped_edge {
-                        state.archive_record(
-                            serde_json::json!({"kind":"dependency", "edge":edge}),
-                            true,
-                        );
-                    }
-                    if let Some(interval) = dropped_interval {
-                        state.archive_record(
-                            serde_json::json!({"kind":"blocking_interval", "interval":interval}),
-                            true,
-                        );
-                    }
+                    Poll::Pending
                 }
-                Poll::Pending
             }
         })
         .await

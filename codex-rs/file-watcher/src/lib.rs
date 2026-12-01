@@ -42,13 +42,18 @@ const RAW_EVENT_BUFFER_CAPACITY: usize = 1024;
 /// and one state-lock acquisition keeps the loop ahead of backend bursts
 /// instead of overflowing the queue into a rescan of every subscriber.
 const RAW_EVENT_BATCH_LIMIT: usize = RAW_EVENT_BUFFER_CAPACITY;
+// Bound the queued and in-flight raw paths together, not just the number of
+// events. The per-path charge also bounds the number of short or empty paths.
+const RAW_EVENT_BYTE_BUDGET: usize = 8 * 1024 * 1024;
+const RAW_EVENT_PATH_OVERHEAD: usize = 128;
 const SUBSCRIBER_PATH_BUFFER_CAPACITY: usize = 4096;
 const DEGRADED_RECONCILE_INITIAL_DELAY: Duration = Duration::from_millis(25);
 const DEGRADED_RECONCILE_MAX_DELAY: Duration = Duration::from_secs(1);
 
 /// Watchers returned by [`FileWatcher::shared`], keyed by the Tokio runtime
 /// that runs their event loop.
-static SHARED_WATCHERS: Mutex<Vec<(tokio::runtime::Id, std::sync::Weak<FileWatcher>)>> =
+type SharedWatcherSlot = Mutex<std::sync::Weak<FileWatcher>>;
+static SHARED_WATCHERS: Mutex<Vec<(tokio::runtime::Id, std::sync::Weak<SharedWatcherSlot>)>> =
     Mutex::new(Vec::new());
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +80,8 @@ type SubscriberId = u64;
 #[derive(Default)]
 struct WatchState {
     terminal: bool,
+    admission: Arc<RawEventAdmission>,
+    admission_dirty: bool,
     pending_requests: HashSet<(SubscriberId, SubscriberWatchKey)>,
     next_subscriber_id: SubscriberId,
     path_ref_counts: HashMap<PathBuf, PathWatchCounts>,
@@ -388,9 +395,8 @@ impl PathWatchCounts {
 
 struct FileWatcherInner {
     watcher: RecommendedWatcher,
-    raw_tx: mpsc::WeakSender<notify::Result<Event>>,
-    raw_overflow: Arc<AtomicBool>,
-    raw_overflow_notify: Arc<Notify>,
+    raw_tx: mpsc::WeakSender<QueuedRawEvent>,
+    raw_ingress: Arc<RawEventIngress>,
     native_paths: HashMap<PathBuf, RecursiveMode>,
     needs_rebuild: bool,
     /// Explicit logical roots reconciled with the effective native coverage.
@@ -519,11 +525,21 @@ impl FileWatcherSubscriber {
         &self,
         watched_paths: Vec<WatchPath>,
     ) -> notify::Result<WatchRegistration> {
+        self.register_paths_until_abandoned(watched_paths, None)
+    }
+
+    fn register_paths_until_abandoned(
+        &self,
+        watched_paths: Vec<WatchPath>,
+        abandoned: Option<&AtomicBool>,
+    ) -> notify::Result<WatchRegistration> {
+        check_registration_active(abandoned)?;
         let requested_paths = dedupe_watched_paths(watched_paths);
         // Shared, nonrecursive guards cover each relocatable namespace component.
         // Include both spellings: an alias and its target can move independently.
         let mut guards = BTreeSet::new();
         for requested in &requested_paths {
+            check_registration_active(abandoned)?;
             for root in [
                 requested.path.clone(),
                 canonical_watch_path(&requested.path),
@@ -544,22 +560,23 @@ impl FileWatcherSubscriber {
                         true,
                     )
                 }));
-        let watched_paths = requests
-            .map(|(requested, namespace_guard)| {
-                let (actual, matched, fallback) = actual_watch_path(&requested);
-                let key = SubscriberWatchKey {
+        let mut watched_paths = Vec::new();
+        for (requested, namespace_guard) in requests {
+            check_registration_active(abandoned)?;
+            let (actual, matched, fallback) = actual_watch_path(&requested);
+            watched_paths.push(SubscriberWatchRegistration {
+                key: SubscriberWatchKey {
                     requested,
                     namespace_guard,
-                };
-                SubscriberWatchRegistration {
-                    key,
-                    actual,
-                    matched,
-                    fallback,
-                }
-            })
-            .collect::<Vec<_>>();
-        let newly_covered_paths = self.file_watcher.register_paths(self.id, &watched_paths)?;
+                },
+                actual,
+                matched,
+                fallback,
+            });
+        }
+        let newly_covered_paths =
+            self.file_watcher
+                .register_paths(self.id, &watched_paths, abandoned)?;
 
         Ok(WatchRegistration {
             file_watcher: Arc::downgrade(&self.file_watcher),
@@ -617,6 +634,8 @@ impl Drop for WatchRegistration {
 
 /// Multi-subscriber file watcher built on top of `notify`.
 pub struct FileWatcher {
+    // Keep only this runtime's initialization slot alive while the watcher lives.
+    _shared_slot: Option<Arc<SharedWatcherSlot>>,
     inner: Option<Arc<Mutex<FileWatcherInner>>>,
     state: Arc<RwLock<WatchState>>,
     reconcile_tx: Option<mpsc::Sender<()>>,
@@ -630,33 +649,34 @@ impl FileWatcher {
             let message = format!("no Tokio runtime available for file watcher: {err}");
             notify::Error::generic(&message)
         })?;
+        let state = WatchState::default();
+        let raw_ingress = Arc::new(RawEventIngress {
+            admission: Arc::clone(&state.admission),
+            overflow: AtomicBool::new(false),
+            wake: Notify::new(),
+            reserved_bytes: AtomicUsize::new(0),
+        });
         let (raw_tx, raw_rx) = mpsc::channel(RAW_EVENT_BUFFER_CAPACITY);
-        let raw_overflow = Arc::new(AtomicBool::new(false));
-        let raw_overflow_notify = Arc::new(Notify::new());
-        let watcher = create_backend(
-            raw_tx.clone(),
-            Arc::clone(&raw_overflow),
-            Arc::clone(&raw_overflow_notify),
-        )?;
+        let watcher = create_backend(raw_tx.clone(), Arc::clone(&raw_ingress))?;
         let inner = FileWatcherInner {
             watcher,
             raw_tx: raw_tx.downgrade(),
-            raw_overflow: Arc::clone(&raw_overflow),
-            raw_overflow_notify: Arc::clone(&raw_overflow_notify),
+            raw_ingress: Arc::clone(&raw_ingress),
             native_paths: HashMap::new(),
             needs_rebuild: false,
             watched_paths: HashMap::new(),
             degraded_paths: HashSet::new(),
         };
-        let state = Arc::new(RwLock::new(WatchState::default()));
+        let state = Arc::new(RwLock::new(state));
         let inner = Arc::new(Mutex::new(inner));
         let (reconcile_tx, reconcile_rx) = mpsc::channel(1);
         let file_watcher = Self {
+            _shared_slot: None,
             inner: Some(Arc::clone(&inner)),
             state,
             reconcile_tx: Some(reconcile_tx),
         };
-        file_watcher.spawn_event_loop(&handle, raw_rx, raw_overflow, raw_overflow_notify);
+        file_watcher.spawn_event_loop(&handle, raw_rx, raw_ingress);
         file_watcher.spawn_reconcile_loop(&handle, reconcile_rx, &inner);
         Ok(file_watcher)
     }
@@ -669,33 +689,58 @@ impl FileWatcher {
     /// of them. The registry holds watchers weakly, so a shared watcher stops
     /// once its last user releases it.
     pub fn shared() -> notify::Result<Arc<Self>> {
+        Self::shared_until_abandoned(None)
+    }
+
+    fn shared_until_abandoned(abandoned: Option<&AtomicBool>) -> notify::Result<Arc<Self>> {
+        check_registration_active(abandoned)?;
         let runtime_id = Handle::try_current()
             .map_err(|err| {
                 let message = format!("no Tokio runtime available for file watcher: {err}");
                 notify::Error::generic(&message)
             })?
             .id();
-        let mut watchers = SHARED_WATCHERS
+        let slot = {
+            let mut watchers = SHARED_WATCHERS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            watchers.retain(|(_, slot)| slot.strong_count() != 0);
+            if let Some(slot) = watchers
+                .iter()
+                .find(|(id, _)| *id == runtime_id)
+                .and_then(|(_, slot)| slot.upgrade())
+            {
+                slot
+            } else {
+                // A slot may have expired since retain(). Replace it rather
+                // than leaving a stale entry ahead of the live slot.
+                watchers.retain(|(id, _)| *id != runtime_id);
+                let slot = Arc::new(SharedWatcherSlot::default());
+                watchers.push((runtime_id, Arc::downgrade(&slot)));
+                slot
+            }
+        };
+        let mut watcher = slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        watchers.retain(|(_, watcher)| watcher.upgrade().is_some_and(|watcher| watcher.is_live()));
-        if let Some(watcher) = watchers
-            .iter()
-            .find(|(id, _)| *id == runtime_id)
-            .and_then(|(_, watcher)| watcher.upgrade())
-            .filter(|watcher| watcher.is_live())
-        {
+        check_registration_active(abandoned)?;
+        if let Some(watcher) = watcher.upgrade().filter(|watcher| watcher.is_live()) {
             return Ok(watcher);
         }
-        let watcher = Arc::new(Self::new()?);
-        watchers.push((runtime_id, Arc::downgrade(&watcher)));
-        Ok(watcher)
+        check_registration_active(abandoned)?;
+        let live = Arc::new(Self {
+            _shared_slot: Some(Arc::clone(&slot)),
+            ..Self::new()?
+        });
+        *watcher = Arc::downgrade(&live);
+        Ok(live)
     }
 
     /// Creates an inert watcher that only supports test-driven synthetic
     /// notifications.
     pub fn noop() -> Self {
         Self {
+            _shared_slot: None,
             inner: None,
             state: Arc::new(RwLock::new(WatchState::default())),
             reconcile_tx: None,
@@ -734,11 +779,32 @@ impl FileWatcher {
         &self,
         subscriber_id: SubscriberId,
         watched_paths: &[SubscriberWatchRegistration],
+        abandoned: Option<&AtomicBool>,
     ) -> notify::Result<Vec<PathBuf>> {
+        check_registration_active(abandoned)?;
         let mut state = self
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        check_registration_active(abandoned)?;
+        let admission = Arc::clone(&state.admission);
+        admission.suspend();
+        let result = self.register_paths_locked(&mut state, subscriber_id, watched_paths, abandoned);
+        if std::mem::take(&mut state.admission_dirty) {
+            admission.refresh(&state);
+        } else {
+            admission.resume();
+        }
+        result
+    }
+
+    fn register_paths_locked<'a>(
+        &'a self,
+        state: &mut WatchState,
+        subscriber_id: SubscriberId,
+        watched_paths: &[SubscriberWatchRegistration],
+        abandoned: Option<&AtomicBool>,
+    ) -> notify::Result<Vec<PathBuf>> {
         if state.terminal {
             return Err(notify::Error::generic("filesystem observer has terminated"));
         }
@@ -747,6 +813,7 @@ impl FileWatcher {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         });
+        check_registration_active(abandoned)?;
         if inner_guard
             .as_ref()
             .is_some_and(|guard| guard.raw_tx.upgrade().is_none_or(|tx| tx.is_closed()))
@@ -757,56 +824,47 @@ impl FileWatcher {
             }
             return Err(notify::Error::generic("filesystem observer has terminated"));
         }
-        let mut newly_covered_paths = watched_paths
-            .iter()
-            .filter(|registration| {
-                !registration.key.namespace_guard
-                    && (inner_guard.as_ref().is_some_and(|guard| {
-                        guard.needs_rebuild
-                            || guard.degraded_paths.iter().any(|path| {
-                                path_namespaces_overlap(path, &registration.actual.path)
-                            })
-                    }) || state.pending_requests.iter().any(|(_, key)| {
-                        path_namespaces_overlap(
-                            &key.requested.path,
-                            &registration.key.requested.path,
-                        )
-                    }) || !state.subscribers.values().any(|subscriber| {
-                        subscriber.watched_paths.iter().any(|(key, watch)| {
-                            !key.namespace_guard
-                                && (key.requested.path == registration.key.requested.path
-                                    || (key.requested.recursive
-                                        && registration
-                                            .key
-                                            .requested
-                                            .path
-                                            .starts_with(&key.requested.path)))
-                                && (watch.matched == registration.matched
-                                    || (watch.matched.recursive
-                                        && registration
-                                            .matched
-                                            .path
-                                            .starts_with(&watch.matched.path)))
-                        })
-                    }))
-            })
-            .map(|registration| registration.key.requested.path.clone())
-            .collect::<Vec<_>>();
-        let mut committed = Vec::new();
+        let mut newly_covered_paths = Vec::new();
+        for registration in watched_paths {
+            check_registration_active(abandoned)?;
+            if registration.key.namespace_guard {
+                continue;
+            }
+            let needs_refresh = inner_guard.as_ref().is_some_and(|guard| {
+                guard.needs_rebuild
+                    || guard.degraded_paths.iter().any(|path| {
+                        path_namespaces_overlap(path, &registration.actual.path)
+                    })
+            }) || state.pending_requests.iter().any(|(_, key)| {
+                path_namespaces_overlap(&key.requested.path, &registration.key.requested.path)
+            });
+            let has_owner = !needs_refresh && state.subscribers.values().any(|subscriber| {
+                subscriber.watched_paths.iter().any(|(key, watch)| {
+                    !key.namespace_guard
+                        && (key.requested.path == registration.key.requested.path
+                            || (key.requested.recursive
+                                && registration.key.requested.path.starts_with(&key.requested.path)))
+                        && (watch.matched == registration.matched
+                            || (watch.matched.recursive
+                                && registration.matched.path.starts_with(&watch.matched.path)))
+                })
+            });
+            if !has_owner {
+                newly_covered_paths.push(registration.key.requested.path.clone());
+            }
+        }
+        let subscriber = state
+            .subscribers
+            .get(&subscriber_id)
+            .ok_or_else(|| notify::Error::generic("file watcher subscriber was removed"))?;
+        let mut staged_counts = HashMap::new();
+        let mut staged_watches = Vec::with_capacity(watched_paths.len());
+        let mut moved_keys = Vec::new();
 
         for registration in watched_paths {
-            let Some(subscriber) = state.subscribers.get(&subscriber_id) else {
-                return Err(notify::Error::generic(
-                    "file watcher subscriber was removed",
-                ));
-            };
-            let previous = subscriber
-                .watched_paths
-                .get(&registration.key)
-                .map(|watch| (watch.actual.clone(), watch.count));
-            let registration = if previous
-                .as_ref()
-                .is_some_and(|(actual, _)| *actual != registration.actual)
+            check_registration_active(abandoned)?;
+            let previous = subscriber.watched_paths.get(&registration.key);
+            let registration = if previous.is_some_and(|watch| watch.actual != registration.actual)
             {
                 let (actual, matched, fallback) = actual_watch_path(&registration.key.requested);
                 SubscriberWatchRegistration {
@@ -818,120 +876,90 @@ impl FileWatcher {
             } else {
                 registration.clone()
             };
-            if let Some((old_actual, count)) = previous
-                && old_actual != registration.actual
+            if let Some(watch) = previous
+                && watch.actual != registration.actual
             {
-                if !Self::apply_actual_watch_move(
-                    &mut state,
-                    &old_actual,
-                    &registration.actual,
-                    count,
-                    self.inner.as_ref(),
-                    self.reconcile_tx.as_ref(),
-                    &mut inner_guard,
-                ) {
-                    state
-                        .pending_requests
-                        .insert((subscriber_id, registration.key.clone()));
-                    for committed_watch in committed.iter().rev() {
-                        self.unregister_path_locked(
-                            &mut state,
-                            subscriber_id,
-                            committed_watch,
-                            &mut inner_guard,
-                        );
-                    }
-                    return Err(notify::Error::generic(
-                        "failed to reconcile the requested watch namespace",
-                    ));
-                }
-                if let Some(subscriber) = state.subscribers.get_mut(&subscriber_id) {
-                    if let Some(watch) = subscriber.watched_paths.get_mut(&registration.key) {
-                        watch.actual = registration.actual.clone();
-                        watch.matched = registration.matched.clone();
-                        watch.last_exists = registration.matched.path.exists();
-                    }
-                    subscriber.tx.mark_rescan_required();
-                }
+                change_path_count(state, &mut staged_counts, &watch.actual)
+                    .decrement(watch.actual.recursive, watch.count);
+                change_path_count(state, &mut staged_counts, &registration.actual)
+                    .increment(registration.actual.recursive, watch.count);
+                moved_keys.push(registration.key.clone());
                 if !registration.key.namespace_guard {
                     newly_covered_paths.push(registration.key.requested.path.clone());
                 }
             }
-            let actual = registration.actual.clone();
-            let previous_counts = state
-                .path_ref_counts
-                .get(&actual.path)
-                .copied()
-                .unwrap_or_default();
-            let mut next_counts = previous_counts;
-            next_counts.increment(actual.recursive, /*amount*/ 1);
-            let next_mode = next_counts.effective_mode();
-
-            if let Err(err) = self.reconfigure_watch(&actual.path, next_mode, &mut inner_guard) {
-                Self::mark_watch_degraded(&actual.path, &mut inner_guard);
-                Self::mark_subscribers_rescan_for_path(&state, &actual.path);
-                self.request_degraded_reconciliation();
-                for committed_watch in committed.iter().rev() {
-                    self.unregister_path_locked(
-                        &mut state,
-                        subscriber_id,
-                        committed_watch,
-                        &mut inner_guard,
-                    );
-                }
-                return Err(err);
-            }
-
-            let Some(subscriber) = state.subscribers.get_mut(&subscriber_id) else {
-                return Err(notify::Error::generic(
-                    "file watcher subscriber was removed",
-                ));
-            };
-            match subscriber.watched_paths.entry(registration.key.clone()) {
-                std::collections::hash_map::Entry::Occupied(mut entry) => {
-                    let watch = entry.get_mut();
-                    watch.count += 1;
-                    watch.fallback |= registration.fallback;
-                    if watch.matched != registration.matched {
-                        watch.last_exists = registration.matched.path.exists();
-                        watch.matched = registration.matched.clone();
-                    }
-                }
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(SubscriberWatchState {
-                        actual: registration.actual.clone(),
-                        matched: registration.matched.clone(),
-                        count: 1,
-                        last_exists: registration.matched.path.exists(),
-                        fallback: registration.fallback,
-                    });
-                }
-            }
-            state
-                .path_ref_counts
-                .insert(actual.path.clone(), next_counts);
-            committed.push(registration.key.clone());
+            change_path_count(state, &mut staged_counts, &registration.actual)
+                .increment(registration.actual.recursive, 1);
+            staged_watches.push(registration);
         }
 
+        check_registration_active(abandoned)?;
+        let modes = changed_watch_modes(&staged_counts);
+        if let Err(err) = self.configure_registration_watches(state, &modes, &mut inner_guard) {
+            for path in modes.keys() {
+                Self::mark_watch_degraded(path, &mut inner_guard);
+                Self::mark_subscribers_rescan_for_path(state, path);
+            }
+            state.admission_dirty |= !moved_keys.is_empty();
+            state
+                .pending_requests
+                .extend(moved_keys.into_iter().map(|key| (subscriber_id, key)));
+            self.request_degraded_reconciliation();
+            return Err(err);
+        }
 
-        // All requested namespace guards now have native coverage. Resolution
-        // before that coverage existed may have missed an alias retarget, even
-        // for a brand-new registration with no previous logical owner.
+        commit_path_counts(state, staged_counts);
+        if let Some(subscriber) = state.subscribers.get_mut(&subscriber_id) {
+            if !moved_keys.is_empty() {
+                subscriber.tx.mark_rescan_required();
+            }
+            for registration in staged_watches {
+                match subscriber.watched_paths.entry(registration.key) {
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        let watch = entry.get_mut();
+                        watch.count += 1;
+                        state.admission_dirty |= registration.fallback && !watch.fallback;
+                        watch.fallback |= registration.fallback;
+                        if watch.actual != registration.actual
+                            || watch.matched != registration.matched
+                        {
+                            state.admission_dirty = true;
+                            watch.last_exists = registration.matched.path.exists();
+                            watch.actual = registration.actual;
+                            watch.matched = registration.matched;
+                        }
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        state.admission_dirty = true;
+                        entry.insert(SubscriberWatchState {
+                            actual: registration.actual,
+                            last_exists: registration.matched.path.exists(),
+                            matched: registration.matched,
+                            count: 1,
+                            fallback: registration.fallback,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Re-resolve after attaching all namespace guards. An alias may have
+        // retargeted between the initial resolution and installation.
         if let Err(err) = self.reconcile_registered_paths_locked(
-            &mut state,
+            state,
             subscriber_id,
             watched_paths,
             &mut newly_covered_paths,
             &mut inner_guard,
+            abandoned,
         ) {
-            for committed_watch in committed.iter().rev() {
-                self.unregister_path_locked(
-                    &mut state,
-                    subscriber_id,
-                    committed_watch,
-                    &mut inner_guard,
-                );
+            let mut retired = HashMap::new();
+            for registration in watched_paths {
+                let removed =
+                    Self::stage_unregister_path(state, subscriber_id, &registration.key, &mut retired);
+                state.admission_dirty |= removed;
             }
+            self.commit_unregistration(state, retired, &mut inner_guard);
             return Err(err);
         }
 
@@ -947,13 +975,16 @@ impl FileWatcher {
         registrations: &[SubscriberWatchRegistration],
         newly_covered_paths: &mut Vec<PathBuf>,
         inner_guard: &mut Option<std::sync::MutexGuard<'a, FileWatcherInner>>,
+        abandoned: Option<&AtomicBool>,
     ) -> notify::Result<()> {
         // Moving to a previously uncovered canonical namespace installs its
         // target guards too. Verify once after those moves; do not loop under
         // the state lock indefinitely if the caller's namespace keeps moving.
-        let mut coverage_moved = false;
         for verify_only in [false, true] {
+            let mut staged_counts = HashMap::new();
+            let mut resolutions = Vec::with_capacity(registrations.len());
             for registration in registrations {
+                check_registration_active(abandoned)?;
                 let key = &registration.key;
                 let (actual, matched, fallback) = actual_watch_path(&key.requested);
                 let Some(watch) = state
@@ -963,21 +994,10 @@ impl FileWatcher {
                 else {
                     return Err(notify::Error::generic("file watcher subscriber was removed"));
                 };
-                let changed = watch.actual != actual || watch.matched != matched;
-                let old_actual = watch.actual.clone();
-                let count = watch.count;
-                coverage_moved |= old_actual != actual;
-                let reconciled = !(verify_only && changed)
-                    && Self::apply_actual_watch_move(
-                        state,
-                        &old_actual,
-                        &actual,
-                        count,
-                        self.inner.as_ref(),
-                        self.reconcile_tx.as_ref(),
-                        inner_guard,
-                    );
-                if !reconciled {
+                let moved = watch.actual != actual;
+                let changed = moved || watch.matched != matched;
+                if verify_only && changed {
+                    state.admission_dirty = true;
                     state.pending_requests.insert((subscriber_id, key.clone()));
                     if let Some(subscriber) = state.subscribers.get(&subscriber_id) {
                         subscriber.tx.mark_rescan_required();
@@ -987,8 +1007,40 @@ impl FileWatcher {
                         "failed to reconcile the requested watch namespace",
                     ));
                 }
+                if moved {
+                    change_path_count(state, &mut staged_counts, &watch.actual)
+                        .decrement(watch.actual.recursive, watch.count);
+                    change_path_count(state, &mut staged_counts, &actual)
+                        .increment(actual.recursive, watch.count);
+                }
+                resolutions.push((key, actual, matched, fallback, moved, changed));
+            }
+
+            check_registration_active(abandoned)?;
+            let coverage_moved = !staged_counts.is_empty();
+            let modes = changed_watch_modes(&staged_counts);
+            if let Err(err) = self.configure_registration_watches(state, &modes, inner_guard) {
+                for path in modes.keys() {
+                    Self::mark_watch_degraded(path, inner_guard);
+                    Self::mark_subscribers_rescan_for_path(state, path);
+                }
+                for (key, _, _, _, moved, _) in resolutions {
+                    if moved {
+                        state.admission_dirty = true;
+                        state.pending_requests.insert((subscriber_id, key.clone()));
+                    }
+                }
+                if let Some(subscriber) = state.subscribers.get(&subscriber_id) {
+                    subscriber.tx.mark_rescan_required();
+                }
+                self.request_degraded_reconciliation();
+                return Err(err);
+            }
+            commit_path_counts(state, staged_counts);
+            for (key, actual, matched, fallback, _, changed) in resolutions {
                 if let Some(subscriber) = state.subscribers.get_mut(&subscriber_id) {
                     if let Some(watch) = subscriber.watched_paths.get_mut(key) {
+                        state.admission_dirty |= changed || (fallback && !watch.fallback);
                         watch.actual = actual;
                         if changed {
                             watch.last_exists = matched.path.exists();
@@ -997,14 +1049,14 @@ impl FileWatcher {
                         watch.fallback |= fallback;
                     }
                     if changed && !key.namespace_guard {
-                        // Existing owners may have observed the old target.
-                        // The acquiring consumer must reconcile its snapshot as
-                        // well, even if the pre-coverage resolution was shared.
+                        // Existing owners and the acquiring consumer must
+                        // reconcile snapshots of the pre-coverage namespace.
                         newly_covered_paths.push(key.requested.path.clone());
                         subscriber.tx.mark_rescan_required();
                     }
                 }
-                state.pending_requests.remove(&(subscriber_id, key.clone()));
+                state.admission_dirty |=
+                    state.pending_requests.remove(&(subscriber_id, key.clone()));
             }
             if !coverage_moved {
                 break;
@@ -1013,55 +1065,95 @@ impl FileWatcher {
         Ok(())
     }
 
+    fn configure_registration_watches<'a>(
+        &'a self,
+        state: &WatchState,
+        modes: &HashMap<PathBuf, Option<RecursiveMode>>,
+        inner_guard: &mut Option<std::sync::MutexGuard<'a, FileWatcherInner>>,
+    ) -> notify::Result<()> {
+        let Err(err) = Self::reconfigure_watches_inner(self.inner.as_ref(), modes, inner_guard)
+        else {
+            return Ok(());
+        };
+        let Some(guard) = inner_guard.as_ref() else {
+            return Err(err);
+        };
+        // A namespace move must acquire its new target even if narrowing a
+        // previous root fails (for example, a still-shared old root disappeared).
+        // Try keeping only the old coverage this transaction wanted to narrow.
+        let retained = modes
+            .iter()
+            .filter_map(|(path, mode)| {
+                let previous = guard.watched_paths.get(path).copied()?;
+                match (previous, *mode) {
+                    (_, None) | (RecursiveMode::Recursive, Some(RecursiveMode::NonRecursive)) => {
+                        Some((path.clone(), Some(previous)))
+                    }
+                    _ => None,
+                }
+            })
+            .collect::<Vec<_>>();
+        if retained.is_empty() {
+            return Err(err);
+        }
+        let mut expanded = modes.clone();
+        expanded.extend(retained);
+        Self::reconfigure_watches_inner(self.inner.as_ref(), &expanded, inner_guard)?;
+        warn!("failed to retire previous filesystem coverage while registering: {err}");
+        for (path, mode) in modes {
+            if Self::set_watch_degraded(path, *mode, inner_guard) {
+                Self::mark_subscribers_rescan_for_path(state, path);
+            }
+        }
+        self.request_degraded_reconciliation();
+        Ok(())
+    }
+
     fn unregister_paths(&self, subscriber_id: SubscriberId, watched_paths: &[SubscriberWatchKey]) {
         let mut state = self
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut inner_guard: Option<std::sync::MutexGuard<'_, FileWatcherInner>> = None;
-
-        for subscriber_watch in watched_paths {
-            self.unregister_path_locked(
-                &mut state,
-                subscriber_id,
-                subscriber_watch,
-                &mut inner_guard,
-            );
+        if !state.subscribers.contains_key(&subscriber_id) || watched_paths.is_empty() {
+            return;
+        }
+        let admission = Arc::clone(&state.admission);
+        admission.suspend();
+        let mut retired = HashMap::new();
+        let mut filter_changed = false;
+        for key in watched_paths {
+            filter_changed |=
+                Self::stage_unregister_path(&mut state, subscriber_id, key, &mut retired);
+        }
+        self.commit_unregistration(&mut state, retired, &mut None);
+        if filter_changed {
+            admission.refresh(&state);
+        } else {
+            admission.resume();
         }
     }
 
-    fn unregister_path_locked<'a>(
-        &'a self,
+    fn stage_unregister_path(
         state: &mut WatchState,
         subscriber_id: SubscriberId,
-        subscriber_watch: &SubscriberWatchKey,
-        inner_guard: &mut Option<std::sync::MutexGuard<'a, FileWatcherInner>>,
-    ) {
-        let actual = {
-            let Some(subscriber) = state.subscribers.get_mut(&subscriber_id) else {
-                return;
-            };
-            let Some(subscriber_watch_state) = subscriber.watched_paths.get_mut(subscriber_watch)
-            else {
-                return;
-            };
-            let actual = subscriber_watch_state.actual.clone();
-            subscriber_watch_state.count -= 1;
-            if subscriber_watch_state.count == 0 {
-                subscriber.watched_paths.remove(subscriber_watch);
-            }
-            actual
+        key: &SubscriberWatchKey,
+        retired: &mut HashMap<PathBuf, PathWatchCounts>,
+    ) -> bool {
+        let Some(subscriber) = state.subscribers.get_mut(&subscriber_id) else {
+            return false;
         };
-        if state
-            .subscribers
-            .get(&subscriber_id)
-            .is_none_or(|subscriber| !subscriber.watched_paths.contains_key(subscriber_watch))
-        {
-            state
-                .pending_requests
-                .remove(&(subscriber_id, subscriber_watch.clone()));
+        let Some(watch) = subscriber.watched_paths.get_mut(key) else {
+            return false;
+        };
+        let actual = watch.actual.clone();
+        watch.count -= 1;
+        let removed = watch.count == 0;
+        if removed {
+            subscriber.watched_paths.remove(key);
+            state.pending_requests.remove(&(subscriber_id, key.clone()));
         }
-        self.decrement_actual_watch_locked(state, &actual, 1, inner_guard);
+        change_path_count(state, retired, &actual).decrement(actual.recursive, 1);
+        removed
     }
 
     fn remove_subscriber(&self, subscriber_id: SubscriberId) {
@@ -1069,57 +1161,52 @@ impl FileWatcher {
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state
-            .pending_requests
-            .retain(|(id, _)| *id != subscriber_id);
+        let admission = Arc::clone(&state.admission);
+        admission.suspend();
+        let pending_count = state.pending_requests.len();
+        state.pending_requests.retain(|(id, _)| *id != subscriber_id);
         let Some(subscriber) = state.subscribers.remove(&subscriber_id) else {
+            if pending_count != state.pending_requests.len() {
+                admission.refresh(&state);
+            } else {
+                admission.resume();
+            }
             return;
         };
 
-        let mut inner_guard: Option<std::sync::MutexGuard<'_, FileWatcherInner>> = None;
-        for (_subscriber_watch, subscriber_watch_state) in subscriber.watched_paths {
-            self.decrement_actual_watch_locked(
-                &mut state,
-                &subscriber_watch_state.actual,
-                subscriber_watch_state.count,
-                &mut inner_guard,
-            );
+        let has_watches = !subscriber.watched_paths.is_empty();
+        let mut retired = HashMap::new();
+        for watch in subscriber.watched_paths.into_values() {
+            change_path_count(&state, &mut retired, &watch.actual)
+                .decrement(watch.actual.recursive, watch.count);
+        }
+        self.commit_unregistration(&mut state, retired, &mut None);
+        if has_watches || pending_count != state.pending_requests.len() {
+            admission.refresh(&state);
+        } else {
+            admission.resume();
         }
     }
 
-    fn decrement_actual_watch_locked<'a>(
+    fn commit_unregistration<'a>(
         &'a self,
         state: &mut WatchState,
-        actual: &WatchPath,
-        amount: usize,
+        retired: HashMap<PathBuf, PathWatchCounts>,
         inner_guard: &mut Option<std::sync::MutexGuard<'a, FileWatcherInner>>,
     ) {
-        let Some(previous_counts) = state.path_ref_counts.get(&actual.path).copied() else {
-            return;
-        };
-        let mut next_counts = previous_counts;
-        next_counts.decrement(actual.recursive, amount);
-        let next_mode = next_counts.effective_mode();
-        let reconfigure_result = self.reconfigure_watch(&actual.path, next_mode, inner_guard);
-
-        if next_counts.is_empty() {
-            state.path_ref_counts.remove(&actual.path);
-        } else {
-            state
-                .path_ref_counts
-                .insert(actual.path.clone(), next_counts);
-        }
-
-        if let Err(err) = reconfigure_result {
-            warn!(
-                "failed to reconfigure {} while unregistering: {err}",
-                actual.path.display()
-            );
-            Self::mark_watch_degraded(&actual.path, inner_guard);
-            Self::mark_subscribers_rescan_for_path(state, &actual.path);
+        let modes = changed_watch_modes(&retired);
+        commit_path_counts(state, retired);
+        if let Err(err) = Self::reconfigure_watches_inner(self.inner.as_ref(), &modes, inner_guard) {
+            warn!("failed to reconfigure filesystem coverage while unregistering: {err}");
+            for (path, desired_mode) in modes {
+                if Self::set_watch_degraded(&path, desired_mode, inner_guard)
+                    || inner_guard.as_ref().is_some_and(|guard| guard.needs_rebuild)
+                {
+                    Self::mark_watch_degraded(&path, inner_guard);
+                    Self::mark_subscribers_rescan_for_path(state, &path);
+                }
+            }
             self.request_degraded_reconciliation();
-        } else {
-            Self::set_watch_degraded(&actual.path, next_mode, inner_guard);
         }
     }
 
@@ -1129,21 +1216,24 @@ impl FileWatcher {
         }
     }
 
-    fn reconfigure_watch<'a>(
-        &'a self,
-        path: &Path,
-        next_mode: Option<RecursiveMode>,
-        inner_guard: &mut Option<std::sync::MutexGuard<'a, FileWatcherInner>>,
-    ) -> notify::Result<()> {
-        Self::reconfigure_watch_inner(self.inner.as_ref(), path, next_mode, inner_guard)
-    }
-
     fn reconfigure_watch_inner<'a>(
         inner: Option<&'a Arc<Mutex<FileWatcherInner>>>,
         path: &Path,
         next_mode: Option<RecursiveMode>,
         inner_guard: &mut Option<std::sync::MutexGuard<'a, FileWatcherInner>>,
     ) -> notify::Result<()> {
+        let modes = HashMap::from([(path.to_path_buf(), next_mode)]);
+        Self::reconfigure_watches_inner(inner, &modes, inner_guard)
+    }
+
+    fn reconfigure_watches_inner<'a>(
+        inner: Option<&'a Arc<Mutex<FileWatcherInner>>>,
+        modes: &HashMap<PathBuf, Option<RecursiveMode>>,
+        inner_guard: &mut Option<std::sync::MutexGuard<'a, FileWatcherInner>>,
+    ) -> notify::Result<()> {
+        if modes.is_empty() {
+            return Ok(());
+        }
         let Some(inner) = inner else {
             return Ok(());
         };
@@ -1157,23 +1247,32 @@ impl FileWatcher {
             return Ok(());
         };
 
-        let existing_mode = guard.watched_paths.get(path).copied();
-        if existing_mode == next_mode
-            && !guard.needs_rebuild
-            && !guard.degraded_paths.contains(path)
-        {
-            return Ok(());
+        let mut changed = false;
+        for (path, next_mode) in modes {
+            let existing_mode = guard.watched_paths.get(path).copied();
+            if existing_mode == *next_mode
+                && !guard.needs_rebuild
+                && !guard.degraded_paths.contains(path)
+            {
+                continue;
+            }
+            changed = true;
+            if next_mode.is_some() && !path.exists() {
+                let message = format!("watch path no longer exists: {}", path.display());
+                return Err(notify::Error::generic(&message));
+            }
         }
-        if next_mode.is_some() && !path.exists() {
-            let message = format!("watch path no longer exists: {}", path.display());
-            return Err(notify::Error::generic(&message));
+        if !changed {
+            return Ok(());
         }
 
         let mut desired = guard.watched_paths.clone();
-        if let Some(mode) = next_mode {
-            desired.insert(path.to_path_buf(), mode);
-        } else {
-            desired.remove(path);
+        for (path, next_mode) in modes {
+            if let Some(mode) = next_mode {
+                desired.insert(path.clone(), *mode);
+            } else {
+                desired.remove(path);
+            }
         }
         let effective = effective_native_paths(&desired);
         let retires_coverage = guard
@@ -1184,8 +1283,9 @@ impl FileWatcher {
         // effective set. A mode change stages the root's replacement instead.
         if guard.needs_rebuild || retires_coverage {
             #[cfg(windows)]
-            let retired_in_place = next_mode.is_none()
-                && Self::retire_disjoint_native_paths(guard, &effective)?;
+            let retired_in_place = modes.iter().all(|(path, mode)| {
+                mode.is_none() || guard.watched_paths.get(path) == mode.as_ref()
+            }) && Self::retire_disjoint_native_paths(guard, &effective)?;
             #[cfg(not(windows))]
             let retired_in_place = false;
             if !retired_in_place {
@@ -1209,7 +1309,9 @@ impl FileWatcher {
             }
         }
         guard.watched_paths = desired;
-        guard.degraded_paths.remove(path);
+        for path in modes.keys() {
+            guard.degraded_paths.remove(path);
+        }
         Ok(())
     }
 
@@ -1227,15 +1329,21 @@ impl FileWatcher {
         {
             return Ok(false);
         }
-        let retired = guard.native_paths.keys()
+        let retired = guard
+            .native_paths
+            .keys()
             .filter(|root| !remaining.contains_key(*root))
-            .cloned().collect::<Vec<_>>();
-        if retired.is_empty() || retired.iter().any(|retired| {
-            remaining.iter().any(|(root, mode)| {
-                root.starts_with(retired)
-                    || (*mode == RecursiveMode::Recursive && retired.starts_with(root))
+            .cloned()
+            .collect::<HashSet<_>>();
+        if retired.is_empty()
+            || remaining.keys().any(|root| {
+                root.ancestors().any(|ancestor| retired.contains(ancestor))
             })
-        }) {
+            || retired.iter().any(|root| {
+                root.ancestors()
+                    .any(|ancestor| remaining.get(ancestor) == Some(&RecursiveMode::Recursive))
+            })
+        {
             return Ok(false);
         }
         for root in retired {
@@ -1265,11 +1373,7 @@ impl FileWatcher {
             .raw_tx
             .upgrade()
             .ok_or_else(|| notify::Error::generic("filesystem observer has terminated"))?;
-        let mut watcher = create_backend(
-            tx,
-            Arc::clone(&guard.raw_overflow),
-            Arc::clone(&guard.raw_overflow_notify),
-        )?;
+        let mut watcher = create_backend(tx, Arc::clone(&guard.raw_ingress))?;
         for (root, mode) in namespace_ordered_native_paths(roots) {
             watcher.watch(root, mode)?;
         }
@@ -1563,38 +1667,43 @@ impl FileWatcher {
     fn spawn_event_loop(
         &self,
         handle: &Handle,
-        mut raw_rx: mpsc::Receiver<notify::Result<Event>>,
-        raw_overflow: Arc<AtomicBool>,
-        raw_overflow_notify: Arc<Notify>,
+        mut raw_rx: mpsc::Receiver<QueuedRawEvent>,
+        raw_ingress: Arc<RawEventIngress>,
     ) {
         let state = Arc::clone(&self.state);
         let inner = self.inner.as_ref().map(Arc::downgrade);
         let reconcile_tx = self.reconcile_tx.clone();
         handle.spawn(async move {
             loop {
-                let mut changes = ObservedChanges::default();
+                let mut raw_events = Vec::new();
                 let closed = tokio::select! {
                     biased;
                     raw_event = raw_rx.recv() => match raw_event {
                         Some(raw_event) => {
-                            changes.record(raw_event);
+                            raw_events.push(raw_event);
                             for _ in 1..RAW_EVENT_BATCH_LIMIT {
                                 let Ok(raw_event) = raw_rx.try_recv() else {
                                     break;
                                 };
-                                changes.record(raw_event);
+                                raw_events.push(raw_event);
                             }
                             false
                         }
                         None => true,
                     },
-                    _ = raw_overflow_notify.notified() => false,
+                    _ = raw_ingress.wake.notified() => false,
                 };
-                changes.rescan_required |= raw_overflow.swap(false, Ordering::AcqRel);
-                if !changes.is_empty() {
+                let overflow = raw_ingress.overflow.swap(false, Ordering::AcqRel);
+                if overflow || !raw_events.is_empty() {
                     let inner = inner.as_ref().and_then(std::sync::Weak::upgrade);
-                    Self::reconcile_changes(&state, inner.as_ref(), reconcile_tx.as_ref(), changes)
-                        .await;
+                    Self::reconcile_changes(
+                        &state,
+                        inner.as_ref(),
+                        reconcile_tx.as_ref(),
+                        raw_events,
+                        overflow,
+                    )
+                    .await;
                 }
                 if closed {
                     let mut state = state
@@ -1615,13 +1724,26 @@ impl FileWatcher {
         state: &Arc<RwLock<WatchState>>,
         inner: Option<&Arc<Mutex<FileWatcherInner>>>,
         reconcile_tx: Option<&mpsc::Sender<()>>,
-        mut changes: ObservedChanges,
+        raw_events: Vec<QueuedRawEvent>,
+        overflow: bool,
     ) {
-        changes.normalize();
         let state = Arc::clone(state);
         let inner = inner.cloned();
         let reconcile_tx = reconcile_tx.cloned();
         let subscribers_to_notify = tokio::task::spawn_blocking(move || {
+            let mut changes = ObservedChanges {
+                rescan_required: overflow,
+                ..Default::default()
+            };
+            let mut charges = Vec::with_capacity(raw_events.len());
+            for QueuedRawEvent { event, charge } in raw_events {
+                charges.push(charge);
+                changes.record(event);
+            }
+            if changes.is_empty() {
+                return Vec::new();
+            }
+            changes.normalize();
             Self::reconcile_subscribers(&state, inner.as_ref(), reconcile_tx.as_ref(), &changes)
         })
         .await;
@@ -1641,13 +1763,23 @@ impl FileWatcher {
         reconcile_tx: Option<&mpsc::Sender<()>>,
         changes: &ObservedChanges,
     ) -> Vec<(WatchSender, Vec<PathBuf>)> {
+        let event_paths = EventPathIndex::new(&changes.paths);
+        let lost_roots = changes
+            .lost_watch_roots
+            .iter()
+            .map(PathBuf::as_path)
+            .collect::<HashSet<_>>();
         let mut state = state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let rescan = changes.rescan_required;
         let mut actual_watch_moves = Vec::new();
+        let mut subscribers_to_rescan = Vec::new();
         let mut subscribers_to_notify = Vec::new();
         let mut relevant_paths = Vec::new();
+        let admission = Arc::clone(&state.admission);
+        let mut filtering_suspended = false;
+        let mut filter_changed = false;
         // Subscribers sharing a requested path can share its resolution within
         // this pass. Never retain filesystem observations across event batches.
         let mut resolved_paths = HashMap::new();
@@ -1664,25 +1796,54 @@ impl FileWatcher {
             let guard_mapped_paths = if rescan {
                 HashMap::new()
             } else {
-                guard_mapped_event_paths(&subscriber.watched_paths, &changes.paths)
+                guard_mapped_event_paths(&subscriber.watched_paths, &event_paths)
             };
             let mut requested_namespace_paths = Vec::new();
             for (subscriber_watch, subscriber_watch_state) in &mut subscriber.watched_paths {
                 relevant_paths.clear();
                 requested_namespace_paths.clear();
                 if !rescan {
-                    relevant_paths.extend(changes.paths.iter().filter(|event_path| {
-                        event_may_affect_watch(subscriber_watch, subscriber_watch_state, event_path)
-                            // A shared ancestor watch can report the directory's
-                            // own timestamp on Windows. A stable watch rooted
-                            // there watches its contents, not that timestamp.
-                            // Keep structural events and all descendant events.
-                            && !(changes.root_metadata_paths.contains(*event_path)
-                                && subscriber_watch_is_stable(subscriber_watch_state)
-                                && (**event_path == subscriber_watch_state.matched.path
-                                    || **event_path == subscriber_watch.requested.path)
-                                && event_path.is_dir())
-                    }));
+                    // Strict descendants cannot change a stable guard's
+                    // resolution or be delivered to its owner. Do not walk a
+                    // shared root guard's whole subtree for every subscriber.
+                    let stable_guard = subscriber_watch.namespace_guard
+                        && subscriber_watch_is_stable(subscriber_watch_state)
+                        && (pending_requests.is_empty()
+                            || !pending_requests.contains(&(*subscriber_id, subscriber_watch.clone())));
+                    event_paths.add_overlapping(
+                        &subscriber_watch.requested.path,
+                        !stable_guard,
+                        &mut relevant_paths,
+                    );
+                    if subscriber_watch.requested.path != subscriber_watch_state.matched.path {
+                        event_paths.add_overlapping(
+                            &subscriber_watch_state.matched.path,
+                            !stable_guard,
+                            &mut relevant_paths,
+                        );
+                    }
+                    if subscriber_watch_state.fallback
+                        && !stable_guard
+                        && subscriber_watch_state.actual.path != subscriber_watch_state.matched.path
+                    {
+                        let actual = subscriber_watch_state.actual.path.as_path();
+                        relevant_paths.extend(event_paths.exact(actual));
+                        relevant_paths.extend_from_slice(event_paths.children(actual));
+                    }
+                    // Preserve event order and apply each path at most once
+                    // when the requested, canonical and fallback sets overlap.
+                    relevant_paths.sort_unstable();
+                    relevant_paths.dedup();
+                    relevant_paths.retain(|event_path| {
+                        // A shared ancestor can report a stable directory's
+                        // own timestamp on Windows. Preserve structural and
+                        // descendant events.
+                        !(changes.root_metadata_paths.contains(*event_path)
+                            && subscriber_watch_is_stable(subscriber_watch_state)
+                            && (*event_path == subscriber_watch_state.matched.path
+                                || *event_path == subscriber_watch.requested.path)
+                            && event_path.is_dir())
+                    });
                     // Reports only a namespace guard places, such as the entry
                     // of an alias on the requested path. As below, a timestamp
                     // report for a watched directory above a stable watch is
@@ -1732,6 +1893,10 @@ impl FileWatcher {
                         false,
                     )
                 } else {
+                    if !filtering_suspended {
+                        admission.suspend();
+                        filtering_suspended = true;
+                    }
                     resolved_paths
                         .entry(subscriber_watch.requested.clone())
                         .or_insert_with(|| {
@@ -1806,11 +1971,15 @@ impl FileWatcher {
                     }
                 }
 
+                filter_changed |= (fallback && !subscriber_watch_state.fallback)
+                    || subscriber_watch_state.matched != new_matched
+                    || subscriber_watch_state.actual != new_actual;
                 subscriber_watch_state.fallback |= fallback;
                 if subscriber_watch_state.actual == new_actual {
                     // Re-resolution may find the target absent again. Its
                     // existing fallback/guards now own future promotion.
-                    pending_requests.remove(&(*subscriber_id, subscriber_watch.clone()));
+                    filter_changed |=
+                        pending_requests.remove(&(*subscriber_id, subscriber_watch.clone()));
                     if rescan || subscriber_watch_state.matched != new_matched {
                         subscriber_watch_state.last_exists = new_matched.path.exists();
                     }
@@ -1827,7 +1996,7 @@ impl FileWatcher {
                 }
             }
             if rescan_required {
-                subscriber.tx.mark_rescan_required();
+                subscribers_to_rescan.push(subscriber.tx.clone());
             } else if !changed_paths.is_empty() {
                 subscribers_to_notify
                     .push((subscriber.tx.clone(), changed_paths.into_iter().collect()));
@@ -1869,91 +2038,113 @@ impl FileWatcher {
             }
         }
 
-        // Overflow can discard the removal report for a root recreated before
-        // this pass. Its logical path is unchanged, but its backend watch may
-        // be gone. Re-arm each shared actual watch once before publishing rescan.
-        let roots_to_rearm = if rescan {
-            state.path_ref_counts.keys().cloned().collect::<Vec<_>>()
-        } else {
-            changes.lost_watch_roots.clone()
-        };
-        for root in &roots_to_rearm {
-            // The backend drops a watch whose root is removed. When the root is
-            // back before this pass, resolution keeps the watch where it was,
-            // so re-arm it before subscribers learn that the root changed.
-            if state
-                .path_ref_counts
-                .get(root)
-                .copied()
-                .and_then(PathWatchCounts::effective_mode)
-                .is_none()
-            {
-                continue;
-            }
-            if let Err(err) = Self::rewatch_backend(inner, &mut inner_guard) {
-                warn!(
-                    "failed to re-establish file watch {}: {err}",
-                    root.display()
-                );
-                // The failed replacement was this batch's only re-arm attempt,
-                // so every referenced lost root stays degraded until reconciled;
-                // recovery then requests a rescan for each of them.
-                for lost_root in &roots_to_rearm {
-                    if state
-                        .path_ref_counts
-                        .get(lost_root)
-                        .copied()
-                        .and_then(PathWatchCounts::effective_mode)
-                        .is_some()
-                    {
-                        Self::mark_watch_degraded(lost_root, &mut inner_guard);
-                        Self::mark_subscribers_rescan_for_path(&state, lost_root);
+        if let Some(inner) = inner
+            && (rescan || !lost_roots.is_empty())
+        {
+            let guard = inner_guard.get_or_insert_with(|| {
+                inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            });
+            let overlaps_loss = |path: &Path| {
+                path.ancestors().any(|ancestor| lost_roots.contains(ancestor))
+            };
+            // An explicitly installed root may have been dropped. Keep
+            // conservative recovery for referenced directories implicit in a
+            // native recursive root too (some backends attach to each dir).
+            // A regular file subsumed by surviving recursive coverage has
+            // no such installation to re-arm.
+            let needs_rearm = if rescan {
+                !guard.native_paths.is_empty() || !state.path_ref_counts.is_empty()
+            } else {
+                lost_roots.iter().any(|root| {
+                    guard.native_paths.contains_key(*root)
+                        || (state.path_ref_counts.contains_key(*root) && !root.is_file())
+                })
+            };
+            if needs_rearm {
+                guard.needs_rebuild = true;
+                let roots = effective_native_paths(&guard.watched_paths);
+                if let Err(err) = Self::rebuild_backend(guard, &roots) {
+                    warn!("failed to re-establish native filesystem coverage: {err}");
+                    let affected = |path: &Path| rescan || overlaps_loss(path);
+                    guard.degraded_paths.extend(
+                        state
+                            .path_ref_counts
+                            .keys()
+                            .filter(|path| affected(path))
+                            .cloned(),
+                    );
+                    for subscriber in state.subscribers.values() {
+                        if subscriber
+                            .watched_paths
+                            .values()
+                            .any(|watch| affected(&watch.actual.path))
+                        {
+                            subscriber.tx.mark_rescan_required();
+                        }
+                    }
+                    if let Some(reconcile_tx) = reconcile_tx {
+                        request_reconciliation(reconcile_tx);
                     }
                 }
-                if let Some(reconcile_tx) = reconcile_tx {
-                    request_reconciliation(reconcile_tx);
-                }
             }
-            // A replacement rebuilds all effective roots once per loss batch.
-            break;
+        }
+        if filter_changed {
+            admission.refresh(&state);
+        } else if filtering_suspended {
+            admission.resume();
         }
 
+        // Only after every watch is re-resolved and re-armed: a subscriber
+        // must not finish its rescan before the watches it relies on exist.
         if rescan {
-            // Only after every watch is re-resolved and re-armed: a subscriber
-            // must not finish its rescan before the watches it relies on exist.
             for subscriber in state.subscribers.values() {
                 subscriber.tx.mark_rescan_required();
+            }
+        } else {
+            for subscriber in subscribers_to_rescan {
+                subscriber.mark_rescan_required();
             }
         }
         subscribers_to_notify
     }
+}
 
-    /// Re-arms a backend watch the backend may have dropped. Watching a path
-    /// replaces a watch the backend still holds, so a surviving watch never
-    /// loses coverage.
-    fn rewatch_backend<'a>(
-        inner: Option<&'a Arc<Mutex<FileWatcherInner>>>,
-        inner_guard: &mut Option<std::sync::MutexGuard<'a, FileWatcherInner>>,
-    ) -> notify::Result<()> {
-        let Some(inner) = inner else {
-            return Ok(());
-        };
-        let guard = inner_guard.get_or_insert_with(|| {
-            inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        });
-        guard.needs_rebuild = true;
-        let roots = effective_native_paths(&guard.watched_paths);
-        Self::rebuild_backend(guard, &roots)?;
-        // Re-arming installed coverage does not reconcile logical ownership.
-        // Preserve failed-unregistration obligations for the retry worker.
-        Ok(())
+fn check_registration_active(abandoned: Option<&AtomicBool>) -> notify::Result<()> {
+    if abandoned.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(notify::Error::generic("file subscription setup was abandoned"));
     }
+    Ok(())
+}
 
+fn change_path_count<'a>(
+    state: &WatchState,
+    changes: &'a mut HashMap<PathBuf, PathWatchCounts>,
+    path: &WatchPath,
+) -> &'a mut PathWatchCounts {
+    changes
+        .entry(path.path.clone())
+        .or_insert_with(|| state.path_ref_counts.get(&path.path).copied().unwrap_or_default())
+}
 
+fn changed_watch_modes(
+    counts: &HashMap<PathBuf, PathWatchCounts>,
+) -> HashMap<PathBuf, Option<RecursiveMode>> {
+    counts
+        .iter()
+        .map(|(path, counts)| (path.clone(), counts.effective_mode()))
+        .collect()
+}
 
-
+fn commit_path_counts(state: &mut WatchState, counts: HashMap<PathBuf, PathWatchCounts>) {
+    for (path, count) in counts {
+        if count.is_empty() {
+            state.path_ref_counts.remove(&path);
+        } else {
+            state.path_ref_counts.insert(path, count);
+        }
+    }
 }
 
 fn request_reconciliation(reconcile_tx: &mpsc::Sender<()>) {
@@ -1961,14 +2152,11 @@ fn request_reconciliation(reconcile_tx: &mpsc::Sender<()>) {
 }
 
 fn create_backend(
-    raw_tx: mpsc::Sender<notify::Result<Event>>,
-    overflow: Arc<AtomicBool>,
-    wake: Arc<Notify>,
+    raw_tx: mpsc::Sender<QueuedRawEvent>,
+    ingress: Arc<RawEventIngress>,
 ) -> notify::Result<RecommendedWatcher> {
     RecommendedWatcher::new(
-        move |event| {
-            enqueue_raw_event(&raw_tx, &overflow, &wake, event);
-        },
+        move |event| ingress.enqueue(&raw_tx, event),
         notify::Config::default().with_event_kinds(notify::EventKindMask::CORE),
     )
 }
@@ -1992,10 +2180,8 @@ fn effective_native_paths(
     paths
         .iter()
         .filter(|(path, _)| {
-            !paths.iter().any(|(ancestor, mode)| {
-                **path != *ancestor
-                    && path.starts_with(ancestor)
-                    && *mode == RecursiveMode::Recursive
+            !path.ancestors().skip(1).any(|ancestor| {
+                paths.get(ancestor) == Some(&RecursiveMode::Recursive)
             })
         })
         .map(|(path, mode)| (path.clone(), *mode))
@@ -2019,30 +2205,164 @@ fn canonical_watch_path(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn enqueue_raw_event(
-    raw_tx: &mpsc::Sender<notify::Result<Event>>,
-    raw_overflow: &AtomicBool,
-    raw_overflow_notify: &Notify,
+/// The backend callback must never acquire the logical-state or backend lock:
+/// native watch/unwatch can wait for the callback while those locks are held.
+#[derive(Default)]
+struct RawEventAdmission {
+    snapshot: RwLock<Option<RawEventNamespaces>>,
+    suspended: AtomicBool,
+}
+
+#[derive(Default)]
+struct RawEventNamespaces {
+    exact: HashSet<PathBuf>,
+    subtrees: HashSet<PathBuf>,
+    children: HashSet<PathBuf>,
+}
+
+impl RawEventAdmission {
+    fn suspend(&self) {
+        self.suspended.store(true, Ordering::Release);
+    }
+
+    fn resume(&self) {
+        self.suspended.store(false, Ordering::Release);
+    }
+
+    fn allows(&self, paths: &[PathBuf]) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        if self.suspended.load(Ordering::Acquire) {
+            return true;
+        }
+        // If setup/recovery is publishing a new snapshot, fail open instead
+        // of dropping a report from coverage not represented in the old one.
+        self.snapshot.try_read().map_or(true, |snapshot| {
+            snapshot.as_ref().is_none_or(|snapshot| {
+                paths.iter().any(|path| {
+                    snapshot.exact.contains(path)
+                        || path.ancestors().any(|ancestor| snapshot.subtrees.contains(ancestor))
+                        || path.parent().is_some_and(|parent| snapshot.children.contains(parent))
+                })
+            }) || self.suspended.load(Ordering::Acquire)
+        })
+    }
+
+    fn refresh(&self, state: &WatchState) {
+        let snapshot = state.pending_requests.is_empty().then(|| {
+            let mut namespaces = RawEventNamespaces::default();
+            for actual in state.path_ref_counts.keys() {
+                namespaces.exact.extend(actual.ancestors().map(Path::to_path_buf));
+            }
+            for subscriber in state.subscribers.values() {
+                let guards = guard_aliases(&subscriber.watched_paths);
+                for (key, watch) in &subscriber.watched_paths {
+                    let requested = key.requested.path.as_path();
+                    let matched = watch.matched.path.as_path();
+                    for path in [requested, matched] {
+                        namespaces.exact.extend(path.ancestors().map(Path::to_path_buf));
+                        if !key.namespace_guard {
+                            namespaces.subtrees.insert(path.to_path_buf());
+                        }
+                    }
+                    if watch.fallback {
+                        namespaces.children.insert(watch.actual.path.clone());
+                    }
+                    // Guard aliases can report a watched namespace component
+                    // under the canonical name of its containing directory
+                    // (not under the final target's canonical spelling).
+                    for path in requested.ancestors() {
+                        if let Some(path) = canonical_guard_child(&guards, path) {
+                            namespaces.exact.insert(path);
+                        }
+                    }
+                }
+            }
+            namespaces
+        });
+        *self
+            .snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+        self.resume();
+    }
+}
+
+struct RawEventIngress {
+    admission: Arc<RawEventAdmission>,
+    overflow: AtomicBool,
+    wake: Notify,
+    reserved_bytes: AtomicUsize,
+}
+
+struct QueuedRawEvent {
     event: notify::Result<Event>,
-) {
-    if event
-        .as_ref()
-        .is_ok_and(|event| !event.need_rescan() && !is_mutating_event(event))
-    {
-        return;
+    charge: RawEventCharge,
+}
+
+struct RawEventCharge {
+    ingress: Arc<RawEventIngress>,
+    bytes: usize,
+}
+
+impl Drop for RawEventCharge {
+    fn drop(&mut self) {
+        self.ingress.reserved_bytes.fetch_sub(self.bytes, Ordering::Relaxed);
     }
-    // A backend rescan event (for example a Windows ReadDirectoryChangesW
-    // overflow) means changes were discarded without identifying their paths.
-    if event.as_ref().is_ok_and(|event| {
-        event.need_rescan() || event.paths.len() > SUBSCRIBER_PATH_BUFFER_CAPACITY
-    }) {
-        raw_overflow.store(true, Ordering::Release);
-        raw_overflow_notify.notify_one();
-        return;
+}
+
+impl RawEventIngress {
+    fn mark_overflow(&self) {
+        self.overflow.store(true, Ordering::Release);
+        self.wake.notify_one();
     }
-    if let Err(mpsc::error::TrySendError::Full(_)) = raw_tx.try_send(event) {
-        raw_overflow.store(true, Ordering::Release);
-        raw_overflow_notify.notify_one();
+
+    fn enqueue(self: &Arc<Self>, raw_tx: &mpsc::Sender<QueuedRawEvent>, event: notify::Result<Event>) {
+        let paths = match &event {
+            Ok(event) => {
+                // For example, Windows ReadDirectoryChangesW overflow
+                // discards changes without identifying their paths.
+                if event.need_rescan() {
+                    self.mark_overflow();
+                    return;
+                }
+                if !is_mutating_event(event) || !self.admission.allows(&event.paths) {
+                    return;
+                }
+                &event.paths
+            }
+            Err(err) => &err.paths,
+        };
+        if paths.len() > SUBSCRIBER_PATH_BUFFER_CAPACITY {
+            self.mark_overflow();
+            return;
+        }
+        let bytes = paths.iter().fold(RAW_EVENT_PATH_OVERHEAD, |bytes, path| {
+            bytes
+                .saturating_add(RAW_EVENT_PATH_OVERHEAD)
+                .saturating_add(path.as_os_str().len())
+        });
+        if self
+            .reserved_bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(bytes)
+                    .filter(|total| *total <= RAW_EVENT_BYTE_BUDGET)
+            })
+            .is_err()
+        {
+            self.mark_overflow();
+            return;
+        }
+        let charge = RawEventCharge {
+            ingress: Arc::clone(self),
+            bytes,
+        };
+        if let Err(mpsc::error::TrySendError::Full(_)) =
+            raw_tx.try_send(QueuedRawEvent { event, charge })
+        {
+            self.mark_overflow();
+        }
     }
 }
 
@@ -2085,7 +2405,7 @@ impl ObservedChanges {
     fn record(&mut self, raw_event: notify::Result<Event>) {
         match raw_event {
             Ok(event) => {
-                if !is_mutating_event(&event) || event.paths.is_empty() {
+                if self.rescan_required || !is_mutating_event(&event) || event.paths.is_empty() {
                     return;
                 }
                 if cfg!(windows) && event.kind == EventKind::Modify(ModifyKind::Any) {
@@ -2213,6 +2533,24 @@ fn event_may_affect_watch(
     event_path == actual || event_path.parent() == Some(actual)
 }
 
+fn guard_aliases(
+    watched_paths: &HashMap<SubscriberWatchKey, SubscriberWatchState>,
+) -> HashMap<&Path, &Path> {
+    watched_paths
+        .iter()
+        .filter_map(|(key, watch)| {
+            let requested = key.requested.path.as_path();
+            let canonical = watch.matched.path.as_path();
+            (key.namespace_guard && requested != canonical).then_some((requested, canonical))
+        })
+        .collect()
+}
+
+fn canonical_guard_child(guards: &HashMap<&Path, &Path>, requested: &Path) -> Option<PathBuf> {
+    let (parent, name) = requested.parent().zip(requested.file_name())?;
+    Some(guards.get(parent)?.join(name))
+}
+
 /// Maps backend reports into requested spellings through namespace guards.
 ///
 /// A native watch reports an entry in its directory's canonical spelling. When
@@ -2226,44 +2564,90 @@ fn event_may_affect_watch(
 /// path to the reports that name it.
 fn guard_mapped_event_paths<'a>(
     watched_paths: &HashMap<SubscriberWatchKey, SubscriberWatchState>,
-    event_paths: &'a [PathBuf],
+    event_paths: &EventPathIndex<'a>,
 ) -> HashMap<PathBuf, Vec<&'a Path>> {
-    let mut guards = HashMap::<&Path, Vec<&Path>>::new();
-    for (subscriber_watch, subscriber_watch_state) in watched_paths {
-        if subscriber_watch.namespace_guard
-            && subscriber_watch.requested.path != subscriber_watch_state.matched.path
-        {
-            guards
-                .entry(subscriber_watch_state.matched.path.as_path())
-                .or_default()
-                .push(subscriber_watch.requested.path.as_path());
-        }
-    }
-    let mut mapped = HashMap::<PathBuf, Vec<&Path>>::new();
+    let guards = guard_aliases(watched_paths);
+    let mut mapped = HashMap::<PathBuf, Vec<&'a Path>>::new();
     if guards.is_empty() {
         return mapped;
     }
-    for event_path in event_paths {
-        if let Some(requested_dirs) = guards.get(event_path.as_path()) {
-            for requested_dir in requested_dirs {
-                mapped
-                    .entry(requested_dir.to_path_buf())
-                    .or_default()
-                    .push(event_path.as_path());
+    let mut considered = HashSet::new();
+    for key in watched_paths.keys() {
+        // Only paths later queried by a requested watch can affect delivery.
+        // Look up their projected exact reports, not every child of a guard.
+        for requested in key.requested.path.ancestors() {
+            if !considered.insert(requested) {
+                break;
             }
-        }
-        if let Some(name) = event_path.file_name()
-            && let Some(requested_dirs) = event_path.parent().and_then(|parent| guards.get(parent))
-        {
-            for requested_dir in requested_dirs {
-                mapped
-                    .entry(requested_dir.join(name))
-                    .or_default()
-                    .push(event_path.as_path());
+            if let Some(path) = guards
+                .get(requested)
+                .and_then(|canonical| event_paths.exact(canonical))
+            {
+                mapped.entry(requested.to_path_buf()).or_default().push(path);
+            }
+            if let Some(path) =
+                canonical_guard_child(&guards, requested).and_then(|path| event_paths.exact(&path))
+            {
+                mapped.entry(requested.to_path_buf()).or_default().push(path);
             }
         }
     }
     mapped
+}
+
+/// Per-batch lexical index: Path ordering is component-based so a subtree is
+/// contiguous in normalized event order. Parent buckets support guard/fallback
+/// watches without scanning deep descendants or unrelated event paths.
+struct EventPathIndex<'a> {
+    paths: &'a [PathBuf],
+    children_by_parent: HashMap<&'a Path, Vec<&'a Path>>,
+}
+
+impl<'a> EventPathIndex<'a> {
+    fn new(paths: &'a [PathBuf]) -> Self {
+        let mut children_by_parent = HashMap::<&Path, Vec<&Path>>::new();
+        for path in paths {
+            if let Some(parent) = path.parent() {
+                children_by_parent.entry(parent).or_default().push(path);
+            }
+        }
+        Self {
+            paths,
+            children_by_parent,
+        }
+    }
+
+    fn exact(&self, path: &Path) -> Option<&'a Path> {
+        let idx = self
+            .paths
+            .binary_search_by(|candidate| candidate.as_path().cmp(path))
+            .ok()?;
+        Some(&self.paths[idx])
+    }
+
+    fn children(&self, path: &Path) -> &[&'a Path] {
+        self.children_by_parent
+            .get(path)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    fn add_overlapping(&self, path: &Path, descendants: bool, events: &mut Vec<&'a Path>) {
+        events.extend(
+            path.ancestors()
+                .filter_map(|ancestor| self.exact(ancestor)),
+        );
+        if !descendants {
+            return;
+        }
+        let start = self.paths.partition_point(|candidate| candidate.as_path() <= path);
+        events.extend(
+            self.paths[start..]
+                .iter()
+                .take_while(|candidate| candidate.starts_with(path))
+                .map(PathBuf::as_path),
+        );
+    }
 }
 
 fn subscriber_watch_is_stable(

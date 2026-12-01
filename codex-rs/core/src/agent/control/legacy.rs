@@ -1,106 +1,130 @@
 use super::*;
-use futures::StreamExt;
 use std::collections::HashSet;
-use std::future::Future;
+use std::sync::Mutex;
+use std::time::Duration;
 
-const AGENT_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-const AGENT_TREE_SHUTDOWN_CONCURRENCY: usize = 8;
+const AGENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
-impl AgentControl {
-    /// Submit a shutdown request for a live agent without marking it explicitly closed in
-    /// persisted spawn-edge state.
-    pub(crate) async fn shutdown_live_agent(&self, agent_id: ThreadId) -> CodexResult<String> {
-        let control = self.clone();
-        // The owner survives both a foreground timeout and caller cancellation, including
-        // cancellation during persistence or shutdown submission.
-        let shutdown =
-            tokio::spawn(async move { control.shutdown_live_agent_to_completion(agent_id).await });
-        match tokio::time::timeout(AGENT_SHUTDOWN_TIMEOUT, shutdown).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(error)) => Err(CodexErr::Fatal(format!(
-                "agent {agent_id} shutdown task failed: {error}"
-            ))),
-            Err(_) => Err(CodexErr::Fatal(format!(
-                "timed out waiting for agent {agent_id} to terminate after {AGENT_SHUTDOWN_TIMEOUT:?}"
-            ))),
+#[derive(Clone)]
+enum ShutdownOutcome {
+    Completed(String),
+    Missing(ThreadId),
+    Died,
+    Failed(Arc<str>),
+}
+
+impl ShutdownOutcome {
+    fn from_result(result: CodexResult<String>) -> Self {
+        match result {
+            Ok(value) => Self::Completed(value),
+            Err(CodexErr::ThreadNotFound(id)) => Self::Missing(id),
+            Err(CodexErr::InternalAgentDied) => Self::Died,
+            Err(error) => Self::Failed(Arc::from(error.to_string())),
         }
     }
 
-    async fn shutdown_live_agent_to_completion(&self, agent_id: ThreadId) -> CodexResult<String> {
-        let state = self.upgrade()?;
-        // A missing observation authorizes no retirement: a cold loader may already
-        // own this identity, or publish a replacement immediately after the lookup.
-        let thread = match state.get_thread(agent_id).await {
-            Ok(thread) => thread,
-            Err(CodexErr::ThreadNotFound(_)) => {
-                if self.retire_cold_v2_agent(&state, agent_id).await {
-                    return Ok(String::new());
-                }
-                state.get_thread(agent_id).await?
-            }
-            Err(error) => return Err(error),
-        };
+    fn into_result(self) -> CodexResult<String> {
+        match self {
+            Self::Completed(value) => Ok(value),
+            Self::Missing(id) => Err(CodexErr::ThreadNotFound(id)),
+            Self::Died => Err(CodexErr::InternalAgentDied),
+            Self::Failed(error) => Err(CodexErr::Fatal(error.to_string())),
+        }
+    }
+}
 
-        thread.codex.session.ensure_rollout_materialized().await;
-        let flush_error: Option<CodexErr> = thread
-            .codex
-            .session
-            .flush_rollout()
-            .await
-            .err()
-            .map(Into::into);
-        let shutdown_result = if matches!(thread.agent_status().await, AgentStatus::Shutdown) {
+type ShutdownObservation = watch::Receiver<Option<ShutdownOutcome>>;
+
+#[derive(Default)]
+pub(super) struct AgentShutdowns {
+    runtimes: Mutex<HashMap<usize, ShutdownObservation>>,
+    closes: Mutex<HashMap<ThreadId, ShutdownObservation>>,
+}
+
+async fn observe_shutdown(
+    mut observation: ShutdownObservation,
+    agent_id: ThreadId,
+) -> CodexResult<String> {
+    loop {
+        if let Some(outcome) = observation.borrow_and_update().clone() {
+            return outcome.into_result();
+        }
+        if observation.changed().await.is_err() {
+            return Err(CodexErr::Fatal(format!("agent {agent_id} shutdown owner ended without a result")));
+        }
+    }
+}
+
+impl AgentControl {
+    fn start_live_agent_shutdown(
+        &self,
+        state: &Arc<ThreadManagerState>,
+        agent_id: ThreadId,
+        thread: Arc<crate::CodexThread>,
+    ) -> ShutdownObservation {
+        // The owner retains the Arc until it removes this entry, so its pointer
+        // uniquely identifies the runtime even when the logical ID is reused.
+        let key = Arc::as_ptr(&thread) as usize;
+        let mut runtimes = self.shutdowns.runtimes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(observation) = runtimes.get(&key)
+            && observation.has_changed().is_ok()
+        {
+            return observation.clone();
+        }
+        let (completion, observation) = watch::channel(None);
+        runtimes.insert(key, observation.clone());
+        let control = self.clone();
+        let state = Arc::clone(state);
+        tokio::spawn(async move {
+            let result = control.shutdown_live_agent_to_completion(&state, agent_id, &thread).await;
+            control.shutdowns.runtimes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&key);
+            completion.send_replace(Some(ShutdownOutcome::from_result(result)));
+        });
+        observation
+    }
+
+    async fn shutdown_live_agent_to_completion(
+        &self,
+        state: &Arc<ThreadManagerState>,
+        agent_id: ThreadId,
+        thread: &Arc<crate::CodexThread>,
+    ) -> CodexResult<String> {
+        let signal = if matches!(thread.agent_status().await, AgentStatus::Shutdown) {
             Ok(String::new())
         } else {
-            state
-                .send_op_to_instance(agent_id, &thread, Op::Shutdown {})
-                .await
+            thread.request_agent_shutdown().await
         };
-        if Self::is_v2_resident_thread(&thread) {
-            let retirement = thread.retire_stopped_generation().await?;
+        // Each session owns its persistence. Never hold a shared permit while
+        // waiting for a generation's potentially unbounded retirement receipt.
+        if Self::is_v2_resident_thread(thread) {
+            let retirement = thread.wait_for_stopped_generation().await?;
             state
-                .remove_stopped_thread_if_same(agent_id, &thread, &retirement, || {
+                .remove_stopped_thread_if_same(agent_id, thread, &retirement, || {
                     self.state.release_spawned_thread(agent_id);
                 })
                 .await?;
             if let crate::codex_thread::StoppedThreadRetirement::ConfirmedAfterLoopFailure(failure) =
                 retirement
             {
-                // Safe to release the generation, but explicit shutdown still
-                // reports the loop failure to the caller.
                 return Err(CodexErr::Fatal(failure.to_string()));
             }
         } else {
             thread.wait_until_drained().await?;
-
-            // Shutdown acknowledgement is bounded, but accepted terminal work can
-            // outlive it. Retain the registered worker until that owner drains too.
-            thread.codex.session.terminal_tasks.wait().await;
-            thread
-                .codex
-                .session
-                .wait_for_ordered_history_commits()
-                .await;
-
             state
-                .remove_thread_if_same_with_cleanup(&agent_id, &thread, || {
+                .remove_thread_if_same_with_cleanup(&agent_id, thread, || {
                     self.state.release_spawned_thread(agent_id);
                 })
                 .await;
         }
-
-        match (flush_error, shutdown_result) {
-            (None, result) => result,
-            (Some(flush_error), Ok(_)) => Err(flush_error),
-            (Some(flush_error), Err(shutdown_error)) => Err(CodexErr::Fatal(format!(
-                "agent {agent_id} terminated after rollout flush failed ({flush_error}) and shutdown submission failed ({shutdown_error})"
-            ))),
-        }
+        signal
     }
 
-    /// After a shutdown observation timeout, wait for the existing owners instead
-    /// of starting duplicate shutdown tasks. Retained registry edges include a
-    /// descendant even if its direct parent has already been unloaded.
+    /// After an observation timeout, wait without starting any new shutdown.
     pub(crate) async fn wait_for_agent_tree_termination(
         &self,
         agent_id: ThreadId,
@@ -112,209 +136,241 @@ impl AgentControl {
             if let Ok(thread) = state.get_thread(id).await {
                 thread.wait_until_terminated().await;
                 thread.codex.session.terminal_tasks.wait().await;
-                thread
-                    .codex
-                    .session
-                    .wait_for_ordered_history_commits()
-                    .await;
+                thread.codex.session.wait_for_ordered_history_commits().await;
             }
         }
         Ok(())
     }
 
-    /// Mark `agent_id` as explicitly closed in persisted spawn-edge state, then shut down the
-    /// agent and any live descendants reached from the in-memory tree.
+    /// Signal the selected tree and persist its explicit closure, independently.
     pub(crate) async fn close_agent(&self, agent_id: ThreadId) -> CodexResult<String> {
-        let control = self.clone();
-        // Own the entire transition before its first durable effect, not just shutdown.
-        tokio::spawn(async move { control.close_agent_to_completion(agent_id).await })
-            .await
-            .map_err(|error| {
-                CodexErr::Fatal(format!("agent {agent_id} close task failed: {error}"))
-            })?
+        let observation = {
+            let mut closes = self.shutdowns.closes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(observation) = closes.get(&agent_id)
+                && observation.has_changed().is_ok()
+            {
+                observation.clone()
+            } else {
+                let (completion, observation) = watch::channel(None);
+                closes.insert(agent_id, observation.clone());
+                let control = self.clone();
+                tokio::spawn(async move {
+                    let result = control.close_agent_to_completion(agent_id).await;
+                    control.shutdowns.closes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&agent_id);
+                    completion.send_replace(Some(ShutdownOutcome::from_result(result)));
+                });
+                observation
+            }
+        };
+        observe_shutdown(observation, agent_id).await
     }
 
     async fn close_agent_to_completion(&self, agent_id: ThreadId) -> CodexResult<String> {
-        let _closing_guard = self.state.begin_closing_agent_tree(agent_id);
+        let guard = self.state.begin_closing_agent_tree(agent_id);
         let state = self.upgrade()?;
-        let known_agent = self.state.agent_metadata_for_thread(agent_id).is_some();
-        let persistence_error = match state.get_thread(agent_id).await {
-            Ok(thread) => {
-                if !thread.config_snapshot().await.ephemeral
-                    && let Some(agent_graph_store) = state.agent_graph_store()
-                    && let Err(err) = agent_graph_store
-                        .set_thread_spawn_edge_status(
-                            agent_id,
-                            codex_agent_graph_store::ThreadSpawnEdgeStatus::Closed,
-                        )
-                        .await
-                {
-                    warn!("failed to persist thread-spawn edge status for {agent_id}: {err}");
-                    Some(err.to_string())
-                } else {
-                    None
+        let known = self.state.agent_metadata_for_thread(agent_id).is_some();
+        let persistence = async {
+            let _lease = state.acquire_thread_registry_lease(agent_id).await;
+            match state.get_thread(agent_id).await {
+                Ok(thread) => self.persist_agent_edge_closed(&state, agent_id, Some(&thread)).await,
+                Err(CodexErr::ThreadNotFound(_)) if known => {
+                    self.persist_agent_edge_closed(&state, agent_id, None).await
                 }
-            }
-            Err(CodexErr::ThreadNotFound(_)) if known_agent => {
-                if let Some(agent_graph_store) = state.agent_graph_store()
-                    && let Err(err) = agent_graph_store
-                        .set_thread_spawn_edge_status(
-                            agent_id,
-                            codex_agent_graph_store::ThreadSpawnEdgeStatus::Closed,
-                        )
-                        .await
-                {
-                    warn!("failed to persist stale thread-spawn edge status for {agent_id}: {err}");
-                    Some(err.to_string())
-                } else {
-                    None
-                }
-            }
-            Err(CodexErr::ThreadNotFound(_)) => None,
-            Err(err) => {
-                warn!("failed to inspect agent before close {agent_id}: {err}");
-                Some(format!(
-                    "failed to inspect agent before persisting closure: {err}"
-                ))
+                Err(CodexErr::ThreadNotFound(_)) => Ok(()),
+                Err(error) => Err(error),
             }
         };
-        let shutdown_result = match Box::pin(self.shutdown_agent_tree(agent_id)).await {
-            Err(CodexErr::ThreadNotFound(_)) | Err(CodexErr::InternalAgentDied) if known_agent => {
-                Ok(String::new())
-            }
-            result => result,
-        };
-        match (persistence_error, shutdown_result) {
-            (None, result) => result,
-            (Some(persistence_error), Ok(_)) => Err(CodexErr::Fatal(format!(
-                "agent {agent_id} shut down, but its closed spawn-edge status was not persisted: {persistence_error}"
+        // The durable write must not outlive the root's closing fence.
+        let _edge_guard = self.state.begin_closing_agent_tree(agent_id);
+        let (mut shutdown, persistence) = tokio::join!(
+            biased;
+            self.shutdown_agent_tree_to_completion(&state, agent_id, None, guard),
+            persistence,
+        );
+        if known && matches!(shutdown, Err(CodexErr::ThreadNotFound(_) | CodexErr::InternalAgentDied)) {
+            shutdown = Ok(String::new());
+        }
+        match (persistence, shutdown) {
+            (Ok(()), shutdown) => shutdown,
+            (Err(error), Ok(_)) => Err(CodexErr::Fatal(format!(
+                "agent {agent_id} shut down, but its closed spawn-edge status was not persisted: {error}"
             ))),
-            (Some(persistence_error), Err(shutdown_error)) => Err(CodexErr::Fatal(format!(
-                "agent {agent_id} close was only partially successful: failed to persist closed spawn-edge status ({persistence_error}); shutdown failed ({shutdown_error})"
+            (Err(error), Err(shutdown_error)) => Err(CodexErr::Fatal(format!(
+                "agent {agent_id} close was only partially successful: failed to persist closed spawn-edge status ({error}); shutdown failed ({shutdown_error})"
             ))),
         }
     }
 
-    /// Shut down `agent_id` and any live descendants reachable from the in-memory spawn tree.
-    pub(crate) async fn shutdown_agent_tree(&self, agent_id: ThreadId) -> CodexResult<String> {
-        let control = self.clone();
-        tokio::spawn(async move { control.shutdown_agent_tree_to_completion(agent_id).await })
-            .await
-            .map_err(|error| {
-                CodexErr::Fatal(format!(
-                    "agent tree {agent_id} shutdown task failed: {error}"
-                ))
-            })?
+    async fn persist_agent_edge_closed(
+        &self,
+        state: &ThreadManagerState,
+        agent_id: ThreadId,
+        thread: Option<&crate::CodexThread>,
+    ) -> CodexResult<()> {
+        if let Some(thread) = thread
+            && thread.config_snapshot().await.ephemeral
+        {
+            return Ok(());
+        }
+        if let Some(graph) = state.agent_graph_store() {
+            graph.set_thread_spawn_edge_status(
+                agent_id,
+                codex_agent_graph_store::ThreadSpawnEdgeStatus::Closed,
+            ).await.map_err(|err| CodexErr::Fatal(err.to_string()))?;
+        }
+        Ok(())
     }
 
-    async fn shutdown_agent_tree_to_completion(&self, agent_id: ThreadId) -> CodexResult<String> {
-        let state = self.upgrade()?;
-        let mut closing_guard = self.state.begin_closing_agent_tree(agent_id);
+    pub(super) async fn rollback_current_agent_tree(
+        &self,
+        state: &Arc<ThreadManagerState>,
+        agent_id: ThreadId,
+        thread: &Arc<crate::CodexThread>,
+    ) -> CodexResult<()> {
+        let lease = state.acquire_thread_registry_lease(agent_id).await;
+        if !state.get_thread(agent_id).await.is_ok_and(|current| Arc::ptr_eq(&current, thread)) {
+            return Ok(());
+        }
+        let guard = self.state.begin_closing_agent_tree(agent_id);
+        let persistence = async {
+            let result = self.persist_agent_edge_closed(state, agent_id, Some(thread)).await;
+            // Retirement takes the same per-identity lease to detach. Do not
+            // hold it while joining that owner.
+            drop(lease);
+            result
+        };
+        let _edge_guard = self.state.begin_closing_agent_tree(agent_id);
+        let (shutdown, persistence) = tokio::join!(
+            biased;
+            self.shutdown_agent_tree_to_completion(state, agent_id, Some(thread), guard),
+            persistence,
+        );
+        match (persistence, shutdown) {
+            (Ok(()), Ok(_) | Err(CodexErr::ThreadNotFound(_) | CodexErr::InternalAgentDied)) => Ok(()),
+            (Err(error), Ok(_) | Err(CodexErr::ThreadNotFound(_) | CodexErr::InternalAgentDied)) => {
+                Err(CodexErr::Fatal(format!("failed to persist closed spawn edge: {error}")))
+            }
+            (Ok(()), Err(error)) => Err(error),
+            (Err(persistence), Err(shutdown)) => Err(CodexErr::Fatal(format!(
+                "failed to persist closed spawn edge ({persistence}); subtree shutdown failed ({shutdown})"
+            ))),
+        }
+    }
+
+    async fn shutdown_agent_tree_to_completion(
+        &self,
+        state: &Arc<ThreadManagerState>,
+        agent_id: ThreadId,
+        expected_root: Option<&Arc<crate::CodexThread>>,
+        mut guard: crate::agent::AgentTreeClosingGuard,
+    ) -> CodexResult<String> {
+        let mut ordered_ids = vec![agent_id];
+        let mut seen = HashSet::from([agent_id]);
+        let mut live = HashMap::new();
+        let root = match expected_root {
+            Some(thread) => Some(Arc::clone(thread)),
+            None => state.get_thread(agent_id).await.ok(),
+        };
+        if let Some(thread) = root {
+            let observation = self.start_live_agent_shutdown(state, agent_id, Arc::clone(&thread));
+            live.insert(agent_id, (thread, observation));
+        }
+
+        // The target is known without graph I/O, but descendant membership
+        // may have been reparented durably since it was last observed locally.
+        // Reconcile membership before stopping any descendants. Mark newly
+        // discovered parents and reconcile again for concurrently admitted children.
         let mut topology_error = None;
-        let mut known_thread_ids = HashSet::from([agent_id]);
-        let mut descendant_ids = Vec::new();
         loop {
             let snapshot = match self.live_thread_spawn_descendants(agent_id).await {
-                Ok(snapshot) => snapshot,
+                Ok(ids) => ids,
                 Err(error) => {
-                    // A broken graph must not prevent known live work from stopping,
-                    // nor may a partial shutdown be reported as complete.
                     topology_error = Some(error);
-                    state
-                        .retained_agent_subtree(agent_id, self.state.known_spawn_edges())
-                        .await?
-                        .into_iter()
-                        .skip(1)
-                        .collect()
+                    state.retained_agent_subtree(agent_id, self.state.known_spawn_edges()).await?
                 }
             };
-            let newly_discovered = snapshot
-                .into_iter()
-                .filter(|thread_id| known_thread_ids.insert(*thread_id))
-                .collect::<Vec<_>>();
-            if newly_discovered.is_empty() {
+            let discovered = snapshot.into_iter().filter(|id| seen.insert(*id)).collect::<Vec<_>>();
+            if discovered.is_empty() {
                 break;
             }
-            closing_guard.mark_threads(newly_discovered.iter().copied());
-            descendant_ids.extend(newly_discovered);
-        }
-
-        let mut shutdown_ids = Vec::with_capacity(descendant_ids.len().saturating_add(1));
-        shutdown_ids.push(agent_id);
-        shutdown_ids.extend(descendant_ids);
-
-        let mut closing_threads = Vec::new();
-        for thread_id in shutdown_ids.iter().copied() {
-            if let Ok(thread) = state.get_thread(thread_id).await {
-                closing_threads.push(thread);
+            guard.mark_threads(discovered.iter().copied());
+            for id in discovered.iter().copied() {
+                if let Ok(thread) = state.get_thread(id).await {
+                    let observation = self.start_live_agent_shutdown(state, id, Arc::clone(&thread));
+                    live.insert(id, (thread, observation));
+                }
             }
+            ordered_ids.extend(discovered);
         }
 
-        let mut shutdown_results = run_tree_shutdowns(&shutdown_ids, |thread_id| {
-            self.shutdown_live_agent(thread_id)
-        })
-        .await
-        .into_iter();
-        let mut result = shutdown_results
-            .next()
-            .map(|(_, result)| result)
-            .unwrap_or_else(|| Ok(String::new()));
-        for (descendant_id, descendant_result) in shutdown_results {
+        let guard = Arc::new(guard);
+        let results = futures::future::join_all(ordered_ids.into_iter().map(|id| {
+            let mut observation = live.get(&id).map(|(_, observation)| observation.clone());
+            if observation.is_none() {
+                // A cold identity may be in the middle of loading. Keep its
+                // closing fence alive until the load/removal owner settles.
+                let control = self.clone();
+                let state = Arc::clone(state);
+                let closing = Arc::clone(&guard);
+                let (completion, receiver) = watch::channel(None);
+                tokio::spawn(async move {
+                    let result = if control.retire_cold_v2_agent(&state, id).await {
+                        Ok(String::new())
+                    } else {
+                        match state.get_thread(id).await {
+                            Ok(thread) => {
+                                let observation = control.start_live_agent_shutdown(&state, id, Arc::clone(&thread));
+                                let result = observe_shutdown(observation, id).await;
+                                thread.wait_until_terminated().await;
+                                result
+                            }
+                            Err(error) => Err(error),
+                        }
+                    };
+                    completion.send_replace(Some(ShutdownOutcome::from_result(result)));
+                    drop(closing);
+                });
+                observation = Some(receiver);
+            }
+            async move {
+                let Some(observation) = observation else {
+                    return (id, Err(CodexErr::ThreadNotFound(id)));
+                };
+                let result = tokio::time::timeout(AGENT_SHUTDOWN_TIMEOUT, observe_shutdown(observation, id))
+                    .await.unwrap_or_else(|_| Err(CodexErr::Fatal(format!(
+                        "timed out waiting for agent {id} to terminate after {AGENT_SHUTDOWN_TIMEOUT:?}"
+                    ))));
+                (id, result)
+            }
+        })).await;
+
+        let mut results = results.into_iter();
+        let mut result = results.next().map(|(_, result)| result).unwrap_or_else(|| Ok(String::new()));
+        for (descendant, descendant_result) in results {
             match descendant_result {
-                Ok(_) | Err(CodexErr::ThreadNotFound(_)) | Err(CodexErr::InternalAgentDied) => {}
-                Err(err)
-                    if matches!(
-                        &result,
-                        Ok(_) | Err(CodexErr::ThreadNotFound(_)) | Err(CodexErr::InternalAgentDied)
-                    ) =>
-                {
-                    result = Err(err);
+                Ok(_) | Err(CodexErr::ThreadNotFound(_) | CodexErr::InternalAgentDied) => {}
+                Err(error) if matches!(result, Ok(_) | Err(CodexErr::ThreadNotFound(_) | CodexErr::InternalAgentDied)) => {
+                    result = Err(error);
                 }
-                Err(err) => {
-                    warn!(
-                        "additional failure while shutting down descendant agent {descendant_id}: {err}"
-                    );
-                }
+                Err(error) => warn!(%error, "additional failure while shutting down descendant agent {descendant}"),
             }
         }
         if let Some(error) = topology_error
-            && matches!(
-                result,
-                Ok(_) | Err(CodexErr::ThreadNotFound(_)) | Err(CodexErr::InternalAgentDied)
-            )
+            && matches!(result, Ok(_) | Err(CodexErr::ThreadNotFound(_) | CodexErr::InternalAgentDied))
         {
             result = Err(error);
         }
         tokio::spawn(async move {
-            for thread in closing_threads {
+            for (thread, _) in live.into_values() {
                 thread.wait_until_terminated().await;
             }
-            drop(closing_guard);
+            drop(guard);
         });
         result
     }
 }
-
-async fn run_tree_shutdowns<F, Fut>(
-    shutdown_ids: &[ThreadId],
-    shutdown: F,
-) -> Vec<(ThreadId, CodexResult<String>)>
-where
-    F: Fn(ThreadId) -> Fut,
-    Fut: Future<Output = CodexResult<String>>,
-{
-    let mut results = futures::stream::iter(shutdown_ids.iter().copied().enumerate())
-        .map(|(index, thread_id)| {
-            let shutdown = shutdown(thread_id);
-            async move { (index, thread_id, shutdown.await) }
-        })
-        .buffer_unordered(AGENT_TREE_SHUTDOWN_CONCURRENCY)
-        .collect::<Vec<_>>()
-        .await;
-    results.sort_by_key(|(index, _, _)| *index);
-    results
-        .into_iter()
-        .map(|(_, thread_id, result)| (thread_id, result))
-        .collect()
-}
-

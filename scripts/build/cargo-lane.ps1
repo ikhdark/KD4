@@ -352,15 +352,23 @@ function Test-CargoLockBusy {
     }
     try {
         if (Test-ExclusiveLaneFileBusy -TargetDir $TargetDir -LockFileName ".rust-test-runner.lock") { return $true }
+        $cargoLocks = @(".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock")
+        foreach ($lock in $cargoLocks) {
+            if (Test-ExclusiveLaneFileBusy -TargetDir $TargetDir -LockFileName $lock) { return $true }
+        }
         foreach ($child in Get-ChildItem -LiteralPath $TargetDir -Directory -Force -ErrorAction Stop) {
             if (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $true }
-            if (Test-ExclusiveLaneFileBusy -TargetDir $child.FullName -LockFileName ".cargo-lock") { return $true }
+            foreach ($lock in $cargoLocks) {
+                if (Test-ExclusiveLaneFileBusy -TargetDir $child.FullName -LockFileName $lock) { return $true }
+            }
             foreach ($profile in Get-ChildItem -LiteralPath $child.FullName -Directory -Force -ErrorAction Stop) {
                 if (($profile.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
                     if ($ForAdmission -and (Test-V8GnSourceLink -Entry $profile)) { continue }
                     return $true
                 }
-                if (Test-ExclusiveLaneFileBusy -TargetDir $profile.FullName -LockFileName ".cargo-lock") { return $true }
+                foreach ($lock in $cargoLocks) {
+                    if (Test-ExclusiveLaneFileBusy -TargetDir $profile.FullName -LockFileName $lock) { return $true }
+                }
             }
         }
     }
@@ -907,7 +915,53 @@ function Add-PathPrefix {
     }
 }
 
-function Copy-UserCargoConfig {
+function Get-CargoConfigContentHash {
+    param([byte[]]$Bytes)
+
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($sha256.ComputeHash($Bytes)).Replace("-", "") }
+    finally { $sha256.Dispose() }
+}
+
+function Get-LegacyCargoConfigInclude {
+    param(
+        [string]$LegacyConfig,
+        [byte[]]$Bytes,
+        [string]$ContentHash
+    )
+
+    # Cargo's native include requires a .toml suffix. An immutable copy beside
+    # the extensionless source keeps both its relative settings and the bases
+    # of nested includes intact without changing either original config file.
+    $directory = [IO.Path]::GetDirectoryName($LegacyConfig)
+    $include = Join-Path $directory ".codex-kd4-cargo-config-$ContentHash.toml"
+    if (-not [IO.File]::Exists($include)) {
+        $temporary = Join-Path $directory (".codex-kd4-config-" + [Guid]::NewGuid().ToString('N') + ".tmp")
+        try {
+            $file = [IO.File]::Open($temporary, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            try { $file.Write($Bytes, 0, $Bytes.Length); $file.Flush($true) }
+            finally { $file.Dispose() }
+            try { [IO.File]::Move($temporary, $include) }
+            catch [IO.IOException] {
+                if (-not [IO.File]::Exists($include)) { throw }
+            }
+        }
+        catch {
+            throw "Cannot preserve the origin of legacy Cargo config '$LegacyConfig': $($_.Exception.Message). A writable source config directory is needed to create the native include beside this extensionless file."
+        }
+        finally {
+            if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) }
+        }
+    }
+    $entry = Get-Item -LiteralPath $include -Force
+    if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
+        (Get-CargoConfigContentHash ([IO.File]::ReadAllBytes($include))) -cne $ContentHash) {
+        throw "Refusing to use a conflicting legacy Cargo config include '$include'."
+    }
+    return $include
+}
+
+function Set-IsolatedCargoConfig {
     param(
         [string]$CargoHome,
         [string]$SourceCargoHome
@@ -929,9 +983,7 @@ function Copy-UserCargoConfig {
     $sourceHash = $null
     if (Test-Path -LiteralPath $sourceConfig -PathType Leaf) {
         $sourceBytes = [IO.File]::ReadAllBytes($sourceConfig)
-        $sha256 = [Security.Cryptography.SHA256]::Create()
-        try { $sourceHash = [BitConverter]::ToString($sha256.ComputeHash($sourceBytes)).Replace("-", "") }
-        finally { $sha256.Dispose() }
+        $sourceHash = Get-CargoConfigContentHash $sourceBytes
     }
     $markerPath = Join-Path $CargoHome ".codex-config-source.json"
     $previous = $null
@@ -945,9 +997,7 @@ function Copy-UserCargoConfig {
     $targetHash = $null
     if (Test-Path -LiteralPath $configPath -PathType Leaf) {
         $target = Get-Item -LiteralPath $configPath -Force
-        $sha256 = [Security.Cryptography.SHA256]::Create()
-        try { $targetHash = [BitConverter]::ToString($sha256.ComputeHash([IO.File]::ReadAllBytes($configPath))).Replace("-", "") }
-        finally { $sha256.Dispose() }
+        $targetHash = Get-CargoConfigContentHash ([IO.File]::ReadAllBytes($configPath))
         # An old unmarked copy is safe to adopt only when it still equals its
         # source. Never overwrite a user's independently edited lane config.
         if (($target.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
@@ -963,6 +1013,15 @@ function Copy-UserCargoConfig {
         }
         return $configPath
     }
+    $include = $sourceConfig
+    if ([IO.Path]::GetExtension($sourceConfig) -cne ".toml") {
+        $include = Get-LegacyCargoConfigInclude -LegacyConfig $sourceConfig -Bytes $sourceBytes -ContentHash $sourceHash
+    }
+    # Keep the user config at home priority, but let Cargo load each file at
+    # its own origin rather than importing it as a command-line override.
+    $literal = ConvertTo-Json -InputObject $include -Compress
+    $sourceBytes = [Text.Encoding]::UTF8.GetBytes(("include = [{0}]`n" -f $literal))
+    $sourceHash = Get-CargoConfigContentHash $sourceBytes
     if ($targetHash -ceq $sourceHash -and $previousHash -ceq $sourceHash -and $null -eq $pendingHash) { return $configPath }
     # Record both admissible owned generations before replacing the config.
     # A crash between config activation and marker settlement remains recoverable
@@ -1003,7 +1062,7 @@ function Enable-SccacheForCargoHome {
         [string]$RepoRoot
     )
 
-    $null = Copy-UserCargoConfig -CargoHome $CargoHome -SourceCargoHome $SourceCargoHome
+    $null = Set-IsolatedCargoConfig -CargoHome $CargoHome -SourceCargoHome $SourceCargoHome
 
     Enable-SccacheEnvironment -RepoRoot $RepoRoot
 }
@@ -1019,6 +1078,7 @@ function Enable-SccacheForLane {
 function Get-CargoLaneOwnedCommand {
     param(
         [string]$TargetDir,
+        [string]$ArgvPath,
         [string[]]$CommandArgs,
         [switch]$PrepareSccache
     )
@@ -1044,6 +1104,14 @@ function Get-CargoLaneOwnedCommand {
         $prepareArgs += @("--cargo-resources", "--cargo-resource-no-wait", "--lane-wait-ms", $laneWaitMs.ToString("R", [Globalization.CultureInfo]::InvariantCulture))
         if ($coldBuild) { $prepareArgs += "--cargo-cold" }
     }
+    # Legacy native splatting cannot carry quotes or empty argv elements.
+    # Hand Python a data file instead, leaving the actual command's stdin and
+    # output handles unmodified.
+    $payload = ConvertTo-Json -InputObject ([string[]]$owned) -Compress
+    $bytes = [Text.Encoding]::UTF8.GetBytes($payload)
+    $file = [IO.File]::Open($ArgvPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try { $file.Write($bytes, 0, $bytes.Length) }
+    finally { $file.Dispose() }
     return @(
         $python.Source,
         (Join-Path $PSScriptRoot "../common/process_owner.py"),
@@ -1051,7 +1119,7 @@ function Get-CargoLaneOwnedCommand {
         [string]$PID,
         "--cleanup-failed-marker",
         (Join-Path $TargetDir ".lane-cleanup-unconfirmed")
-    ) + $prepareArgs + @("--") + $owned
+    ) + $prepareArgs + @("--command-json", $ArgvPath)
 }
 
 function Update-CargoLaneLastUsed {
@@ -1100,39 +1168,23 @@ finally { $sha256.Dispose() }
 $candidateLane = "$candidateLane-ws-$sourceKey"
 # Affinity names come from command text; hold them to the explicit-name rules.
 Assert-CargoLaneName -Lane $candidateLane
-# Mirror the managed owner's native-output preflight before creating a lane or
-# starting dependency work. Keep the full source digest in the lane name.
-$profile = "debug"
-$targets = @()
-for ($i = 0; $i -lt $commandArgs.Count; $i++) {
-    $arg = $commandArgs[$i]
-    if ($arg -eq "--") { break }
-    if ($arg -in @("--release", "-r")) { $profile = "release" }
-    elseif ($arg -eq "--profile" -and $i + 1 -lt $commandArgs.Count) { $i++; $profile = $commandArgs[$i] }
-    elseif ($arg.StartsWith("--profile=")) { $profile = $arg.Substring(10) }
-    elseif ($arg -eq "--target" -and $i + 1 -lt $commandArgs.Count) { $i++; $targets += $commandArgs[$i] }
-    elseif ($arg.StartsWith("--target=")) { $targets += $arg.Substring(9) }
+# Run the shared preflight in the same directory as the owned Cargo command.
+# Only default roots may fall back to the owner's shorter location.
+$python = Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1
+$preflightArgs = @("lane-preflight", "--repo-root", $repoRoot, "--base-lane", $candidateLane)
+if (-not [string]::IsNullOrWhiteSpace($LanesRoot) -or -not [string]::IsNullOrWhiteSpace($env:CODEX_CARGO_LANES_ROOT)) {
+    $preflightArgs += @("--lanes-root", $cargoLanesRoot)
 }
-if ($profile -in @("dev", "test")) { $profile = "debug" }
-elseif ($profile -eq "bench") { $profile = "release" }
-if ($targets.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($env:CARGO_BUILD_TARGET)) { $targets = @($env:CARGO_BUILD_TARGET) }
-$nativeSuffix = "build\blake3-ffffffffffffffff\out\ffffffffffffffff-blake3_sse41_x86-64_windows_msvc.o"
-function Get-NativeLaneOutputPath([string]$Root) {
-    $target = Join-Path $Root "$candidateLane-65"
-    $prefixes = @((Join-Path $target $profile))
-    foreach ($triple in $targets) {
-        if ($triple.EndsWith(".json")) { $triple = [IO.Path]::GetFileNameWithoutExtension($triple) }
-        $prefixes += Join-Path (Join-Path $target $triple) $profile
-    }
-    return @($prefixes | ForEach-Object { Join-Path $_ $nativeSuffix } | Sort-Object Length -Descending)[0]
+Push-Location $rustRoot
+try {
+    $payload = ConvertTo-Json -InputObject ([string[]]$commandArgs) -Compress
+    $OutputEncoding = [Text.UTF8Encoding]::new($false)
+    $preflight = $payload | & $python.Source -X utf8 -I -B (Join-Path $PSScriptRoot "rust_build_status.py") @preflightArgs
+    if ($LASTEXITCODE -ne 0) { throw "Cargo lane native-output preflight failed." }
+    $cargoLanesRoot = [string](ConvertFrom-Json -InputObject $preflight)
 }
-$nativeOutput = Get-NativeLaneOutputPath $cargoLanesRoot
-if ($nativeOutput.Length -ge 260 -and [string]::IsNullOrWhiteSpace($LanesRoot) -and [string]::IsNullOrWhiteSpace($env:CODEX_CARGO_LANES_ROOT)) {
-    $cargoLanesRoot = Join-Path ([Environment]::GetFolderPath('UserProfile')) (".kd4-lanes\" + $sourceKey.Substring(0, 12))
-    $nativeOutput = Get-NativeLaneOutputPath $cargoLanesRoot
-}
-if ($nativeOutput.Length -ge 260) {
-    throw "Native assembler output path exceeds the Windows 259 UTF-16-unit budget: $nativeOutput. Use a shorter -LanesRoot and lane name; the lane owner initializes its ownership marker."
+finally {
+    Pop-Location
 }
 Initialize-CargoLanesRoot -RepoRoot $repoRoot -LanesRoot $cargoLanesRoot
 $activeLaneNames = @(Get-ActiveCargoLaneNames -LanesRoot $cargoLanesRoot)
@@ -1163,7 +1215,7 @@ try {
     $coldBuild = -not (Test-CargoLaneWarm -Target $targetDir)
     Push-Location $rustRoot
     $didPushLocation = $true
-    $commandArgs = @(Add-CargoTargetDirArgument -CommandArgs $commandArgs -TargetDir $targetDir)
+    $commandArgs = @(Add-CargoTargetDirArgument -CommandArgs $commandArgs -TargetDir $targetDir -PinBuildDirectory)
     # Arbitrary wrappers are not shell-rewritten: they must pass this existing
     # reservation value to each nested Cargo invocation as --target-dir.
     $env:CODEX_CARGO_LANE_TARGET_DIR = $targetDir
@@ -1194,19 +1246,31 @@ try {
             throw "LOCALAPPDATA is not set. Pass a normal lane without -IsolateCargoHome."
         }
 
-        $sha256 = [Security.Cryptography.SHA256]::Create()
-        try {
-            $identity = (Get-NormalizedCargoLanePath $repoRoot).ToLowerInvariant()
-            $checkoutId = [BitConverter]::ToString($sha256.ComputeHash([Text.Encoding]::UTF8.GetBytes($identity))).Replace('-', '').ToLowerInvariant()
+        $homeRoot = Join-Path $env:LOCALAPPDATA "cargo-lanes\codexKD"
+        $originalCheckoutHome = Join-Path $homeRoot "$sourceKey\$resolvedLane"
+        $defaultLanesRoot = Join-Path $rustRoot "target\lanes"
+        $rootIdentity = (Get-NormalizedCargoLanePath $cargoLanesRoot)
+        if ($rootIdentity -ceq (Get-NormalizedCargoLanePath $defaultLanesRoot)) {
+            # Preserve the default pool's existing home and local settings.
+            $cargoHome = $originalCheckoutHome
         }
-        finally { $sha256.Dispose() }
-        # Legacy shared homes/caches remain untouched for explicit recovery;
-        # configuration-bearing homes now share the checkout's lane-lock scope.
-        $cargoHome = Join-Path $env:LOCALAPPDATA "cargo-lanes\codexKD\$checkoutId\$resolvedLane"
-        $legacyHome = Join-Path $env:LOCALAPPDATA "cargo-lanes\codexKD\$resolvedLane"
-        if ((Test-Path -LiteralPath (Join-Path $legacyHome 'config')) -or
-            (Test-Path -LiteralPath (Join-Path $legacyHome 'config.toml'))) {
-            Write-Warning "Legacy shared Cargo home retained at '$legacyHome'; review its config before migrating to '$cargoHome'."
+        else {
+            # Reservations for different physical pools do not contend. Their
+            # mutable Cargo homes must not contend or replace each other's config.
+            $sha256 = [Security.Cryptography.SHA256]::Create()
+            try {
+                $poolId = [BitConverter]::ToString($sha256.ComputeHash([Text.Encoding]::UTF8.GetBytes($rootIdentity))).Replace('-', '').ToLowerInvariant()
+            }
+            finally { $sha256.Dispose() }
+            $cargoHome = Join-Path $homeRoot "pools\$poolId\$resolvedLane"
+        }
+        $previousHomes = @(Join-Path $homeRoot $resolvedLane)
+        if ($cargoHome -cne $originalCheckoutHome) { $previousHomes += $originalCheckoutHome }
+        foreach ($previousHome in $previousHomes) {
+            if ((Test-Path -LiteralPath (Join-Path $previousHome 'config')) -or
+                (Test-Path -LiteralPath (Join-Path $previousHome 'config.toml'))) {
+                Write-Warning "Legacy shared Cargo home retained at '$previousHome'; review its config before migrating to '$cargoHome'."
+            }
         }
         New-Item -ItemType Directory -Force -Path $cargoHome | Out-Null
         $sourceCargoHome = $env:CARGO_HOME
@@ -1216,16 +1280,32 @@ try {
             Add-PathPrefix (Join-Path $env:USERPROFILE ".cargo\bin")
         }
         Enable-SccacheForCargoHome -CargoHome $cargoHome -SourceCargoHome $sourceCargoHome -RepoRoot $repoRoot
+        # An independently managed isolated config can differ from the source
+        # home we inspected before admission. Check the reserved pool against
+        # the configuration Cargo will actually consume, without switching pools.
+        if ($commandArgs.Count -gt 0) {
+            $activePreflight = @("lane-preflight", "--repo-root", $repoRoot, "--base-lane", $candidateLane, "--lanes-root", $cargoLanesRoot)
+            $OutputEncoding = [Text.UTF8Encoding]::new($false)
+            $activePayload = ConvertTo-Json -InputObject ([string[]]$commandArgs) -Compress
+            $null = $activePayload | & $python.Source -X utf8 -I -B (Join-Path $PSScriptRoot "rust_build_status.py") @activePreflight
+            if ($LASTEXITCODE -ne 0) { throw "Isolated Cargo home native-output preflight failed." }
+        }
     }
     else {
         Enable-SccacheForLane -RepoRoot $repoRoot
     }
 
     if ($Fetch) {
-        $fetch = @(Get-CargoLaneOwnedCommand -TargetDir $targetDir -CommandArgs @("cargo", "fetch"))
-        & $fetch[0] @($fetch | Select-Object -Skip 1)
-        if ($LASTEXITCODE -ne 0) {
-            exit $LASTEXITCODE
+        $fetchArgv = Join-Path $targetDir (".lane-argv-" + [Guid]::NewGuid().ToString('N') + ".json")
+        try {
+            $fetch = @(Get-CargoLaneOwnedCommand -TargetDir $targetDir -ArgvPath $fetchArgv -CommandArgs @("cargo", "fetch"))
+            & $fetch[0] @($fetch | Select-Object -Skip 1)
+            if ($LASTEXITCODE -ne 0) {
+                exit $LASTEXITCODE
+            }
+        }
+        finally {
+            Remove-Item -LiteralPath $fetchArgv -ErrorAction SilentlyContinue
         }
     }
 
@@ -1253,11 +1333,17 @@ try {
     Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
     # Invoke at script level so the command writes straight to this host's
     # output handles instead of being captured as function output.
-    $owned = @(Get-CargoLaneOwnedCommand -TargetDir $targetDir -CommandArgs $commandArgs -PrepareSccache)
-    $program = $owned[0]
-    $arguments = @($owned | Select-Object -Skip 1)
-    & $program @arguments
-    exit $LASTEXITCODE
+    $commandArgv = Join-Path $targetDir (".lane-argv-" + [Guid]::NewGuid().ToString('N') + ".json")
+    try {
+        $owned = @(Get-CargoLaneOwnedCommand -TargetDir $targetDir -ArgvPath $commandArgv -CommandArgs $commandArgs -PrepareSccache)
+        $program = $owned[0]
+        $arguments = @($owned | Select-Object -Skip 1)
+        & $program @arguments
+        exit $LASTEXITCODE
+    }
+    finally {
+        Remove-Item -LiteralPath $commandArgv -ErrorAction SilentlyContinue
+    }
 }
 finally {
     try {

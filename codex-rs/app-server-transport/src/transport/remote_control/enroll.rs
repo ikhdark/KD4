@@ -1,14 +1,17 @@
+use super::RemoteControlServiceDeferred;
 use super::pairing_unavailable_error;
 use super::protocol::RemoteControlPairingStatusRequest;
 use super::protocol::RemoteControlTarget;
 use super::protocol::StartRemoteControlPairingRequest;
 use super::protocol::StartRemoteControlPairingResponse;
 use axum::http::HeaderMap;
+use axum::http::StatusCode;
 use codex_app_server_protocol_types::RemoteControlPairingStartResponse;
 use codex_app_server_protocol_types::RemoteControlPairingStatusResponse;
 use codex_http_client::HttpClient;
 use codex_state::RemoteControlEnrollmentRecord;
 use codex_state::StateRuntime;
+use std::fmt;
 use std::io;
 use std::io::ErrorKind;
 use time::OffsetDateTime;
@@ -26,6 +29,39 @@ const REMOTE_CONTROL_SERVER_TOKEN_REFRESH_SKEW_SECS: i64 = 5 * 60;
 const REQUEST_ID_HEADER: &str = "x-request-id";
 const OAI_REQUEST_ID_HEADER: &str = "x-oai-request-id";
 const CF_RAY_HEADER: &str = "cf-ray";
+const REMOTE_APP_SERVER_NOT_FOUND_DETAIL: &str = "Remote app server not found";
+
+#[derive(Debug)]
+pub(super) struct MissingRemoteAppServer(String);
+
+impl MissingRemoteAppServer {
+    pub(super) fn io_error(diagnostic: String) -> io::Error {
+        io::Error::new(ErrorKind::NotFound, Self(diagnostic))
+    }
+}
+
+impl fmt::Display for MissingRemoteAppServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for MissingRemoteAppServer {}
+
+pub(super) fn is_missing_remote_app_server(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<MissingRemoteAppServer>())
+}
+
+// A generic routing 404 is not evidence that the selected server was removed.
+pub(super) fn response_reports_missing_remote_app_server(status: StatusCode, body: &[u8]) -> bool {
+    status == StatusCode::NOT_FOUND
+        && serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|value| {
+            value.get("detail").and_then(serde_json::Value::as_str)
+                == Some(REMOTE_APP_SERVER_NOT_FOUND_DETAIL)
+        })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RemoteControlEnrollment {
@@ -96,7 +132,7 @@ impl RemoteControlEnrollment {
             })?;
         let headers = response.headers().clone();
         let status = response.status();
-        request_state.record_retry_after(status, &headers);
+        let retry_at = request_state.record_retry_after(status, &headers);
         let body = read_remote_control_response_body_for_status(response)
             .await
             .map_err(|err| {
@@ -112,7 +148,10 @@ impl RemoteControlEnrollment {
                 404 => ErrorKind::NotFound,
                 _ => ErrorKind::Other,
             };
-            return Err(io::Error::new(
+            return Err(pairing_http_error(
+                status,
+                retry_at,
+                &body,
                 error_kind,
                 format!(
                     "remote control pairing failed at `{}`: HTTP {status}, {}, body: {}",
@@ -202,7 +241,7 @@ impl RemoteControlEnrollment {
             })?;
         let headers = response.headers().clone();
         let status = response.status();
-        request_state.record_retry_after(status, &headers);
+        let retry_at = request_state.record_retry_after(status, &headers);
         let body = read_remote_control_response_body_for_status(response)
             .await
             .map_err(|err| {
@@ -218,7 +257,10 @@ impl RemoteControlEnrollment {
                 404 | 410 => ErrorKind::InvalidInput,
                 _ => ErrorKind::Other,
             };
-            return Err(io::Error::new(
+            return Err(pairing_http_error(
+                status,
+                retry_at,
+                &body,
                 error_kind,
                 format!(
                     "remote control pairing status failed at `{}`: HTTP {status}, {}, body: {}",
@@ -260,7 +302,12 @@ impl RemoteControlEnrollment {
         &self,
         now: OffsetDateTime,
     ) -> RemoteControlServerTokenRefreshRequirement {
-        let Some(expires_at) = self.remote_control_token.as_ref().and(self.expires_at) else {
+        let Some(expires_at) = self
+            .remote_control_token
+            .as_deref()
+            .filter(|token| !token.trim().is_empty())
+            .and(self.expires_at)
+        else {
             return RemoteControlServerTokenRefreshRequirement::Required;
         };
         if expires_at <= now {
@@ -279,6 +326,22 @@ impl RemoteControlEnrollment {
     pub(super) fn clear_server_token(&mut self) {
         self.remote_control_token = None;
         self.expires_at = None;
+    }
+}
+
+fn pairing_http_error(
+    status: StatusCode,
+    retry_at: Option<OffsetDateTime>,
+    body: &[u8],
+    error_kind: ErrorKind,
+    diagnostic: String,
+) -> io::Error {
+    if super::server_api::is_retryable_service_status(status) {
+        RemoteControlServiceDeferred::from_response(retry_at, diagnostic)
+    } else if response_reports_missing_remote_app_server(status, body) {
+        MissingRemoteAppServer::io_error(diagnostic)
+    } else {
+        io::Error::new(error_kind, diagnostic)
     }
 }
 
@@ -417,17 +480,19 @@ pub(super) async fn read_remote_control_response_body_for_status(
     }
     let diagnostics = async {
         let mut body = Vec::new();
-        while let Ok(Some(chunk)) = response.chunk().await {
+        // A partial body is neither a reliable diagnostic nor a service discriminator.
+        while let Some(chunk) = response.chunk().await.ok()? {
             if chunk.len() > REMOTE_CONTROL_RESPONSE_BODY_MAX_BYTES - body.len() {
-                return Vec::new();
+                return None;
             }
             body.extend_from_slice(&chunk);
         }
-        // Previewing incomplete JSON is deliberately omitted by the redactor.
-        body
+        Some(body)
     };
     Ok(tokio::time::timeout(REMOTE_CONTROL_FAILURE_BODY_TIMEOUT, diagnostics)
         .await
+        .ok()
+        .flatten()
         .unwrap_or_default())
 }
 

@@ -45,6 +45,7 @@ use codex_protocol::ThreadId;
 use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
+use codex_protocol::openai_models::ModelsResponse;
 use codex_protocol::persisted_thread_settings::PersistedThreadSettings;
 use codex_protocol::persisted_thread_settings::PersistedThreadSettingsOverrideMask;
 use codex_protocol::persisted_thread_settings::reduce_persisted_thread_settings;
@@ -431,6 +432,12 @@ pub(crate) struct ResumeThreadWithHistoryOptions {
     pub(crate) parent_thread_id: Option<ThreadId>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThreadRemovalPhase {
+    Preparing,
+    Committed,
+}
+
 /// Shared, `Arc`-owned state for [`ThreadManager`]. This `Arc` is required to have a single
 /// `Arc` reference that can be downgraded to by `AgentControl` while preventing every single
 /// function to require an `Arc<&Self>`.
@@ -441,13 +448,15 @@ pub(crate) struct ThreadManagerState {
         HashMap<codex_protocol::SessionId, std::sync::Weak<arc_swap::ArcSwapOption<String>>>,
     >,
     thread_registry_leases: Arc<ThreadRegistryLeases>,
-    removing_threads: Arc<std::sync::Mutex<HashSet<ThreadId>>>,
+    removing_threads: Arc<std::sync::Mutex<HashMap<ThreadId, ThreadRemovalPhase>>>,
     thread_created_tx: broadcast::Sender<ThreadId>,
     thread_created_instances: std::sync::Mutex<HashMap<ThreadId, std::sync::Weak<CodexThread>>>,
     auth_manager: Arc<AuthManager>,
     models_manager: SharedModelsManager,
     models_manager_provider_id: String,
     models_manager_provider: ModelProviderInfo,
+    startup_model_catalog: Option<ModelsResponse>,
+    startup_model_catalog_path: Option<String>,
     environment_manager: Arc<EnvironmentManager>,
     skills_service: Arc<SkillsService>,
     plugins_manager: Arc<PluginsManager>,
@@ -785,6 +794,13 @@ impl ThreadManager {
                 models_manager: build_models_manager(config, auth_manager.clone()),
                 models_manager_provider_id: config.model_provider_id.clone(),
                 models_manager_provider: config.model_provider.clone(),
+                startup_model_catalog: config.model_catalog.clone(),
+                startup_model_catalog_path: config.model_catalog.as_ref().and_then(|_| {
+                    config.config_layer_stack.effective_config()
+                        .get("model_catalog_json")
+                        .and_then(toml::Value::as_str)
+                        .map(str::to_owned)
+                }),
                 environment_manager,
                 skills_service,
                 plugins_manager,
@@ -890,6 +906,15 @@ impl ThreadManager {
 
     pub async fn get_thread(&self, thread_id: ThreadId) -> CodexResult<Arc<CodexThread>> {
         self.state.get_thread(thread_id).await
+    }
+
+    /// Physical owner retained after durable deletion until exact runtime cleanup.
+    pub async fn committed_thread_cleanup_owner(&self, thread_id: ThreadId) -> Option<Arc<CodexThread>> {
+        let threads = self.state.threads.read().await;
+        if !self.state.removal_is_committed(thread_id) {
+            return None;
+        }
+        threads.get(&thread_id).cloned()
     }
 
     /// Resolve a materialized rollout path through the configured thread store.
@@ -1026,6 +1051,34 @@ impl ThreadManager {
         self.state
             .reconciled_agent_subtree(thread_id, Vec::new())
             .await
+    }
+
+    /// Select the newest known descendants without collecting or sorting the
+    /// whole subtree. The returned count includes the root and omitted members.
+    pub async fn newest_agent_subtree_thread_ids(
+        &self,
+        root: ThreadId,
+        max_descendants: usize,
+    ) -> CodexResult<(Vec<ThreadId>, usize)> {
+        let children = self
+            .state
+            .agent_subtree_children(root, Vec::new(), true)
+            .await?;
+        let mut newest = std::collections::BTreeMap::new();
+        let mut count = 1;
+        for id in ThreadManagerState::agent_subtree_levels(root, children)
+            .skip(1)
+            .flatten()
+        {
+            count += 1;
+            // Canonical UUID string order tracks creation time for UUIDv7.
+            newest.insert(id.to_string(), id);
+            if newest.len() > max_descendants {
+                newest.pop_first();
+            }
+        }
+        let selected = std::iter::once(root).chain(newest.into_values()).collect();
+        Ok((selected, count))
     }
 
     /// Builds the default option set used by [`Self::start_thread`].
@@ -1808,14 +1861,26 @@ impl ThreadManagerState {
     }
 
     pub(crate) async fn list_thread_ids(&self) -> Vec<ThreadId> {
-        self.threads
-            .read()
-            .await
+        let threads = self.threads.read().await;
+        let removing = self.removing_threads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        threads
             .iter()
             .filter_map(|(thread_id, thread)| {
-                (!thread.session_source.is_internal()).then_some(*thread_id)
+                (!thread.session_source.is_internal()
+                    && removing.get(thread_id) != Some(&ThreadRemovalPhase::Committed))
+                .then_some(*thread_id)
             })
             .collect()
+    }
+
+    fn removal_is_committed(&self, thread_id: ThreadId) -> bool {
+        self.removing_threads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&thread_id)
+            == Some(&ThreadRemovalPhase::Committed)
     }
 
     /// List parent-child edges for currently loaded thread-spawn agents.
@@ -1859,6 +1924,21 @@ impl ThreadManagerState {
         extra_edges: Vec<(ThreadId, ThreadId)>,
         use_durable_graph: bool,
     ) -> CodexResult<Vec<ThreadId>> {
+        let children = self.agent_subtree_children(root, extra_edges, use_durable_graph).await?;
+        Ok(Self::agent_subtree_levels(root, children)
+            .flat_map(|mut level| {
+                level.sort_by_key(ToString::to_string);
+                level
+            })
+            .collect())
+    }
+
+    async fn agent_subtree_children(
+        &self,
+        root: ThreadId,
+        extra_edges: Vec<(ThreadId, ThreadId)>,
+        use_durable_graph: bool,
+    ) -> CodexResult<HashMap<ThreadId, Vec<ThreadId>>> {
         let registries = {
             let threads = self.threads.read().await;
             let mut seen = HashSet::new();
@@ -1908,23 +1988,29 @@ impl ThreadManagerState {
         for (parent, child) in edges {
             children.entry(parent).or_default().push(child);
         }
-        let mut result = vec![root];
+        Ok(children)
+    }
+
+    fn agent_subtree_levels(
+        root: ThreadId,
+        mut children: HashMap<ThreadId, Vec<ThreadId>>,
+    ) -> impl Iterator<Item = Vec<ThreadId>> {
         let mut seen = HashSet::from([root]);
         let mut level = vec![root];
-        while !level.is_empty() {
-            let mut next = Vec::new();
-            for parent in level {
-                for child in children.remove(&parent).unwrap_or_default() {
+        std::iter::from_fn(move || {
+            if level.is_empty() {
+                return None;
+            }
+            let current = std::mem::take(&mut level);
+            for parent in &current {
+                for child in children.remove(parent).unwrap_or_default() {
                     if seen.insert(child) {
-                        next.push(child);
+                        level.push(child);
                     }
                 }
             }
-            next.sort_by_key(ToString::to_string);
-            result.extend(next.iter().copied());
-            level = next;
-        }
-        Ok(result)
+            Some(current)
+        })
     }
 
     /// List parent-child edges for currently loaded thread-spawn agents.
@@ -1952,7 +2038,8 @@ impl ThreadManagerState {
     pub(crate) async fn get_thread(&self, thread_id: ThreadId) -> CodexResult<Arc<CodexThread>> {
         let threads = self.threads.read().await;
         match threads.get(&thread_id) {
-            Some(thread) if !thread.session_source.is_internal() => Ok(thread.clone()),
+            Some(thread) if !thread.session_source.is_internal()
+                && !self.removal_is_committed(thread_id) => Ok(thread.clone()),
             Some(_) | None => Err(CodexErr::ThreadNotFound(thread_id)),
         }
     }
@@ -2274,7 +2361,9 @@ impl ThreadManagerState {
                 .get(thread_id)
                 .is_some_and(|loaded_thread| Arc::ptr_eq(loaded_thread, &notified_thread))
         });
-        created_instances.keys().copied().collect()
+        created_instances.keys().copied()
+            .filter(|thread_id| !self.removal_is_committed(*thread_id))
+            .collect()
     }
 
     async fn acquire_thread_created_thread(
@@ -2282,7 +2371,7 @@ impl ThreadManagerState {
         thread_id: ThreadId,
     ) -> Option<ThreadCreatedThreadGuard> {
         let thread_registry_lease = self.acquire_thread_registry_lease(thread_id).await;
-        let loaded_thread = Arc::clone(self.threads.read().await.get(&thread_id)?);
+        let loaded_thread = self.get_thread(thread_id).await.ok()?;
         let created_instances = self
             .thread_created_instances
             .lock()
@@ -2828,7 +2917,7 @@ impl ThreadManagerState {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn spawn_thread_with_source(
         &self,
-        config: Config,
+        mut config: Config,
         initial_history: InitialHistory,
         fork_origins: DiagnosticOrigins,
         history_mode: Option<ThreadHistoryMode>,
@@ -2967,6 +3056,18 @@ impl ThreadManagerState {
             &config,
             Arc::clone(&auth_manager),
         );
+        if Arc::ptr_eq(&models_manager, &self.models_manager)
+            && config.model_catalog != self.startup_model_catalog
+        {
+            let effective_catalog = match &self.startup_model_catalog_path {
+                Some(path) => format!("the startup snapshot of `{path}`"),
+                None if self.startup_model_catalog.is_some() => "the startup catalog snapshot".to_owned(),
+                None => "the provider's default catalog".to_owned(),
+            };
+            config.startup_warnings.push(format!(
+                "The thread's `model_catalog_json` override was not applied; this thread uses {effective_catalog}."
+            ));
+        }
         let CodexSpawnOk {
             codex, thread_id, ..
         } = Box::pin(Codex::spawn_with_fork_origins(CodexSpawnArgs {
@@ -3055,6 +3156,7 @@ impl ThreadManagerState {
         };
 
         let removal_blocked;
+        let agent_close_blocked;
         {
             let _thread_registry_lease = self.acquire_thread_registry_lease(thread_id).await;
             let mut threads = self.threads.write().await;
@@ -3063,12 +3165,14 @@ impl ThreadManagerState {
                     .removing_threads
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                removal_blocked = removing.contains(&thread_id)
+                removal_blocked = removing.contains_key(&thread_id)
                     || session_source
                         .parent_thread_id()
-                        .is_some_and(|parent| removing.contains(&parent));
+                        .is_some_and(|parent| removing.contains_key(&parent));
             }
-            if !removal_blocked
+            agent_close_blocked = codex.session.services.agent_control.registry()
+                .is_closing_agent_or_parent(thread_id, session_source.parent_thread_id());
+            if !removal_blocked && !agent_close_blocked
                 && let std::collections::hash_map::Entry::Vacant(e) = threads.entry(thread_id)
             {
                 let thread = Arc::new(CodexThread::new(
@@ -3107,6 +3211,14 @@ impl ThreadManagerState {
             }
             return Err(CodexErr::InvalidRequest(format!(
                 "thread {thread_id} or its parent is being deleted"
+            )));
+        }
+        if agent_close_blocked {
+            if rollback_persistence_on_error {
+                rollback_created_thread_persistence(&self.thread_store, thread_id).await;
+            }
+            return Err(CodexErr::InvalidRequest(format!(
+                "agent {thread_id} or its parent is closing"
             )));
         }
         Err(CodexErr::InvalidRequest(format!(

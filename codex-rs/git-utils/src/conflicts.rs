@@ -1,5 +1,6 @@
 //! Unmerged index entries are authoritative; worktree markers are only hints.
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::fs::File;
 use std::io::Read;
 use std::path::Component;
@@ -8,10 +9,12 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
-use crate::historical::ReadCancellation;
+use crate::classification::literal_pathspec_batch;
+use crate::historical::git_diagnostic;
 use crate::historical::read_git_command;
 use crate::historical::read_git_command_with_input;
 use crate::historical::relative_git_path;
+use crate::historical::spawn_git_read;
 use crate::historical::valid_oid;
 use crate::inspection::MAX_INSPECTION_ENTRIES;
 use crate::inspection::bounded_warnings;
@@ -20,8 +23,9 @@ use crate::operations::GitCommandControl;
 
 const CAPTURE_LIMIT: usize = 8 * 1024 * 1024;
 const MARKER_BYTE_BUDGET: usize = 32 * 1024 * 1024;
+const MARKER_RESULT_BUDGET: usize = MAX_INSPECTION_ENTRIES;
 
-#[derive(Serialize)]
+#[derive(PartialEq, Eq, Serialize)]
 pub struct ConflictStage {
     /// 1 = base, 2 = ours, 3 = theirs. Missing stages remain absent.
     pub stage: u8,
@@ -43,6 +47,9 @@ pub struct ConflictMarkerScan {
     pub markers: Vec<ConflictMarker>,
     pub markers_truncated: bool,
     pub error: Option<String>,
+    /// Detected markers omitted by either output limit; excludes unscanned bytes.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub markers_omitted: usize,
 }
 
 impl ConflictMarkerScan {
@@ -54,8 +61,13 @@ impl ConflictMarkerScan {
             markers: Vec::new(),
             markers_truncated: false,
             error: None,
+            markers_omitted: 0,
         }
     }
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 #[derive(Serialize)]
@@ -74,6 +86,9 @@ pub struct GitConflicts {
     pub truncated: bool,
     pub coherent_snapshot_verified: bool,
     pub warnings: String,
+    /// One diagnostic shared by all files whose marker size could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub marker_size_error: Option<String>,
 }
 
 /// Only read commands are issued; ls-files never refreshes or stages the index.
@@ -96,29 +111,18 @@ pub async fn inspect_conflicts(
         .iter()
         .map(|path| relative_git_path(path))
         .collect::<Result<Vec<_>, _>>()?;
-    let control = GitCommandControl::new();
-    let _cancellation = ReadCancellation(control.clone());
-    tokio::task::spawn_blocking(move || {
-        let root = repository_root(&cwd, &control)?;
-        let mut args = vec!["--literal-pathspecs", "ls-files", "--unmerged", "-z", "--"];
-        args.extend(paths.iter().map(String::as_str));
-        let output = read_git_command(&root, &args, CAPTURE_LIMIT, &control)?;
-        if !output.status.success() {
-            return Err(format!(
-                "Git unmerged index read failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
-        let mut entries = parse_unmerged(&output.stdout)?;
+    spawn_git_read(move |control| {
+        let root = repository_root(&cwd, control)?;
+        let (mut entries, mut warnings) = read_unmerged(&root, &paths, control)?;
         let total_files = entries.len();
         entries.truncate(max_files);
-        let mut warnings = bounded_warnings(&output.stderr);
-        let sizes = marker_sizes(&root, &entries, &control);
+        let sizes = marker_sizes(&root, &entries, control);
         if let Ok((_, stderr)) = &sizes {
             warnings.push_str(stderr);
             warnings = bounded_warnings(warnings.as_bytes());
         }
         let mut budget = MARKER_BYTE_BUDGET;
+        let mut markers_remaining = MARKER_RESULT_BUDGET;
         for entry in &mut entries {
             control.check().map_err(|error| error.to_string())?;
             entry.marker_scan = match &sizes {
@@ -126,18 +130,19 @@ pub async fn inspect_conflicts(
                     &root,
                     &entry.path,
                     sizes.get(&entry.path).copied().unwrap_or(7),
-                    max_markers,
+                    max_markers.min(markers_remaining),
                     &mut budget,
-                    &control,
+                    control,
                 ),
-                Err(error) => {
+                Err(_) => {
                     let mut scan = ConflictMarkerScan::new("unreadable", 7);
-                    scan.error = Some(format!(
-                        "Cannot read conflict-marker-size attributes: {error}"
-                    ));
+                    scan.error = Some(
+                        "Cannot read conflict-marker-size attributes; see marker_size_error".into(),
+                    );
                     scan
                 }
             };
+            markers_remaining -= entry.marker_scan.markers.len();
         }
         control.check().map_err(|error| error.to_string())?;
         Ok(GitConflicts {
@@ -148,10 +153,61 @@ pub async fn inspect_conflicts(
             truncated: total_files > max_files,
             coherent_snapshot_verified: false,
             warnings,
+            marker_size_error: sizes.err(),
         })
     })
     .await
-    .map_err(|error| error.to_string())?
+}
+
+fn read_unmerged(
+    root: &Path,
+    paths: &[String],
+    control: &GitCommandControl,
+) -> Result<(Vec<GitConflict>, String), String> {
+    let mut remaining = paths;
+    let mut entries = BTreeMap::<String, GitConflict>::new();
+    let mut listing_bytes = 0;
+    let mut stderr = Vec::new();
+    loop {
+        // An empty filter is one unrestricted ls-files query.
+        let (batch, tail) = literal_pathspec_batch(remaining);
+        let mut args = vec!["--literal-pathspecs", "ls-files", "--unmerged", "-z", "--"];
+        args.extend(batch.iter().map(String::as_str));
+        let output = read_git_command(root, &args, CAPTURE_LIMIT, control)?;
+        if !output.status.success() {
+            return Err(format!(
+                "Git unmerged index read failed: {}",
+                git_diagnostic(&output.stderr)
+            ));
+        }
+        if stderr.len() + output.stderr.len() > CAPTURE_LIMIT {
+            return Err("Git unmerged index warnings exceed the supported capture limit".into());
+        }
+        stderr.extend(output.stderr);
+        for conflict in parse_unmerged(&output.stdout)? {
+            match entries.entry(conflict.path.clone()) {
+                Entry::Occupied(entry) if entry.get().stages != conflict.stages => {
+                    return Err("Git unmerged index changed between path batches".into());
+                }
+                Entry::Occupied(_) => {}
+                Entry::Vacant(entry) => {
+                    for stage in &conflict.stages {
+                        // mode SP oid SP stage TAB path NUL
+                        listing_bytes += stage.mode.len() + stage.oid.len() + 5 + conflict.path.len();
+                    }
+                    if listing_bytes > CAPTURE_LIMIT {
+                        return Err("Git unmerged index exceeds the supported capture limit".into());
+                    }
+                    entry.insert(conflict);
+                }
+            }
+        }
+        if tail.is_empty() {
+            break;
+        }
+        remaining = tail;
+    }
+    Ok((entries.into_values().collect(), bounded_warnings(&stderr)))
 }
 
 fn parse_unmerged(bytes: &[u8]) -> Result<Vec<GitConflict>, String> {
@@ -224,7 +280,11 @@ fn marker_sizes(
         Some(&input),
     )?;
     if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().into());
+        return Err(format!(
+            "Git check-attr failed ({}): {}",
+            output.status,
+            git_diagnostic(&output.stderr)
+        ));
     }
     let text = std::str::from_utf8(&output.stdout).map_err(|_| "Non-UTF-8 Git attributes")?;
     let fields = text
@@ -369,6 +429,7 @@ fn scan_markers(
             });
         } else {
             scan.markers_truncated = true;
+            scan.markers_omitted += 1;
         }
     }
     scan

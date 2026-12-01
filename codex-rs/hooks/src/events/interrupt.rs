@@ -16,6 +16,7 @@ use crate::engine::ScopedRunGate;
 use crate::engine::command_runner::CommandRunResult;
 use crate::engine::dispatcher;
 use crate::engine::output_parser;
+use crate::engine::output_parser::OutputParseError;
 use crate::schema::InterruptCommandInput;
 use crate::schema::NullableString;
 
@@ -41,14 +42,13 @@ pub(crate) fn preview(
     handlers: &[ConfiguredHandler],
     gate: &ScopedRunGate<'_>,
 ) -> Vec<HookRunSummary> {
-    dispatcher::select_handlers(
+    dispatcher::matching_handlers(
         handlers,
         HookEventName::Interrupt,
         /*matcher_input*/ None,
     )
-    .into_iter()
     .filter(|handler| gate.admits(handler))
-    .map(|handler| dispatcher::running_summary(&handler))
+    .map(dispatcher::running_summary)
     .collect()
 }
 
@@ -58,12 +58,13 @@ pub(crate) async fn run(
     request: InterruptRequest,
     gate: &ScopedRunGate<'_>,
 ) -> InterruptOutcome {
-    let mut matched = dispatcher::select_handlers(
+    let matched: Vec<_> = dispatcher::matching_handlers(
         handlers,
         HookEventName::Interrupt,
         /*matcher_input*/ None,
-    );
-    matched.retain(|handler| gate.claim(handler));
+    )
+    .filter_map(|handler| gate.claim(handler))
+    .collect();
     if matched.is_empty() {
         return InterruptOutcome::default();
     }
@@ -125,46 +126,47 @@ fn parse_completed(
             status = HookRunStatus::Failed;
             entries.push(HookOutputEntry {
                 kind: HookOutputEntryKind::Error,
-                text: error.to_string(),
+                text: common::command_failure_message(error, &run_result.stderr),
             });
         }
         None => match run_result.exit_code {
-            Some(0) => {
-                let trimmed_stdout = run_result.stdout.trim();
-                if trimmed_stdout.is_empty() {
-                } else if let Some(parsed) = output_parser::parse_interrupt(&run_result.stdout) {
+            Some(0) => match output_parser::parse_interrupt(&run_result.stdout) {
+                Ok(parsed) => {
                     if let Some(system_message) = parsed.system_message {
                         entries.push(HookOutputEntry {
                             kind: HookOutputEntryKind::Warning,
                             text: system_message,
                         });
                     }
-                } else {
+                }
+                Err(OutputParseError::Empty) => {}
+                Err(OutputParseError::NonJson) => {
                     status = HookRunStatus::Failed;
-                    let text = if output_parser::looks_like_json(&run_result.stdout) {
-                        "hook returned invalid interrupt hook JSON output"
-                    } else {
-                        "Interrupt hook returned non-JSON stdout"
-                    };
                     entries.push(HookOutputEntry {
                         kind: HookOutputEntryKind::Error,
-                        text: text.to_string(),
+                        text: "Interrupt hook returned non-JSON stdout".to_string(),
                     });
                 }
-            }
+                Err(error) => {
+                    status = HookRunStatus::Failed;
+                    entries.push(HookOutputEntry {
+                        kind: HookOutputEntryKind::Error,
+                        text: common::output_parse_error_message("Interrupt", &error),
+                    });
+                }
+            },
             Some(exit_code) => {
                 status = HookRunStatus::Failed;
                 entries.push(HookOutputEntry {
                     kind: HookOutputEntryKind::Error,
-                    text: common::trimmed_non_empty(&run_result.stderr)
-                        .unwrap_or_else(|| format!("hook exited with code {exit_code}")),
+                    text: common::exit_error_message(Some(exit_code), &run_result.stderr),
                 });
             }
             None => {
                 status = HookRunStatus::Failed;
                 entries.push(HookOutputEntry {
                     kind: HookOutputEntryKind::Error,
-                    text: "hook exited without a status code".to_string(),
+                    text: common::exit_error_message(None, &run_result.stderr),
                 });
             }
         },

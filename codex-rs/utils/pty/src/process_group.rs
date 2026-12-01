@@ -16,39 +16,75 @@ pub async fn wait_for_exit_without_reaping(pid: u32) -> io::Result<()> {
     // Subscribe before checking status so an exit between waitid and recv
     // cannot be lost. SIGCHLD can coalesce or belong to a different child;
     // only waitid establishes that this owned child has exited.
-    let mut exits = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
+    let mut exits = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())
+        .inspect_err(|error| log::warn!("SIGCHLD listener unavailable; polling owned child exit: {error}"))
+        .ok();
     loop {
-        let exited = {
-            // SAFETY: zero is a valid initial siginfo_t representation; waitid writes
-            // only to this live value. WNOWAIT leaves the owned child unreaped.
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            let result = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    pid as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                )
-            };
-            if result == -1 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(err);
-            }
-            // SAFETY: successful waitid initializes the child-status fields.
-            (unsafe { info.si_pid() }) != 0
-        };
-        // siginfo_t can contain non-Send pointers on Unix. Keep it entirely
-        // outside the await state so owned exit waiters can be spawned.
-        if exited {
+        if probe_owned_child_exit(pid)? {
             return Ok(());
         }
-        exits
-            .recv()
-            .await
-            .ok_or_else(|| io::Error::other("SIGCHLD stream closed before child exit"))?;
+        // If signal setup or delivery fails, keep WNOWAIT ownership and
+        // numeric group control rather than reaping a still-cancellable child.
+        if let Some(listener) = exits.as_mut()
+            && listener.recv().await.is_some()
+        {
+            continue;
+        }
+        exits = None;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Check an owned child's exit without releasing its PID to the OS.
+/// Do not concurrently reap or drop that child.
+#[cfg(unix)]
+pub fn has_exited_without_reaping(pid: u32) -> io::Result<bool> {
+    probe_owned_child_exit(checked_process_id(pid)?)
+}
+
+#[cfg(unix)]
+fn probe_owned_child_exit(pid: libc::pid_t) -> io::Result<bool> {
+    loop {
+        // SAFETY: zero is a valid initial siginfo_t representation; waitid
+        // writes to this live value. WNOWAIT leaves the owned child unreaped.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result != -1 {
+            // SAFETY: successful waitid initializes the child-status fields.
+            return Ok((unsafe { info.si_pid() }) != 0);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+/// Unlike a polling sleep, a Windows process handle wakes as soon as the
+/// process exits. The caller retains the child and controls cancellation.
+#[cfg(windows)]
+pub fn wait_for_child_exit_timeout(
+    child: &std::process::Child,
+    timeout_ms: u32,
+) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use winapi::shared::winerror::WAIT_TIMEOUT;
+    use winapi::um::synchapi::WaitForSingleObject;
+    const WAIT_OBJECT_0_RESULT: u32 = 0;
+    const WAIT_FAILED_RESULT: u32 = u32::MAX;
+
+    // SAFETY: the live, borrowed child owns the process handle for the call.
+    match unsafe { WaitForSingleObject(child.as_raw_handle().cast(), timeout_ms) } {
+        WAIT_OBJECT_0_RESULT | WAIT_TIMEOUT => Ok(()),
+        WAIT_FAILED_RESULT => Err(io::Error::last_os_error()),
+        result => Err(io::Error::other(format!("unexpected process wait result: 0x{result:08x}"))),
     }
 }
 

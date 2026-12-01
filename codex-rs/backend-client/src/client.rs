@@ -141,6 +141,35 @@ pub enum AddCreditsNudgeCreditType {
     UsageLimit,
 }
 
+/// A task POST can have succeeded without returning a usable task ID.
+#[derive(Debug)]
+pub enum CreateTaskError {
+    Request(RequestError),
+    /// Reconcile with the backend before attempting another creation.
+    OutcomeUnknown(anyhow::Error),
+}
+
+impl fmt::Display for CreateTaskError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Request(error) => write!(f, "{error}"),
+            Self::OutcomeUnknown(error) => write!(
+                f,
+                "Task creation outcome unknown; check for an existing task before retrying: {error}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CreateTaskError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Request(error) => Some(error),
+            Self::OutcomeUnknown(error) => Some(error.as_ref()),
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct SendAddCreditsNudgeEmailRequest {
     credit_type: AddCreditsNudgeCreditType,
@@ -156,12 +185,92 @@ pub enum PathStyle {
 
 impl PathStyle {
     pub fn from_base_url(base_url: &str) -> Self {
-        if base_url.contains("/backend-api") {
+        if url::Url::parse(base_url).is_ok_and(|url| has_backend_api_path(&url)) {
             PathStyle::ChatGptApi
         } else {
             PathStyle::CodexApi
         }
     }
+}
+
+fn has_backend_api_path(url: &url::Url) -> bool {
+    url.path_segments()
+        .is_some_and(|mut segments| segments.any(|segment| segment == "backend-api"))
+}
+
+fn normalize_backend_base_url(base_url: &str) -> String {
+    let base_url = base_url.trim_end_matches('/');
+    let Ok(mut url) = url::Url::parse(base_url) else {
+        return base_url.to_owned();
+    };
+    if url.scheme() == "https"
+        && matches!(url.host_str(), Some("chatgpt.com" | "chat.openai.com"))
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && !has_backend_api_path(&url)
+    {
+        let path = format!("{}/backend-api", url.path().trim_end_matches('/'));
+        url.set_path(&path);
+        url.into()
+    } else {
+        base_url.to_owned()
+    }
+}
+
+fn backend_request_base(base_url: &str) -> Result<url::Url> {
+    let url = url::Url::parse(base_url)?;
+    anyhow::ensure!(
+        url.query().is_none() && url.fragment().is_none(),
+        "Backend base URL must not contain a query or fragment"
+    );
+    Ok(url)
+}
+
+/// Resolve an existing backend-relative route against the shared base URL.
+pub fn backend_request_url(base_url: &str, path: &str) -> Result<String> {
+    let base_url = normalize_backend_base_url(base_url);
+    backend_request_base(&base_url)?;
+    Ok(format!("{base_url}/{}", path.trim_start_matches('/')))
+}
+
+/// Build the task details URL with the same routing and ID validation as Client.
+pub fn task_details_url(base_url: &str, task_id: &str) -> Result<String> {
+    let base_url = normalize_backend_base_url(base_url);
+    let style = PathStyle::from_base_url(&base_url);
+    task_url(&base_url, style, task_id, None)
+}
+
+fn task_url(
+    base_url: &str,
+    style: PathStyle,
+    task_id: &str,
+    sibling_turn_id: Option<&str>,
+) -> Result<String> {
+    anyhow::ensure!(
+        !matches!(task_id, "" | "." | ".."),
+        "Task ID must not be empty or a URL dot segment"
+    );
+    let mut url = backend_request_base(base_url)?;
+    {
+        let mut segments = url.path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("Invalid backend base URL"))?;
+        segments.pop_if_empty();
+        match style {
+            PathStyle::CodexApi => segments.extend(["api", "codex"]),
+            PathStyle::ChatGptApi => segments.push("wham"),
+        };
+        segments.extend(["tasks", task_id]);
+        if let Some(turn_id) = sibling_turn_id {
+            anyhow::ensure!(
+                !matches!(turn_id, "" | "." | ".."),
+                "Turn ID must not be empty or a URL dot segment"
+            );
+            segments.extend(["turns", turn_id, "sibling_turns"]);
+        }
+    }
+    Ok(url.into())
 }
 
 #[derive(Clone)]
@@ -214,18 +323,8 @@ impl Client {
         Self::with_http(base_url.into(), http)
     }
 
-    fn with_http(mut base_url: String, http: RouteAwareClientPool) -> Self {
-        // Normalize common ChatGPT hostnames to include /backend-api so we hit the WHAM paths.
-        // Also trim trailing slashes for consistent URL building.
-        while base_url.ends_with('/') {
-            base_url.pop();
-        }
-        if (base_url.starts_with("https://chatgpt.com")
-            || base_url.starts_with("https://chat.openai.com"))
-            && !base_url.contains("/backend-api")
-        {
-            base_url = format!("{base_url}/backend-api");
-        }
+    fn with_http(base_url: String, http: RouteAwareClientPool) -> Self {
+        let base_url = normalize_backend_base_url(&base_url);
         let path_style = PathStyle::from_base_url(&base_url);
         Self {
             base_url,
@@ -519,10 +618,7 @@ impl Client {
         &self,
         task_id: &str,
     ) -> Result<(CodeTaskDetailsResponse, String, String)> {
-        let url = match self.path_style {
-            PathStyle::CodexApi => format!("{}/api/codex/tasks/{}", self.base_url, task_id),
-            PathStyle::ChatGptApi => format!("{}/wham/tasks/{}", self.base_url, task_id),
-        };
+        let url = task_url(&self.base_url, self.path_style, task_id, None)?;
         let req = self.request(Method::GET, &url).headers(self.headers()?);
         let (body, ct) = self.exec_request(req, "GET", &url).await?;
         let parsed: CodeTaskDetailsResponse = self.decode_json(&url, &ct, &body)?;
@@ -535,16 +631,7 @@ impl Client {
         task_id: &str,
         turn_id: &str,
     ) -> Result<TurnAttemptsSiblingTurnsResponse> {
-        let url = match self.path_style {
-            PathStyle::CodexApi => format!(
-                "{}/api/codex/tasks/{}/turns/{}/sibling_turns",
-                self.base_url, task_id, turn_id
-            ),
-            PathStyle::ChatGptApi => format!(
-                "{}/wham/tasks/{}/turns/{}/sibling_turns",
-                self.base_url, task_id, turn_id
-            ),
-        };
+        let url = task_url(&self.base_url, self.path_style, task_id, Some(turn_id))?;
         let req = self.request(Method::GET, &url).headers(self.headers()?);
         let (body, ct) = self.exec_request(req, "GET", &url).await?;
         self.decode_json::<TurnAttemptsSiblingTurnsResponse>(&url, &ct, &body)
@@ -602,34 +689,48 @@ impl Client {
 
     /// Create a new task (user turn) by POSTing to the appropriate backend path
     /// based on `path_style`. Returns the created task id.
-    pub async fn create_task(&self, request_body: serde_json::Value) -> Result<String> {
+    pub async fn create_task(
+        &self,
+        request_body: serde_json::Value,
+    ) -> std::result::Result<String, CreateTaskError> {
         let url = match self.path_style {
             PathStyle::CodexApi => format!("{}/api/codex/tasks", self.base_url),
             PathStyle::ChatGptApi => format!("{}/wham/tasks", self.base_url),
         };
         let req = self
             .request(Method::POST, &url)
-            .headers(self.headers()?)
+            .headers(self.headers().map_err(CreateTaskError::Request)?)
             .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
             .json(&request_body);
-        let (body, ct) = self.exec_request_detailed(req, "POST", &url).await?;
-        // Extract id from JSON: prefer `task.id`; fallback to top-level `id` when present.
-        let v = self.decode_json::<serde_json::Value>(&url, &ct, &body)?;
-        if let Some(id) = v
-            .get("task")
-            .and_then(|t| t.get("id"))
-            .and_then(|s| s.as_str())
-        {
-            anyhow::ensure!(!id.trim().is_empty(), "POST {url} returned an empty task id");
-            Ok(id.to_string())
-        } else if let Some(id) = v.get("id").and_then(|s| s.as_str()) {
-            anyhow::ensure!(!id.trim().is_empty(), "POST {url} returned an empty task id");
-            Ok(id.to_string())
-        } else {
-            anyhow::bail!(
-                "POST {url} succeeded but no task id found; content-type={ct}; body_bytes={}",
+        let (body, ct) = self.exec_request_detailed(req, "POST", &url).await.map_err(|error| {
+            // A send error used here can occur after transmission. Neither a
+            // lost response nor a gateway error establishes that creation failed.
+            if matches!(error, RequestError::Other(_) | RequestError::IncompleteResponse { .. })
+                || error.status().is_some_and(|status| {
+                    status.is_server_error() || status.is_redirection()
+                        || status == StatusCode::REQUEST_TIMEOUT
+                })
+            {
+                CreateTaskError::OutcomeUnknown(error.into())
+            } else {
+                CreateTaskError::Request(error)
+            }
+        })?;
+        let value = self.decode_json::<serde_json::Value>(&url, &ct, &body)
+            .map_err(CreateTaskError::OutcomeUnknown)?;
+        let id = value.get("task")
+            .and_then(|task| task.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| value.get("id").and_then(serde_json::Value::as_str));
+        match id {
+            Some(id) if !id.trim().is_empty() => Ok(id.to_owned()),
+            Some(_) => Err(CreateTaskError::OutcomeUnknown(anyhow::anyhow!(
+                "POST returned an empty task id"
+            ))),
+            None => Err(CreateTaskError::OutcomeUnknown(anyhow::anyhow!(
+                "POST succeeded but no task id found; content-type={ct}; body_bytes={}",
                 body.len()
-            );
+            ))),
         }
     }
 

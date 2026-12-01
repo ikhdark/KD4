@@ -191,7 +191,7 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
             )
             .await;
             if invocation.cancellation_token.is_cancelled() {
-                return Err(cancelled_before_launch(&invocation));
+                return Err(cancelled_before_launch(&invocation, /*handler_entered*/ true));
             }
             let environment = environment
                 .map_err(settled)?
@@ -209,7 +209,7 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
             }
             tokio::select! {
                 biased;
-                _ = invocation.cancellation_token.cancelled() => return Err(cancelled_before_launch(&invocation)),
+                _ = invocation.cancellation_token.cancelled() => return Err(cancelled_before_launch(&invocation, /*handler_entered*/ true)),
                 () = crate::tools::parallel::wait_for_workspace_baseline() => {}
             }
             let cwd = environment
@@ -234,13 +234,13 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
             };
             let executable = tokio::select! {
                 biased;
-                _ = invocation.cancellation_token.cancelled() => return Err(cancelled_before_launch(&invocation)),
+                _ = invocation.cancellation_token.cancelled() => return Err(cancelled_before_launch(&invocation, /*handler_entered*/ true)),
                 result = environment.environment.lookup_executable(lookup) => result
                     .map_err(|e| settled(FunctionCallError::RespondToModel(e.to_string())))?
                     .path.ok_or_else(|| settled(FunctionCallError::RespondToModel("configured ripgrep executable unavailable".into())))?,
             }.inferred_native_path_string();
             if invocation.cancellation_token.is_cancelled() {
-                return Err(cancelled_before_launch(&invocation));
+                return Err(cancelled_before_launch(&invocation, /*handler_entered*/ true));
             }
             // Once the spawn future can be polled, cancellation cannot prove
             // that the process was never started.
@@ -368,6 +368,7 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                 failure.details = Some(json!({
                     "call_id": invocation.call_id,
                     "file_search_launch": "launched",
+                    "handler_entered": true,
                 }));
                 return Err(FunctionCallError::structured(failure));
             }
@@ -419,7 +420,10 @@ async fn retain_capture(invocation: &ToolInvocation, stream: &str, bytes: Vec<u8
     receipt
 }
 
-pub(crate) fn cancelled_before_launch(invocation: &ToolInvocation) -> FunctionCallError {
+pub(crate) fn cancelled_before_launch(
+    invocation: &ToolInvocation,
+    handler_entered: bool,
+) -> FunctionCallError {
     let mut failure = ToolFailure::no_effects(
         ToolFailureCode::Cancelled,
         "file search cancelled before launching ripgrep",
@@ -427,6 +431,7 @@ pub(crate) fn cancelled_before_launch(invocation: &ToolInvocation) -> FunctionCa
     failure.details = Some(json!({
         "call_id": invocation.call_id,
         "file_search_launch": "not_attempted",
+        "handler_entered": handler_entered,
     }));
     FunctionCallError::structured(failure)
 }

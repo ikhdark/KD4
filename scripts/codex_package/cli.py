@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import tempfile
 import uuid
 from collections.abc import Iterator
@@ -31,6 +32,7 @@ from .cargo import source_build_stamp_matches
 from .cargo import source_tree_fingerprint
 from .cargo import validate_source_outputs
 from .layout import build_package_dir
+from .layout import host_can_probe_entrypoint_version
 from .layout import prepare_package_dir
 from .layout import remove_tree_allow_readonly
 from .layout import validate_package_dir_destination
@@ -188,26 +190,37 @@ def main() -> int:
             raise RuntimeError("--release-dir supports only the codex package variant")
         release_archive = release_dir.resolve() / f"codex-package-{spec.target}.tar.gz"
         args.archive_output = [*args.archive_output, release_archive]
-    package_dir_arg = getattr(args, "package_dir", None)
-    package_dir = (
-        package_dir_arg.resolve()
-        if package_dir_arg is not None
-        else Path(tempfile.mkdtemp(prefix="codex-package-")).resolve()
-    )
-    output_paths = [package_dir, *(path.resolve() for path in args.archive_output)]
+    declared_paths = [path.resolve() for path in args.archive_output]
     if release_dir is not None:
-        output_paths += [
+        declared_paths += [
             release_dir.resolve() / f"codex-package_{spec.target}_PROVENANCE.json",
             release_dir.resolve() / "codex-package_SHA256SUMS",
         ]
-    # An interrupted no-clobber activation may itself have created an output
-    # rejected by preflight. Recover that generation under its complete lock
-    # set before validating a new request; ordinary preflight stays read-only.
-    if any(_publication_reference(path).exists() for path in output_paths):
-        with publication_transaction(output_paths):
-            pass
+    package_dir_arg = getattr(args, "package_dir", None)
+    implicit_package = package_dir_arg is None
+    # Recover before preflight: an interrupted no-clobber activation may
+    # itself have created an output that would otherwise fail validation.
+    if implicit_package:
+        pending_package = _find_implicit_package(declared_paths)
+        if pending_package is not None:
+            with publication_transaction(
+                [pending_package, *declared_paths], recover_implicit=pending_package
+            ):
+                pass
+        package_dir = Path(tempfile.mkdtemp(prefix="codex-package-")).resolve()
+    else:
+        package_dir = package_dir_arg.resolve()
+        if any(
+            _publication_reference(path).exists()
+            for path in [package_dir, *declared_paths]
+        ):
+            with publication_transaction([package_dir, *declared_paths]):
+                pass
+    output_paths = [package_dir, *declared_paths]
     validate_cli_request(args, spec, package_dir)
-    with publication_transaction(output_paths):
+    with publication_transaction(
+        output_paths, implicit_package=package_dir if implicit_package else None
+    ):
         timings = getattr(args, "timings", False)
         reuse_package_dir = getattr(args, "reuse_package_dir", False)
         with staged_package_destination(
@@ -287,16 +300,10 @@ def main() -> int:
 _publication = ContextVar("package_publication", default=None)
 
 
-def _remove_output(path):
-    if path.is_dir() and not path.is_symlink():
-        remove_tree_allow_readonly(path)
-    else:
-        path.unlink(missing_ok=True)
-
-
 class Publication:
-    def __init__(self, paths):
+    def __init__(self, paths, *, implicit_package=None):
         self.paths = set(paths)
+        self.implicit_package = implicit_package
         self.backups = {}
         self.source_identities = {}
         self.transaction_id = uuid.uuid4().hex
@@ -316,6 +323,10 @@ class Publication:
                 "paths": [str(path) for path in paths],
                 "entries": [],
             }
+            implicit = {}
+            if self.implicit_package is not None:
+                implicit["implicit_package"] = str(self.implicit_package)
+                self.state.update(implicit)
             write_json_atomic(self.journal, self.state)
             for path in paths:
                 write_json_atomic(
@@ -325,6 +336,7 @@ class Publication:
                         "journal": str(self.journal),
                         "transaction": self.transaction_id,
                         "paths": self.state["paths"],
+                        **implicit,
                     },
                 )
         self.state["entries"].append(
@@ -361,9 +373,10 @@ class Publication:
                 f".{destination.name}.backup-{self.transaction_id}"
             )
         # Register before mutation, including an interrupt between rename and activation.
-        self.source_identities[destination] = source.stat()
-        self.backups[destination] = backup
+        source_identity = source.stat()
         self.record(source, destination, backup)
+        self.source_identities[destination] = source_identity
+        self.backups[destination] = backup
         if backup is not None:
             destination.replace(backup)
         if source.is_dir():
@@ -372,67 +385,48 @@ class Publication:
             activate_archive(source, destination, force=force)
 
     def rollback(self):
+        entries = {
+            entry["destination"]: entry
+            for entry in (self.state or {}).get("entries", [])
+        }
         for destination, backup in reversed(list(self.backups.items())):
-            entry = next(
-                (
-                    item
-                    for item in (self.state or {}).get("entries", [])
-                    if item["destination"] == str(destination)
-                ),
-                None,
-            )
+            entry = entries[str(destination)]
             if backup is None:
-                # A failed no-clobber activation may have lost to another writer.
-                # Only the staged inode became ours, even across an interruption.
-                if destination.exists() and os.path.samestat(
-                    destination.stat(), self.source_identities[destination]
-                ):
-                    if (
-                        entry is not None
-                        and _publication_identity(destination) != entry["new"]
-                    ):
-                        raise RuntimeError(
-                            f"publication output changed externally: {destination}"
-                        )
-                    _remove_output(destination)
-            elif backup.exists():
-                if _publication_identity(backup) != entry["old"]:
-                    raise RuntimeError(
-                        f"publication backup changed externally: {backup}"
+                # No-clobber may have lost to another writer. Only the staged
+                # inode could have become ours; do not follow an indirect output.
+                try:
+                    current = destination.lstat()
+                except FileNotFoundError:
+                    continue
+                if os.path.samestat(current, self.source_identities[destination]):
+                    _cleanup_publication_output(
+                        self.journal, self.state, entry, destination, "new"
                     )
-                if destination.exists():
-                    if not os.path.samestat(
-                        destination.stat(), self.source_identities[destination]
-                    ):
-                        raise RuntimeError(
-                            f"publication output replaced externally: {destination}"
-                        )
-                    if _publication_identity(destination) != entry["new"]:
-                        raise RuntimeError(
-                            f"publication output changed externally: {destination}"
-                        )
-                    _remove_output(destination)
+            else:
+                saved = _publication_identity(backup)
+                # Missing backup: the original rename never completed.
+                if saved is None:
+                    continue
+                if saved != entry["old"]:
+                    raise RuntimeError(f"publication backup changed externally: {backup}")
+                _cleanup_publication_output(
+                    self.journal, self.state, entry, destination, "new"
+                )
                 backup.replace(destination)
-            # A missing backup means the original rename never completed.
         self.clear_journal()
 
     def discard_backups(self):
         if self.state is not None:
             self.state["phase"] = "committed"
             write_json_atomic(self.journal, self.state)
-        for backup in self.backups.values():
-            if backup is not None and backup.exists():
-                entry = next(
-                    item
-                    for item in self.state["entries"]
-                    if item["backup"] == str(backup)
-                )
-                if _publication_identity(backup) != entry["old"]:
-                    raise RuntimeError(
-                        f"committed publication backup changed externally: {backup}"
-                    )
+            for entry in self.state["entries"]:
+                if entry["backup"] is None:
+                    continue
+                backup = Path(entry["backup"])
                 try:
-                    _remove_output(backup)
+                    _cleanup_publication_output(
+                        self.journal, self.state, entry, backup, "old"
+                    )
                 except OSError as error:
                     print(
                         f"warning: committed output backup retained at {backup}: {error}"
@@ -445,60 +439,225 @@ def _publication_reference(path):
     return path.with_name("." + path.name + ".publish.json")
 
 
-def _publication_identity(path):
-    if not path.exists() and not path.is_symlink():
-        return None
+def _publication_stat(path):
     metadata = path.lstat()
-    if path.is_symlink() or getattr(metadata, "st_file_attributes", 0) & 0x400:
-        raise RuntimeError(f"publication refuses indirect output: {path}")
+    if stat.S_ISLNK(metadata.st_mode) or (
+        getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise RuntimeError(f"publication refuses indirect output or member: {path}")
+    return metadata
+
+
+def _publication_identity(path, *, members=None, metadata=None):
+    if metadata is None:
+        try:
+            metadata = _publication_stat(path)
+        except FileNotFoundError:
+            return None
+    is_dir = stat.S_ISDIR(metadata.st_mode)
+    items = []
+    if is_dir:
+        directories = [path]
+        while directories:
+            for member in directories.pop().iterdir():
+                info = _publication_stat(member)
+                items.append((member, info))
+                if stat.S_ISDIR(info.st_mode):
+                    directories.append(member)
+    else:
+        items.append((path, metadata))
     digest = hashlib.sha256()
-    members = sorted(path.rglob("*")) if path.is_dir() else [path]
-    for member in members:
-        info = member.lstat()
-        if member.is_symlink() or getattr(info, "st_file_attributes", 0) & 0x400:
-            raise RuntimeError(f"publication refuses indirect member: {member}")
-        digest.update(
-            str(member.relative_to(path) if path.is_dir() else "file").encode()
-        )
-        digest.update(b"\0directory\0" if member.is_dir() else b"\0file\0")
-        if member.is_file():
-            digest.update(bytes.fromhex(sha256_file(member)))
+    for member, info in sorted(items):
+        relative = str(member.relative_to(path)) if is_dir else "file"
+        kind = stat.S_IFMT(info.st_mode)
+        member_digest = sha256_file(member) if stat.S_ISREG(info.st_mode) else None
+        digest.update(relative.encode())
+        digest.update(b"\0directory\0" if stat.S_ISDIR(info.st_mode) else b"\0file\0")
+        if member_digest is not None:
+            digest.update(bytes.fromhex(member_digest))
+        if members is not None:
+            members[relative] = [info.st_dev, info.st_ino, kind, member_digest]
     return [metadata.st_dev, metadata.st_ino, digest.hexdigest()]
 
 
-def recover_publication(paths):
-    """Recover only the declared, fully locked output set; refuse external edits."""
-    journals = set()
-    for path in paths:
-        reference = _publication_reference(path)
-        if not reference.exists():
-            continue
-        if reference.is_symlink():
-            raise RuntimeError("indirect publication recovery reference")
+def _check_cleanup_identity(path, expected, current, members, cleanup):
+    if current is None:
+        return
+    if cleanup is None:
+        owned = current == expected
+    else:
+        metadata = _publication_stat(path)
+        owned = (
+            expected is not None
+            and current[:2] == expected[:2] == [metadata.st_dev, metadata.st_ino]
+            and stat.S_ISDIR(metadata.st_mode)
+            and all(cleanup.get(name) == identity for name, identity in members.items())
+        )
+    if not owned:
+        raise RuntimeError(f"publication cleanup found external changes: {path}")
+
+
+def _unlink_owned_member(path, identity, *, allow_readonly=False):
+    try:
+        metadata = _publication_stat(path)
+    except FileNotFoundError:
+        return
+    kind = stat.S_IFMT(metadata.st_mode)
+    if [metadata.st_dev, metadata.st_ino, kind] != identity[:3]:
+        raise RuntimeError(f"publication cleanup member replaced: {path}")
+    remove = path.rmdir if kind == stat.S_IFDIR else path.unlink
+    try:
+        remove()
+    except PermissionError:
+        if not allow_readonly:
+            raise
+        # Match the normal Windows removal of read-only tree members, but never
+        # recurse into or remove a child absent from the cleanup inventory.
+        os.chmod(path, stat.S_IWRITE)
+        remove()
+
+
+def _cleanup_publication_output(journal, state, entry, path, identity_key):
+    try:
+        metadata = _publication_stat(path)
+    except FileNotFoundError:
+        return
+    members = {}
+    current = _publication_identity(path, members=members, metadata=metadata)
+    expected = entry[identity_key]
+    cleanup = entry.get("cleanup")
+    _check_cleanup_identity(path, expected, current, members, cleanup)
+    kind = stat.S_IFMT(metadata.st_mode)
+    if kind != stat.S_IFDIR:
+        _unlink_owned_member(path, [*current[:2], kind])
+        return
+    if cleanup is None:
+        # Persist the exact deletion inventory before any irreversible mutation.
+        # Recovery can accept missing members, not new/replaced/edited ones.
+        entry["cleanup"] = members
+        write_json_atomic(journal, state)
+    deepest_first = sorted(
+        members, key=lambda name: len(Path(name).parts), reverse=True
+    )
+    for relative in deepest_first:
+        _unlink_owned_member(path / relative, members[relative], allow_readonly=True)
+    _unlink_owned_member(path, [*current[:2], kind], allow_readonly=True)
+
+
+def _read_publication_reference(path):
+    reference = _publication_reference(path)
+    try:
+        metadata = _publication_stat(reference)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise RuntimeError(f"invalid publication recovery reference: {reference}")
         ref = json.loads(reference.read_text(encoding="utf-8"))
-        if (
-            not isinstance(ref, dict)
-            or ref.get("version") != 1
-            or not isinstance(ref.get("transaction"), str)
-            or re.fullmatch("[0-9a-f]{32}", ref["transaction"]) is None
-            or ref.get("paths") != [str(item) for item in paths]
-        ):
+    except FileNotFoundError:
+        return None
+    if (
+        not isinstance(ref, dict)
+        or ref.get("version") != 1
+        or not isinstance(ref.get("transaction"), str)
+        or re.fullmatch("[0-9a-f]{32}", ref["transaction"]) is None
+    ):
+        raise RuntimeError(f"invalid publication recovery reference: {reference}")
+    return ref
+
+
+def _find_implicit_package(paths):
+    found = None
+    for path in paths:
+        ref = _read_publication_reference(path)
+        if ref is None:
+            continue
+        recorded = ref.get("implicit_package")
+        if not isinstance(recorded, str):
             raise RuntimeError(
-                "publication recovery requires the original complete output set"
+                "publication recovery requires the original --package-dir; "
+                "the previous transaction did not record an implicit package directory"
             )
+        candidate = Path(recorded)
+        expected = sorted({candidate, *paths}, key=str)
+        if (
+            candidate.parent != Path(tempfile.gettempdir()).resolve()
+            or candidate.resolve() != candidate
+            or re.fullmatch(r"codex-package-[a-z0-9_]{8}", candidate.name) is None
+            or candidate in paths
+            or ref.get("paths") != [str(item) for item in expected]
+            or (found is not None and found != candidate)
+        ):
+            raise RuntimeError("publication recovery requires the original complete output set")
+        found = candidate
+    return found
+
+
+def _publication_recovery_state(state, entry, destination, backup):
+    committed = state["phase"] == "committed"
+    cleanup = entry.get("cleanup")
+    current_members = {}
+    saved_members = {}
+    current = _publication_identity(
+        destination,
+        members=current_members if not committed and cleanup is not None else None,
+    )
+    saved = (
+        _publication_identity(
+            backup,
+            members=saved_members if committed and cleanup is not None else None,
+        )
+        if entry["backup"] is not None
+        else None
+    )
+    if committed:
+        _check_cleanup_identity(backup, entry["old"], saved, saved_members, cleanup)
+        if current != entry["new"]:
+            raise RuntimeError(f"publication generation unavailable: {destination}")
+    elif entry["old"] is not None and saved is None:
+        if current != entry["old"]:
+            raise RuntimeError(f"publication generation unavailable: {destination}")
+    else:
+        if saved != entry["old"]:
+            raise RuntimeError(f"publication recovery found external edits: {backup}")
+        _check_cleanup_identity(
+            destination, entry["new"], current, current_members, cleanup
+        )
+    return current, saved
+
+
+def recover_publication(paths, *, recover_implicit=None):
+    """Recover only the declared, fully locked output set; refuse external edits."""
+    journals = {}
+    expected_paths = [str(item) for item in paths]
+    for path in paths:
+        ref = _read_publication_reference(path)
+        if ref is None:
+            continue
+        if ref.get("paths") != expected_paths or (
+            recover_implicit is not None
+            and ref.get("implicit_package") != str(recover_implicit)
+        ):
+            raise RuntimeError("publication recovery requires the original complete output set")
         journal = paths[0].with_name(
             f".{paths[0].name}.publish-{ref['transaction']}.json"
         )
-        if ref.get("journal") != str(journal) or journal.is_symlink():
+        implicit = ref.get("implicit_package")
+        if (
+            ref.get("journal") != str(journal)
+            or not stat.S_ISREG(_publication_stat(journal).st_mode)
+            or (implicit is not None and implicit not in expected_paths)
+            or (journal in journals and journals[journal] != implicit)
+        ):
             raise RuntimeError("invalid publication recovery coordinator")
-        journals.add(journal)
-    for journal in journals:
+        journals[journal] = implicit
+    if len(journals) > 1:
+        raise RuntimeError("conflicting publication recovery coordinators")
+    for journal, implicit in journals.items():
         state = json.loads(journal.read_text(encoding="utf-8"))
         if (
             not isinstance(state, dict)
             or state.get("version") != 1
             or state.get("phase") not in {"preparing", "committed"}
-            or state.get("paths") != [str(path) for path in paths]
+            or state.get("paths") != expected_paths
+            or state.get("implicit_package") != implicit
             or not isinstance(state.get("entries"), list)
             or journal
             != paths[0].with_name(
@@ -525,6 +684,10 @@ def recover_publication(paths):
             ):
                 raise RuntimeError("invalid publication recovery paths")
             seen.add(destination)
+            if (entry.get("old") is None) != (entry.get("backup") is None) or (
+                "cleanup" in entry and not isinstance(entry["cleanup"], dict)
+            ):
+                raise RuntimeError("invalid publication recovery entry state")
             for key in ("old", "new"):
                 identity = entry.get(key)
                 if identity is None and key == "old":
@@ -537,50 +700,34 @@ def recover_publication(paths):
                     or re.fullmatch("[0-9a-f]{64}", identity[2]) is None
                 ):
                     raise RuntimeError("invalid publication recovery identity")
-            current = _publication_identity(destination)
-            saved = (
-                _publication_identity(backup) if entry["backup"] is not None else None
-            )
-            if current not in (
-                None,
-                entry.get("old"),
-                entry.get("new"),
-            ) or saved not in (None, entry.get("old")):
-                raise RuntimeError(
-                    f"publication recovery found external edits: {destination}"
-                )
-            if (state["phase"] == "committed" and current != entry.get("new")) or (
-                state["phase"] == "preparing"
-                and entry.get("old") is not None
-                and saved is None
-                and current != entry["old"]
+            observation = _publication_recovery_state(state, entry, destination, backup)
+            entries.append((entry, destination, backup, observation))
+        for entry, destination, backup, observation in reversed(entries):
+            if (
+                _publication_recovery_state(state, entry, destination, backup)
+                != observation
             ):
-                raise RuntimeError(f"publication generation unavailable: {destination}")
-            entries.append((entry, destination, backup, current, saved))
-        for entry, destination, backup, current, saved in reversed(entries):
-            if _publication_identity(destination) != current or (
-                entry["backup"] is not None and _publication_identity(backup) != saved
-            ):
-                raise RuntimeError(
-                    f"publication changed during recovery: {destination}"
-                )
+                raise RuntimeError(f"publication changed during recovery: {destination}")
+            current, saved = observation
             if state["phase"] == "committed":
                 if saved is not None:
-                    _remove_output(backup)
+                    _cleanup_publication_output(journal, state, entry, backup, "old")
             elif saved is not None:
                 if current is not None:
-                    _remove_output(destination)
+                    _cleanup_publication_output(journal, state, entry, destination, "new")
                 backup.replace(destination)
             elif entry["old"] is None and current is not None:
-                _remove_output(destination)
+                _cleanup_publication_output(journal, state, entry, destination, "new")
         for path in paths:
             _publication_reference(path).unlink(missing_ok=True)
         journal.unlink()
 
 
 @contextmanager
-def publication_transaction(paths):
+def publication_transaction(paths, *, implicit_package=None, recover_implicit=None):
     paths = sorted(set(path.resolve() for path in paths), key=str)
+    if recover_implicit is not None and recover_implicit not in paths:
+        raise RuntimeError("implicit publication recovery destination changed")
     current = _publication.get()
     if current is not None:
         if not set(paths).issubset(current.paths):
@@ -592,8 +739,8 @@ def publication_transaction(paths):
             stack.enter_context(
                 exclusive_file_lock(path.with_name("." + path.name + ".publish.lock"))
             )
-        recover_publication(paths)
-        current = Publication(paths)
+        recover_publication(paths, recover_implicit=recover_implicit)
+        current = Publication(paths, implicit_package=implicit_package)
         token = _publication.set(current)
         try:
             yield current
@@ -841,11 +988,12 @@ def validate_cli_request(
         raise RuntimeError("Distributable archives require --release-version")
     if (
         getattr(args, "archive_output", [])
-        and spec.target != default_target()
         and getattr(args, "entrypoint_bin", None) is not None
+        and not host_can_probe_entrypoint_version(spec)
     ):
         raise RuntimeError(
-            "Cross-target prebuilt entrypoints have no verifiable release-version evidence; build the distributable from source"
+            "Prebuilt distributable entrypoints require a matching Windows host "
+            "for release-version verification; build the distributable from source"
         )
     if (
         getattr(args, "archive_output", [])
@@ -853,6 +1001,8 @@ def validate_cli_request(
     ):
         raise RuntimeError("Distributable archives require --cargo-profile release")
     seen_outputs: set[Path] = set()
+    release_dir = getattr(args, "release_dir", None)
+    release_dir = release_dir.resolve() if release_dir is not None else None
     needs_zstd = False
     for archive_output in getattr(args, "archive_output", []):
         _, resolved_output, archive_format = validate_archive_output(
@@ -864,6 +1014,12 @@ def validate_cli_request(
         if resolved_output in seen_outputs:
             raise RuntimeError(
                 f"Archive output was specified more than once: {resolved_output}"
+            )
+        if resolved_output.parent == release_dir and any(
+            char in resolved_output.name for char in "\r\n"
+        ):
+            raise RuntimeError(
+                f"Release archive name cannot contain a line break: {resolved_output.name!r}"
             )
         seen_outputs.add(resolved_output)
         needs_zstd |= archive_format == "tar.zst"
@@ -975,10 +1131,14 @@ def _write_release_manifests(
     checksum_path = release_dir / "codex-package_SHA256SUMS"
     checksum_entries: dict[str, str] = {}
     if checksum_path.is_file():
-        for line in checksum_path.read_text(encoding="utf-8").splitlines():
-            parts = line.split(None, 1)
-            if len(parts) == 2 and len(parts[0]) == 64:
-                checksum_entries[parts[1].strip()] = parts[0].lower()
+        with checksum_path.open(encoding="utf-8") as manifest:
+            for line in manifest:
+                record = re.fullmatch(
+                    r"([0-9a-fA-F]{64})  (.+)", line.removesuffix("\n")
+                )
+                if record is not None:
+                    digest, name = record.groups()
+                    checksum_entries[name] = digest.lower()
     checksum_entries.update({item["name"]: item["sha256"] for item in artifacts})
     write_text_atomically(
         checksum_path,

@@ -295,20 +295,20 @@ impl Features {
 
     /// Apply a table of key -> bool toggles (e.g. from TOML).
     pub fn apply_map(&mut self, m: &BTreeMap<String, bool>) {
-        for (k, v) in m {
-            match canonical_feature_for_key(k) {
-                Some(feat) if matches!(feat.stage(), Stage::Internal) => {
-                    tracing::warn!("internal feature key cannot be set in user config: {k}");
+        self.apply_entries(m.iter().map(|(key, enabled)| (key.as_str(), *enabled)));
+    }
+
+    fn apply_entries<'a>(&mut self, entries: impl IntoIterator<Item = (&'a str, bool)>) {
+        for (key, enabled) in entries {
+            match canonical_feature_for_key(key) {
+                Some(feature) if matches!(feature.stage(), Stage::Internal) => {
+                    tracing::warn!("internal feature key cannot be set in user config: {key}");
                 }
-                Some(feat) => {
-                    if *v {
-                        self.enable(feat);
-                    } else {
-                        self.disable(feat);
-                    }
+                Some(feature) => {
+                    self.set_enabled(feature, enabled);
                 }
                 None => {
-                    tracing::warn!("unknown feature key in config: {k}");
+                    tracing::warn!("unknown feature key in config: {key}");
                 }
             }
         }
@@ -411,6 +411,34 @@ pub struct FeaturesToml {
     entries: BTreeMap<String, bool>,
 }
 
+// A removed compatibility setting is accepted only when it requests no enforcement.
+fn removed_network_proxy_compatibility(key: &str, value: &toml::Value) -> Option<bool> {
+    (key == "network_proxy").then(|| value.as_bool() == Some(false))
+}
+
+enum FeatureEntry {
+    Toggle(bool),
+    IgnoredCompatibility,
+    UnknownTable,
+    InvalidRemovedNetworkProxy,
+    InvalidToggle,
+}
+
+fn classify_feature_entry(key: &str, value: &toml::Value) -> FeatureEntry {
+    match removed_network_proxy_compatibility(key, value) {
+        Some(true) => return FeatureEntry::IgnoredCompatibility,
+        Some(false) => return FeatureEntry::InvalidRemovedNetworkProxy,
+        None => {}
+    }
+    match value {
+        toml::Value::Boolean(enabled) => FeatureEntry::Toggle(*enabled),
+        toml::Value::Table(_) if canonical_feature_for_key(key).is_none() => {
+            FeatureEntry::UnknownTable
+        }
+        _ => FeatureEntry::InvalidToggle,
+    }
+}
+
 fn deserialize_feature_entries<'de, D>(deserializer: D) -> Result<BTreeMap<String, bool>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -418,24 +446,22 @@ where
     let values = BTreeMap::<String, toml::Value>::deserialize(deserializer)?;
     let mut entries = BTreeMap::new();
     for (key, value) in values {
-        if key == "network_proxy" {
-            if value != toml::Value::Boolean(false) {
-                return Err(serde::de::Error::custom(
-                    "network_proxy was removed; refusing to run without the requested network enforcement",
-                ));
-            }
-            continue;
-        }
-        match value {
-            toml::Value::Boolean(enabled) => {
+        match classify_feature_entry(&key, &value) {
+            FeatureEntry::Toggle(enabled) => {
                 entries.insert(key, enabled);
             }
-            toml::Value::Table(_) if canonical_feature_for_key(&key).is_none() => {
+            FeatureEntry::IgnoredCompatibility => {}
+            FeatureEntry::UnknownTable => {
                 // Newer clients can send structured settings for features this
                 // runtime does not implement. Ignore them like unknown toggles.
                 tracing::warn!("unknown feature key in config: {key}");
             }
-            _ => {
+            FeatureEntry::InvalidRemovedNetworkProxy => {
+                return Err(serde::de::Error::custom(
+                    "network_proxy was removed; refusing to run without the requested network enforcement",
+                ));
+            }
+            FeatureEntry::InvalidToggle => {
                 return Err(serde::de::Error::custom(format!(
                     "feature `{key}` must be a boolean"
                 )));
@@ -447,8 +473,7 @@ where
 
 impl Features {
     fn apply_toml(&mut self, features: &FeaturesToml) {
-        let entries = features.entries();
-        self.apply_map(&entries);
+        self.apply_entries(features.iter_entries());
     }
 }
 
@@ -493,13 +518,45 @@ impl FeaturesToml {
 
     pub fn entries(&self) -> BTreeMap<String, bool> {
         let mut entries = self.entries.clone();
-        if let Some(enabled) = self.code_mode.as_ref().and_then(FeatureToml::enabled) {
-            entries.insert(Feature::CodeMode.key().to_string(), enabled);
-        }
-        if let Some(enabled) = self.multi_agent_v2.as_ref().and_then(FeatureToml::enabled) {
-            entries.insert(Feature::MultiAgentV2.key().to_string(), enabled);
-        }
+        entries.extend(
+            self.typed_entries()
+                .map(|(key, enabled)| (key.to_owned(), enabled)),
+        );
         entries
+    }
+
+    fn typed_entries(&self) -> impl Iterator<Item = (&'static str, bool)> {
+        // Keep these in key order for the merged iterator below.
+        [
+            (
+                Feature::CodeMode.key(),
+                self.code_mode.as_ref().and_then(FeatureToml::enabled),
+            ),
+            (
+                Feature::MultiAgentV2.key(),
+                self.multi_agent_v2.as_ref().and_then(FeatureToml::enabled),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(key, enabled)| enabled.map(|enabled| (key, enabled)))
+    }
+
+    fn iter_entries(&self) -> impl Iterator<Item = (&str, bool)> {
+        let mut entries = self.entries.iter().peekable();
+        let mut typed = self.typed_entries().peekable();
+        // Preserve the owned map's key order and typed-toggle precedence.
+        std::iter::from_fn(move || match (entries.peek(), typed.peek()) {
+            (Some((key, _)), Some((typed_key, _))) if key.as_str() >= *typed_key => {
+                if key.as_str() == *typed_key {
+                    entries.next();
+                }
+                typed.next()
+            }
+            (Some(_), _) => entries
+                .next()
+                .map(|(key, enabled)| (key.as_str(), *enabled)),
+            (None, _) => typed.next(),
+        })
     }
 
     pub fn materialize_resolved_enabled(&mut self, features: &Features) {
@@ -520,6 +577,12 @@ impl FeaturesToml {
                     match code_mode.as_mut() {
                         Some(FeatureToml::Config(config)) => config.enabled = None,
                         Some(FeatureToml::Enabled(_)) => *code_mode = None,
+                        None => {}
+                    }
+                } else if spec.id == Feature::MultiAgentV2 {
+                    match multi_agent_v2.as_mut() {
+                        Some(FeatureToml::Config(config)) => config.enabled = None,
+                        Some(FeatureToml::Enabled(_)) => *multi_agent_v2 = None,
                         None => {}
                     }
                 }
@@ -966,12 +1029,15 @@ pub fn unknown_features_warning_event_with_origins(
     feature_key_origin: impl Fn(&str) -> Option<String>,
 ) -> Option<Event> {
     let unknown = effective_features?
-        .keys()
-        // Desktop still sends this compatibility-only key. It is parsed and
-        // ignored below; it is not an actionable configuration warning.
-        .filter(|key| key.as_str() != "apps_mcp_path_override")
-        .filter(|key| canonical_feature_for_key(key).is_none())
-        .cloned()
+        .iter()
+        // Desktop still sends this compatibility-only key. Like an accepted
+        // network_proxy setting, it is not an actionable configuration warning.
+        .filter(|(key, value)| {
+            key.as_str() != "apps_mcp_path_override"
+                && removed_network_proxy_compatibility(key, value) != Some(true)
+                && canonical_feature_for_key(key).is_none()
+        })
+        .map(|(key, _)| key.clone())
         .collect::<BTreeSet<_>>();
     if unknown.is_empty() {
         return None;
@@ -1029,6 +1095,18 @@ pub fn unknown_features_warning_event_with_origins(
     })
 }
 
+fn warning_typed_toggle<T: FeatureConfig + serde::de::DeserializeOwned>(
+    value: &toml::Value,
+) -> Option<bool> {
+    match value {
+        toml::Value::Boolean(enabled) => Some(*enabled),
+        value => {
+            let config = value.clone().try_into::<FeatureToml<T>>().ok()?;
+            Some(config.enabled().unwrap_or_default())
+        }
+    }
+}
+
 pub fn unstable_features_warning_event(
     effective_features: Option<&Table>,
     suppress_unstable_features_warning: bool,
@@ -1039,28 +1117,47 @@ pub fn unstable_features_warning_event(
         return None;
     }
 
-    // Resolve each configured value with its feature's own toggle field (for example
-    // `code_mode.enabled`), exactly as feature resolution does.
-    let configured_entries = effective_features
-        .and_then(|table| {
-            toml::Value::Table(table.clone())
-                .try_into::<FeaturesToml>()
-                .ok()
+    let table = effective_features?;
+    let unstable_feature = |key: &str| {
+        feature_for_key(key).filter(|feature| {
+            features.enabled(*feature) && matches!(feature.stage(), Stage::UnderDevelopment)
         })
-        .map(|features_toml| features_toml.entries())
-        .unwrap_or_default();
+    };
+    // No warning is possible unless a resolved unstable feature was explicitly configured.
+    // Avoid inspecting any structured payloads on that common no-warning path.
+    if !table
+        .iter()
+        .any(|(key, value)| value.as_bool() != Some(false) && unstable_feature(key).is_some())
+    {
+        return None;
+    }
+
+    // Keep the raw-table API's all-or-nothing behavior for malformed input.
+    // Validate typed fields through their existing schema, but don't deserialize
+    // the full feature map again or repeat the parser's unknown-feature trace.
     let mut under_development_feature_keys = BTreeSet::new();
-    for (key, enabled) in configured_entries {
-        if !enabled {
-            continue;
-        }
-        let Some(feature) = feature_for_key(&key) else {
-            continue;
+    for (key, value) in table {
+        let enabled = match key.as_str() {
+            "code_mode" => warning_typed_toggle::<CodeModeConfigToml>(value)?,
+            "multi_agent_v2" => warning_typed_toggle::<MultiAgentV2ConfigToml>(value)?,
+            "apps_mcp_path_override" => {
+                if !matches!(value, toml::Value::Boolean(_)) {
+                    value
+                        .clone()
+                        .try_into::<FeatureToml<RemovedAppsMcpPathOverrideConfigToml>>()
+                        .ok()?;
+                }
+                false
+            }
+            _ => match classify_feature_entry(key, value) {
+                FeatureEntry::Toggle(enabled) => enabled,
+                FeatureEntry::IgnoredCompatibility | FeatureEntry::UnknownTable => false,
+                FeatureEntry::InvalidRemovedNetworkProxy | FeatureEntry::InvalidToggle => {
+                    return None;
+                }
+            },
         };
-        if !features.enabled(feature) {
-            continue;
-        }
-        if matches!(feature.stage(), Stage::UnderDevelopment) {
+        if enabled && let Some(feature) = unstable_feature(key) {
             under_development_feature_keys.insert(feature.key());
         }
     }

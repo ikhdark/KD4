@@ -34,10 +34,13 @@ use super::ThreadManager;
 use super::collect_mcp_server_status_snapshot_for_servers_with_detail;
 use super::discover_supported_scopes_with_http_client;
 use super::internal_error;
+use super::invalid_params;
 use super::invalid_request;
 use super::perform_oauth_login_return_url_with_http_client;
 use super::read_mcp_resource_without_thread;
 use super::resolve_oauth_scopes;
+use codex_app_server_protocol_types::MCP_OAUTH_MAX_TIMEOUT_SECS;
+use codex_app_server_protocol_types::MCP_STATUS_MAX_PAGE_SIZE;
 use std::future::Future;
 
 async fn await_mcp_response<F, T>(
@@ -95,6 +98,11 @@ impl McpRequestProcessor {
         request_id: &ConnectionRequestId,
         params: ListMcpServerStatusParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        if params.limit.is_some_and(|limit| limit > MCP_STATUS_MAX_PAGE_SIZE) {
+            return Err(invalid_request(format!(
+                "limit must be between 0 and {MCP_STATUS_MAX_PAGE_SIZE}"
+            )));
+        }
         await_mcp_response(self.list_mcp_server_status(request_id, params)).await
     }
 
@@ -117,10 +125,13 @@ impl McpRequestProcessor {
     async fn mcp_server_refresh_response(
         &self,
     ) -> Result<McpServerRefreshResponse, JSONRPCErrorError> {
-        crate::mcp_refresh::queue_strict_refresh(&self.thread_manager, &self.config_manager)
-            .await
-            .map_err(|err| internal_error(format!("failed to refresh MCP servers: {err}")))?;
-        Ok(McpServerRefreshResponse {})
+        let refresh_id =
+            crate::mcp_refresh::queue_strict_refresh(&self.thread_manager, &self.config_manager)
+                .await
+                .map_err(|err| internal_error(format!("failed to refresh MCP servers: {err}")))?;
+        Ok(McpServerRefreshResponse {
+            refresh_id: Some(refresh_id),
+        })
     }
 
     async fn load_latest_config(
@@ -159,6 +170,11 @@ impl McpRequestProcessor {
             scopes,
             timeout_secs,
         } = params;
+        if timeout_secs.is_some_and(|seconds| !(0..=MCP_OAUTH_MAX_TIMEOUT_SECS).contains(&seconds)) {
+            return Err(invalid_request(format!(
+                "timeoutSecs must be between 0 and {MCP_OAUTH_MAX_TIMEOUT_SECS}"
+            )));
+        }
 
         let auth = self.auth_manager.auth().await;
         let (mcp_config, runtime_context) = match thread_id.as_deref() {
@@ -332,8 +348,7 @@ impl McpRequestProcessor {
         server_names.sort();
 
         let total = server_names.len();
-        let limit = params.limit.unwrap_or(total as u32).max(1) as usize;
-        let effective_limit = limit.min(total);
+        let limit = params.limit.unwrap_or(MCP_STATUS_MAX_PAGE_SIZE).max(1) as usize;
         let start = match params.cursor {
             Some(cursor) => {
                 let last = cursor.strip_prefix("after:")
@@ -349,7 +364,7 @@ impl McpRequestProcessor {
             )));
         }
 
-        let end = start.saturating_add(effective_limit).min(total);
+        let end = start.saturating_add(limit).min(total);
         let selected_server_names = server_names[start..end].to_vec();
 
         let snapshot = collect_mcp_server_status_snapshot_for_servers_with_detail(
@@ -368,10 +383,20 @@ impl McpRequestProcessor {
             mut tools_by_server,
             mut resources,
             mut resource_templates,
+            tool_errors,
             resource_errors,
             mut auth_statuses,
+            mut auth_errors,
             server_names: _,
         } = snapshot;
+
+        let mut tool_errors_by_server = std::collections::HashMap::<String, Vec<String>>::new();
+        for error in tool_errors {
+            tool_errors_by_server
+                .entry(error.server)
+                .or_default()
+                .push(error.message);
+        }
 
         let mut resource_errors_by_server = std::collections::HashMap::<String, Vec<String>>::new();
         for error in resource_errors {
@@ -387,6 +412,7 @@ impl McpRequestProcessor {
                 name: name.clone(),
                 server_info: server_infos.remove(name),
                 tools: tools_by_server.remove(name).unwrap_or_default(),
+                tool_errors: tool_errors_by_server.remove(name),
                 resources: resources.remove(name).unwrap_or_default(),
                 resource_templates: resource_templates.remove(name).unwrap_or_default(),
                 resource_errors: resource_errors_by_server.remove(name).unwrap_or_default(),
@@ -394,6 +420,7 @@ impl McpRequestProcessor {
                     .remove(name)
                     .unwrap_or(CoreMcpAuthStatus::Unsupported)
                     .into(),
+                auth_error: auth_errors.remove(name).map(str::to_owned),
             })
             .collect();
 
@@ -467,12 +494,29 @@ impl McpRequestProcessor {
     ) -> Result<McpServerToolCallResponse, JSONRPCErrorError> {
         let thread_id = params.thread_id.clone();
         let (_, thread) = self.load_thread(&thread_id).await?;
-        let meta = codex_protocol::mcp::with_tool_call_thread_id_meta(params.meta, &thread_id);
+        let to_object = |entries: std::collections::BTreeMap<_, _>| {
+            serde_json::Value::Object(entries.into_iter().collect())
+        };
+        let arguments = params.arguments.map(to_object);
+        let meta =
+            codex_protocol::mcp::with_tool_call_thread_id_meta(params.meta.map(to_object), &thread_id);
 
         thread
-            .call_mcp_tool(&params.server, &params.tool, params.arguments, meta)
+            .call_mcp_tool(&params.server, &params.tool, arguments, meta)
             .await
             .map(McpServerToolCallResponse::from)
-            .map_err(|error| internal_error(format!("{error:#}")))
+            .map_err(|error| {
+                if error.is::<codex_mcp::McpInputContractError>() {
+                    return invalid_params(error.to_string());
+                }
+                let mut response = internal_error(format!("{error:#}"));
+                if let Ok(error) = error.downcast::<codex_mcp::McpOutputContractError>() {
+                    response.data = Some(serde_json::json!({
+                        "callWasSent": true,
+                        "unvalidatedResponse": error.into_unvalidated_response(),
+                    }));
+                }
+                response
+            })
     }
 }

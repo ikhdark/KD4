@@ -108,28 +108,87 @@ fn ensure_regular_file(file: File, path: &Path) -> io::Result<(File, std::fs::Me
     Ok((file, metadata))
 }
 
-/// Opens the addressed regular object without following any reparse component.
-/// Parent handles pin the walk until the final no-delete-sharing handle opens.
+/// Opens a regular file for a synchronous read and returns metadata from that handle.
+///
+/// This follows symlinks to ordinary files. It rejects special files before reading;
+/// a Unix FIFO substituted after the preflight is opened in nonblocking mode.
+pub fn open_regular_file_for_read(path: &Path) -> io::Result<(File, std::fs::Metadata)> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        if !path.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path is not a regular file",
+            ));
+        }
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
+
+        options.security_qos_flags(SECURITY_IDENTIFICATION);
+    }
+    let file = options.open(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::FILE_TYPE_DISK;
+        use windows_sys::Win32::Storage::FileSystem::GetFileType;
+
+        // SAFETY: `file` owns the handle for the duration of the call.
+        if unsafe { GetFileType(file.as_raw_handle() as _) } != FILE_TYPE_DISK {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path is not a disk file",
+            ));
+        }
+    }
+    ensure_regular_file(file, path)
+}
+
+/// Opens a regular file without following a reparse point in any component.
+/// Parents remain pinned until the final no-delete-sharing handle opens.
 pub fn open_regular_file_no_follow(path: &Path) -> io::Result<File> {
-    use std::fs::OpenOptions;
     use std::os::windows::fs::MetadataExt;
-    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Foundation::GENERIC_READ;
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
     use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
     use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
-    use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
 
-    let parent = path.parent().ok_or_else(outside_root_error)?;
-    let _parents = crate::lock_directory_chain(parent)?;
-    let file = OpenOptions::new().read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .security_qos_flags(SECURITY_IDENTIFICATION).open(path)?;
+    let normalized = crate::directory_guard::normalize_guarded_path(path)?;
+    let parent = normalized.parent().ok_or_else(outside_root_error)?;
+    let name = normalized.file_name().ok_or_else(outside_root_error)?;
+    if normalized.as_os_str().as_encoded_bytes().ends_with(b"\\")
+        || normalized.as_os_str().as_encoded_bytes().ends_with(b"/")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "regular file path must not end in a directory separator",
+        ));
+    }
+    let parents = crate::directory_guard::lock_normalized_directory_chain(parent)?;
+    let directory = parents
+        .last()
+        .ok_or_else(crate::directory_guard::missing_guarded_root)?;
+    let file = crate::directory_guard::open_pinned_existing(
+        directory,
+        name,
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        false,
+    )?;
     let (file, metadata) = ensure_regular_file(file, path)?;
     if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied,
-            "regular file read refuses a reparse point"));
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "regular file read refuses a reparse point",
+        ));
     }
     Ok(file)
 }

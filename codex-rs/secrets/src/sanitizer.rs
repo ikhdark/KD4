@@ -15,12 +15,26 @@ static SECRET_ASSIGNMENT_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 /// Remove secret and keys from a String. This is done on best effort basis following some
 /// well-known REGEX.
 pub fn redact_secrets(input: String) -> String {
-    let redacted = OPENAI_KEY_REGEX.replace_all(&input, "[REDACTED_SECRET]");
-    let redacted = AWS_ACCESS_KEY_ID_REGEX.replace_all(&redacted, "[REDACTED_SECRET]");
-    let redacted = BEARER_TOKEN_REGEX.replace_all(&redacted, "Bearer [REDACTED_SECRET]");
-    let redacted = SECRET_ASSIGNMENT_REGEX.replace_all(&redacted, "$1$2$3[REDACTED_SECRET]");
+    let mut redacted = input;
+    replace_matches(&mut redacted, &OPENAI_KEY_REGEX, "[REDACTED_SECRET]");
+    replace_matches(&mut redacted, &AWS_ACCESS_KEY_ID_REGEX, "[REDACTED_SECRET]");
+    replace_matches(
+        &mut redacted,
+        &BEARER_TOKEN_REGEX,
+        "Bearer [REDACTED_SECRET]",
+    );
+    replace_matches(
+        &mut redacted,
+        &SECRET_ASSIGNMENT_REGEX,
+        "$1$2$3[REDACTED_SECRET]",
+    );
+    redacted
+}
 
-    redacted.to_string()
+fn replace_matches(input: &mut String, regex: &Regex, replacement: &str) {
+    if let std::borrow::Cow::Owned(redacted) = regex.replace_all(input, replacement) {
+        *input = redacted;
+    }
 }
 
 fn compile_regex(pattern: &str) -> Regex {

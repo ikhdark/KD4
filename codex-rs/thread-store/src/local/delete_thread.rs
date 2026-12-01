@@ -3,6 +3,7 @@
 //! Local rollout removal can be staged so callers that also own SQLite state have one logical
 //! commit point. Staged files are restored on drop until the caller commits the deletion.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,6 +22,7 @@ use crate::ThreadStoreResult;
 use codex_rollout::RECOVERABLE_DELETE_PREFIX;
 const MAX_RECOVERY_BATCHES: usize = 128;
 const MAX_RECOVERY_ENTRIES: usize = 4096;
+const MAX_ARCHIVE_BATCH: usize = 16;
 
 /// Receiver mail is retired under the existing per-thread storage owner.
 pub fn thread_mailbox_path(home: &Path, id: codex_protocol::ThreadId) -> PathBuf {
@@ -285,23 +287,34 @@ pub(super) fn delete_recovery_error(error: impl std::fmt::Display) -> ThreadStor
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DeleteRecovery {
+    Complete,
+    More,
+    Busy,
+}
+
 /// Recover the existing staging layout, not a second journal. A live staging
 /// owner holds .owner until its database decision and filesystem cleanup finish.
-pub(super) async fn recover_staged_deletes(store: &LocalThreadStore) -> ThreadStoreResult<bool> {
-    // Recovery can be requested while a live staged-delete guard owns this lock.
-    // Defer rather than waiting on that same caller; the initialization cell must retry.
+pub(super) async fn recover_staged_deletes(
+    store: &LocalThreadStore,
+) -> ThreadStoreResult<DeleteRecovery> {
+    // A live staging guard or other maintenance may own this lock. Never
+    // wait on a caller which could itself be trying to obtain the DB handle.
     let Some(moves) = codex_rollout::try_lock_rollout_moves(&store.config.codex_home)
         .await
         .map_err(delete_recovery_error)?
     else {
-        return Ok(false);
+        return Ok(DeleteRecovery::Busy);
     };
-    let moves = std::sync::Arc::new(moves);
+    let moves = Arc::new(moves);
     let home = store.config.codex_home.clone();
-    let batches = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+    let (batches, mut more) = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
         let entries = match std::fs::read_dir(&home) {
             Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((Vec::new(), false));
+            }
             Err(err) => return Err(err),
         };
         let mut batches = Vec::new();
@@ -328,9 +341,7 @@ pub(super) async fn recover_staged_deletes(store: &LocalThreadStore) -> ThreadSt
             match owner.try_lock() {
                 Ok(()) => {
                     if batches.len() == MAX_RECOVERY_BATCHES {
-                        return Err(std::io::Error::other(
-                            "staged deletion recovery batch limit exceeded; files retained",
-                        ));
+                        return Ok((batches, true));
                     }
                     batches.push((directory, owner));
                 }
@@ -338,17 +349,20 @@ pub(super) async fn recover_staged_deletes(store: &LocalThreadStore) -> ThreadSt
                 Err(std::fs::TryLockError::Error(err)) => return Err(err),
             }
         }
-        Ok(batches)
+        Ok((batches, false))
     })
     .await
     .map_err(delete_recovery_error)?
     .map_err(delete_recovery_error)?;
     for (directory, owner) in batches {
-        // Capture DB decisions before filesystem mutation. Cancellation here
-        // simply releases the batch for the next initialization attempt.
-        let mut entries = tokio::fs::read_dir(&directory)
-            .await
-            .map_err(delete_recovery_error)?;
+        // Validate the batch and capture the selected DB decisions before any
+        // filesystem mutation. Cancellation leaves the stage recoverable.
+        let mut entries = match tokio::fs::read_dir(&directory).await {
+            Ok(entries) => entries,
+            // A live committed owner emptied the stage before unlocking it.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(delete_recovery_error(err)),
+        };
         while let Some(entry) = entries.next_entry().await.map_err(delete_recovery_error)? {
             let kind = entry.file_type().await.map_err(delete_recovery_error)?;
             let name = entry.file_name();
@@ -363,32 +377,26 @@ pub(super) async fn recover_staged_deletes(store: &LocalThreadStore) -> ThreadSt
                 ));
             }
         }
+        drop(entries);
         let mut decisions = Vec::new();
-        for kind in STAGING_KINDS {
+        let mut more_in_batch = false;
+        'kinds: for kind in STAGING_KINDS {
             let root = directory.join(kind);
-            let entries = match tokio::fs::read_dir(&root).await {
+            let mut entries = match tokio::fs::read_dir(&root).await {
                 Ok(entries) => entries,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(err) => return Err(delete_recovery_error(err)),
             };
-            let mut entries = entries;
             while let Some(entry) = entries.next_entry().await.map_err(delete_recovery_error)? {
                 if decisions.len() == MAX_RECOVERY_ENTRIES {
-                    return Err(delete_recovery_error(
-                        "staged deletion recovery entry limit exceeded; files retained",
-                    ));
+                    more_in_batch = true;
+                    break 'kinds;
                 }
-                if !entry
-                    .file_type()
-                    .await
-                    .map_err(delete_recovery_error)?
-                    .is_dir()
-                {
+                if !entry.file_type().await.map_err(delete_recovery_error)?.is_dir() {
                     return Err(delete_recovery_error("invalid staged thread directory"));
                 }
-                let id =
-                    codex_protocol::ThreadId::from_string(&entry.file_name().to_string_lossy())
-                        .map_err(delete_recovery_error)?;
+                let id = codex_protocol::ThreadId::from_string(&entry.file_name().to_string_lossy())
+                    .map_err(delete_recovery_error)?;
                 let root = entry.path();
                 let restore = should_restore_staged_delete(store, kind, &root, id).await?;
                 decisions.push((root, id, restore));
@@ -402,93 +410,159 @@ pub(super) async fn recover_staged_deletes(store: &LocalThreadStore) -> ThreadSt
         for id in ids {
             leases.push(store.acquire_writer_lease(id, false).await?);
         }
-        let moves = std::sync::Arc::clone(&moves);
-        tokio::task::spawn_blocking(move || -> ThreadStoreResult<()> {
+        let moves = Arc::clone(&moves);
+        let completed_batch = tokio::task::spawn_blocking(move || -> ThreadStoreResult<bool> {
             let _leases = leases;
             let _moves = moves;
-            let mut rollout_locks = std::collections::BTreeMap::new();
             let home = std::fs::canonicalize(home).map_err(delete_recovery_error)?;
-            let mut visited = 0usize;
+            let mut remaining = MAX_RECOVERY_ENTRIES;
+            let mut rollout_locks = std::collections::BTreeMap::new();
             for (root, id, restore) in decisions {
-                if !restore { mark_storage_retired(&home, id).map_err(delete_recovery_error)?; }
-                let mut directories = vec![root.clone()];
-                let mut empty_directories = Vec::new();
-                let mut pending_retirement = None;
-                while let Some(parent) = directories.pop() {
-                    empty_directories.push(parent.clone());
-                    for entry in std::fs::read_dir(parent).map_err(delete_recovery_error)? {
-                        visited += 1;
-                        if visited > MAX_RECOVERY_ENTRIES {
-                            return Err(delete_recovery_error("staged deletion recovery entry limit exceeded; remaining files retained"));
-                        }
-                        let entry = entry.map_err(delete_recovery_error)?;
-                        let kind = entry.file_type().map_err(delete_recovery_error)?;
-                        if kind.is_dir() { directories.push(entry.path()); continue; }
-                        if !kind.is_file() { return Err(delete_recovery_error("non-regular staged rollout")); }
-                        let path = entry.path();
-                        let relative = path.strip_prefix(&root).map_err(delete_recovery_error)?;
-                        if relative == Path::new(AUXILIARY_RETIREMENT_PENDING) {
-                            if !restore { retire_auxiliary_storage(&home, id).map_err(delete_recovery_error)?; }
-                            pending_retirement = Some(path);
-                            continue;
-                        }
-                        let first = relative.components().next().ok_or_else(|| delete_recovery_error("empty staged identity"))?;
-                        if first.as_os_str() != SESSIONS_SUBDIR && first.as_os_str() != ARCHIVED_SESSIONS_SUBDIR {
-                            return Err(delete_recovery_error("staged rollout is outside session storage"));
-                        }
-                        let original = home.join(relative);
-                        matching_rollout_file_name(&path, id, &original)?;
-                        let plain = codex_rollout::plain_rollout_path(&original);
-                        if let std::collections::btree_map::Entry::Vacant(entry) = rollout_locks.entry(plain) {
-                            let lock = codex_rollout::try_lock_rollout_for_maintenance(entry.key()).map_err(delete_recovery_error)?;
-                            entry.insert(lock);
-                        }
-                        if restore {
-                            if original.try_exists().map_err(delete_recovery_error)?
-                                && !codex_rollout::rollout_files_same_identity(&path, &original).map_err(delete_recovery_error)?
-                            {
-                                return Err(delete_recovery_error(format!("restore conflict at {}; both files retained", original.display())));
-                            }
-                            let parent = original.parent().ok_or_else(|| {
-                                delete_recovery_error("staged rollout has no parent; files retained")
-                            })?;
-                            std::fs::create_dir_all(parent).map_err(delete_recovery_error)?;
-                            if !std::fs::canonicalize(parent).map_err(delete_recovery_error)?.starts_with(&home) {
-                                return Err(delete_recovery_error("restore parent escapes codex home"));
-                            }
-                            restore_staged_rollout(&path, &original).map_err(delete_recovery_error)?;
-                        } else {
-                            std::fs::remove_file(path).map_err(delete_recovery_error)?;
-                        }
-                    }
+                if !recover_staged_thread(
+                    &home,
+                    root,
+                    id,
+                    restore,
+                    &mut remaining,
+                    &mut rollout_locks,
+                )? {
+                    return Ok(false);
                 }
-                for directory in empty_directories.into_iter().rev() {
-                    // Keep the legacy rollback witness until the last staged
-                    // rollout was restored, including across a second crash.
-                    if directory == root
-                        && let Some(path) = &pending_retirement
-                    {
-                        std::fs::remove_file(path).map_err(delete_recovery_error)?;
-                    }
-                    std::fs::remove_dir(directory).map_err(delete_recovery_error)?;
-                }
+            }
+            if more_in_batch {
+                return Ok(false);
             }
             // Remove only directories proven empty. Never recursively erase
             // unknown evidence or files added while recovery was in progress.
             for kind in STAGING_KINDS {
-                match std::fs::remove_dir(directory.join(kind)) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(delete_recovery_error(err)),
-                }
+                remove_finished_stage_path(std::fs::remove_dir(directory.join(kind)))?;
             }
             drop(owner);
-            std::fs::remove_file(directory.join(".owner")).map_err(delete_recovery_error)?;
-            std::fs::remove_dir(directory).map_err(delete_recovery_error)?;
-            Ok(())
-        }).await.map_err(delete_recovery_error)??;
+            remove_finished_stage_path(std::fs::remove_file(directory.join(".owner")))?;
+            remove_finished_stage_path(std::fs::remove_dir(directory))?;
+            Ok(true)
+        })
+        .await
+        .map_err(delete_recovery_error)??;
+        more |= !completed_batch;
     }
-    Ok(true)
+    Ok(if more {
+        DeleteRecovery::More
+    } else {
+        DeleteRecovery::Complete
+    })
+}
+
+fn remove_finished_stage_path(result: std::io::Result<()>) -> ThreadStoreResult<()> {
+    match result {
+        // A committed owner may already have removed the now-empty stage.
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(delete_recovery_error(err)),
+    }
+}
+
+fn recover_staged_thread(
+    home: &Path,
+    root: PathBuf,
+    id: codex_protocol::ThreadId,
+    restore: bool,
+    remaining: &mut usize,
+    rollout_locks: &mut std::collections::BTreeMap<PathBuf, std::fs::File>,
+) -> ThreadStoreResult<bool> {
+    if *remaining == 0 {
+        return Ok(false);
+    }
+    if !restore {
+        mark_storage_retired(home, id).map_err(delete_recovery_error)?;
+    }
+    let mut pending_retirement = None;
+    let mut directories = vec![(
+        root.clone(),
+        std::fs::read_dir(&root).map_err(delete_recovery_error)?,
+    )];
+    while *remaining != 0 {
+        let Some((_, entries)) = directories.last_mut() else {
+            return Ok(true);
+        };
+        let Some(entry) = entries.next() else {
+            let (directory, entries) = directories
+                .pop()
+                .ok_or_else(|| delete_recovery_error("missing staged directory"))?;
+            // Close the directory handle before removing it on Windows.
+            drop(entries);
+            if directory == root && let Some(path) = &pending_retirement {
+                // The legacy rollback witness must survive partial restoration
+                // and a second crash, up to the last staged rollout.
+                if !restore {
+                    retire_auxiliary_storage(home, id).map_err(delete_recovery_error)?;
+                }
+                std::fs::remove_file(path).map_err(delete_recovery_error)?;
+            }
+            std::fs::remove_dir(directory).map_err(delete_recovery_error)?;
+            *remaining -= 1;
+            continue;
+        };
+        let entry = entry.map_err(delete_recovery_error)?;
+        let kind = entry.file_type().map_err(delete_recovery_error)?;
+        let path = entry.path();
+        if kind.is_dir() {
+            if directories.len() == MAX_RECOVERY_ENTRIES {
+                return Err(delete_recovery_error(
+                    "staged rollout directory nesting limit exceeded; files retained",
+                ));
+            }
+            let entries = std::fs::read_dir(&path).map_err(delete_recovery_error)?;
+            directories.push((path, entries));
+            continue;
+        }
+        if !kind.is_file() {
+            return Err(delete_recovery_error("non-regular staged rollout"));
+        }
+        let relative = path.strip_prefix(&root).map_err(delete_recovery_error)?;
+        if relative == Path::new(AUXILIARY_RETIREMENT_PENDING) {
+            pending_retirement = Some(path);
+            continue;
+        }
+        let first = relative
+            .components()
+            .next()
+            .ok_or_else(|| delete_recovery_error("empty staged identity"))?;
+        if first.as_os_str() != SESSIONS_SUBDIR && first.as_os_str() != ARCHIVED_SESSIONS_SUBDIR {
+            return Err(delete_recovery_error("staged rollout is outside session storage"));
+        }
+        let original = home.join(relative);
+        matching_rollout_file_name(&path, id, &original)?;
+        let plain = codex_rollout::plain_rollout_path(&original);
+        if let std::collections::btree_map::Entry::Vacant(entry) = rollout_locks.entry(plain) {
+            let lock = codex_rollout::try_lock_rollout_for_maintenance(entry.key())
+                .map_err(delete_recovery_error)?;
+            entry.insert(lock);
+        }
+        if restore {
+            if original.try_exists().map_err(delete_recovery_error)?
+                && !codex_rollout::rollout_files_same_identity(&path, &original)
+                    .map_err(delete_recovery_error)?
+            {
+                return Err(delete_recovery_error(format!(
+                    "restore conflict at {}; both files retained",
+                    original.display()
+                )));
+            }
+            let parent = original.parent().ok_or_else(|| {
+                delete_recovery_error("staged rollout has no parent; files retained")
+            })?;
+            std::fs::create_dir_all(parent).map_err(delete_recovery_error)?;
+            if !std::fs::canonicalize(parent).map_err(delete_recovery_error)?.starts_with(home) {
+                return Err(delete_recovery_error("restore parent escapes codex home"));
+            }
+            restore_staged_rollout(&path, &original).map_err(delete_recovery_error)?;
+        } else {
+            std::fs::remove_file(path).map_err(delete_recovery_error)?;
+        }
+        *remaining -= 1;
+    }
+    Ok(directories.is_empty())
 }
 
 #[derive(Debug)]
@@ -525,7 +599,7 @@ struct StagedRolloutFiles {
     recorder_pauses: Vec<codex_rollout::RolloutMaintenanceGuard>,
     _rollout_locks: Vec<std::fs::File>,
     retirement_pending: bool,
-    _moves: Option<std::fs::File>,
+    _moves: Option<Arc<std::fs::File>>,
 }
 
 // Keep staging and its leases owned even if the async observer is cancelled.
@@ -567,17 +641,22 @@ impl StagedThreadDelete<'_> {
         }
     }
 
+    fn record_database_commit(&mut self) {
+        if let Some(files) = &mut self.files.files {
+            files.record_commit();
+        }
+    }
+
     /// Finish an authoritative database deletion, or establish the batch's
     /// filesystem commit before retiring any auxiliary storage.
-    pub async fn commit(self, database_committed: bool) -> ThreadStoreResult<()> {
+    pub async fn commit(mut self, database_committed: bool) -> ThreadStoreResult<()> {
+        if database_committed {
+            // Even a queued worker must not restore after a database commit.
+            self.record_database_commit();
+        }
         let home = self.store.config.codex_home.clone();
         let ids = self.thread_ids.clone();
         let mut custody = self.files;
-        if database_committed && let Some(files) = &mut custody.files {
-            // Even a queued worker must not restore after a database commit.
-            files.committed = true;
-            files.retirement_pending = true;
-        }
         let mut committed = match tokio::task::spawn_blocking(move || {
             let Some(mut files) = custody.files.take() else {
                 return Err(delete_recovery_error("missing staged deletion custody"));
@@ -595,8 +674,7 @@ impl StagedThreadDelete<'_> {
                     directory.join(COMMITTED_STAGING),
                 )
                 .map_err(delete_recovery_error)?;
-                files.committed = true;
-                files.retirement_pending = true;
+                files.record_commit();
             }
             let mut incomplete = false;
             for id in ids {
@@ -670,6 +748,14 @@ impl StagedThreadDelete<'_> {
 }
 
 impl StagedRolloutFiles {
+    fn record_commit(&mut self) {
+        self.committed = true;
+        self.retirement_pending = true;
+        // Only the commit witness or a possible rollback needs to exclude
+        // moves. .owner and the thread-specific guards still own cleanup.
+        self._moves.take();
+    }
+
     fn restore(&mut self) -> bool {
         let mut retain_staging = false;
         for staged in self.staged_files.iter().rev() {
@@ -722,15 +808,29 @@ fn restore_staged_rollout(stage: &Path, original: &Path) -> std::io::Result<()> 
 impl Drop for StagedRolloutFiles {
     fn drop(&mut self) {
         let restored = self.committed || self.restore();
-        if self.committed
-            && self.retirement_pending
-            && let Some(directory) = self.staging_dir.take()
-        {
-            let retained = directory.keep();
-            tracing::warn!(path = %retained.display(), "committed thread storage retirement queued for recovery");
+        if self.committed && let Some(directory) = self.staging_dir.as_ref() {
+            // Keep .owner locked until the committed artifacts are gone or
+            // durably left for a later owner. Only the empty shell can race a
+            // recovery pass after we release .owner on Windows.
+            if !self.retirement_pending {
+                for kind in [SQLITE_BACKED_STAGING, COMMITTED_STAGING] {
+                    if let Err(err) = remove_finished_stage_path(std::fs::remove_dir_all(
+                        directory.path().join(kind),
+                    )) {
+                        self.retirement_pending = true;
+                        tracing::warn!(%err, "committed rollout stage cleanup deferred");
+                        break;
+                    }
+                }
+            }
+            if self.retirement_pending && let Some(directory) = self.staging_dir.take() {
+                let retained = directory.keep();
+                tracing::warn!(path = %retained.display(), "committed thread storage retirement queued for recovery");
+            }
         }
-        // Release the open Windows handle before TempDir removes the lock file.
+        // Windows requires closing the owner file before removing the shell.
         self.owner_lock.take();
+        drop(self.staging_dir.take());
         // A resumed recorder must never race restoration or reacquire its own
         // physical maintenance lock. Make this order explicit, including cancellation.
         self._rollout_locks.clear();
@@ -785,7 +885,7 @@ pub(super) async fn rollback_created_thread(
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         let mut retry = None;
         let staged = loop {
-            match stage_thread_deletes_inner(&store, &[thread_id], None, retry.clone()).await {
+            match stage_thread_deletes_inner(&store, &[thread_id], retry.clone()).await {
                 Ok(staged) => break staged,
                 Err(ThreadStoreError::Conflict { message }) => {
                     let retry = retry.get_or_insert(RollbackStagingRetry {
@@ -866,25 +966,46 @@ pub(super) async fn stage_thread_deletes<'a>(
     store: &'a LocalThreadStore,
     thread_ids: &[codex_protocol::ThreadId],
 ) -> ThreadStoreResult<StagedThreadDelete<'a>> {
-    stage_thread_deletes_inner(store, thread_ids, None, None).await
+    stage_thread_deletes_inner(store, thread_ids, None).await
 }
 
-async fn stage_thread_deletes_inner<'a>(
-    store: &'a LocalThreadStore,
-    thread_ids: &[codex_protocol::ThreadId],
-    archive_cutoff: Option<i64>,
-    rollback_retry: Option<RollbackStagingRetry>,
-) -> ThreadStoreResult<StagedThreadDelete<'a>> {
-    check_rollback_staging_cutoff(rollback_retry.as_ref())?;
-    // Retry recovery even if initialization skipped a then-live owner.
-    if !recover_staged_deletes(store).await? {
-        return Err(ThreadStoreError::Conflict {
-            message: "rollout maintenance is busy; deletion recovery deferred".to_string(),
-        });
-    }
-    let mut seen = std::collections::HashSet::new();
-    let requested_ids: Vec<_> = thread_ids.iter().copied().filter(|id| seen.insert(*id)).collect();
-    let mut ordered_ids = requested_ids.clone();
+async fn require_staged_delete_recovery(store: &LocalThreadStore) -> ThreadStoreResult<()> {
+    let message = match recover_staged_deletes(store).await? {
+        DeleteRecovery::Complete => return Ok(()),
+        DeleteRecovery::More => "more staged deletion recovery remains; retry deletion",
+        DeleteRecovery::Busy => "rollout maintenance is busy; deletion recovery deferred",
+    };
+    Err(ThreadStoreError::Conflict {
+        message: message.into(),
+    })
+}
+
+async fn acquire_delete_moves(store: &LocalThreadStore) -> ThreadStoreResult<Arc<std::fs::File>> {
+    codex_rollout::lock_rollout_moves(&store.config.codex_home)
+        .await
+        .map(Arc::new)
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                ThreadStoreError::Conflict {
+                    message: error.to_string(),
+                }
+            } else {
+                delete_recovery_error(error)
+            }
+        })
+}
+
+struct DeleteWriters {
+    recorder_pauses: Vec<codex_rollout::RolloutMaintenanceGuard>,
+    writer_leases: Vec<Arc<std::fs::File>>,
+    publication_orders: Vec<Arc<tokio::sync::OwnedMutexGuard<()>>>,
+}
+
+async fn acquire_delete_writers(
+    store: &LocalThreadStore,
+    requested_ids: &[codex_protocol::ThreadId],
+) -> ThreadStoreResult<DeleteWriters> {
+    let mut ordered_ids = requested_ids.to_vec();
     ordered_ids.sort_by_key(ToString::to_string);
     ordered_ids.dedup();
     // Match metadata/live writer lock order. Stale staging recovery above
@@ -928,41 +1049,82 @@ async fn stage_thread_deletes_inner<'a>(
             writer_leases.push(store.acquire_writer_lease(id, false).await?);
         }
     }
-    let moves = codex_rollout::lock_rollout_moves(&store.config.codex_home)
-        .await
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::WouldBlock {
-                ThreadStoreError::Conflict {
-                    message: error.to_string(),
-                }
-            } else {
-                delete_recovery_error(error)
+    Ok(DeleteWriters {
+        writer_leases,
+        recorder_pauses,
+        publication_orders,
+    })
+}
+
+async fn stage_thread_deletes_inner<'a>(
+    store: &'a LocalThreadStore,
+    thread_ids: &[codex_protocol::ThreadId],
+    rollback_retry: Option<RollbackStagingRetry>,
+) -> ThreadStoreResult<StagedThreadDelete<'a>> {
+    check_rollback_staging_cutoff(rollback_retry.as_ref())?;
+    let mut seen = HashSet::new();
+    let mut requested_ids = Vec::new();
+    for &id in thread_ids {
+        if seen.insert(id) {
+            if requested_ids.len() == MAX_RECOVERY_ENTRIES {
+                // A subtree must retain one authoritative commit; don't
+                // silently split it into separately committed operations.
+                return Err(delete_recovery_error("staged deletion exceeds the batch thread limit"));
             }
-        })?;
-    let (moves, recorder_pauses, writer_leases, publication_orders) =
-        if let Some(cutoff) = archive_cutoff {
-            // Keep the move fence and all writer ownership until the age check settles.
-            let owners = (moves, recorder_pauses, writer_leases, publication_orders);
-            tokio::task::spawn_blocking(move || {
-                for lease in &owners.2 {
-                    let modified: chrono::DateTime<chrono::Utc> = lease
-                        .metadata()
-                        .and_then(|metadata| metadata.modified())
-                        .map_err(delete_recovery_error)?
-                        .into();
-                    if modified.timestamp() > cutoff {
-                        return Err(ThreadStoreError::Conflict {
-                            message: "recent archive or newly observed writer lease".into(),
-                        });
-                    }
+            requested_ids.push(id);
+        }
+    }
+    // Retry recovery even if initial handle access deferred it.
+    require_staged_delete_recovery(store).await?;
+    let writers = acquire_delete_writers(store, &requested_ids).await?;
+    let moves = acquire_delete_moves(store).await?;
+    let mut inventory =
+        codex_rollout::ThreadRolloutInventory::scan(&store.config.codex_home, &requested_ids).await;
+    stage_thread_deletes_prepared(
+        store,
+        requested_ids,
+        DeleteStageOwners { moves, writers },
+        &mut inventory,
+        None,
+        rollback_retry,
+    )
+    .await
+}
+
+struct DeleteStageOwners {
+    moves: Arc<std::fs::File>,
+    writers: DeleteWriters,
+}
+
+async fn stage_thread_deletes_prepared<'a>(
+    store: &'a LocalThreadStore,
+    requested_ids: Vec<codex_protocol::ThreadId>,
+    mut owners: DeleteStageOwners,
+    inventory: &mut codex_rollout::ThreadRolloutInventory,
+    archive_cutoff: Option<i64>,
+    rollback_retry: Option<RollbackStagingRetry>,
+) -> ThreadStoreResult<StagedThreadDelete<'a>> {
+    if let Some(cutoff) = archive_cutoff {
+        // Keep the moves fence and the pre-inventory writer leases until the
+        // age check settles. A stale inventory must never authorize deletion.
+        owners = tokio::task::spawn_blocking(move || {
+            for lease in &owners.writers.writer_leases {
+                let modified: chrono::DateTime<chrono::Utc> = lease
+                    .metadata()
+                    .and_then(|metadata| metadata.modified())
+                    .map_err(delete_recovery_error)?
+                    .into();
+                if modified.timestamp() > cutoff {
+                    return Err(ThreadStoreError::Conflict {
+                        message: "recent archive or newly observed writer lease".into(),
+                    });
                 }
-                Ok(owners)
-            })
-            .await
-            .map_err(delete_recovery_error)??
-        } else {
-            (moves, recorder_pauses, writer_leases, publication_orders)
-        };
+            }
+            Ok(owners)
+        })
+        .await
+        .map_err(delete_recovery_error)??;
+    }
     let staging_kind = if store.state_db.is_some() {
         SQLITE_BACKED_STAGING
     } else {
@@ -974,9 +1136,6 @@ async fn stage_thread_deletes_inner<'a>(
     let mut found_thread_ids = Vec::new();
     let mut candidates = Vec::new();
     let mut auxiliary_threads = Vec::new();
-    let mut inventory = codex_rollout::ThreadRolloutInventory::scan(
-        &store.config.codex_home, &requested_ids,
-    ).await;
     for thread_id in &requested_ids {
         let paths = inventory.take_paths(*thread_id).await.map_err(delete_recovery_error)?;
         if archive_cutoff.is_some() && (paths.is_empty() || paths.iter().any(|p| p.parent() != Some(store.config.codex_home.join(ARCHIVED_SESSIONS_SUBDIR).as_path()))) {
@@ -1012,12 +1171,12 @@ async fn stage_thread_deletes_inner<'a>(
                 staging_dir: None,
                 owner_lock: None,
                 committed: false,
-                _writer_leases: writer_leases,
-                _publication_orders: publication_orders,
-                recorder_pauses,
+                _writer_leases: owners.writers.writer_leases,
+                _publication_orders: owners.writers.publication_orders,
+                recorder_pauses: owners.writers.recorder_pauses,
                 _rollout_locks: Vec::new(),
                 retirement_pending: false,
-                _moves: Some(moves),
+                _moves: Some(owners.moves),
             };
             // A queued worker may not start until after the retry cutoff.
             check_rollback_staging_cutoff(rollback_retry.as_ref())?;
@@ -1034,24 +1193,22 @@ async fn stage_thread_deletes_inner<'a>(
                 );
             }
             let mut original_paths = Vec::new();
+            let mut seen_paths = HashSet::new();
             let canonical_home =
                 std::fs::canonicalize(&codex_home).map_err(delete_recovery_error)?;
             for (thread_id, rollout_path) in candidates {
                 let plain_path = codex_rollout::plain_rollout_path(&rollout_path);
                 for path in [plain_path.clone(), plain_path.with_extension("jsonl.zst")] {
                     if !path.try_exists().map_err(|err| ThreadStoreError::Internal {
-                    message: format!(
-                        "failed to inspect rollout file `{}` before staging deletion: {err}",
-                        path.display()
-                    ),
-                })? {
-                    continue;
-                }
+                        message: format!(
+                            "failed to inspect rollout file `{}` before staging deletion: {err}",
+                            path.display()
+                        ),
+                    })? {
+                        continue;
+                    }
                     let checked_path = checked_rollout_path(&codex_home, &path, thread_id)?;
-                    if !original_paths
-                        .iter()
-                        .any(|(_, path)| path == &checked_path)
-                    {
+                    if seen_paths.insert(checked_path.clone()) {
                         original_paths.push((thread_id, checked_path));
                     }
                 }
@@ -1183,28 +1340,135 @@ pub(super) async fn expire_archives(store: &LocalThreadStore, cutoff: i64) -> Th
     if archive != tokio::fs::canonicalize(&store.config.codex_home).await.map_err(delete_recovery_error)?.join(ARCHIVED_SESSIONS_SUBDIR) {
         return Err(delete_recovery_error("archive root is redirected"));
     }
+    let mut recovery_complete = false;
+    let mut batch = Vec::with_capacity(MAX_ARCHIVE_BATCH);
     for id in db.expired_archive_ids(cutoff).await.map_err(delete_recovery_error)? {
-        if !physical.contains(&id) {continue}
-        let Some(indexed) = db.get_thread(id).await.map_err(delete_recovery_error)? else {continue};
-        let Some(parent) = indexed.rollout_path.parent() else {continue};
-        if tokio::fs::canonicalize(parent).await.ok().as_ref() != Some(&archive) {continue}
-        let indexed_name = codex_rollout::plain_rollout_path(&indexed.rollout_path);
-        let staged = match stage_thread_deletes_inner(store, &[id], Some(cutoff), None).await {
-            Ok(staged) => staged,
-            Err(err) => { tracing::warn!(%id, %err, "archive expiry deferred"); continue }
+        if !physical.contains(&id) {
+            continue;
+        }
+        let Some(indexed) = db.get_thread(id).await.map_err(delete_recovery_error)? else {
+            continue;
         };
-        // Filesystem wins over a stale index. No active alias may be retired.
-        let only_archived = staged.files.files.as_ref().is_some_and(|files|
-            !files.staged_files.is_empty() && files.staged_files.iter().all(|file|
-                file.original_path.parent() == Some(archive.as_path()) &&
-                codex_rollout::plain_rollout_path(&file.original_path).file_name() == indexed_name.file_name()));
-        if !only_archived { staged.rollback().await; continue }
-        match db.delete_expired_archive(id, cutoff, &indexed.rollout_path).await {
-            Ok(_) => staged.commit(/*database_committed*/ true).await?,
-            Err(err) => { staged.rollback().await; tracing::warn!(%id, %err, "archive expiry deferred"); }
+        let Some(parent) = indexed.rollout_path.parent() else {
+            continue;
+        };
+        if tokio::fs::canonicalize(parent).await.ok().as_ref() != Some(&archive) {
+            continue;
+        }
+        if !recovery_complete {
+            require_staged_delete_recovery(store).await?;
+            recovery_complete = true;
+        }
+        batch.push((id, indexed.rollout_path));
+        if batch.len() == MAX_ARCHIVE_BATCH {
+            expire_archive_batch(store, cutoff, &archive, std::mem::take(&mut batch)).await?;
         }
     }
+    if !batch.is_empty() {
+        expire_archive_batch(store, cutoff, &archive, batch).await?;
+    }
     Ok(())
+}
+
+async fn expire_archive_batch(
+    store: &LocalThreadStore,
+    cutoff: i64,
+    archive: &Path,
+    batch: Vec<(codex_protocol::ThreadId, PathBuf)>,
+) -> ThreadStoreResult<()> {
+    let store = store.clone();
+    let archive = archive.to_path_buf();
+    // After a transaction starts an observer must not drop an apparently
+    // uncommitted stage if the SQLite tombstone has already been written.
+    tokio::spawn(async move {
+        let Some(db) = store.state_db.as_ref() else {
+            return Ok(());
+        };
+        let mut prepared = Vec::new();
+        for (id, indexed) in batch {
+            // Hold every candidate's writer lease before enumeration; the
+            // moves fence alone wouldn't exclude new active writer aliases.
+            match acquire_delete_writers(&store, &[id]).await {
+                Ok(writers) => prepared.push((id, indexed, writers)),
+                Err(err) => tracing::warn!(%id, %err, "archive expiry deferred"),
+            }
+        }
+        if prepared.is_empty() {
+            return Ok(());
+        }
+        let moves = match acquire_delete_moves(&store).await {
+            Ok(moves) => moves,
+            Err(err) => {
+                tracing::warn!(%err, "archive expiry batch deferred");
+                return Ok(());
+            }
+        };
+        let ids: Vec<_> = prepared.iter().map(|(id, _, _)| *id).collect();
+        let mut inventory =
+            codex_rollout::ThreadRolloutInventory::scan(&store.config.codex_home, &ids).await;
+        // take_paths consumes the common enumeration error. No candidate may
+        // infer it has no active alias from an incomplete shared inventory.
+        if !inventory.is_complete() {
+            let error = inventory.take_paths(ids[0]).await.err();
+            tracing::warn!(?error, "archive expiry batch deferred: incomplete rollout inventory");
+            return Ok(());
+        }
+        let mut committed = Vec::new();
+        for (id, indexed, writers) in prepared {
+            let mut staged = match stage_thread_deletes_prepared(
+                &store,
+                vec![id],
+                DeleteStageOwners {
+                    moves: Arc::clone(&moves),
+                    writers,
+                },
+                &mut inventory,
+                Some(cutoff),
+                None,
+            )
+            .await
+            {
+                Ok(staged) => staged,
+                Err(err) => {
+                    tracing::warn!(%id, %err, "archive expiry deferred");
+                    continue;
+                }
+            };
+            // Filesystem wins over a stale index. No active alias may be retired.
+            let indexed_name = codex_rollout::plain_rollout_path(&indexed);
+            let only_archived = staged.files.files.as_ref().is_some_and(|files| {
+                !files.staged_files.is_empty()
+                    && files.staged_files.iter().all(|file| {
+                        file.original_path.parent() == Some(archive.as_path())
+                            && codex_rollout::plain_rollout_path(&file.original_path).file_name()
+                                == indexed_name.file_name()
+                    })
+            });
+            if !only_archived {
+                staged.rollback().await;
+                continue;
+            }
+            match db.delete_expired_archive(id, cutoff, &indexed).await {
+                Ok(_) => {
+                    staged.record_database_commit();
+                    committed.push(staged);
+                }
+                Err(err) => {
+                    staged.rollback().await;
+                    tracing::warn!(%id, %err, "archive expiry deferred");
+                }
+            }
+        }
+        // Only commit decisions and rollback used the common fence. Thread
+        // leases and the staging owner remain through the post-commit work.
+        drop(moves);
+        for staged in committed {
+            staged.commit(/*database_committed*/ true).await?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(delete_recovery_error)?
 }
 
 pub(super) async fn preflight_delete_thread(
@@ -1212,7 +1476,8 @@ pub(super) async fn preflight_delete_thread(
     params: DeleteThreadParams,
 ) -> ThreadStoreResult<()> {
     let thread_id = params.thread_id;
-    // Unlike staging, preflight has not performed initialization recovery yet.
+    // Allow the store's first-use recovery before inspecting paths. The
+    // destructive staging path independently requires a complete recovery pass.
     let _ = store.state_db().await;
     let rollout_paths = rollout_paths(store, thread_id).await?;
     if rollout_paths.is_empty() {

@@ -8,11 +8,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
+use std::sync::Weak;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use crate::mcp::McpPermissionPromptAutoApproveContext;
 use crate::mcp::mcp_permission_prompt_is_auto_approved;
+use crate::rmcp_client::NoExternalSchemaRetrieval;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
@@ -68,15 +70,18 @@ impl StartupElicitationHandler {
     }
 }
 
-pub struct StartupElicitationRoute(ElicitationRequestRouter);
+type StartupOwner = (codex_protocol::ThreadId, StartupElicitationHandler);
 
-impl Drop for StartupElicitationRoute {
-    fn drop(&mut self) {
-        self.0
-            .startup
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+/// Keeps the startup handler live only while the owning startup operation runs.
+pub struct StartupElicitationRoute {
+    router: ElicitationRequestRouter,
+    _owner: Option<Arc<StartupOwner>>,
+}
+
+impl StartupElicitationRoute {
+    /// Pass this view only to the manager created by this startup operation.
+    pub fn router(&self) -> ElicitationRequestRouter {
+        self.router.clone()
     }
 }
 
@@ -115,7 +120,7 @@ struct ActiveElicitation {
 #[derive(Clone, Default)]
 pub struct ElicitationRequestRouter {
     requests: Arc<StdMutex<ResponderMap>>,
-    startup: Arc<StdMutex<Option<(codex_protocol::ThreadId, StartupElicitationHandler)>>>,
+    startup: Option<Weak<StartupOwner>>,
 }
 
 struct PendingElicitationRequest {
@@ -134,15 +139,19 @@ impl Drop for PendingElicitationRequest {
 }
 
 impl ElicitationRequestRouter {
-    /// Retired on successful construction, error, or future cancellation.
+    /// Create a manager-specific route, retired when its operation finishes or is cancelled.
+    /// Ordinary response tokens continue to share the same responder map.
     pub fn startup_route(&self, thread_id: codex_protocol::ThreadId) -> StartupElicitationRoute {
-        let handler = STARTUP_ELICITATION_HANDLER.try_with(Clone::clone).ok();
-        *self
-            .startup
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            handler.map(|handler| (thread_id, handler));
-        StartupElicitationRoute(self.clone())
+        let owner = STARTUP_ELICITATION_HANDLER
+            .try_with(|handler| Arc::new((thread_id, handler.clone())))
+            .ok();
+        StartupElicitationRoute {
+            router: Self {
+                requests: Arc::clone(&self.requests),
+                startup: owner.as_ref().map(Arc::downgrade),
+            },
+            _owner: owner,
+        }
     }
 
     async fn resolve(
@@ -209,7 +218,18 @@ impl ElicitationRequestManager {
     }
 
     pub(crate) fn router(&self) -> ElicitationRequestRouter {
-        self.router.clone()
+        ElicitationRequestRouter {
+            requests: Arc::clone(&self.router.requests),
+            startup: None,
+        }
+    }
+
+    /// Reuse the policy state and ordinary responder map without inheriting the
+    /// previous startup operation's handler.
+    pub(crate) fn for_startup(&self, router: &ElicitationRequestRouter) -> Self {
+        let mut requests = self.clone();
+        requests.router.startup.clone_from(&router.startup);
+        requests
     }
 
     pub(crate) fn make_sender(
@@ -323,6 +343,16 @@ impl ElicitationRequestManager {
                         requested_schema,
                     },
                 };
+                let form_validator = match &request {
+                    ElicitationRequest::Form { requested_schema, .. } => Some(
+                        jsonschema::options()
+                            .should_validate_formats(true)
+                            .with_retriever(NoExternalSchemaRetrieval)
+                            .build(requested_schema)
+                            .map_err(|_| anyhow!("invalid or unsupported MCP elicitation form schema"))?,
+                    ),
+                    ElicitationRequest::Url { .. } | ElicitationRequest::OpenAiForm { .. } => None,
+                };
                 let _active_elicitation = lifecycle.as_ref().map(ElicitationLifecycle::start);
                 let event = ElicitationRequestEvent {
                     turn_id: None,
@@ -332,11 +362,14 @@ impl ElicitationRequestManager {
                 };
                 let startup = router
                     .startup
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .map(|owner| owner.as_ref().clone());
                 if let Some((thread_id, handler)) = startup {
-                    return Ok((handler.reply)(thread_id, event).await);
+                    return Ok(validate_form_response(
+                        form_validator.as_ref(),
+                        (handler.reply)(thread_id, event).await,
+                    ));
                 }
                 let (tx, rx) = oneshot::channel();
                 let pending_request = PendingElicitationRequest {
@@ -359,8 +392,10 @@ impl ElicitationRequestManager {
                 )
                 .await
                 .context("failed to deliver elicitation request")?;
-                rx.await
-                    .context("elicitation request channel closed unexpectedly")
+                let response = rx
+                    .await
+                    .context("elicitation request channel closed unexpectedly")?;
+                Ok(validate_form_response(form_validator.as_ref(), response))
             }
             .boxed()
         })
@@ -377,6 +412,35 @@ pub(crate) fn elicitation_is_rejected_by_policy(approval_policy: AskForApproval)
 }
 
 type ResponderMap = HashMap<(String, RequestId), oneshot::Sender<ElicitationResponse>>;
+
+fn validate_form_response(
+    validator: Option<&jsonschema::Validator>,
+    mut response: ElicitationResponse,
+) -> ElicitationResponse {
+    if let Some(validator) = validator
+        && response.action == ElicitationAction::Accept
+    {
+        // Older clients can acknowledge empty forms with an action alone, but
+        // filling in an empty object must not bypass required fields.
+        let content = response
+            .content
+            .take()
+            .filter(|content| !content.is_null())
+            .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
+        if !validator.is_valid(&content) {
+            // The app-server callback is already settled. Decline rather than
+            // leaving a pending interaction or logging the user's field values.
+            tracing::warn!("MCP elicitation form response did not match the requested schema");
+            return ElicitationResponse {
+                action: ElicitationAction::Decline,
+                content: None,
+                meta: None,
+            };
+        }
+        response.content = Some(content);
+    }
+    response
+}
 
 fn can_auto_accept_elicitation(elicitation: &Elicitation) -> bool {
     match elicitation {

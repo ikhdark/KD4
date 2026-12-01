@@ -95,7 +95,18 @@
             "description": {
               "type": "string"
             },
-            "inputSchema": true,
+            "inputSchema": {
+              "anyOf": [
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                {
+                  "const": true
+                }
+              ],
+              "description": "JSON Schema object describing the function's arguments. The legacy `true` spelling is accepted and normalized like an empty object."
+            },
             "name": {
               "type": "string"
             },
@@ -128,7 +139,18 @@
             "description": {
               "type": "string"
             },
-            "inputSchema": true,
+            "inputSchema": {
+              "anyOf": [
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                {
+                  "const": true
+                }
+              ],
+              "description": "JSON Schema object describing the function's arguments. The legacy `true` spelling is accepted and normalized like an empty object."
+            },
             "name": {
               "type": "string"
             },

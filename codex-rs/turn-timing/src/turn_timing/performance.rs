@@ -111,7 +111,8 @@ impl TurnTimingState {
         let duration = interval.1.checked_duration_since(interval.0);
         let duration_ns = duration.and_then(|value| u64::try_from(value.as_nanos()).ok());
         let supported = matches!(phase, "dns_lookup" | "tcp_connect" | "tls_handshake" | "request_upload"
-            | "response_download" | "tcp_round_trip" | "socket_read" | "socket_write" | "socket_capture_overflow");
+            | "response_download" | "tcp_round_trip" | "socket_read" | "socket_write" | "socket_capture_overflow"
+            | "proxy_connect" | "websocket_upgrade");
         let started = codex_protocol::timing::process_monotonic_ns_at(interval.0)
             .and_then(|value| u64::try_from(value).ok());
         let completed = codex_protocol::timing::process_monotonic_ns_at(interval.1)
@@ -217,6 +218,7 @@ impl TurnTimingState {
         connection: &str,
         kind: &str,
         started: std::time::Instant,
+        preconnect: Option<Value>,
     ) {
         let mut state = self.state();
         if state.completed_snapshot.is_some() {
@@ -239,12 +241,16 @@ impl TurnTimingState {
             capture.dropped_connections = capture.dropped_connections.saturating_add(1);
             return;
         }
-        capture.connections.push(
-            json!({"id":format!("connection-{}", capture.connections.len()),
+        let mut observation = json!({"id":format!("connection-{}", capture.connections.len()),
             "samplingRequestId":request, "physicalAttemptId":attempt, "connectionId":connection,
             "kind":kind, "startedMs":start.map(|at| at as f64 / 1e6),
-            "completedMs":end.map(|at| at as f64 / 1e6)}),
-        );
+            "completedMs":end.map(|at| at as f64 / 1e6)});
+        if let Some(setup) = preconnect {
+            // Absolute timestamps can predate this turn. The socket identity
+            // connects the measurements; they are not a request's exclusive time.
+            observation["preconnect"] = setup;
+        }
+        capture.connections.push(observation);
     }
 }
 

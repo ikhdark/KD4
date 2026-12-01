@@ -20,17 +20,28 @@ fn missing_tool_result(call_id: &str) -> FunctionCallOutputPayload {
     FunctionCallOutputPayload::from_text(failure.model_message())
 }
 
-pub(crate) fn ensure_call_outputs_present(items: &mut Vec<ResponseItem>) {
-    let missing_outputs_to_insert = collect_missing_call_outputs(items, MissingOutputUse::Prompt);
+/// Normalizes replay calls and outputs, returning whether any results were synthesized.
+pub(super) fn normalize_tool_history(items: &mut Vec<ResponseItem>) -> bool {
+    let paired = tool_occurrence::pairs(items);
+    let missing_outputs_to_insert =
+        collect_missing_call_outputs_with_pairs(items, &paired, MissingOutputUse::Prompt);
+    // Inserting outputs changes the occurrence positions. Without insertions, making
+    // a legacy shell key explicit below preserves its historical pairing identity.
+    let inserted = !missing_outputs_to_insert.is_empty();
+    let paired = (!inserted).then_some(paired);
     insert_items_after(items, missing_outputs_to_insert);
 
     // Make the historical result key explicit on the replay copy. Never
     // rewrite the stored item ID or add a dispatchable shell tool.
-    for item in items {
+    for item in items.iter_mut() {
         if let Some(call_id) = tool_occurrence::legacy_local_shell_item_id(item).map(str::to_owned) {
             tool_occurrence::set_call_id(item, call_id);
         }
     }
+
+    let paired = paired.unwrap_or_else(|| tool_occurrence::pairs(items));
+    remove_orphan_outputs(items, &paired);
+    inserted
 }
 
 /// For a hypothetical prompt: a call still executing legitimately has no output yet,
@@ -86,13 +97,20 @@ fn collect_missing_call_outputs(
     items: &[ResponseItem],
     usage: MissingOutputUse,
 ) -> Vec<(usize, ResponseItem)> {
+    let paired = match usage {
+        MissingOutputUse::Durable => tool_occurrence::explicit_pairs(items),
+        MissingOutputUse::Prompt | MissingOutputUse::Estimate => tool_occurrence::pairs(items),
+    };
+    collect_missing_call_outputs_with_pairs(items, &paired, usage)
+}
+
+fn collect_missing_call_outputs_with_pairs(
+    items: &[ResponseItem],
+    paired: &[Option<usize>],
+    usage: MissingOutputUse,
+) -> Vec<(usize, ResponseItem)> {
     let historical = !matches!(usage, MissingOutputUse::Durable);
     let report_prompt_invariant_violations = matches!(usage, MissingOutputUse::Prompt);
-    let paired = if historical {
-        tool_occurrence::pairs(items)
-    } else {
-        tool_occurrence::explicit_pairs(items)
-    };
 
     // Collect synthetic outputs to insert immediately after their calls.
     // Store original call indexes in ascending order for a single merge pass.
@@ -200,9 +218,7 @@ fn synthetic_output_id(prefix: &str, item_id: Option<&str>) -> Option<ResponseIt
     ))
 }
 
-pub(crate) fn remove_orphan_outputs(items: &mut Vec<ResponseItem>) {
-    let paired = tool_occurrence::pairs(items);
-
+fn remove_orphan_outputs(items: &mut Vec<ResponseItem>, paired: &[Option<usize>]) {
     // Find unmatched output occurrences before mutating their positions.
     let orphan_indexes: Vec<usize> = items
         .iter()

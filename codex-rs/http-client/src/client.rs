@@ -15,8 +15,15 @@ use std::cell::Cell;
 use std::fmt::Display;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::time::Instant;
 use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
+
+use crate::OutboundProxyRoute;
+use crate::RouteAwareRequestError;
+use crate::route_aware_client_pool::RouteClientCache;
+use crate::route_aware_client_pool::before_deadline;
+use crate::route_aware_client_pool::check_deadline;
 
 pub type HttpError = reqwest::Error;
 pub type HttpResponse = reqwest::Response;
@@ -62,21 +69,19 @@ impl HttpClient {
 
     pub(crate) fn with_fallbacks(
         mut self,
-        primary_route: &crate::OutboundProxyRoute,
-        clients: Vec<(HttpClient, &crate::OutboundProxyRoute)>,
+        primary_route: &OutboundProxyRoute,
+        routes: &[OutboundProxyRoute],
+        cache: RouteClientCache,
         timeout: Option<Duration>,
     ) -> Self {
         self.fallback = Some(Arc::new(FallbackTransports {
             primary_proxy_authority: proxy_credential_authority(primary_route),
-            clients: clients.into_iter().map(|(client, route)| FallbackTransport {
-                client: client.inner,
-                proxy_authority: proxy_credential_authority(route),
-            }).collect(),
+            routes: routes.to_vec(),
+            cache,
             timeout,
         }));
         self
     }
-
 
     pub fn get<U>(&self, url: U) -> RequestBuilder
     where
@@ -126,14 +131,10 @@ impl HttpClient {
     pub(crate) async fn execute_without_request_logging(
         &self,
         mut request: reqwest::Request,
-    ) -> Result<reqwest::Response, reqwest::Error> {
+        deadline: Option<Instant>,
+    ) -> Result<HttpResponse, RouteAwareRequestError> {
         request.headers_mut().extend(trace_headers());
-        crate::transport::record_send_started();
-        let result = execute_with_fallbacks(&self.inner, request, self.fallback.as_deref()).await;
-        if result.is_ok() {
-            crate::transport::record_headers_received();
-        }
-        result
+        execute_with_fallbacks(&self.inner, request, self.fallback.as_deref(), deadline, true).await
     }
 
     pub(crate) fn log_response(&self, method: &Method, url: &str, response: &reqwest::Response) {
@@ -295,20 +296,41 @@ impl RequestBuilder {
     }
 
     pub async fn send(self) -> Result<HttpResponse, HttpError> {
-        let headers = trace_headers();
+        match self.send_inner(None, false).await {
+            Ok(response) => Ok(response),
+            Err(RouteAwareRequestError::Request(error)) => Err(error),
+            // Direct RequestBuilder callers do not use dispatch admission.
+            // This path only produces request errors, including deadline errors.
+            Err(error) => unreachable!("non-request error without admission: {error}"),
+        }
+    }
 
+    pub(crate) async fn send_admitted(
+        self,
+        deadline: Option<Instant>,
+    ) -> Result<HttpResponse, RouteAwareRequestError> {
+        self.send_inner(deadline, true).await
+    }
+
+    async fn send_inner(
+        self,
+        deadline: Option<Instant>,
+        admit: bool,
+    ) -> Result<HttpResponse, RouteAwareRequestError> {
+        let headers = trace_headers();
         let (client, request) = self.builder.headers(headers).build_split();
         let result = match request {
             Ok(mut request) => {
                 apply_default_headers(request.headers_mut(), &self.default_headers);
-                crate::transport::record_send_started();
-                let result = execute_with_fallbacks(&client, request, self.fallback.as_deref()).await;
+                let result = execute_with_fallbacks(
+                    &client, request, self.fallback.as_deref(), deadline, admit,
+                ).await;
                 if result.is_ok() {
                     crate::transport::record_headers_received();
                 }
                 result
             }
-            Err(error) => Err(error),
+            Err(error) => Err(error.into()),
         };
         match result {
             Ok(response) => {
@@ -331,14 +353,16 @@ impl RequestBuilder {
                 if let (RequestLogging::Enabled, Some(url)) =
                     (self.request_logging, self.diagnostic_url.as_deref())
                 {
-                    let status = error.status();
-                    tracing::debug!(
-                        method = %self.method,
-                        url = %url,
-                        status = status.map(|s| s.as_u16()),
-                        error = %diagnostic_error(&error),
-                        "Request failed"
-                    );
+                    if let RouteAwareRequestError::Request(error) = &error {
+                        let status = error.status();
+                        tracing::debug!(
+                            method = %self.method,
+                            url = %url,
+                            status = status.map(|s| s.as_u16()),
+                            error = %diagnostic_error(error),
+                            "Request failed"
+                        );
+                    }
                 }
                 Err(error)
             }
@@ -348,13 +372,9 @@ impl RequestBuilder {
 
 struct FallbackTransports {
     primary_proxy_authority: Option<ProxyCredentialAuthority>,
-    clients: Vec<FallbackTransport>,
+    routes: Vec<OutboundProxyRoute>,
+    cache: RouteClientCache,
     timeout: Option<Duration>,
-}
-
-struct FallbackTransport {
-    client: reqwest::Client,
-    proxy_authority: Option<ProxyCredentialAuthority>,
 }
 
 // Include the proxy transport scheme so an HTTPS-to-HTTP downgrade never
@@ -370,7 +390,7 @@ fn proxy_credential_authority(route: &crate::OutboundProxyRoute) -> Option<Proxy
 
 impl std::fmt::Debug for FallbackTransports {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FallbackTransports").field("fallback_count", &self.clients.len()).finish()
+        f.debug_struct("FallbackTransports").field("fallback_count", &self.routes.len()).finish()
     }
 }
 
@@ -388,53 +408,111 @@ async fn execute_with_fallbacks(
     primary: &reqwest::Client,
     mut request: reqwest::Request,
     fallback: Option<&FallbackTransports>,
-) -> Result<HttpResponse, HttpError> {
-    let Some(fallback) = fallback else { return primary.execute(request).await };
-    let deadline = request.timeout().copied().or(fallback.timeout)
-        .map(|timeout| tokio::time::Instant::now() + timeout);
-    // Own the current cheap client handle instead of retaining a chained iterator
-    // of differently borrowed clients across the Send transport future.
+    deadline: Option<Instant>,
+    admit: bool,
+) -> Result<HttpResponse, RouteAwareRequestError> {
+    let deadline = if let Some(fallback) = fallback {
+        let relative = request.timeout().copied().or(fallback.timeout)
+            .and_then(|timeout| Instant::now().checked_add(timeout));
+        relative.into_iter().chain(deadline).min()
+    } else {
+        deadline
+    };
+    let Some(fallback) = fallback else {
+        return execute_attempt(primary, request, deadline, admit).await;
+    };
+
     let mut client = primary.clone();
-    // Bind only the original caller-supplied values to the original proxy.
-    // A later client may inject its own credential, which must never become
-    // provenance for another attempt (including a return to the first proxy).
+    // Bind only original supplied values to the original proxy. A candidate's
+    // own credentials must never become provenance for a later attempt.
     let credential_authority = fallback.primary_proxy_authority.as_ref();
     let caller_proxy_authorization = request.headers()
         .get_all(http::header::PROXY_AUTHORIZATION)
         .iter().cloned().collect::<Vec<_>>();
-    let mut next_candidate = 0;
+    let mut routes = fallback.routes.iter();
     loop {
-        if let Some(deadline) = deadline {
-            *request.timeout_mut() = Some(deadline.saturating_duration_since(tokio::time::Instant::now()));
-        }
         let replay = request.try_clone();
-        let (result, redirected) = FALLBACK_REDIRECT_SEEN.scope(Cell::new(false), async move {
-            let result = client.execute(request).await;
+        let (result, redirected) = FALLBACK_REDIRECT_SEEN.scope(Cell::new(false), async {
+            let result = execute_attempt(&client, request, deadline, admit).await;
             (result, FALLBACK_REDIRECT_SEEN.with(Cell::get))
         }).await;
-        match result {
-            Err(error) if error.is_connect()
+        let error = match result {
+            Err(RouteAwareRequestError::Request(error)) if error.is_connect()
                 && !crate::is_permanent_connection_error(&error)
-                && !redirected
-                && next_candidate < fallback.clients.len() => {
-                let Some(mut replay) = replay else { return Err(error) };
-                let next = &fallback.clients[next_candidate];
-                // Restore from the original binding, not the preceding replay:
-                // A,B,A must authenticate A without disclosing A's header to B.
-                replay.headers_mut().remove(http::header::PROXY_AUTHORIZATION);
-                if credential_authority.zip(next.proxy_authority.as_ref())
-                    .is_some_and(|(original, next)| original == next)
-                {
-                    for value in &caller_proxy_authorization {
-                        replay.headers_mut().append(http::header::PROXY_AUTHORIZATION, value.clone());
-                    }
-                }
-                request = replay;
-                client = next.client.clone();
-                next_candidate += 1;
+                && !redirected => error,
+            other => return other,
+        };
+        let Some(mut replay) = replay else { return Err(error.into()) };
+        let (next, route) = loop {
+            let Some(route) = routes.next() else { return Err(error.into()) };
+            if !crate::client_builder::is_concrete_fallback_route(route) {
+                continue;
             }
-            result => return result,
+            match fallback.cache.select(route, deadline).await {
+                Ok(next) => break (next, route),
+                Err(RouteAwareRequestError::Timeout) => {
+                    return Err(request_deadline_error(admit, replay.url()));
+                }
+                Err(build_error) => {
+                    // An unusable later route must not hide the actual network
+                    // failure or veto another valid candidate.
+                    tracing::debug!(
+                        event.name = "codex.http.proxy_fallback_candidate_unavailable",
+                        category = build_error.safe_category(),
+                    );
+                }
+            }
+        };
+        replay.headers_mut().remove(http::header::PROXY_AUTHORIZATION);
+        if credential_authority.zip(proxy_credential_authority(route).as_ref())
+            .is_some_and(|(original, next)| original == next)
+        {
+            for value in &caller_proxy_authorization {
+                replay.headers_mut().append(http::header::PROXY_AUTHORIZATION, value.clone());
+            }
         }
+        request = replay;
+        client = next.inner;
+    }
+}
+
+async fn execute_attempt(
+    client: &reqwest::Client,
+    mut request: reqwest::Request,
+    deadline: Option<Instant>,
+    admit: bool,
+) -> Result<HttpResponse, RouteAwareRequestError> {
+    let timeout_url = (deadline.is_some() && !admit).then(|| request.url().clone());
+    let operation = async {
+        check_deadline(deadline).map_err(|_| request_deadline_error(admit, request.url()))?;
+        if let Some(deadline) = deadline {
+            request.set_deadline(deadline);
+        }
+        crate::transport::record_send_started();
+        crate::dispatch::observe_network_poll(async { client.execute(request).await })
+            .await
+            .map_err(RouteAwareRequestError::Request)
+    };
+    let send = async {
+        if admit {
+            crate::admit_dispatch(operation)
+                .await
+                .map_err(RouteAwareRequestError::Build)?
+        } else {
+            operation.await
+        }
+    };
+    match before_deadline(deadline, send).await {
+        Ok(result) => result,
+        Err(error) => Err(timeout_url.map_or(error, |url| request_deadline_error(false, &url))),
+    }
+}
+
+fn request_deadline_error(admit: bool, url: &reqwest::Url) -> RouteAwareRequestError {
+    if admit {
+        RouteAwareRequestError::Timeout
+    } else {
+        reqwest::Error::request_timeout().with_url(url.clone()).into()
     }
 }
 

@@ -4,7 +4,7 @@ use codex_protocol::models::PermissionProfile;
 
 use super::merge_managed_permission_profiles;
 use super::permissions::builtin_permission_profiles;
-use super::permissions::compile_permission_profile_selection;
+use super::permissions::validate_permission_profile;
 use super::permissions::validate_user_permission_profile_names;
 
 /// A permission profile exposed to clients together with its effective availability.
@@ -29,12 +29,13 @@ pub fn permission_profile_catalog(
     let requirements_toml = config_layer_stack.requirements_toml();
     let permissions = merge_managed_permission_profiles(permissions.as_ref(), requirements_toml)?;
 
-    permission_profile_catalog_from_permissions(config_layer_stack, permissions.as_ref())
+    permission_profile_catalog_from_permissions(config_layer_stack, permissions.as_ref(), None)
 }
 
 pub(super) fn permission_profile_catalog_from_permissions(
     config_layer_stack: &ConfigLayerStack,
     permissions: Option<&PermissionsToml>,
+    validated_profile_id: Option<&str>,
 ) -> std::io::Result<Vec<PermissionProfileCatalogEntry>> {
     validate_user_permission_profile_names(permissions)?;
 
@@ -51,19 +52,13 @@ pub(super) fn permission_profile_catalog_from_permissions(
 
     if let Some(permissions) = permissions {
         catalog.extend(permissions.entries.iter().map(|(id, profile)| {
-            let mut warnings = Vec::new();
-            let allowed = compile_permission_profile_selection(
-                Some(permissions),
-                id,
-                /*workspace_write*/ None,
-                &mut warnings,
-            )
-            .map(|(file_system, network)| {
-                PermissionProfile::from_runtime_permissions(&file_system, network)
-            })
-            .is_ok_and(|permission_profile| {
-                permission_profile_is_allowed(config_layer_stack, id, &permission_profile)
-            });
+            let allowed = (validated_profile_id == Some(id.as_str())
+                || validate_permission_profile(permissions, id).is_ok())
+                && permission_profile_is_allowed(
+                    config_layer_stack,
+                    id,
+                    &PermissionProfile::Disabled,
+                );
             PermissionProfileCatalogEntry {
                 id: id.clone(),
                 description: profile.description.clone(),

@@ -27,24 +27,33 @@ impl AvailableSkillsInstructions {
     /// "does a skill apply?" without a catalog probe on every task.
     pub fn from_available_skills(available_skills: &AvailableSkills) -> Self {
         let mut index = String::new();
+        let mut name_checkpoints = Vec::new();
         let mut unlisted = available_skills.report.omitted_count;
         for name in available_skills
             .skill_lines
             .iter()
             .filter_map(|line| rendered_skill_line_name(line))
         {
-            if index.len() + name.len() > MAX_SKILL_INDEX_BYTES {
+            let separator = if index.is_empty() { "" } else { ", " };
+            if name.len().saturating_add(separator.len()) > MAX_SKILL_INDEX_BYTES - index.len()
+            {
                 unlisted += 1;
                 continue;
             }
-            if !index.is_empty() {
-                index.push_str(", ");
-            }
+            name_checkpoints.push(index.len());
+            index.push_str(separator);
             index.push_str(name);
         }
-        if unlisted > 0 {
+        while unlisted > 0 {
             let separator = if index.is_empty() { "" } else { ", and " };
-            index.push_str(&format!("{separator}{unlisted} more in skill:catalog"));
+            let footer = format!("{separator}{unlisted} more in skill:catalog");
+            if footer.len() <= MAX_SKILL_INDEX_BYTES - index.len() {
+                index.push_str(&footer);
+                break;
+            }
+            // Keep the whole-name prefix and leave room for the actual omission count.
+            index.truncate(name_checkpoints.pop().expect("the footer fits on its own"));
+            unlisted += 1;
         }
         Self {
             body: format!(

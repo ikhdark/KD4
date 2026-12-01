@@ -1,4 +1,3 @@
-use std::fs;
 use std::io::Write as _;
 use std::path::PathBuf;
 
@@ -12,11 +11,12 @@ use crate::MatchOptions;
 use crate::Policy;
 use crate::PolicyParser;
 use crate::RuleMatch;
+use crate::read_policy_file;
 
 /// Arguments for evaluating a command against one or more execpolicy files.
 #[derive(Debug, Parser, Clone)]
 pub struct ExecPolicyCheckCommand {
-    /// Paths to execpolicy rule files to evaluate (repeatable).
+    /// Paths to rule files (repeatable, max 64 MiB and 10 million Starlark ticks per file).
     #[arg(short = 'r', long = "rules", value_name = "PATH", required = true)]
     pub rules: Vec<PathBuf>,
 
@@ -81,12 +81,24 @@ pub fn load_policies(policy_paths: &[PathBuf]) -> Result<Policy> {
     let mut parser = PolicyParser::new();
 
     for policy_path in policy_paths {
-        let policy_file_contents = fs::read_to_string(policy_path)
+        let policy_file_contents = read_policy_file(policy_path)
             .with_context(|| format!("failed to read policy at {}", policy_path.display()))?;
         let policy_identifier = policy_path.to_string_lossy().to_string();
-        parser
-            .parse(&policy_identifier, &policy_file_contents)
-            .with_context(|| format!("failed to parse policy at {}", policy_path.display()))?;
+        if let Err(source) = parser.parse_owned(&policy_identifier, policy_file_contents) {
+            let location = match &source {
+                crate::Error::ExampleDidNotMatch { location, .. }
+                | crate::Error::ExampleDidMatch { location, .. } => location.as_ref(),
+                _ => None,
+            };
+            let context = match location {
+                Some(location) => format!(
+                    "failed to parse policy at {}:{}:{}",
+                    location.path, location.range.start.line, location.range.start.column
+                ),
+                None => format!("failed to parse policy at {}", policy_path.display()),
+            };
+            return Err(source).context(context);
+        }
     }
 
     Ok(parser.build())

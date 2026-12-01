@@ -17,6 +17,7 @@ use crate::engine::ScopedRunGate;
 use crate::engine::command_runner::CommandRunResult;
 use crate::engine::dispatcher;
 use crate::engine::output_parser;
+use crate::engine::output_parser::OutputParseError;
 use crate::schema::PostToolUseCommandInput;
 use crate::schema::SubagentCommandInputFields;
 
@@ -75,11 +76,13 @@ pub(crate) fn plan(
     matcher_aliases: &[String],
 ) -> PostToolUsePlan {
     let matcher_inputs = common::matcher_inputs(tool_name, matcher_aliases);
-    let matched = dispatcher::select_handlers_for_matcher_inputs(
+    let matched = dispatcher::matching_handlers_for_matcher_inputs(
         handlers,
         HookEventName::PostToolUse,
         &matcher_inputs,
-    );
+    )
+    .cloned()
+    .collect();
     PostToolUsePlan { matched }
 }
 
@@ -103,8 +106,11 @@ pub(crate) async fn run(
     request: PostToolUseRequest,
     gate: &ScopedRunGate<'_>,
 ) -> PostToolUseOutcome {
-    let mut matched = plan.matched;
-    matched.retain(|handler| gate.claim(handler));
+    let matched: Vec<_> = plan
+        .matched
+        .iter()
+        .filter_map(|handler| gate.claim(handler))
+        .collect();
     if matched.is_empty() {
         return PostToolUseOutcome {
             hook_events: Vec::new(),
@@ -203,20 +209,29 @@ fn parse_completed(
     let mut additional_contexts_for_model = Vec::new();
     let mut feedback_messages_for_model = Vec::new();
 
-    match run_result.error.as_deref() {
-        Some(error) => {
+    match (run_result.output_failure, run_result.error.as_deref()) {
+        (Some(failure), _) => {
+            status = HookRunStatus::Blocked;
+            should_block = true;
+            feedback_messages_for_model.push(format!(
+                "PostToolUse hook output could not be used: {}",
+                failure.message()
+            ));
+            entries.push(HookOutputEntry {
+                kind: HookOutputEntryKind::Error,
+                text: common::command_failure_message(failure.message(), &run_result.stderr),
+            });
+        }
+        (_, Some(error)) => {
             status = HookRunStatus::Failed;
             entries.push(HookOutputEntry {
                 kind: HookOutputEntryKind::Error,
-                text: error.to_string(),
+                text: common::command_failure_message(error, &run_result.stderr),
             });
         }
-        None => match run_result.exit_code {
-            Some(0) => {
-                let trimmed_stdout = run_result.stdout.trim();
-                if trimmed_stdout.is_empty() {
-                } else if let Some(parsed) = output_parser::parse_post_tool_use(&run_result.stdout)
-                {
+        (_, None) => match run_result.exit_code {
+            Some(0) => match output_parser::parse_post_tool_use(&run_result.stdout) {
+                Ok(parsed) => {
                     if let Some(system_message) = parsed.universal.system_message {
                         entries.push(HookOutputEntry {
                             kind: HookOutputEntryKind::Warning,
@@ -273,14 +288,16 @@ fn parse_completed(
                             feedback_messages_for_model.push(reason);
                         }
                     }
-                } else if output_parser::looks_like_json(&run_result.stdout) {
+                }
+                Err(OutputParseError::Empty | OutputParseError::NonJson) => {}
+                Err(error) => {
                     status = HookRunStatus::Failed;
                     entries.push(HookOutputEntry {
                         kind: HookOutputEntryKind::Error,
-                        text: "hook returned invalid post-tool-use JSON output".to_string(),
+                        text: common::output_parse_error_message("PostToolUse", &error),
                     });
                 }
-            }
+            },
             Some(2) => {
                 if let Some(reason) = common::trimmed_non_empty(&run_result.stderr) {
                     status = HookRunStatus::Blocked;
@@ -302,14 +319,14 @@ fn parse_completed(
                 status = HookRunStatus::Failed;
                 entries.push(HookOutputEntry {
                     kind: HookOutputEntryKind::Error,
-                    text: format!("hook exited with code {exit_code}"),
+                    text: common::exit_error_message(Some(exit_code), &run_result.stderr),
                 });
             }
             None => {
                 status = HookRunStatus::Failed;
                 entries.push(HookOutputEntry {
                     kind: HookOutputEntryKind::Error,
-                    text: "hook exited without a status code".to_string(),
+                    text: common::exit_error_message(None, &run_result.stderr),
                 });
             }
         },

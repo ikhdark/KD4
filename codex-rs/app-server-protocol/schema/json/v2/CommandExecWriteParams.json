@@ -3,7 +3,7 @@
   "description": "Write stdin bytes to a running `command/exec` session, close stdin, or both.",
   "properties": {
     "closeStdin": {
-      "description": "Close input after queued bytes. Unix PTYs drain accepted input and return an error because terminal input cannot be half-closed reliably. No terminal-control bytes are synthesized; use pipe stdin for EOF.",
+      "description": "Close pipe stdin after queued bytes. PTYs reject requests with this flag before accepting any bytes from the same request, even when `deltaBase64` is set. No terminal-control bytes are synthesized.",
       "type": "boolean"
     },
     "deltaBase64": {

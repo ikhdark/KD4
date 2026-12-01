@@ -96,6 +96,67 @@ pub(crate) fn ensure_exact_model_delivery(
     Ok(())
 }
 
+/// Advertise both shapes without changing the exact observation schema.
+pub(crate) fn exact_or_retained_output_schema(observation: JsonValue) -> JsonValue {
+    serde_json::json!({"anyOf":[observation,{
+        "type":"object","additionalProperties":false,
+        "properties":{
+            "retained_result":{"const":true},
+            "artifact_id":{"type":"string"},
+            "canonical_sha256":{"type":"string"},
+            "canonical_bytes":{"type":"integer","minimum":1},
+            "recovery":{"type":"object"}
+        },
+        "required":["retained_result","artifact_id","canonical_sha256","canonical_bytes","recovery"]
+    }]})
+}
+
+/// Preserve an oversized, already completed read rather than recapturing a
+/// mutable source. Code Mode still receives the full native JSON and owns its
+/// own delivery budget and recovery. A direct receipt is emitted only after
+/// exact thread-owned retention succeeds.
+pub(crate) async fn deliver_exact_or_retain(
+    output: codex_tools::JsonToolOutput,
+    invocation: &ToolInvocation,
+) -> Result<Box<dyn ToolOutput>, codex_tools::FunctionCallError> {
+    if ensure_exact_model_delivery(&output, invocation).is_ok() {
+        return Ok(boxed_tool_output(output));
+    }
+    let canonical = CanonicalToolResult::json(output.value().clone());
+    let home = invocation.step_context.turn.config.codex_home.as_path();
+    let thread_id = invocation.session.thread_id.to_string();
+    let artifact = crate::tools::command_output_artifact::create_tool_history_output_artifact(
+        home, &thread_id, &canonical,
+    )
+    .await;
+    let Some(artifact_id) = artifact.artifact_id().filter(|_| {
+        artifact.complete
+            && artifact.retained_bytes == canonical.exact_bytes
+            && artifact.unavailable_ranges.is_empty()
+    }) else {
+        tracing::warn!(error = ?artifact.error, "could not retain an oversized exact tool result");
+        return Err(codex_tools::FunctionCallError::RespondToModel(
+            "The read completed, but its result did not fit and exact retention was unavailable. No recovery artifact was published.".into(),
+        ));
+    };
+    let receipt = codex_tools::JsonToolOutput::new(serde_json::json!({
+        "retained_result": true,
+        "artifact_id": artifact_id,
+        "canonical_sha256": canonical.sha256,
+        "canonical_bytes": canonical.exact_bytes,
+        "recovery": {
+            "tool": "read_tool_output",
+            "arguments": {
+                "artifact_id": artifact_id,
+                "selectors": [{"kind": "bytes", "start": 0, "end": canonical.exact_bytes}],
+                "max_bytes": 2048
+            }
+        }
+    }));
+    ensure_exact_model_delivery(&receipt, invocation)?;
+    Ok(boxed_tool_output(receipt))
+}
+
 /// Runtime-owned recovery facts. Cancellation never implies rollback or grants
 /// permission to replay an effectful request.
 #[derive(Clone, Debug, Serialize, serde::Deserialize)]
@@ -468,6 +529,7 @@ pub struct McpToolOutput {
     result: CallToolResult,
     tool_input: JsonValue,
     wall_time: Duration,
+    supports_image_input: bool,
     original_image_detail_supported: bool,
     truncation_policy: TruncationPolicy,
     projections: Arc<McpToolOutputProjections>,
@@ -508,7 +570,8 @@ impl ToolOutput for McpToolOutput {
     }
 
     fn projection_metadata(&self) -> Option<ToolOutputProjectionMetadata> {
-        ToolOutput::projection_metadata(&self.result)
+        let value = self.raw_json_projection().ok()?;
+        Some(ToolOutputProjectionMetadata::from_mcp_json(&self.result, value))
     }
 
     fn canonical_result(&self, _payload: &ToolPayload) -> Option<CanonicalToolResult> {
@@ -574,7 +637,7 @@ impl McpToolOutput {
                             ).await.is_ok()
                         } else { true };
                         if registered { serde_json::json!({
-                        "retention_status":"retained", "artifact_id":id,
+                        "completeness":"preview", "retention_status":"retained", "artifact_id":id,
                         "canonical_sha256":canonical.sha256, "canonical_bytes":canonical.exact_bytes,
                         "recovery":{"tool":"read_tool_output","arguments":{
                             "artifact_id":id,"selectors":[{"kind":"json_pointer","pointer":""}]}}
@@ -644,6 +707,7 @@ impl McpToolOutput {
         result: CallToolResult,
         tool_input: JsonValue,
         wall_time: Duration,
+        supports_image_input: bool,
         original_image_detail_supported: bool,
         truncation_policy: TruncationPolicy,
     ) -> Self {
@@ -651,6 +715,7 @@ impl McpToolOutput {
             result,
             tool_input,
             wall_time,
+            supports_image_input,
             original_image_detail_supported,
             truncation_policy,
             projections: Arc::new(McpToolOutputProjections::default()),
@@ -680,7 +745,46 @@ impl McpToolOutput {
 
     fn build_provider_payload(&self) -> FunctionCallOutputPayload {
         let mut payload = self.result.as_function_call_output_payload();
+        let mut omitted = false;
         if let Some(items) = payload.content_items_mut() {
+            // Images and opaque blocks are indivisible and are not counted by
+            // the text truncator. Bound their count and encoded transport
+            // footprint separately so usable images aren't charged as text.
+            const MAX_NON_TEXT_ITEMS: usize = 16;
+            const MAX_NON_TEXT_BYTES: usize = 16 * 1024 * 1024;
+            let mut items_left = MAX_NON_TEXT_ITEMS;
+            let mut bytes_left = MAX_NON_TEXT_BYTES;
+            let mut told_about_image_support = false;
+            items.retain_mut(|item| {
+                let bytes = match item {
+                    FunctionCallOutputContentItem::InputText { .. } => return true,
+                    FunctionCallOutputContentItem::InputImage { image_url, .. } => {
+                        if !self.supports_image_input {
+                            omitted = true;
+                            if told_about_image_support {
+                                return false;
+                            }
+                            told_about_image_support = true;
+                            *item = FunctionCallOutputContentItem::InputText {
+                                text: "<image content omitted because you do not support image input>"
+                                    .into(),
+                            };
+                            return true;
+                        }
+                        image_url.len()
+                    }
+                    FunctionCallOutputContentItem::EncryptedContent { encrypted_content } => {
+                        encrypted_content.len()
+                    }
+                };
+                if items_left == 0 || bytes > bytes_left {
+                    omitted = true;
+                    return false;
+                }
+                items_left -= 1;
+                bytes_left -= bytes;
+                true
+            });
             sanitize_original_image_detail(self.original_image_detail_supported, items);
         }
 
@@ -710,7 +814,8 @@ impl McpToolOutput {
         // The provider's escaping allowance is larger than history's policy.
         // Retention is also required in that gap, even if this first projection
         // happened to fit. The second check sees only the already bounded body.
-        let reduced = bounded != payload
+        let reduced = omitted || self.result.has_omitted_binary_content()
+            || bounded != payload
             || truncate_function_output_payload(&bounded, self.truncation_policy) != bounded;
         let _ = self.projections.provider_reduced.set(reduced);
         bounded
@@ -1658,6 +1763,9 @@ impl ToolOutput for AbortedToolOutput {
 pub struct ExecSessionCapabilities {
     /// Creation identity; numeric IDs alone are never authority across runtimes.
     pub incarnation: uuid::Uuid,
+    // Project this owner observation at the top level, not as a control capability.
+    #[serde(skip)]
+    pub(crate) output_drained: bool,
     pub stdin: bool,
     pub close_stdin: bool,
     pub interrupt: bool,
@@ -2256,14 +2364,19 @@ impl ToolOutput for ExecCommandToolOutput {
             session_id: self.process_id,
             session_capabilities: self.session_capabilities,
             process_exited: self.process_exited,
-            output_drained: self.process_output.as_ref().map(|snapshot| snapshot.output_closed),
+            output_drained: self.output_drained(),
             search_no_match: self.search_no_match_is_success().then_some(true),
             output_complete: self.process_exited
                 && self.process_id.is_none()
                 && self
                     .process_output
                     .as_ref()
-                    .is_some_and(|snapshot| snapshot.aggregated_output_is_exact)
+                    .is_some_and(|snapshot| {
+                        snapshot.output_closed
+                            && snapshot.aggregated_output_is_exact
+                            && snapshot.aggregated_output == self.raw_output
+                    })
+                && std::str::from_utf8(&self.raw_output).is_ok()
                 && !output_reduced
                 && raw_output_artifact_bytes
                     .is_none_or(|bytes| bytes <= self.raw_output.len() as u64),
@@ -2749,6 +2862,17 @@ pub(crate) fn attach_command_validation(
 
 
 impl ExecCommandToolOutput {
+    pub(crate) fn output_drained(&self) -> Option<bool> {
+        match (self.process_output.as_ref(), self.session_capabilities) {
+            (Some(snapshot), Some(capabilities)) => {
+                Some(snapshot.output_closed || capabilities.output_drained)
+            }
+            (Some(snapshot), None) => Some(snapshot.output_closed),
+            (None, Some(capabilities)) => Some(capabilities.output_drained),
+            (None, None) => None,
+        }
+    }
+
     /// Project the closed owner snapshot, not the previously consumed pipe deltas.
     /// No change to acknowledgement, the display cursor, or durable result recovery.
     pub(crate) fn recover_terminal_streams(&mut self) {
@@ -2872,6 +2996,7 @@ impl ExecCommandToolOutput {
             };
             return (retained > 0
                 && (differs
+                    || std::str::from_utf8(&self.raw_output).is_err()
                     || retained > self.raw_output.len() as u64
                     || self.output_ranges.as_ref().is_some_and(|r| r.gap.is_some())))
                 .then(|| serde_json::json!({"kind":"bytes","start":0,"end":retained}));
@@ -3181,6 +3306,7 @@ impl ExecCommandToolOutput {
                 "session_id": self.process_id,
                 "session_capabilities": self.session_capabilities,
                 "process_exited": self.process_exited,
+                "output_drained": self.output_drained(),
                 "execution_state": self.execution_state(),
                 "wall_time_seconds": self.wall_time.as_secs_f64(),
                 "original_token_count": self.original_token_count,
@@ -3503,6 +3629,11 @@ impl ExecCommandToolOutput {
         let projected = self.projected_model_output(raw_output, None);
         let mut fields = serde_json::Map::new();
         fields.insert("output_reference".into(), RawOutputArtifact::output_reference(self.raw_output_artifact.as_ref()));
+        fields.insert("process_exited".into(), self.process_exited.into());
+        fields.insert("execution_state".into(), self.execution_state().into());
+        if let Some(drained) = self.output_drained() {
+            fields.insert("output_drained".into(), drained.into());
+        }
         if let Some(output) = self.retained_terminal_output(self.model_output_max_tokens()) {
             fields.insert("retained_output".into(), output.into());
             fields.insert("retained_output_complete".into(), true.into());
@@ -3519,8 +3650,6 @@ impl ExecCommandToolOutput {
         if self.quiet_success_applied() {
             fields.insert("quiet_success".into(), true.into());
             fields.insert("success".into(), true.into());
-            fields.insert("process_exited".into(), true.into());
-            fields.insert("execution_state".into(), "exited".into());
             fields.insert("retained_artifact_complete".into(), true.into());
         }
         if let Some(code) = self.exit_code {
@@ -3537,7 +3666,7 @@ impl ExecCommandToolOutput {
                 );
             }
         }
-        if projected.reduced
+        if (projected.reduced || self.output_decoding_notice().is_some())
             && let Some(id) = self
                 .raw_output_artifact
                 .as_ref()
@@ -3550,7 +3679,7 @@ impl ExecCommandToolOutput {
                 &projected.omitted_lines,
                 self.raw_output_artifact
                     .as_ref()
-                    .and_then(RawOutputArtifact::retained_bytes),
+                    .and_then(|artifact| artifact.model_projection().1),
             );
             if let Some(selector) = selectors.first() {
                 fields.insert("recovery_selector".into(), selector.clone());

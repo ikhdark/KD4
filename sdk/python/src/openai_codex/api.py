@@ -348,9 +348,12 @@ class Codex:
             **({"service_tier": service_tier} if service_tier is not UNSET else {}),
         )
         # This facade returns a handle, not history. Keep the low-level API's
-        # full response and the nonexperimental wire contract unchanged.
+        # full response unchanged. A requested page does not need overlapping
+        # full history unless the caller explicitly asks for it.
         resume_params: ThreadResumeParams | JsonObject = params
-        if self._client.config.experimental_api:
+        if exclude_turns is None and (
+            self._client.config.experimental_api or initial_turns_page is not None
+        ):
             resume_params = {**_params_dict(params), "excludeTurns": True}
         resumed = self._client.thread_resume(thread_id, resume_params)
         return Thread(self._client, resumed.thread.id)
@@ -667,7 +670,9 @@ class AsyncCodex:
         )
         # Match the sync facade without changing the low-level response API.
         resume_params: ThreadResumeParams | JsonObject = params
-        if self._client._sync.config.experimental_api:
+        if exclude_turns is None and (
+            self._client._sync.config.experimental_api or initial_turns_page is not None
+        ):
             resume_params = {**_params_dict(params), "excludeTurns": True}
         resumed = await self._client.thread_resume(thread_id, resume_params)
         return AsyncThread(self, resumed.thread.id)

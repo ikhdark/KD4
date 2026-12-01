@@ -186,6 +186,11 @@ impl ApplyPatchArgumentDiffConsumer {
         if self.parser.hunks().is_empty() {
             return None;
         }
+        // A fragment without a newline is buffered by the parser and cannot
+        // change the preview. Only use it to flush an already pending update.
+        if self.pending.is_none() && !delta.contains('\n') {
+            return None;
+        }
 
         let now = Instant::now();
         match self.last_sent_at {
@@ -263,6 +268,8 @@ fn convert_apply_patch_hunks_to_protocol(hunks: &[Hunk]) -> HashMap<PathBuf, Fil
             } => FileChange::Update {
                 unified_diff: format_update_chunks_for_progress(chunks),
                 move_path: move_path.clone(),
+                // A parsed progress hunk has no resolved destination identity.
+                move_path_uri: None,
             },
         };
         // Repeated in-place updates of one file apply in sequence; preview
@@ -271,10 +278,12 @@ fn convert_apply_patch_hunks_to_protocol(hunks: &[Hunk]) -> HashMap<PathBuf, Fil
             Some(FileChange::Update {
                 unified_diff,
                 move_path: None,
+                ..
             }),
             FileChange::Update {
                 unified_diff: next,
                 move_path: None,
+                ..
             },
         ) = (changes.get_mut(&path), &change)
         {
@@ -946,7 +955,7 @@ impl ApplyPatchHandler {
                     // mismatches as a single one, so its retry receipt names
                     // the observed source too instead of leaving the model to
                     // re-read the file in a separate request.
-                    let mismatches: &[codex_apply_patch::PatchContextMismatch] = match &parse_error {
+                    let mismatches: &[codex_apply_patch::PatchContextMismatch] = match parse_error.primary_error() {
                         codex_apply_patch::ApplyPatchError::PatchContextMismatch(mismatch) => {
                             std::slice::from_ref(mismatch)
                         }
@@ -959,7 +968,8 @@ impl ApplyPatchHandler {
                     let observed_source = mismatch.map(|first| serde_json::json!({
                         "path": first.canonical_path, "sha256": first.current_content_sha256,
                         "hunk": first.hunk_ordinal, "chunk": first.chunk_ordinal,
-                        "conflicts": mismatches.iter().map(|mismatch| serde_json::json!({
+                        "conflicts_omitted": mismatches.len().saturating_sub(16),
+                        "conflicts": mismatches.iter().take(16).map(|mismatch| serde_json::json!({
                             "path": mismatch.canonical_path, "sha256": mismatch.current_content_sha256,
                             "hunk": mismatch.hunk_ordinal, "chunk": mismatch.chunk_ordinal,
                             "kind": mismatch.kind,
@@ -1759,10 +1769,11 @@ async fn patch_reversal_warnings(
         "line": matched.line,
         "basis": "This replacement exactly reverses a hunk at the same location in the latest content change to this path."
     })));
-    if !check.skipped.is_empty() {
+    if !check.skipped.is_empty() || check.skipped_omitted > 0 {
         diagnostics.push(serde_json::json!({
             "kind": "historical_reversal_check_skipped", "advisory_only": true,
             "reason": "path_input_or_history_capture_limit", "paths": check.skipped,
+            "omitted_path_count": check.skipped_omitted,
         }));
     }
     diagnostics

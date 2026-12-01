@@ -4,6 +4,7 @@
 import type { AbsolutePathBuf } from "../AbsolutePathBuf";
 import type { GitInfo } from "./GitInfo";
 import type { SessionSource } from "./SessionSource";
+import type { ThreadHistoryMode } from "./ThreadHistoryMode";
 import type { ThreadSource } from "./ThreadSource";
 import type { ThreadStatus } from "./ThreadStatus";
 import type { Turn } from "./Turn";
@@ -37,6 +38,11 @@ preview: string,
  * Whether the thread is ephemeral and should not be materialized on disk.
  */
 ephemeral: boolean,
+/**
+ * Persisted thread history contract selected when this thread was created.
+ * Older servers may omit this field; the compatibility default is `legacy`.
+ */
+historyMode: ThreadHistoryMode,
 /**
  * Model provider used for this thread (for example, 'openai').
  */

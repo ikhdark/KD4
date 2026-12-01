@@ -15,7 +15,6 @@ use std::sync::Mutex;
 use std::time::Duration;
 use std::time::SystemTime;
 
-use bytes::Bytes;
 use codex_api::SharedAuthProvider;
 use codex_exec_server::ExecServerError;
 use codex_exec_server::HttpClient;
@@ -123,6 +122,14 @@ impl InitializeSessionCleanup {
         let mut state = self.lock();
         let orphan = if state.abandoned {
             Some(session)
+        } else if let Some(issued) = &mut state.issued
+            && issued.uri == session.uri
+            && issued.session == session.session
+        {
+            // An OAuth refresh can repeat initialize for the same session.
+            // Keep the latest request credentials without deleting that session.
+            *issued = session;
+            None
         } else {
             state.issued.replace(session)
         };
@@ -157,9 +164,13 @@ impl InitializeSessionCleanup {
         }
     }
 
-    /// The handshake succeeded, so RMCP's message loop owns the session.
+    /// The handshake succeeded. A session already transferred to RMCP was
+    /// released; any remaining session (e.g. from a prior auth challenge) is an orphan.
     pub(crate) fn complete(&self) {
-        self.lock().issued = None;
+        let orphan = self.lock().issued.take();
+        if let Some(orphan) = orphan {
+            spawn_orphaned_session_delete(orphan);
+        }
     }
 }
 
@@ -279,35 +290,16 @@ impl StreamableHttpClientAdapter {
         Arc::clone(&self.initialize_session)
     }
 
-    fn observe_post_session(
-        &self,
-        mcp_method: Option<&str>,
-        request_session: Option<&str>,
-        response_session: Option<&str>,
-        cleanup_request: Option<InitializeCleanupRequest>,
-    ) {
-        match mcp_method {
-            Some("initialize") => {
-                let (Some(session), Some(request)) = (response_session, cleanup_request) else {
-                    return;
-                };
-                let mut adapter = self.clone();
-                adapter.initialize_session = Arc::default();
-                self.initialize_session.issued(IssuedSession {
-                    adapter,
-                    uri: request.uri,
-                    session: session.into(),
-                    auth_token: request.auth_token,
-                    custom_headers: request.custom_headers,
-                });
-            }
-            Some("notifications/initialized") => {
-                if let Some(session) = request_session {
-                    self.initialize_session.released(session);
-                }
-            }
-            _ => {}
-        }
+    fn observe_initialize_session(&self, session: &str, request: InitializeCleanupRequest) {
+        let mut adapter = self.clone();
+        adapter.initialize_session = Arc::default();
+        self.initialize_session.issued(IssuedSession {
+            adapter,
+            uri: request.uri,
+            session: session.into(),
+            auth_token: request.auth_token,
+            custom_headers: request.custom_headers,
+        });
     }
 }
 
@@ -324,7 +316,11 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
     ) -> std::result::Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
         let (mcp_method, mcp_request_id) = client_jsonrpc_message_fields(&message);
         let has_session_id = session_id.is_some();
-        let request_session = session_id.clone();
+        let initialized_session = if mcp_method.as_deref() == Some("notifications/initialized") {
+            session_id.as_deref()
+        } else {
+            None
+        };
         let cleanup_request =
             (mcp_method.as_deref() == Some("initialize")).then(|| InitializeCleanupRequest {
                 uri: Arc::clone(&uri),
@@ -415,7 +411,14 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
             }
         };
 
-        if response.status == StatusCode::NOT_FOUND.as_u16() && session_id.is_some() {
+        // A failed initialize can still allocate a session. Take custody before
+        // any status branch or potentially interrupted body read.
+        let response_session_id = response_header(&response.headers, HEADER_SESSION_ID);
+        if let (Some(session), Some(request)) = (response_session_id.as_deref(), cleanup_request) {
+            self.observe_initialize_session(session, request);
+        }
+
+        if response.status == StatusCode::NOT_FOUND.as_u16() && has_session_id {
             return Err(StreamableHttpError::Client(
                 StreamableHttpClientAdapterError::SessionExpired404,
             ));
@@ -441,17 +444,13 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
             StatusCode::from_u16(response.status).ok(),
             Some(StatusCode::ACCEPTED | StatusCode::NO_CONTENT)
         ) {
-            self.observe_post_session(
-                mcp_method.as_deref(),
-                request_session.as_deref(),
-                /*response_session*/ None,
-                /*cleanup_request*/ None,
-            );
+            if let Some(session) = initialized_session {
+                self.initialize_session.released(session);
+            }
             return Ok(StreamableHttpPostResponse::Accepted);
         }
 
         let content_type = response_header(&response.headers, CONTENT_TYPE);
-        let session_id = response_header(&response.headers, HEADER_SESSION_ID);
         if !status_is_success(response.status) {
             // Capture server advice before diagnostics, then carry its receipt time
             // through handshake cleanup and recovery without restarting the wait.
@@ -475,54 +474,20 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
             } else {
                 ERROR_BODY_PREVIEW_TIMEOUT
             };
-            let preview_result = match tokio::time::timeout(
-                preview_timeout,
-                collect_body_prefix(&mut body_stream, limit),
-            )
-            .await
-            {
-                Ok(result) => result,
-                Err(_) => {
-                    return Err(unexpected_http_status_error(
-                        response.status,
-                        "error body preview timed out".into(),
-                        retry_after,
-                        retry_after_received_at,
-                    ));
-                }
-            };
-            let (body, truncated) = match preview_result {
-                Ok(result) => result,
-                Err(error) => {
-                    return Err(unexpected_http_status_error(
-                        response.status,
-                        format!("error body preview unavailable: {error}"),
-                        retry_after,
-                        retry_after_received_at,
-                    ));
-                }
-            };
+            let (body, preview_status) =
+                collect_timed_body_prefix(&mut body_stream, limit, preview_timeout).await;
             if parse_error
-                && !truncated
+                && matches!(&preview_status, BodyPreviewStatus::Complete)
                 && let Some(message) = parse_json_rpc_error(&body)
             {
-                self.observe_post_session(
-                    mcp_method.as_deref(),
-                    request_session.as_deref(),
-                    session_id.as_deref(),
-                    cleanup_request,
-                );
-                return Ok(StreamableHttpPostResponse::Json(message, session_id));
+                if let Some(session) = initialized_session {
+                    self.initialize_session.released(session);
+                }
+                return Ok(StreamableHttpPostResponse::Json(message, response_session_id));
             }
-            let mut preview = body_preview(String::from_utf8_lossy(
-                &body[..body.len().min(NON_JSON_RESPONSE_BODY_PREVIEW_BYTES)],
-            ));
-            if truncated {
-                let _ = write!(
-                    preview,
-                    "... (HTTP error body exceeds {limit}-byte collection limit)"
-                );
-            }
+            let preview = preview_status.render(&body, "error body preview", || {
+                format!("HTTP error body exceeds {limit}-byte collection limit")
+            });
             return Err(unexpected_http_status_error(
                 response.status,
                 preview,
@@ -533,53 +498,31 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
         match content_type.as_deref() {
             Some(content_type) if has_media_type(content_type, EVENT_STREAM_MIME_TYPE) => {
                 let event_stream = sse_stream_from_body(body_stream);
-                // RMCP rejects an SSE reply to `initialized`, so it never releases the session.
-                self.observe_post_session(
-                    mcp_method.as_deref(),
-                    /*request_session*/ None,
-                    session_id.as_deref(),
-                    cleanup_request,
-                );
-                Ok(StreamableHttpPostResponse::Sse(event_stream, session_id))
+                // RMCP rejects an SSE reply to `initialized`, so never release here.
+                Ok(StreamableHttpPostResponse::Sse(
+                    event_stream,
+                    response_session_id,
+                ))
             }
             Some(content_type) if has_media_type(content_type, JSON_MIME_TYPE) => {
-                // A malformed initialize body can still carry a server-issued session.
-                self.observe_post_session(
-                    mcp_method.as_deref(),
-                    /*request_session*/ None,
-                    session_id.as_deref(),
-                    cleanup_request,
-                );
                 let body = collect_body(&mut body_stream, MAX_JSON_RESPONSE_BODY_BYTES).await?;
                 let message: ServerJsonRpcMessage =
                     serde_json::from_slice(&body).map_err(StreamableHttpError::Deserialize)?;
-                self.observe_post_session(
-                    mcp_method.as_deref(),
-                    request_session.as_deref(),
-                    /*response_session*/ None,
-                    /*cleanup_request*/ None,
-                );
-                Ok(StreamableHttpPostResponse::Json(message, session_id))
+                if let Some(session) = initialized_session {
+                    self.initialize_session.released(session);
+                }
+                Ok(StreamableHttpPostResponse::Json(message, response_session_id))
             }
             _ => {
                 let content_type = content_type.unwrap_or_else(|| "missing-content-type".into());
-                let preview = match tokio::time::timeout(
+                let (body, preview_status) = collect_timed_body_prefix(
+                    &mut body_stream,
+                    NON_JSON_RESPONSE_BODY_PREVIEW_BYTES,
                     ERROR_BODY_PREVIEW_TIMEOUT,
-                    collect_body_prefix(&mut body_stream, NON_JSON_RESPONSE_BODY_PREVIEW_BYTES),
                 )
-                .await
-                {
-                    Ok(Ok((body, truncated))) => {
-                        let suffix = if truncated {
-                            "... (body preview truncated)"
-                        } else {
-                            ""
-                        };
-                        format!("{}{suffix}", body_preview(String::from_utf8_lossy(&body)))
-                    }
-                    Ok(Err(error)) => format!("body preview unavailable: {error}"),
-                    Err(_) => "body preview timed out".to_string(),
-                };
+                .await;
+                let preview = preview_status
+                    .render(&body, "body preview", || "body preview truncated".into());
                 // A preview failure must not turn a deterministic protocol error
                 // into a retryable transport failure.
                 Err(StreamableHttpError::UnexpectedContentType(Some(format!(
@@ -997,13 +940,61 @@ fn parse_json_rpc_error(body: &[u8]) -> Option<ServerJsonRpcMessage> {
     }
 }
 
-async fn collect_body_prefix(
+enum BodyPreviewStatus {
+    Complete,
+    Truncated,
+    Unavailable(StreamableHttpError<StreamableHttpClientAdapterError>),
+    TimedOut,
+}
+
+impl BodyPreviewStatus {
+    fn render(
+        self,
+        body: &[u8],
+        description: &str,
+        truncated_notice: impl FnOnce() -> String,
+    ) -> String {
+        let notice = match self {
+            Self::Complete => None,
+            Self::Truncated => Some(truncated_notice()),
+            Self::Unavailable(error) => Some(format!("{description} unavailable: {error}")),
+            Self::TimedOut => Some(format!("{description} timed out")),
+        };
+        let prefix = &body[..body.len().min(NON_JSON_RESPONSE_BODY_PREVIEW_BYTES)];
+        match notice {
+            Some(notice) if prefix.is_empty() => notice,
+            Some(notice) => format!("{}... ({notice})", body_preview(String::from_utf8_lossy(prefix))),
+            None => body_preview(String::from_utf8_lossy(prefix)),
+        }
+    }
+}
+
+async fn collect_timed_body_prefix(
     body_stream: &mut HttpResponseBodyStream,
     limit: usize,
-) -> std::result::Result<(Vec<u8>, bool), StreamableHttpError<StreamableHttpClientAdapterError>> {
+    timeout: Duration,
+) -> (Vec<u8>, BodyPreviewStatus) {
+    // Keep received bytes outside the timed future so an interrupted read
+    // cannot discard the diagnostic prefix. Only EOF makes the body complete.
     let mut body = Vec::new();
+    let status =
+        match tokio::time::timeout(timeout, collect_body_prefix(body_stream, &mut body, limit)).await
+        {
+            Ok(Ok(false)) => BodyPreviewStatus::Complete,
+            Ok(Ok(true)) => BodyPreviewStatus::Truncated,
+            Ok(Err(error)) => BodyPreviewStatus::Unavailable(error),
+            Err(_) => BodyPreviewStatus::TimedOut,
+        };
+    (body, status)
+}
+
+async fn collect_body_prefix(
+    body_stream: &mut HttpResponseBodyStream,
+    body: &mut Vec<u8>,
+    limit: usize,
+) -> std::result::Result<bool, StreamableHttpError<StreamableHttpClientAdapterError>> {
     while let Some(chunk) = body_stream
-        .recv()
+        .recv_bytes()
         .await
         .map_err(StreamableHttpClientAdapterError::from)
         .map_err(StreamableHttpError::Client)?
@@ -1011,18 +1002,18 @@ async fn collect_body_prefix(
         let remaining = limit - body.len();
         body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
         if chunk.len() > remaining {
-            return Ok((body, true));
+            return Ok(true);
         }
     }
-    Ok((body, false))
+    Ok(false)
 }
 
 async fn collect_body(
     body_stream: &mut HttpResponseBodyStream,
     limit: usize,
 ) -> std::result::Result<Vec<u8>, StreamableHttpError<StreamableHttpClientAdapterError>> {
-    let (body, truncated) = collect_body_prefix(body_stream, limit).await?;
-    if truncated {
+    let mut body = Vec::new();
+    if collect_body_prefix(body_stream, &mut body, limit).await? {
         return Err(StreamableHttpError::UnexpectedServerResponse(
             format!("MCP JSON response body exceeded the {limit}-byte limit").into(),
         ));
@@ -1034,8 +1025,8 @@ fn sse_stream_from_body(
     body_stream: HttpResponseBodyStream,
 ) -> BoxStream<'static, std::result::Result<Sse, sse_stream::Error>> {
     SseStream::from_bytes_stream(stream::unfold(body_stream, |mut body_stream| async move {
-        match body_stream.recv().await {
-            Ok(Some(bytes)) => Some((Ok(Bytes::from(bytes)), body_stream)),
+        match body_stream.recv_bytes().await {
+            Ok(Some(bytes)) => Some((Ok(bytes), body_stream)),
             Ok(None) => None,
             Err(error) => Some((Err(io::Error::other(error)), body_stream)),
         }

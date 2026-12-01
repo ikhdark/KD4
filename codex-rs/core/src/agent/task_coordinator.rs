@@ -34,6 +34,7 @@ use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::TurnCompletionAssessment;
 use codex_state::StateRuntime;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
@@ -48,6 +49,7 @@ use tracing::warn;
 use super::task_metrics::MetricsError;
 use super::task_metrics::TASK_FIRST_MEANINGFUL_PROGRESS_DURATION_METRIC;
 use super::task_metrics::TaskMetricRuntime;
+use super::task_metrics::TerminalMetricFacts;
 use super::task_metrics::terminal_metrics_ready;
 
 #[derive(Default)]
@@ -66,14 +68,21 @@ struct TaskMetricIndex {
     runtimes: HashMap<AssignmentId, TaskMetricRuntime>,
     active: HashSet<AssignmentId>,
     live_usage: HashMap<(ThreadId, String), LiveTaskUsage>,
-    pending_abandonment_metrics: HashSet<AssignmentId>,
-    first_progress_attempts: HashSet<AttemptId>,
-    hydrated_receipt_attempts: HashSet<AttemptId>,
+    pending_terminal_metrics: HashMap<AssignmentId, PendingTerminalMetrics>,
+    first_progress_attempts: AttemptDiagnosticWindow,
+    hydrated_receipt_attempts: AttemptDiagnosticWindow,
     configured_capacity: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+struct PendingTerminalMetrics {
+    attempt_id: AttemptId,
+    ready_facts: Option<TerminalMetricFacts>,
 }
 
 struct LiveTaskUsage {
     assignment_id: AssignmentId,
+    attempt_id: AttemptId,
     worker_stopped: bool,
     final_usage_settled: bool,
 }
@@ -98,6 +107,61 @@ impl Drop for TerminalDispatchOwner {
 }
 
 const MAX_DIAGNOSTIC_ATTEMPT_IDENTITIES: usize = 4_096;
+
+/// Keep the newest observed UUIDv7 attempt IDs. A delayed ID at or below the
+/// retired floor is skipped rather than counted again after eviction.
+#[derive(Default)]
+struct AttemptDiagnosticWindow {
+    recent: BTreeSet<AttemptId>,
+    retired_through: Option<AttemptId>,
+}
+
+impl AttemptDiagnosticWindow {
+    fn insert(&mut self, attempt_id: AttemptId) -> bool {
+        if self.retired_through.is_some_and(|floor| attempt_id <= floor)
+            || !self.recent.insert(attempt_id)
+        {
+            return false;
+        }
+        if self.recent.len() > MAX_DIAGNOSTIC_ATTEMPT_IDENTITIES {
+            self.retired_through = self.recent.pop_first();
+        }
+        true
+    }
+}
+
+type AssignmentUpdates = HashMap<AssignmentId, Arc<tokio::sync::Mutex<()>>>;
+type ReconciledTerminalOutcomes = HashMap<(AttemptId, String), i64>;
+
+/// Keeps the exact assignment entry alive across cancellation and queued acquisition.
+struct AssignmentUpdate {
+    assignment_id: AssignmentId,
+    index: Arc<Mutex<AssignmentUpdates>>,
+    lock: Option<Arc<tokio::sync::Mutex<()>>>,
+}
+
+impl AssignmentUpdate {
+    async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.lock.as_ref().expect("assignment update slot is owned").lock().await
+    }
+}
+
+impl Drop for AssignmentUpdate {
+    fn drop(&mut self) {
+        let mut index = self.index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // With no other caller holding or waiting, only this owner and the
+        // index retain the slot. Removal is serialized with slot lookup.
+        let lock = self.lock.take().expect("assignment update slot is owned");
+        if Arc::strong_count(&lock) == 2 {
+            index.remove(&self.assignment_id);
+        }
+        // Drop this owner's reference before unlocking the index, so two
+        // simultaneous drops cannot both leave a counted owner behind.
+        drop(lock);
+    }
+}
 
 struct InitializedTaskStore {
     store: Arc<LocalAgentTaskStore>,
@@ -134,15 +198,15 @@ pub(crate) struct AuthoredReceiptSealed;
 pub(crate) struct AgentTaskCoordinator {
     store: Arc<OnceCell<InitializedTaskStore>>,
     fallback_state_runtime: Arc<OnceCell<Arc<StateRuntime>>>,
-    binding_updates: Arc<tokio::sync::Mutex<()>>,
+    binding_updates: Arc<Mutex<AssignmentUpdates>>,
     bindings: Arc<RwLock<BindingIndex>>,
     metrics: Arc<Mutex<TaskMetricIndex>>,
     suite_budgets: Arc<Mutex<SuiteBudgets>>,
     unavailable_descendants: Arc<RwLock<HashMap<String, String>>>,
-    /// Retained terminal outcomes this process already reconciled. The rows stay
-    /// pending for their delivery owner; another pass would only rewrite the
-    /// same idempotent evidence and bump the task revision.
-    reconciled_terminal_outcomes: Arc<Mutex<HashSet<(AttemptId, String)>>>,
+    /// One owner for retry dispatch and durable reconciliation, not delivery.
+    terminal_recovery: Arc<tokio::sync::Mutex<()>>,
+    /// Settled sequences still visible in the durable pending set.
+    reconciled_terminal_outcomes: Arc<Mutex<ReconciledTerminalOutcomes>>,
     heartbeat_receipts: Arc<Mutex<HeartbeatReceipts>>,
 }
 
@@ -203,6 +267,21 @@ struct TypedActorHeartbeatReceipt {
 }
 
 impl AgentTaskCoordinator {
+    // SQLite owns path/thread uniqueness across assignments. The cache must
+    // still publish mutations and reads of each assignment in their store order.
+    fn assignment_update(&self, assignment_id: AssignmentId) -> AssignmentUpdate {
+        let lock = Arc::clone(self.binding_updates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(assignment_id)
+            .or_default());
+        AssignmentUpdate {
+            assignment_id,
+            index: Arc::clone(&self.binding_updates),
+            lock: Some(lock),
+        }
+    }
+
     pub(crate) fn validation_budget_for_turn(
         &self,
         scope: &(String, String),
@@ -355,12 +434,9 @@ impl AgentTaskCoordinator {
             .metrics
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if metrics.first_progress_attempts.contains(&attempt_id)
-            || metrics.first_progress_attempts.len() >= MAX_DIAGNOSTIC_ATTEMPT_IDENTITIES
-        {
+        if !metrics.first_progress_attempts.insert(attempt_id) {
             return false;
         }
-        metrics.first_progress_attempts.insert(attempt_id);
         drop(metrics);
         session_telemetry.counter(
             "codex.multi_agent.first_meaningful_progress",
@@ -391,12 +467,10 @@ impl AgentTaskCoordinator {
             .metrics
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if metrics.hydrated_receipt_attempts.contains(&attempt_id)
-            || metrics.hydrated_receipt_attempts.len() >= MAX_DIAGNOSTIC_ATTEMPT_IDENTITIES
-        {
+        if !metrics.hydrated_receipt_attempts.insert(attempt_id) {
             return false;
         }
-        metrics.hydrated_receipt_attempts.insert(attempt_id);
+        drop(metrics);
         session_telemetry.counter(
             "codex.multi_agent.root_evidence_hydration",
             1,
@@ -470,7 +544,8 @@ impl AgentTaskCoordinator {
             {
                 continue;
             }
-            let _update = self.binding_updates.lock().await;
+            let update = self.assignment_update(assignment);
+            let _guard = update.lock().await;
             let recovered = initialized
                 .store
                 .recover_unstarted_assignment(assignment, threshold, owner)
@@ -483,14 +558,18 @@ impl AgentTaskCoordinator {
         Ok(())
     }
 
-    async fn reconcile_pending_terminal_outcomes(&self) -> StoreResult<()> {
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "One recovery pass owns terminal retry and reconciliation, independently of live tasks"
+    )]
+    pub(crate) async fn reconcile_pending_terminal_outcomes(&self) -> StoreResult<()> {
         let Some(initialized) = self.store.get() else {
             return Ok(());
         };
+        let _recovery = self.terminal_recovery.lock().await;
         self.retry_terminal_dispatches().await;
-        let Some(through_sequence) = initialized.store.terminal_outcome_high_water().await? else {
-            return Ok(());
-        };
+        let through_sequence = initialized.store.terminal_outcome_high_water().await?.unwrap_or(0);
+        let mut seen = HashSet::new();
         // Retention inserts SQLite-generated positive sequences. Restart from
         // the beginning each pass so rows that remain pending can be retried.
         let mut after_sequence = 0;
@@ -508,19 +587,30 @@ impl AgentTaskCoordinator {
             };
             // Advance independently of decode, reconciliation or delivery.
             after_sequence = *last_sequence;
-            for (_, pending) in page {
-                self.reconcile_terminal_outcome(pending).await;
+            for (sequence, pending) in page {
+                if self.reconcile_terminal_outcome(sequence, pending).await {
+                    seen.insert(sequence);
+                }
             }
         }
+        // Prune acknowledged and superseded rows after a complete pass.
+        self.reconciled_terminal_outcomes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|_, sequence| seen.contains(sequence));
         Ok(())
     }
 
-    async fn reconcile_terminal_outcome(&self, pending: StoreResult<PendingTerminalOutcome>) {
+    async fn reconcile_terminal_outcome(
+        &self,
+        sequence: i64,
+        pending: StoreResult<PendingTerminalOutcome>,
+    ) -> bool {
         let pending = match pending {
             Ok(pending) => pending,
             Err(error) => {
                 tracing::warn!(%error, "invalid terminal record retained; continuing unrelated recovery");
-                return;
+                return false;
             }
         };
         let key = (pending.binding.attempt_id, pending.turn_id.clone());
@@ -528,9 +618,10 @@ impl AgentTaskCoordinator {
             .reconciled_terminal_outcomes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(&key)
+            .get(&key)
+            .is_some_and(|settled| *settled == sequence)
         {
-            return;
+            return true;
         }
         let binding = pending.binding;
         let result: StoreResult<()> = async {
@@ -571,14 +662,12 @@ impl AgentTaskCoordinator {
             }
         };
         if settled {
-            let mut reconciled = self
-                .reconciled_terminal_outcomes
+            self.reconciled_terminal_outcomes
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if reconciled.len() < MAX_DIAGNOSTIC_ATTEMPT_IDENTITIES {
-                reconciled.insert(key);
-            }
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key, sequence);
         }
+        settled
     }
 
     async fn retry_terminal_dispatches(&self) {
@@ -654,7 +743,16 @@ impl AgentTaskCoordinator {
     pub(crate) async fn acknowledge_terminal_outcome(&self, attempt: AttemptId, turn_id: &str) -> StoreResult<()> {
         self.required_store()?
             .acknowledge_terminal_outcome(attempt, turn_id)
-            .await
+            .await?;
+        // If a recovery pass has already read the row, keep its processed
+        // marker until it completes. Delivery never waits for a recovery pass.
+        if let Ok(_recovery) = self.terminal_recovery.try_lock() {
+            self.reconciled_terminal_outcomes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&(attempt, turn_id.to_owned()));
+        }
+        Ok(())
     }
 
     #[expect(
@@ -665,9 +763,9 @@ impl AgentTaskCoordinator {
         &self,
         draft: AgentTaskBindingDraft,
     ) -> StoreResult<AgentTaskBinding> {
-        let _update = self.binding_updates.lock().await;
-        self.get_agent_task_authorization(draft.assignment_id)
-            .await?;
+        self.get_agent_task_authorization(draft.assignment_id).await?;
+        let update = self.assignment_update(draft.assignment_id);
+        let _guard = update.lock().await;
         let binding = self.required_store()?.bind_agent_task(draft).await?;
         self.remember_binding(binding.clone());
         self.set_task_metric_active(binding.assignment_id, binding.attempt_id, true);
@@ -683,7 +781,8 @@ impl AgentTaskCoordinator {
         assignment_id: AssignmentId,
         amendment: AttemptAmendment,
     ) -> StoreResult<Attempt> {
-        let _update = self.binding_updates.lock().await;
+        let update = self.assignment_update(assignment_id);
+        let _guard = update.lock().await;
         let (attempt, binding) = self
             .required_store()?
             .amend_agent_task_with_binding(self.root_actor()?, assignment_id, amendment)
@@ -705,7 +804,8 @@ impl AgentTaskCoordinator {
         &self,
         assignment_id: AssignmentId,
     ) -> StoreResult<bool> {
-        let _update = self.binding_updates.lock().await;
+        let update = self.assignment_update(assignment_id);
+        let _guard = update.lock().await;
         let terminal_attempt = self
             .binding_for_assignment(assignment_id)
             .map(|binding| binding.attempt_id);
@@ -828,6 +928,18 @@ impl AgentTaskCoordinator {
             .collect()
     }
 
+    pub(crate) fn bindings_for_threads(&self, threads: &HashSet<ThreadId>) -> Vec<AgentTaskBinding> {
+        let threads = threads.iter().map(ToString::to_string).collect::<HashSet<_>>();
+        self.bindings
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .by_assignment
+            .values()
+            .filter(|binding| binding.thread_id.as_ref().is_some_and(|id| threads.contains(id)))
+            .cloned()
+            .collect()
+    }
+
     pub(crate) async fn get_agent_task(
         &self,
         assignment_id: AssignmentId,
@@ -945,7 +1057,8 @@ impl AgentTaskCoordinator {
         &self,
         assignment_id: AssignmentId,
     ) -> StoreResult<Option<AgentTaskBinding>> {
-        let _update = self.binding_updates.lock().await;
+        let update = self.assignment_update(assignment_id);
+        let _guard = update.lock().await;
         let binding = self
             .required_store()?
             .get_agent_task_binding(assignment_id)
@@ -979,45 +1092,60 @@ impl AgentTaskCoordinator {
         Ok(())
     }
 
-    pub(crate) fn record_task_usage_for_source(
+    pub(crate) fn record_task_usage_for_turn(
         &self,
-        session_source: &SessionSource,
+        thread_id: ThreadId,
+        turn: &crate::session::turn_context::TurnContext,
         tokens: crate::agent::task_metrics::TokenClassTotals,
         calls: u64,
     ) -> bool {
-        let Some(binding) = self.binding_for_source(session_source) else {
-            return false;
-        };
         let mut metrics = self
             .metrics
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(runtime) = metrics.runtimes.get_mut(&binding.assignment_id) else {
+        let Some(usage) = metrics.live_usage.get(&(thread_id, turn.sub_id.clone())) else {
+            return false;
+        };
+        let (assignment_id, attempt_id) = (usage.assignment_id, usage.attempt_id);
+        // The runtime aggregates successive attempts of this same assignment.
+        // It cannot retire while any captured turn still owns unsettled usage.
+        let Some(runtime) = metrics.runtimes.get_mut(&assignment_id) else {
             return false;
         };
         let result = runtime.record_usage(tokens, calls);
         drop(metrics);
         if let Err(error) = result {
-            warn!(
-                assignment_id = %binding.assignment_id,
-                ?error,
-                "failed to record typed-task token usage"
-            );
+            warn!(%assignment_id, %attempt_id, ?error, "failed to record typed-task token usage");
             return false;
         }
         true
     }
 
-    pub(crate) fn begin_task_usage(&self, thread_id: ThreadId, turn: &crate::session::turn_context::TurnContext) {
-        let Some(binding) = self.binding_for_source(&turn.session_source)
+    /// Non-regular tasks (including standalone compaction) capture accounting
+    /// identity before starting, without changing their tool/terminal authority.
+    pub(crate) fn begin_task_usage(
+        &self,
+        thread_id: ThreadId,
+        turn: &crate::session::turn_context::TurnContext,
+    ) {
+        if let Some(binding) = self.binding_for_source(&turn.session_source)
             .filter(|binding| binding.thread_id.as_deref() == Some(thread_id.to_string().as_str()))
-        else {
-            return;
-        };
+        {
+            self.register_task_usage(thread_id, turn, &binding);
+        }
+    }
+
+    fn register_task_usage(
+        &self,
+        thread_id: ThreadId,
+        turn: &crate::session::turn_context::TurnContext,
+        binding: &AgentTaskBinding,
+    ) {
         self.metrics.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .live_usage.insert((thread_id, turn.sub_id.clone()), LiveTaskUsage {
+            .live_usage.entry((thread_id, turn.sub_id.clone())).or_insert(LiveTaskUsage {
                 assignment_id: binding.assignment_id,
+                attempt_id: binding.attempt_id,
                 worker_stopped: false,
                 final_usage_settled: false,
             });
@@ -1030,7 +1158,7 @@ impl AgentTaskCoordinator {
         worker_stopped: bool,
         session_telemetry: &SessionTelemetry,
     ) {
-        let assignment_id = {
+        let (assignment_id, pending) = {
             let mut metrics = self.metrics.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let key = (thread_id, turn_id.to_owned());
@@ -1047,30 +1175,25 @@ impl AgentTaskCoordinator {
             }
             let assignment_id = usage.assignment_id;
             metrics.live_usage.remove(&key);
-            if !metrics.pending_abandonment_metrics.contains(&assignment_id)
-                || metrics.live_usage.values().any(|usage| usage.assignment_id == assignment_id)
-            {
+            let Some(pending) = metrics.pending_terminal_metrics.get(&assignment_id).copied() else {
+                return;
+            };
+            if metrics.live_usage.values().any(|usage| usage.assignment_id == assignment_id) {
                 return;
             }
-            assignment_id
+            (assignment_id, pending)
         };
-        self.maybe_emit_abandoned_metrics(assignment_id, session_telemetry).await;
-    }
-
-    async fn maybe_emit_abandoned_metrics(
-        &self,
-        assignment_id: AssignmentId,
-        session_telemetry: &SessionTelemetry,
-    ) {
-        if !self.has_task_metric_runtime(assignment_id) {
+        if let Some(facts) = pending.ready_facts {
+            self.emit_terminal_metric_facts(assignment_id, pending.attempt_id, facts, session_telemetry);
             return;
         }
+        // Abandonment can install the fence before a ready snapshot is loaded.
         match self.get_agent_task(assignment_id, Some(0)).await {
-            Ok(task) if task.current_attempt.state == AttemptState::Abandoned => {
+            Ok(task) if task.current_attempt.attempt_id == pending.attempt_id => {
                 self.emit_terminal_metrics_from_snapshot(&task, session_telemetry);
             }
             Ok(_) => {}
-            Err(error) => warn!(%assignment_id, %error, "failed to load abandonment for terminal metrics"),
+            Err(error) => warn!(%assignment_id, %error, "failed to resume deferred terminal task metrics"),
         }
     }
 
@@ -1099,7 +1222,10 @@ impl AgentTaskCoordinator {
         }
         runtime.terminal = true;
         if abandoned && metrics.live_usage.values().any(|usage| usage.assignment_id == assignment_id) {
-            metrics.pending_abandonment_metrics.insert(assignment_id);
+            metrics.pending_terminal_metrics.entry(assignment_id).or_insert(PendingTerminalMetrics {
+                attempt_id,
+                ready_facts: None,
+            });
         }
         if metrics.active.remove(&assignment_id) {
             let errors = transition_metric_runtimes(&mut metrics);
@@ -1146,24 +1272,37 @@ impl AgentTaskCoordinator {
         task: &AgentTask,
         session_telemetry: &SessionTelemetry,
     ) {
-        let assignment_id = task.assignment.assignment_id;
-        if !terminal_metrics_ready(task) {
-            return;
+        if terminal_metrics_ready(task) {
+            self.emit_terminal_metric_facts(
+                task.assignment.assignment_id,
+                task.current_attempt.attempt_id,
+                TerminalMetricFacts::capture(task),
+                session_telemetry,
+            );
         }
+    }
 
+    fn emit_terminal_metric_facts(
+        &self,
+        assignment_id: AssignmentId,
+        attempt_id: AttemptId,
+        facts: TerminalMetricFacts,
+        session_telemetry: &SessionTelemetry,
+    ) {
         let mut metrics = self
             .metrics
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !metrics.runtimes.get(&assignment_id).is_some_and(|runtime| {
-            runtime.attempt_id == task.current_attempt.attempt_id && runtime.terminal
+            runtime.attempt_id == attempt_id && runtime.terminal
         }) {
             return;
         }
-        if task.current_attempt.state == AttemptState::Abandoned
-            && metrics.live_usage.values().any(|usage| usage.assignment_id == assignment_id)
-        {
-            metrics.pending_abandonment_metrics.insert(assignment_id);
+        if metrics.live_usage.values().any(|usage| usage.assignment_id == assignment_id) {
+            metrics.pending_terminal_metrics.insert(assignment_id, PendingTerminalMetrics {
+                attempt_id,
+                ready_facts: Some(facts),
+            });
             return;
         }
         let Some(mut runtime) = metrics.runtimes.remove(&assignment_id) else {
@@ -1174,11 +1313,11 @@ impl AgentTaskCoordinator {
         } else {
             Vec::new()
         };
-        let result = runtime.finish(task);
+        let result = runtime.finish(facts);
         if result.is_err() {
             metrics.runtimes.insert(assignment_id, runtime);
         } else {
-            metrics.pending_abandonment_metrics.remove(&assignment_id);
+            metrics.pending_terminal_metrics.remove(&assignment_id);
         }
         drop(metrics);
         warn_metric_transition_errors(transition_errors);
@@ -1203,69 +1342,103 @@ impl AgentTaskCoordinator {
         thread_id: ThreadId,
         cancellation_token: &CancellationToken,
     ) -> StoreResult<()> {
-        // Root sources cannot have a binding. Avoid an unrelated sibling's
-        // durable binding transaction for this immutable no-op case.
-        if turn.session_source.get_agent_path().is_none() {
+        // Root sources cannot have a binding.
+        let Some(agent_path) = turn.session_source.get_agent_path() else {
             turn.agent_task_binding.get_or_init(|| None);
             return Ok(());
-        }
-        let _update = self.binding_updates.lock().await;
-        if cancellation_token.is_cancelled() {
-            return Ok(()); // The worker reports an interrupted turn.
-        }
+        };
+        let thread_id_text = thread_id.to_string();
+        let current_binding = || self.binding_for_agent_path(&agent_path).filter(|binding| {
+            binding.thread_id.as_deref() == Some(thread_id_text.as_str())
+        });
         let captured = turn.agent_task_binding.get();
-        let binding = match captured {
-            Some(binding) => binding.clone(),
-            None => self
-                .binding_for_source(&turn.session_source)
-                .filter(|binding| binding.thread_id.as_deref() == Some(thread_id.to_string().as_str())),
-        };
-        let Some(binding) = binding else {
-            turn.agent_task_binding.get_or_init(|| None);
-            return Ok(());
-        };
-        let store = self.required_store()?;
-        let authorization = store
-            .get_agent_task_authorization(binding.assignment_id)
-            .await?;
-        if cancellation_token.is_cancelled() {
-            return Ok(());
-        }
-        let active = authorization.current_attempt.attempt_id == binding.attempt_id
-            && authorization.current_attempt.state == AttemptState::Active;
-        let (binding, restored_active_attempt) = if active {
+        let mut candidate = captured.cloned().unwrap_or_else(current_binding);
+        let (store, binding, restored_active_attempt) = loop {
+            if cancellation_token.is_cancelled() {
+                return Ok(()); // The worker reports an interrupted turn.
+            }
+            let Some(mut binding) = candidate else {
+                turn.agent_task_binding.get_or_init(|| None);
+                return Ok(());
+            };
+            let update = self.assignment_update(binding.assignment_id);
+            let _guard = update.lock().await;
+            if cancellation_token.is_cancelled() {
+                return Ok(());
+            }
+            if captured.is_none() {
+                // The uncaptured path can change during acquisition. Resolve it
+                // again without borrowing a replacement's assignment slot.
+                let latest = current_binding();
+                match latest {
+                    Some(latest) if latest.assignment_id == binding.assignment_id => {
+                        binding = latest;
+                    }
+                    changed => {
+                        candidate = changed;
+                        continue;
+                    }
+                }
+            }
+
+            let store = self.required_store()?;
+            let authorization = store.get_agent_task_authorization(binding.assignment_id).await?;
+            if cancellation_token.is_cancelled() {
+                return Ok(());
+            }
+            let active = authorization.current_attempt.attempt_id == binding.attempt_id
+                && authorization.current_attempt.state == AttemptState::Active;
+            let typed_obligations = matches!(authorization.admission_origin, AssignmentAdmissionOrigin::Typed);
+            if !active {
+                // Typed attempts cannot be renewed implicitly. Reject before sampling,
+                // rather than spending a model request whose first tool must be blocked.
+                if !matches!(
+                    authorization.admission_origin,
+                    AssignmentAdmissionOrigin::LegacyMessage { .. }
+                ) {
+                    return Err(StoreError::InvalidAssignment(format!(
+                        "typed assignment {} has no active bound attempt; recover its retained receipt with get_agent_task, or explicitly admit new work before requesting another turn",
+                        binding.assignment_id
+                    )));
+                }
+                if captured.is_some() {
+                    return Err(StoreError::InvalidAssignment(format!(
+                        "plain-message assignment {} no longer owns this turn's admitted attempt",
+                        binding.assignment_id
+                    )));
+                }
+                binding = store.begin_legacy_agent_turn(binding.assignment_id).await?;
+                // Publish the durable successor in this poll, before cancellation
+                // can be observed or metric restoration can await.
+                self.remember_binding(binding.clone());
+                self.advance_task_metric_attempt(binding.assignment_id, binding.attempt_id);
+            }
             turn.agent_task_binding.get_or_init(|| Some(binding.clone()));
-            (binding, true)
-        } else {
-            // Typed attempts cannot be renewed implicitly. Reject before sampling,
-            // rather than spending a model request whose first tool must be blocked.
-            if !matches!(
-                authorization.admission_origin,
-                AssignmentAdmissionOrigin::LegacyMessage { .. }
-            ) {
-                return Err(StoreError::InvalidAssignment(format!(
-                    "typed assignment {} has no active bound attempt; recover its retained receipt with get_agent_task, or explicitly admit new work before requesting another turn",
-                    binding.assignment_id
-                )));
+            if typed_obligations {
+                turn.extension_data
+                    .get_or_init(super::task_capabilities::CapabilityRefusals::default)
+                    .use_typed_obligations();
             }
-            if captured.is_some() {
-                return Err(StoreError::InvalidAssignment(format!(
-                    "plain-message assignment {} no longer owns this turn's admitted attempt",
-                    binding.assignment_id
-                )));
-            }
-            let renewed = store.begin_legacy_agent_turn(binding.assignment_id).await?;
-            // Publish the exact store result to the worker's terminal path in
-            // the same poll, before cancellation can be observed or metrics can await.
-            self.remember_binding(renewed.clone());
-            turn.agent_task_binding.get_or_init(|| Some(renewed.clone()));
-            self.advance_task_metric_attempt(renewed.assignment_id, renewed.attempt_id);
-            (renewed, false)
+            self.register_task_usage(thread_id, turn, &binding);
+            break (store, binding, active);
         };
+
         if !self.has_task_metric_runtime(binding.assignment_id) {
             match store.get_agent_task(binding.assignment_id, Some(0)).await {
-                Ok(task) if task.current_attempt.attempt_id == binding.attempt_id => {
-                    self.activate_task_metric_attempt(&task, restored_active_attempt);
+                Ok(task)
+                    if task.current_attempt.attempt_id == binding.attempt_id
+                        && task.current_attempt.state == AttemptState::Active =>
+                {
+                    // Restore telemetry outside the mutation's I/O section,
+                    // then recheck the exact assignment before publishing it.
+                    let update = self.assignment_update(binding.assignment_id);
+                    let _guard = update.lock().await;
+                    if current_binding().is_some_and(|current|
+                        current.assignment_id == binding.assignment_id
+                            && current.attempt_id == binding.attempt_id)
+                    {
+                        self.activate_task_metric_attempt(&task, restored_active_attempt);
+                    }
                 }
                 Ok(_) => {}
                 Err(error) => warn!(?error, assignment_id = %binding.assignment_id,
@@ -1411,7 +1584,8 @@ impl AgentTaskCoordinator {
         observed: &AgentTaskBinding,
         no_progress_before: DateTime<Utc>,
     ) -> StoreResult<Option<NonproductiveRecovery>> {
-        let _update = self.binding_updates.lock().await;
+        let update = self.assignment_update(observed.assignment_id);
+        let _guard = update.lock().await;
         self.require_root_scope(&observed.root_session_id)?;
         let store = self.required_store()?;
         if !store.get_agent_task_binding(observed.assignment_id).await?.is_some_and(|current| {
@@ -1465,14 +1639,20 @@ impl AgentTaskCoordinator {
         retained_turn_id: Option<&str>,
         mut host_completion: Option<&mut codex_agent_task_store::DeferredHostCompletionWake>,
     ) -> StoreResult<Option<AgentReceipt>> {
-        let _update = self.binding_updates.lock().await;
-        // Retain the complete identity across awaits; a reused path must never select a new child.
-        let Some(binding) = self.binding_for_agent_path(agent_path).filter(|binding| {
-            binding.thread_id.as_deref() == Some(expected_thread_id.to_string().as_str())
+        let expected_thread_id = expected_thread_id.to_string();
+        let current = || self.binding_for_agent_path(agent_path).filter(|binding| {
+            binding.thread_id.as_deref() == Some(expected_thread_id.as_str())
                 && binding.attempt_id == expected_attempt_id
-        }) else {
+        });
+        let Some(binding) = current() else {
             return Ok(None);
         };
+        let update = self.assignment_update(binding.assignment_id);
+        let _guard = update.lock().await;
+        // Neither a replacement path nor a successor attempt inherits this event.
+        if !current().is_some_and(|latest| latest.assignment_id == binding.assignment_id) {
+            return Ok(None);
+        }
         let store = self.required_store()?;
         let mut task = store.get_agent_task(binding.assignment_id, Some(0)).await?;
         if task.current_attempt.attempt_id != binding.attempt_id {
@@ -1738,7 +1918,7 @@ impl AgentTaskCoordinator {
         if runtime.attempt_id != attempt_id {
             runtime.attempt_id = attempt_id;
             runtime.terminal = false;
-            metrics.pending_abandonment_metrics.remove(&assignment_id);
+            metrics.pending_terminal_metrics.remove(&assignment_id);
         }
         if metrics.runtimes.get(&assignment_id).is_some_and(|runtime| !runtime.terminal)
             && metrics.active.insert(assignment_id)

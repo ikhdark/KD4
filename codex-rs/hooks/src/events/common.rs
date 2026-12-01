@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use codex_protocol::protocol::HookCompletedEvent;
 use codex_protocol::protocol::HookEventName;
 use codex_protocol::protocol::HookOutputEntry;
@@ -7,8 +9,9 @@ use codex_protocol::protocol::HookRunSummary;
 use codex_utils_output_truncation::TruncationPolicy;
 use codex_utils_output_truncation::formatted_truncate_text;
 
-use crate::engine::ConfiguredHandler;
+use crate::engine::ClaimedHandler;
 use crate::engine::dispatcher;
+use crate::engine::output_parser::OutputParseError;
 
 /// Hook stdin `cwd` for tool events: the local command's execution cwd when the
 /// tool supplied one, otherwise the host cwd used to launch the hook process.
@@ -61,6 +64,18 @@ pub(crate) fn join_text_chunks(chunks: Vec<String>) -> Option<String> {
     }
 }
 
+pub(crate) fn join_distinct_text_chunks<'a>(
+    chunks: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
+    let mut seen = HashSet::new();
+    let chunks: Vec<_> = chunks
+        .into_iter()
+        .map(str::trim)
+        .filter(|chunk| seen.insert(*chunk))
+        .collect();
+    (!chunks.is_empty()).then(|| chunks.join("\n\n"))
+}
+
 pub(crate) fn trimmed_non_empty(text: &str) -> Option<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -75,13 +90,24 @@ pub(crate) fn exit_error_message(exit_code: Option<i32>, stderr: &str) -> String
         Some(exit_code) => format!("hook exited with code {exit_code}"),
         None => "hook exited without a status code".to_string(),
     };
-    match trimmed_non_empty(stderr) {
-        Some(stderr) => formatted_truncate_text(
-            &format!("{message}: {stderr}"),
-            TruncationPolicy::Tokens(1_024),
-        ),
-        None => message,
+    command_failure_message(&message, stderr)
+}
+
+pub(crate) fn command_failure_message(message: &str, stderr: &str) -> String {
+    let stderr = stderr.trim();
+    if stderr.is_empty() {
+        bounded_error_message(message)
+    } else {
+        bounded_error_message(&format!("{message}: {stderr}"))
     }
+}
+
+pub(crate) fn output_parse_error_message(event_name: &str, error: &OutputParseError) -> String {
+    bounded_error_message(&format!("hook returned invalid {event_name} JSON output: {error}"))
+}
+
+fn bounded_error_message(message: &str) -> String {
+    formatted_truncate_text(message, TruncationPolicy::Tokens(1_024))
 }
 
 pub(crate) fn append_additional_context(
@@ -97,17 +123,17 @@ pub(crate) fn append_additional_context(
 }
 
 pub(crate) fn serialization_failure_hook_events(
-    handlers: Vec<ConfiguredHandler>,
+    handlers: Vec<ClaimedHandler<'_>>,
     turn_id: Option<String>,
     error_message: String,
 ) -> Vec<HookCompletedEvent> {
     handlers
         .into_iter()
         .map(|handler| {
-            let mut run = dispatcher::running_summary(&handler);
+            let mut run = dispatcher::running_summary(handler.handler);
             run.status = HookRunStatus::Failed;
             run.completed_at = Some(run.started_at);
-            run.duration_ms = Some(0);
+            // No handler was started, so its elapsed time was not measured.
             run.entries = vec![HookOutputEntry {
                 kind: HookOutputEntryKind::Error,
                 text: error_message.clone(),
@@ -121,7 +147,7 @@ pub(crate) fn serialization_failure_hook_events(
 }
 
 pub(crate) fn serialization_failure_hook_events_for_tool_use(
-    handlers: Vec<ConfiguredHandler>,
+    handlers: Vec<ClaimedHandler<'_>>,
     turn_id: Option<String>,
     error_message: String,
     tool_use_id: &str,
@@ -156,7 +182,11 @@ pub(crate) fn matcher_pattern_for_event(
     }
 }
 
-/// A validated matcher whose compiled regex shares the handler's lifetime.
+/// Match-all (`*` or empty), whole-name literal alternatives (ASCII letters, digits,
+/// underscores and `|`), or a regex search for other patterns. Keep the two
+/// modes distinct: treating a simple name as an unanchored regex would broaden
+/// existing hook policies.
+/// A compiled regex shares the handler's lifetime.
 #[derive(Debug, Clone)]
 pub(crate) struct HookMatcher {
     pattern: String,

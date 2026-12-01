@@ -234,95 +234,129 @@ impl CodexAppsToolsCacheContext {
         }
     }
 
+    /// Starts one best-effort disk seed for clients without live server metadata.
+    /// Presentation metadata must not delay transport startup.
+    pub(crate) fn start_loading_server_info(&self) {
+        if !self.entry.identity.auth_key.cacheable || self.entry.cached_server_info.load().is_some()
+        {
+            return;
+        }
+
+        self.entry.server_info_seed.call_once(|| {
+            let context = self.clone();
+            drop(tokio::task::spawn_blocking(move || {
+                if context.entry.cached_server_info.load().is_some() {
+                    return;
+                }
+                let Some(server_info) = load_cached_codex_apps_server_info(&context) else {
+                    return;
+                };
+                let publication = lock_unpoisoned(&context.entry.publication);
+                if publication.last_accepted_generation == 0 {
+                    context
+                        .entry
+                        .cached_server_info
+                        .store(Some(Arc::new(server_info)));
+                }
+            }));
+        });
+    }
+
+    pub(crate) fn cached_server_info(&self) -> Option<McpServerInfo> {
+        self.entry.cached_server_info.load().as_deref().cloned()
+    }
+
     /// `session_is_current` is evaluated inside the publication critical
     /// section, after any wait for earlier publications and immediately before
     /// acceptance. A fetch whose MCP session was replaced while it waited
     /// publishes nothing to the shared cache or its disk copy.
     /// Always return the calling transport's own definitions, never the shared
     /// winner: dispatch and output validation require the negotiated catalog.
-    #[expect(
-        clippy::expect_used,
-        reason = "A panicked publication worker may have partially committed a generation; do not return fabricated success"
-    )]
     pub(crate) async fn publish_if_newest_accepted(
         &self,
         ticket: CodexAppsToolsFetchTicket,
-        server_info: &McpServerInfo,
-        tools: Vec<ToolInfo>,
-        session_is_current: impl FnOnce() -> bool + Send + 'static,
-    ) -> Vec<ToolInfo> {
-        let context = self.clone();
-        let server_info = server_info.clone();
-        // Keep acceptance, live publication, and disk ordering in one owned job.
-        // Dropping the request cannot detach persistence from its generation.
-        tokio::task::spawn_blocking(move || {
-            context.publish_if_newest_accepted_blocking(
-                ticket,
-                &server_info,
-                tools,
-                session_is_current,
-            )
-        })
-        .await
-        .expect("Codex Apps cache publication worker failed")
-    }
-
-    fn publish_if_newest_accepted_blocking(
-        &self,
-        ticket: CodexAppsToolsFetchTicket,
-        server_info: &McpServerInfo,
+        server_info: &Arc<McpServerInfo>,
         mut tools: Vec<ToolInfo>,
-        session_is_current: impl FnOnce() -> bool,
+        session_is_current: impl FnOnce() -> bool + Send + 'static,
     ) -> Vec<ToolInfo> {
         let publish_start = Instant::now();
         sort_raw_tools(&mut tools);
-        let mut last_accepted_generation = lock_unpoisoned(&self.entry.last_accepted_generation);
-        if ticket.generation <= *last_accepted_generation {
-            emit_duration(
-                MCP_TOOLS_CACHE_PUBLISH_DURATION_METRIC,
-                publish_start.elapsed(),
-                &[("source", ticket.source.as_str()), ("result", "stale")],
-            );
-            return tools;
-        }
-        if !session_is_current() {
-            emit_duration(
-                MCP_TOOLS_CACHE_PUBLISH_DURATION_METRIC,
-                publish_start.elapsed(),
-                &[
-                    ("source", ticket.source.as_str()),
-                    ("result", "session_changed"),
-                ],
-            );
-            return tools;
-        }
+        let snapshot_tools = tools.clone();
 
-        *last_accepted_generation = ticket.generation;
-        let previous = self.current_snapshot();
-        let content_revision = previous
-            .as_ref()
-            .map_or(0, |snapshot| snapshot.content_revision)
-            + u64::from(
-                previous
-                    .as_ref()
-                    .is_none_or(|snapshot| snapshot.tools != tools),
-            );
-        self.entry
-            .current_snapshot
-            .store(Some(Arc::new(CodexAppsToolsSnapshot {
-                tools: tools.clone(),
+        // There is no suspension point between acceptance and scheduling the
+        // owned writer. Its disk I/O never holds the publication lock.
+        let mut publication = lock_unpoisoned(&self.entry.publication);
+        let mut start_persistence = false;
+        let mut superseded = None;
+        let result = if ticket.generation <= publication.last_accepted_generation {
+            "stale"
+        } else if !session_is_current() {
+            "session_changed"
+        } else {
+            publication.last_accepted_generation = ticket.generation;
+            let previous = self.current_snapshot();
+            let content_revision = previous
+                .as_ref()
+                .map_or(0, |snapshot| snapshot.content_revision)
+                + u64::from(
+                    previous
+                        .as_ref()
+                        .is_none_or(|snapshot| snapshot.tools != tools),
+                );
+            let snapshot = Arc::new(CodexAppsToolsSnapshot {
+                tools: snapshot_tools,
                 published_at: Some(Instant::now()),
                 content_revision,
-            })));
-        persist_codex_apps_cache(self, server_info, &tools);
+            });
+            if self.entry.identity.auth_key.cacheable {
+                self.entry
+                    .cached_server_info
+                    .store(Some(Arc::clone(server_info)));
+                let pending = PendingCodexAppsCachePersistence {
+                    snapshot: Arc::clone(&snapshot),
+                    server_info: Arc::clone(server_info),
+                };
+                superseded = publication.pending_persistence.replace(pending);
+                if !publication.persistence_active {
+                    publication.persistence_active = true;
+                    start_persistence = true;
+                }
+            }
+            self.entry.current_snapshot.store(Some(snapshot));
+            "published"
+        };
+        drop(publication);
+        drop(superseded);
+
+        if start_persistence {
+            let context = self.clone();
+            drop(tokio::task::spawn_blocking(move || context.drain_persistence()));
+        }
         emit_duration(
             MCP_TOOLS_CACHE_PUBLISH_DURATION_METRIC,
             publish_start.elapsed(),
-            &[("source", ticket.source.as_str()), ("result", "published")],
+            &[("source", ticket.source.as_str()), ("result", result)],
         );
         tools
     }
 
+    fn drain_persistence(&self) {
+        let mut publication = lock_unpoisoned(&self.entry.publication);
+        let mut persisted = std::mem::take(&mut publication.persisted);
+        loop {
+            // Only this owner writes. During slow I/O, retain only the latest
+            // accepted snapshot; an in-flight older write finishes before it.
+            let Some(pending) = publication.pending_persistence.take() else {
+                publication.persisted = persisted;
+                publication.persistence_active = false;
+                return;
+            };
+            drop(publication);
+            persist_codex_apps_cache(self, &pending, &mut persisted);
+            drop(pending);
+            publication = lock_unpoisoned(&self.entry.publication);
+        }
+    }
 }
 
 impl CodexAppsToolsCache {
@@ -354,11 +388,7 @@ impl CodexAppsToolsCache {
         if !auth_key.cacheable {
             return None;
         }
-        self.context(codex_home, auth_key)
-            .await
-            .entry
-            .current_snapshot
-            .load_full()
+        self.context(codex_home, auth_key).await.current_snapshot()
     }
 
     #[expect(
@@ -366,19 +396,6 @@ impl CodexAppsToolsCache {
         reason = "A panicked initialization worker cannot provide the shared cache identity required by callers"
     )]
     pub(crate) async fn context(
-        &self,
-        codex_home: PathBuf,
-        auth_key: CodexAppsToolsCacheKey,
-    ) -> CodexAppsToolsCacheContext {
-        let cache = self.clone();
-        // Cold disk seeding and registry acquisition both belong on a worker,
-        // but unrelated warm entries must not wait behind that disk I/O.
-        tokio::task::spawn_blocking(move || cache.context_blocking(codex_home, auth_key))
-            .await
-            .expect("Codex Apps cache initialization worker failed")
-    }
-
-    fn context_blocking(
         &self,
         codex_home: PathBuf,
         auth_key: CodexAppsToolsCacheKey,
@@ -395,8 +412,18 @@ impl CodexAppsToolsCache {
             };
         }
         let entry = lock_unpoisoned(&self.entries).context_entry(identity);
-        entry.seed_with(|| load_cached_codex_apps_tools_for_identity(&entry.identity));
-        CodexAppsToolsCacheContext { entry }
+        if entry.disk_seed.is_completed() {
+            return CodexAppsToolsCacheContext { entry };
+        }
+
+        // Only cold identities wait for the disk seed. The short registry
+        // lookup above never holds its lock across disk I/O or a worker wait.
+        tokio::task::spawn_blocking(move || {
+            entry.seed_with(|| load_cached_codex_apps_tools_for_identity(&entry.identity));
+            CodexAppsToolsCacheContext { entry }
+        })
+        .await
+        .expect("Codex Apps cache initialization worker failed")
     }
 }
 
@@ -423,16 +450,30 @@ pub(crate) struct CodexAppsToolsFetchTicket {
 struct CodexAppsToolsCacheEntry {
     identity: CodexAppsToolsCacheIdentity,
     disk_seed: Once,
+    server_info_seed: Once,
     current_snapshot: ArcSwapOption<CodexAppsToolsSnapshot>,
+    cached_server_info: ArcSwapOption<McpServerInfo>,
     next_fetch_generation: AtomicU64,
-    last_accepted_generation: Mutex<u64>,
-    persisted: Mutex<PersistedCodexAppsCache>,
+    publication: Mutex<CodexAppsCachePublication>,
+}
+
+#[derive(Default)]
+struct CodexAppsCachePublication {
+    last_accepted_generation: u64,
+    pending_persistence: Option<PendingCodexAppsCachePersistence>,
+    persistence_active: bool,
+    persisted: PersistedCodexAppsCache,
+}
+
+struct PendingCodexAppsCachePersistence {
+    snapshot: Arc<CodexAppsToolsSnapshot>,
+    server_info: Arc<McpServerInfo>,
 }
 
 #[derive(Default)]
 struct PersistedCodexAppsCache {
     tools_revision: Option<u64>,
-    server_info: Option<McpServerInfo>,
+    server_info: Option<Arc<McpServerInfo>>,
 }
 
 impl CodexAppsToolsCacheEntry {
@@ -440,10 +481,11 @@ impl CodexAppsToolsCacheEntry {
         Self {
             identity,
             disk_seed: Once::new(),
+            server_info_seed: Once::new(),
             current_snapshot: ArcSwapOption::empty(),
+            cached_server_info: ArcSwapOption::empty(),
             next_fetch_generation: AtomicU64::new(0),
-            last_accepted_generation: Mutex::new(0),
-            persisted: Mutex::new(PersistedCodexAppsCache::default()),
+            publication: Mutex::new(CodexAppsCachePublication::default()),
         }
     }
 
@@ -451,18 +493,20 @@ impl CodexAppsToolsCacheEntry {
         self.disk_seed.call_once(|| {
             // Only same-identity cold callers wait for this read. The registry
             // has already released its lock and the retained Arc prevents pruning.
-            let tools = load();
-            let generation = lock_unpoisoned(&self.last_accepted_generation);
+            let Some(tools) = load() else {
+                return;
+            };
+            let mut publication = lock_unpoisoned(&self.publication);
             // Publication shares this short critical section: an old disk read
             // must never overwrite a live catalog that won while it was loading.
-            if *generation == 0 && self.current_snapshot.load_full().is_none() {
-                self.current_snapshot.store(tools.map(|tools| {
-                    Arc::new(CodexAppsToolsSnapshot {
-                        tools,
-                        published_at: None,
-                        content_revision: 0,
-                    })
-                }));
+            if publication.last_accepted_generation == 0 {
+                let snapshot = CodexAppsToolsSnapshot {
+                    tools,
+                    published_at: None,
+                    content_revision: 0,
+                };
+                publication.persisted.tools_revision = Some(snapshot.content_revision);
+                self.current_snapshot.store(Some(Arc::new(snapshot)));
             }
         });
     }
@@ -489,13 +533,6 @@ impl CodexAppsToolsCacheIdentity {
             .join(cache_dir)
             .join(format!("{identity_hash}.json"))
     }
-}
-
-
-pub(crate) fn load_startup_cached_codex_apps_server_info(
-    cache_context: &CodexAppsToolsCacheContext,
-) -> Option<McpServerInfo> {
-    load_cached_codex_apps_server_info(cache_context)
 }
 
 
@@ -589,15 +626,13 @@ fn write_codex_apps_cache_file(
 
 fn persist_codex_apps_cache(
     cache_context: &CodexAppsToolsCacheContext,
-    server_info: &McpServerInfo,
-    tools: &[ToolInfo],
+    pending: &PendingCodexAppsCachePersistence,
+    persisted: &mut PersistedCodexAppsCache,
 ) {
-    if !cache_context.entry.identity.auth_key.cacheable {
-        return;
-    }
     let cache_write_start = Instant::now();
-    let mut persisted = lock_unpoisoned(&cache_context.entry.persisted);
-    let revision = cache_context.content_revision();
+    let tools = pending.snapshot.tools();
+    let revision = pending.snapshot.content_revision;
+    let server_info = &pending.server_info;
     let tools_result = if persisted.tools_revision == Some(revision) {
         Ok(())
     } else {
@@ -608,13 +643,16 @@ fn persist_codex_apps_cache(
     if let Err(err) = &tools_result {
         tracing::warn!("failed to write Codex Apps tools cache: {err:#}");
     }
-    let server_info_result = if persisted.server_info.as_ref() == Some(server_info) {
+    let server_info_result = if persisted.server_info.as_ref().is_some_and(|previous| {
+        Arc::ptr_eq(previous, server_info) || previous.as_ref() == server_info.as_ref()
+    }) {
         Ok(())
     } else {
-        write_cached_codex_apps_server_info(cache_context, server_info).inspect(|()| {
-            persisted.server_info = Some(server_info.clone());
-        })
+        write_cached_codex_apps_server_info(cache_context, server_info.as_ref())
     };
+    if server_info_result.is_ok() {
+        persisted.server_info = Some(Arc::clone(server_info));
+    }
     if let Err(err) = &server_info_result {
         tracing::warn!("failed to write Codex Apps server info cache: {err:#}");
     }

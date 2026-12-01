@@ -30,6 +30,14 @@ impl WebSocketPongWatchdog {
     pub(crate) fn received_pong(&mut self) {
         self.deadline = None;
     }
+
+    /// Exclude only the time after the watchdog was armed and reads were paused.
+    pub(crate) fn exclude_read_pause(&mut self, paused_at: Instant, now: Instant) {
+        if let Some(deadline) = &mut self.deadline {
+            let sent_at = *deadline - self.timeout;
+            *deadline += now.saturating_duration_since(paused_at.max(sent_at));
+        }
+    }
 }
 
 /// Shared read/write ownership for ordinary, potentially 64 MiB WebSocket

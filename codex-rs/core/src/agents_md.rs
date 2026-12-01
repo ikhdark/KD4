@@ -188,7 +188,7 @@ impl ProjectDocOmissionRecovery {
         let thread_id = self.thread_id.clone();
         let owned_documents = documents.to_vec();
         let publication = tokio::spawn(async move {
-            let artifact = crate::tools::command_output_artifact::create_durable_receipt_artifact(
+            let artifact = crate::tools::command_output_artifact::create_durable_recovery_artifact(
                 home.as_path(),
                 &thread_id,
                 &canonical,

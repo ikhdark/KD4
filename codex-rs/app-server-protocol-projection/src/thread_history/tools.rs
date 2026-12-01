@@ -1,5 +1,6 @@
 //! Project legacy tool events into history items without owning replay orchestration.
 
+use super::LegacyToolFamily;
 use super::ThreadHistoryBuilder;
 use codex_app_server_protocol_types::DynamicToolCallOutputContentItem;
 use codex_app_server_protocol_types::DynamicToolCallStatus;
@@ -14,6 +15,9 @@ use codex_app_server_protocol_types::build_command_execution_end_item;
 use codex_app_server_protocol_types::build_file_change_approval_request_item;
 use codex_app_server_protocol_types::build_file_change_begin_item;
 use codex_app_server_protocol_types::build_file_change_end_item;
+use codex_app_server_protocol_types::command_actions_for_path_uri;
+use codex_app_server_protocol_types::command_display_string_for_path_uri;
+use codex_app_server_protocol_types::CommandExecutionStatus;
 use codex_app_server_protocol_types::web_search_action_from_core;
 use codex_extension_items::image_generation::ImageGenerationItem;
 use codex_protocol::protocol::ApplyPatchApprovalRequestEvent;
@@ -31,6 +35,21 @@ use codex_protocol::protocol::WebSearchBeginEvent;
 use codex_protocol::protocol::WebSearchEndEvent;
 
 impl ThreadHistoryBuilder {
+    fn scoped_item(&self, turn_id: &str, item_id: &str) -> Option<&ThreadItem> {
+        if let Some(turn) = self.current_turn.as_ref().filter(|turn| turn_id.is_empty() || turn.id == turn_id) {
+            return turn.item_indexes.get(item_id).map(|&index| &turn.items[index]);
+        }
+        if turn_id.is_empty() {
+            return None;
+        }
+        let turn = if self.retained_turn_override.as_deref() == Some(turn_id) {
+            self.turns.last()
+        } else {
+            self.turns.iter().find(|turn| turn.id == turn_id)
+        }?;
+        turn.items.iter().find(|item| item.id() == item_id)
+    }
+
     pub(super) fn handle_web_search_begin(&mut self, payload: &WebSearchBeginEvent) {
         if self.current_turn_has_item(&payload.call_id) {
             return;
@@ -53,7 +72,7 @@ impl ThreadHistoryBuilder {
             query: payload.query.clone(),
             action: Some(web_search_action_from_core(payload.action.clone())),
         });
-        self.upsert_legacy_tool_end(item);
+        self.upsert_legacy_tool_end(item, LegacyToolFamily::WebSearch);
     }
 
     pub(super) fn handle_exec_command_begin(&mut self, payload: &ExecCommandBeginEvent) {
@@ -74,6 +93,11 @@ impl ThreadHistoryBuilder {
                 &payload.turn_id,
                 Self::omitted_tool_item(payload.call_id.clone()),
             );
+            return;
+        }
+        if self.scoped_item(&payload.turn_id, &payload.call_id)
+            .is_some_and(|item| command_end_is_noop(item, payload))
+        {
             return;
         }
         let item = build_command_execution_end_item(payload);
@@ -177,6 +201,11 @@ impl ThreadHistoryBuilder {
             DynamicToolCallStatus::Failed
         };
         let duration_ms = i64::try_from(payload.duration.as_millis()).ok();
+        if self.scoped_item(&payload.turn_id, &payload.call_id)
+            .is_some_and(|item| dynamic_end_is_noop(item, payload, &status, duration_ms))
+        {
+            return;
+        }
         let item = ThreadItem::DynamicToolCall {
             id: payload.call_id.clone(),
             namespace: payload.namespace.clone(),
@@ -197,7 +226,7 @@ impl ThreadHistoryBuilder {
 
     pub(super) fn handle_mcp_tool_call_begin(&mut self, payload: &McpToolCallBeginEvent) {
         if self.omit_tool_payloads {
-            self.upsert_item_in_current_turn(Self::omitted_tool_item(payload.call_id.clone()));
+            self.upsert_item_in_current_turn(Self::skeletal_mcp_call(payload.call_id.clone()));
             return;
         }
         let item = ThreadItem::McpToolCall {
@@ -232,7 +261,10 @@ impl ThreadHistoryBuilder {
 
     pub(super) fn handle_mcp_tool_call_end(&mut self, payload: &McpToolCallEndEvent) {
         if self.omit_tool_payloads {
-            self.upsert_legacy_tool_end(Self::omitted_tool_item(payload.call_id.clone()));
+            self.upsert_legacy_tool_end(
+                Self::skeletal_mcp_call(payload.call_id.clone()),
+                LegacyToolFamily::Mcp,
+            );
             return;
         }
         let status = if payload.is_success() {
@@ -285,7 +317,23 @@ impl ThreadHistoryBuilder {
             error,
             duration_ms,
         };
-        self.upsert_legacy_tool_end(item);
+        self.upsert_legacy_tool_end(item, LegacyToolFamily::Mcp);
+    }
+
+    pub(super) fn skeletal_mcp_call(id: String) -> ThreadItem {
+        ThreadItem::McpToolCall {
+            id,
+            server: String::new(),
+            tool: String::new(),
+            status: McpToolCallStatus::InProgress,
+            arguments: serde_json::Value::Null,
+            app_context: None,
+            mcp_app_resource_uri: None,
+            plugin_id: None,
+            result: None,
+            error: None,
+            duration_ms: None,
+        }
     }
 
     pub(super) fn handle_view_image_tool_call(&mut self, payload: &ViewImageToolCallEvent) {
@@ -301,32 +349,31 @@ impl ThreadHistoryBuilder {
         if self.current_turn_has_item(&payload.call_id) {
             return;
         }
-        let item = ThreadItem::ImageGeneration(ImageGenerationItem {
-            id: payload.call_id.clone(),
+        self.upsert_item_in_current_turn(Self::skeletal_image_generation(payload.call_id.clone()));
+    }
+
+    pub(super) fn skeletal_image_generation(id: String) -> ThreadItem {
+        ThreadItem::ImageGeneration(ImageGenerationItem {
+            id,
             status: String::new(),
             revised_prompt: None,
             result: None,
             error: None,
             saved_path: None,
             provider_usage: None,
-        });
-        self.upsert_item_in_current_turn(item);
+        })
     }
 
     pub(super) fn handle_image_generation_end(&mut self, payload: &ImageGenerationEndEvent) {
         if self.omit_tool_payloads {
-            self.upsert_legacy_tool_end(Self::omitted_tool_item(payload.call_id.clone()));
+            self.upsert_legacy_tool_end(
+                Self::skeletal_image_generation(payload.call_id.clone()),
+                LegacyToolFamily::ImageGeneration,
+            );
             return;
         }
-        // Legacy ends cannot express usage. Keep the same turn/call's receipt,
-        // without copying or comparing image bytes or suppressing later updates.
-        let provider_usage = self.current_turn.as_ref().and_then(|turn| {
-            let index = *turn.item_indexes.get(&payload.call_id)?;
-            match &turn.items[index] {
-                ThreadItem::ImageGeneration(item) => item.provider_usage.clone(),
-                _ => None,
-            }
-        });
+        // The legacy event has no receipt. Preserve it only from the resolved
+        // owner, which need not be the active turn even when IDs are reused.
         let item = ThreadItem::ImageGeneration(ImageGenerationItem {
             id: payload.call_id.clone(),
             status: payload.status.clone(),
@@ -334,10 +381,63 @@ impl ThreadHistoryBuilder {
             result: payload.result.clone(),
             error: payload.error.clone(),
             saved_path: payload.saved_path.clone(),
-            provider_usage,
+            provider_usage: None,
         });
-        self.upsert_legacy_tool_end(item);
+        self.upsert_legacy_tool_end(item, LegacyToolFamily::ImageGeneration);
     }
+}
+
+// A paired canonical completion already owns the projected payload. Compare
+// borrowed output in place, keeping both new late results and fields only
+// present on the canonical item. In particular, None and Some("") differ.
+fn command_end_is_noop(item: &ThreadItem, payload: &ExecCommandEndEvent) -> bool {
+    let ThreadItem::CommandExecution {
+        environment, output_metadata, stdout, stderr, command, cwd, process_id,
+        source, status, command_actions, aggregated_output, exit_code, duration_ms, ..
+    } = item else {
+        return false;
+    };
+    let legacy_status = CommandExecutionStatus::from(&payload.status);
+    *status == legacy_status
+        && *exit_code == payload.exit_code
+        && *duration_ms == Some(i64::try_from(payload.duration.as_millis()).unwrap_or(i64::MAX))
+        && *environment == payload.environment
+        && payload.output_metadata.as_ref().is_none_or(|new| output_metadata.as_ref() == Some(new))
+        && *process_id == payload.process_id
+        && *source == payload.source.into()
+        && *cwd == payload.cwd.clone().into()
+        && stdout.as_deref() == Some(payload.stdout.as_str())
+        && stderr.as_deref() == Some(payload.stderr.as_str())
+        && aggregated_output.as_deref() == (!payload.aggregated_output.is_empty()).then_some(payload.aggregated_output.as_str())
+        && *command == command_display_string_for_path_uri(&payload.command, &payload.cwd)
+        && *command_actions == command_actions_for_path_uri(&payload.parsed_cmd, &payload.cwd)
+}
+
+fn dynamic_end_is_noop(
+    item: &ThreadItem,
+    payload: &DynamicToolCallResponseEvent,
+    status: &DynamicToolCallStatus,
+    duration_ms: Option<i64>,
+) -> bool {
+    let ThreadItem::DynamicToolCall {
+        namespace, tool, arguments, status: old_status, content_items, success,
+        error, duration_ms: old_duration_ms, ..
+    } = item else {
+        return false;
+    };
+    use codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem as CoreOutput;
+
+    old_status == status && *success == Some(payload.success) && *old_duration_ms == duration_ms
+        && *error == payload.error && *namespace == payload.namespace && *tool == payload.tool
+        && *arguments == payload.arguments
+        && content_items.as_ref().is_some_and(|old| {
+            old.len() == payload.content_items.len()
+                && old.iter().zip(&payload.content_items).all(|(old, new)| match (old, new) {
+                    (DynamicToolCallOutputContentItem::InputText { text: old }, CoreOutput::InputText { text: new }) => old == new,
+                    (DynamicToolCallOutputContentItem::InputImage { image_url: old }, CoreOutput::InputImage { image_url: new }) => old == new,
+                    _ => false,
+                })
+        })
 }
 
 fn convert_dynamic_tool_content_items(

@@ -57,5 +57,7 @@ proposedExecpolicyAmendment?: ExecPolicyAmendment | null,
 proposedNetworkPolicyAmendments?: Array<NetworkPolicyAmendment> | null,
 /**
  * Ordered list of decisions the client may present for this prompt.
+ * If supplied, it must contain at least one decision. Omission or null
+ * retains legacy defaults; an empty list must never imply approval.
  */
 availableDecisions?: Array<CommandExecutionApprovalDecision> | null};

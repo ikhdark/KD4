@@ -19,6 +19,8 @@ use super::invalid_request;
 use super::warn;
 
 use codex_feedback::MAX_FEEDBACK_EXTRA_ATTACHMENT_ATTEMPTS;
+use codex_feedback::bounded_feedback_tag;
+use futures::FutureExt;
 use futures::StreamExt;
 
 const MAX_FEEDBACK_TREE_THREADS: usize = 8;
@@ -94,26 +96,60 @@ impl FeedbackRequestProcessor {
             .auth_cached()
             .and_then(|auth| auth.get_chatgpt_user_id())
         {
-            tracing::info!(target: "feedback_tags", chatgpt_user_id);
+            tracing::info!(target: "feedback_tags", chatgpt_user_id = bounded_feedback_tag(&chatgpt_user_id));
         }
         if let Some(account_id) = self
             .auth_manager
             .auth_cached()
             .and_then(|auth| auth.get_account_id())
         {
-            tracing::info!(target: "feedback_tags", account_id);
+            tracing::info!(target: "feedback_tags", account_id = bounded_feedback_tag(&account_id));
         }
-        let mut snapshot = self.feedback.snapshot(conversation_id);
+        let mut snapshot = self
+            .feedback
+            .snapshot_with_logs(conversation_id, include_logs);
         let thread_id = snapshot.thread_id.clone();
         let mut seen_attachment_paths = HashSet::new();
         let prepare_logs = async {
-            let (logs_settled, feedback_thread_ids) = if include_logs {
-                // Bounded: the flush is queued behind every pending insert batch, and each
-                // batch can wait out the SQLite busy timeout when the logs database is locked.
-                // When the flush cannot be confirmed, the SQLite rows may lack the newest
-                // entries, so the independent in-memory log buffer is used instead.
+            let Some(conversation_id) = conversation_id.filter(|_| include_logs) else {
+                return (Vec::new(), None);
+            };
+
+            // The query and rollout lookups need the same bounded selection, but only
+            // the query needs to wait for the log writer.
+            let select_threads = async {
+                let (selected, original_len) = match self
+                    .thread_manager
+                    .newest_agent_subtree_thread_ids(conversation_id, MAX_FEEDBACK_TREE_THREADS - 1)
+                    .await
+                {
+                    Ok(selection) => selection,
+                    Err(err) => {
+                        warn!(
+                            "failed to list feedback subtree for thread_id={conversation_id}: {err}"
+                        );
+                        (vec![conversation_id], 1)
+                    }
+                };
+                if original_len > MAX_FEEDBACK_TREE_THREADS {
+                    warn!(
+                        "feedback log upload for thread_id={conversation_id:?} truncated from {original_len} threads to root plus the most recent descendants"
+                    );
+                }
+                selected
+            }
+            .shared();
+
+            let query_logs = async {
+                let state_db_ctx = self.state_db.as_ref()?;
+                let log_db = self.log_db.as_ref();
+                if log_db.is_some_and(LogDbLayer::has_write_failure) {
+                    return None;
+                }
+                // Bound the flush: it is queued behind pending inserts that may each wait
+                // out the SQLite busy timeout. No query can be used if the flush fails.
                 let flush = async {
-                    if let Some(log_db) = self.log_db.as_ref()
+                    if let Some(log_db) = log_db
                         && let Err(err) = log_db
                             .flush_within(codex_state::log_db::REQUEST_FLUSH_TIMEOUT)
                             .await
@@ -123,113 +159,73 @@ impl FeedbackRequestProcessor {
                     }
                     true
                 };
-                let discover = async {
-                    match conversation_id {
-                        Some(conversation_id) => match self
-                            .thread_manager
-                            .list_agent_subtree_thread_ids(conversation_id)
-                            .await
-                        {
-                            Ok(thread_ids) => thread_ids,
-                            Err(err) => {
-                                warn!(
-                                    "failed to list feedback subtree for thread_id={conversation_id}: {err}"
-                                );
-                                vec![conversation_id]
-                            }
-                        },
-                        None => Vec::new(),
-                    }
-                };
-                let (logs_settled, feedback_thread_ids) = tokio::join!(flush, discover);
-                let mut feedback_thread_ids = feedback_thread_ids;
-                let original_len = feedback_thread_ids.len();
-                if let Some(conversation_id) = conversation_id {
-                    feedback_thread_ids =
-                        select_feedback_thread_ids(conversation_id, feedback_thread_ids);
-                    if original_len > MAX_FEEDBACK_TREE_THREADS {
-                        warn!(
-                            "feedback log upload for thread_id={conversation_id:?} truncated from {original_len} threads to root plus the most recent descendants"
-                        );
-                    }
+                let (logs_settled, feedback_thread_ids) = tokio::join!(flush, select_threads.clone());
+                if !logs_settled || log_db.is_some_and(LogDbLayer::has_write_failure) {
+                    return None;
                 }
-                (logs_settled, feedback_thread_ids)
-            } else {
-                (true, Vec::new())
-            };
-            let query_logs = async {
-                let state_db_ctx = self.state_db.clone();
-                if let Some(state_db_ctx) = state_db_ctx.as_ref()
-                    && !feedback_thread_ids.is_empty()
+                let thread_id_texts = feedback_thread_ids
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>();
+                let thread_id_refs = thread_id_texts
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
+                match state_db_ctx
+                    .query_feedback_logs_for_threads(&thread_id_refs)
+                    .await
                 {
-                    let thread_id_texts = feedback_thread_ids
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>();
-                    let thread_id_refs = thread_id_texts
-                        .iter()
-                        .map(String::as_str)
-                        .collect::<Vec<_>>();
-                    match state_db_ctx
-                        .query_feedback_logs_for_threads(&thread_id_refs)
-                        .await
-                    {
-                        Ok(logs) if logs.is_empty() => None,
-                        Ok(logs) => Some(logs),
-                        Err(err) => {
-                            let thread_ids = thread_id_texts.join(", ");
-                            warn!(
-                                "failed to query feedback logs from sqlite for thread_ids=[{thread_ids}]: {err}"
-                            );
-                            None
-                        }
+                    Ok(logs) if logs.is_empty() => None,
+                    Ok(logs) => Some(logs),
+                    Err(err) => {
+                        let thread_ids = thread_id_texts.join(", ");
+                        warn!(
+                            "failed to query feedback logs from sqlite for thread_ids=[{thread_ids}]: {err}"
+                        );
+                        None
                     }
-                } else {
-                    None
                 }
             };
+
+            let attachment_threads = select_threads.clone();
             let prepare_attachments = async {
                 let mut attachment_paths = Vec::new();
-                if include_logs {
-                    let rollout_paths = futures::stream::iter(feedback_thread_ids.iter().copied())
-                        .map(|feedback_thread_id| async move {
-                            (
-                                feedback_thread_id,
-                                self.thread_manager
-                                    .resolve_existing_rollout_path(
-                                        feedback_thread_id,
-                                        /*include_archived*/ true,
-                                    )
-                                    .await,
-                            )
-                        })
-                        .buffered(MAX_FEEDBACK_TREE_THREADS);
-                    futures::pin_mut!(rollout_paths);
-                    while let Some((feedback_thread_id, result)) = rollout_paths.next().await {
-                        let rollout_path = match result {
-                            Ok(Some(path)) => path,
-                            Ok(None) => continue,
-                            Err(err) => {
-                                warn!(
-                                    "failed to resolve rollout path for thread_id={feedback_thread_id}: {err}"
-                                );
-                                continue;
-                            }
-                        };
-                        if seen_attachment_paths.insert(rollout_path.clone()) {
-                            attachment_paths.push(FeedbackAttachmentPath {
-                                path: rollout_path,
-                                hydrate_rollout: true,
-                                attachment_filename_override: None,
-                            });
+                let rollout_paths = futures::stream::iter(attachment_threads.await)
+                    .map(|feedback_thread_id| async move {
+                        (
+                            feedback_thread_id,
+                            self.thread_manager
+                                .resolve_existing_rollout_path(
+                                    feedback_thread_id,
+                                    /*include_archived*/ true,
+                                )
+                                .await,
+                        )
+                    })
+                    .buffered(MAX_FEEDBACK_TREE_THREADS);
+                futures::pin_mut!(rollout_paths);
+                while let Some((feedback_thread_id, result)) = rollout_paths.next().await {
+                    let rollout_path = match result {
+                        Ok(Some(path)) => path,
+                        Ok(None) => continue,
+                        Err(err) => {
+                            warn!(
+                                "failed to resolve rollout path for thread_id={feedback_thread_id}: {err}"
+                            );
+                            continue;
                         }
+                    };
+                    if seen_attachment_paths.insert(rollout_path.clone()) {
+                        attachment_paths.push(FeedbackAttachmentPath {
+                            path: rollout_path,
+                            hydrate_rollout: true,
+                            attachment_filename_override: None,
+                        });
                     }
                 }
                 attachment_paths
             };
-            let (attachment_paths, sqlite_feedback_logs) =
-                tokio::join!(prepare_attachments, query_logs);
-            (attachment_paths, sqlite_feedback_logs, logs_settled)
+            tokio::join!(prepare_attachments, query_logs)
         };
         let prepare_doctor = async {
             if include_logs {
@@ -238,17 +234,15 @@ impl FeedbackRequestProcessor {
                 None
             }
         };
-        let ((mut attachment_paths, sqlite_feedback_logs, logs_settled), doctor_report) =
+        let ((mut attachment_paths, sqlite_feedback_logs), doctor_report) =
             tokio::join!(prepare_logs, prepare_doctor);
 
-        // A successful query can still return old rows after a batch was lost, or when
-        // the bounded flush did not confirm that the newest entries were inserted.
-        // Preserve the independent memory buffer rather than overriding it with incomplete logs.
-        let sqlite_feedback_logs = if !logs_settled
-            || self
-                .log_db
-                .as_ref()
-                .is_some_and(LogDbLayer::has_write_failure)
+        // A failed batch can surface during the query or while doctor is still running.
+        // Preserve the independent memory buffer rather than overriding it with stale rows.
+        let sqlite_feedback_logs = if self
+            .log_db
+            .as_ref()
+            .is_some_and(LogDbLayer::has_write_failure)
         {
             None
         } else {
@@ -318,19 +312,3 @@ impl FeedbackRequestProcessor {
         Ok(FeedbackUploadResponse { thread_id })
     }
 }
-
-fn select_feedback_thread_ids(root: ThreadId, thread_ids: Vec<ThreadId>) -> Vec<ThreadId> {
-    let mut descendants = std::collections::BTreeMap::new();
-    for id in thread_ids.into_iter().filter(|id| *id != root) {
-        // UUIDv7 string order tracks creation time. Retain only the seven newest.
-        descendants.insert(id.to_string(), id);
-        if descendants.len() >= MAX_FEEDBACK_TREE_THREADS {
-            descendants.pop_first();
-        }
-    }
-    std::iter::once(root)
-        .chain(descendants.into_values())
-        .collect()
-}
-
-

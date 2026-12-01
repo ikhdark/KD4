@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs::File;
+use std::io::BufRead;
+use std::io::BufReader;
+use std::io::BufWriter;
 use std::io::ErrorKind;
 use std::io::Read;
 use std::io::Seek;
@@ -18,6 +21,8 @@ const SESSION_INDEX_FILE: &str = "session_index.jsonl";
 const SESSION_INDEX_LOCK_FILE: &str = "session_index.jsonl.lock";
 const UNPUBLISHED_ENTRY_BYTE: u8 = 0;
 const READ_CHUNK_SIZE: usize = 8192;
+const MAX_CACHED_IDS: usize = 2048;
+const MAX_CACHED_NAME_BYTES: usize = 4 * 1024 * 1024;
 const SESSION_INDEX_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -142,34 +147,50 @@ fn remove_thread_name_entries_blocking(
         let path = session_index_path(codex_home);
         // Bytes, not text: an append torn inside a multi-byte character must be retained like
         // any other malformed line instead of failing this and every later removal.
-        let contents = match std::fs::read(&path) {
-            Ok(contents) => contents,
+        let mut reader = match File::open(&path) {
+            Ok(file) => BufReader::new(file),
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
             Err(err) => return Err(err),
         };
-        let mut removed = false;
-        let mut remaining = Vec::with_capacity(contents.len());
-        for line in contents.split_inclusive(|byte| *byte == b'\n') {
-            let should_remove = std::str::from_utf8(line)
-                .ok()
-                .and_then(|line| serde_json::from_str::<SessionIndexEntry>(line.trim()).ok())
-                .is_some_and(|entry| thread_ids.contains(&entry.id));
+        let mut replacement: Option<BufWriter<tempfile::NamedTempFile>> = None;
+        let mut line_start = 0;
+        let mut line = Vec::new();
+        loop {
+            let bytes_read = reader.read_until(b'\n', &mut line)?;
+            if bytes_read == 0 {
+                break;
+            }
+            let line_end = line_start + bytes_read as u64;
+            let should_remove =
+                parse_index_line(&line).is_some_and(|entry| thread_ids.contains(&entry.id));
             if should_remove {
-                removed = true;
-            } else {
-                remaining.extend_from_slice(line);
+                if replacement.is_none() {
+                    // Copy the retained prefix only if the index needs rewriting.
+                    let mut writer =
+                        BufWriter::new(tempfile::NamedTempFile::new_in(codex_home)?);
+                    reader.seek(SeekFrom::Start(0))?;
+                    let copied = std::io::copy(&mut reader.by_ref().take(line_start), &mut writer)?;
+                    if copied != line_start {
+                        return Err(std::io::Error::from(ErrorKind::UnexpectedEof));
+                    }
+                    reader.seek(SeekFrom::Start(line_end))?;
+                    replacement = Some(writer);
+                }
+            } else if let Some(writer) = replacement.as_mut() {
+                writer.write_all(&line)?;
                 if !line.ends_with(b"\n") {
-                    remaining.push(b'\n');
+                    writer.write_all(b"\n")?;
                 }
             }
+            line_start = line_end;
+            line.clear();
         }
-        if !removed {
-            return Ok(());
+        if let Some(writer) = replacement {
+            let temp_file = writer.into_inner().map_err(|error| error.into_error())?;
+            temp_file.as_file().sync_all()?;
+            drop(reader);
+            temp_file.persist(path).map_err(|error| error.error)?;
         }
-        let mut temp_file = tempfile::NamedTempFile::new_in(codex_home)?;
-        temp_file.write_all(&remaining)?;
-        temp_file.as_file().sync_all()?;
-        temp_file.persist(path).map_err(|error| error.error)?;
         Ok(())
     })
 }
@@ -208,13 +229,12 @@ pub async fn find_thread_name_by_id(
 ) -> std::io::Result<Option<String>> {
     let path = session_index_path(codex_home);
     let id = *thread_id;
-    let entry = tokio::task::spawn_blocking(move || match scan_index_from_end_by_id(&path, &id) {
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        result => result,
+    tokio::task::spawn_blocking(move || {
+        let mut names = cached_raw_thread_names(&path, &HashSet::from([id]))?;
+        Ok(names.remove(&id))
     })
     .await
-    .map_err(std::io::Error::other)??;
-    Ok(entry.map(|entry| entry.thread_name))
+    .map_err(std::io::Error::other)?
 }
 
 /// Find the latest thread names for a batch of thread ids.
@@ -227,9 +247,23 @@ pub async fn find_thread_names_by_ids(
     }
     let path = session_index_path(codex_home);
     let thread_ids = thread_ids.clone();
-    tokio::task::spawn_blocking(move || cached_thread_names_by_ids(&path, &thread_ids))
-        .await
-        .map_err(std::io::Error::other)?
+    tokio::task::spawn_blocking(move || {
+        Ok(cached_raw_thread_names(&path, &thread_ids)?
+            .into_iter()
+            .filter_map(|(id, mut name)| {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                if name.len() != trimmed.len() {
+                    name = trimmed.to_owned();
+                }
+                Some((id, name))
+            })
+            .collect())
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 /// Locate a recorded thread rollout and read its session metadata by thread name.
@@ -248,13 +282,24 @@ pub async fn find_thread_meta_by_name_str(
     let requested_name = name.clone();
     // Stream matching ids newest-first instead of stopping at the first name hit: the newest entry
     // may point at a thread whose rollout was never materialized.
-    let scan = tokio::task::spawn_blocking(move || {
-        match stream_thread_ids_from_end_by_name(&path, &name, tx) {
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-            result => result,
-        }
-    });
+    // A size-one channel keeps newest-first lookup lazy. Run its blocking
+    // producer away from Tokio's blocking pool: the consumer may need that
+    // same pool for filesystem discovery before it asks for another ID.
+    static NAME_SCAN_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let scan_slot = NAME_SCAN_SLOTS.acquire().await.map_err(std::io::Error::other)?;
+    let (complete, scan) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("rollout-name-index".to_owned())
+        .spawn(move || {
+            let _scan_slot = scan_slot;
+            let result = match stream_thread_ids_from_end_by_name(&path, &name, tx) {
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+                result => result,
+            };
+            let _ = complete.send(result);
+        })?;
 
+    let mut rollout_lookup = super::list::NameRolloutLookup::default();
     while let Some(thread_id) = rx.recv().await {
         // The index is a compatibility projection, not an alias registry. A committed
         // rename or clear revokes stale entries even when its index append failed.
@@ -271,6 +316,7 @@ pub async fn find_thread_meta_by_name_str(
             codex_home,
             &thread_id.to_string(),
             state_db_ctx,
+            &mut rollout_lookup,
         )
         .await?
         {
@@ -294,13 +340,6 @@ pub async fn find_thread_meta_by_name_str(
 
 fn session_index_path(codex_home: &Path) -> PathBuf {
     codex_home.join(SESSION_INDEX_FILE)
-}
-
-fn scan_index_from_end_by_id(
-    path: &Path,
-    thread_id: &ThreadId,
-) -> std::io::Result<Option<SessionIndexEntry>> {
-    scan_index_from_end(path, |entry| entry.id == *thread_id)
 }
 
 #[derive(Clone, PartialEq)]
@@ -336,70 +375,113 @@ impl IndexVersion {
     }
 }
 
+type ObservedNames = HashMap<ThreadId, Option<String>>;
+
 struct CachedNames {
     version: IndexVersion,
     // Keep the old file identity allocated even after atomic replacement.
     _file: File,
-    names: HashMap<ThreadId, Option<String>>,
+    names: ObservedNames,
+    complete: bool,
 }
 
-fn cached_thread_names_by_ids(
+fn cached_raw_thread_names(
     path: &Path,
     thread_ids: &HashSet<ThreadId>,
 ) -> std::io::Result<HashMap<ThreadId, String>> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, CachedNames>>> = std::sync::OnceLock::new();
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, CachedNames>>> =
+        std::sync::OnceLock::new();
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(HashMap::new()),
         Err(error) => return Err(error),
     };
     let Some(version) = IndexVersion::read(&file) else {
-        return scan_index_from_end_by_ids(path, thread_ids);
+        return scan_index_from_end_by_ids(&mut file, thread_ids, false).map(|(names, _)| names);
     };
     let cache = CACHE.get_or_init(Default::default);
-    let known = {
+    let mut pending = HashSet::new();
+    let mut names = HashMap::new();
+    let original_version = {
         let cached = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        cached.get(path).filter(|entry| entry.version == version).map(|entry| {
-            thread_ids.iter().filter_map(|id| entry.names.get(id).map(|name| (*id, name.clone())))
-                .collect::<HashMap<_, _>>()
-        }).unwrap_or_default()
+        let original = cached.get(path);
+        let matching = original.filter(|entry| entry.version == version);
+        for &id in thread_ids {
+            match matching.and_then(|entry| entry.names.get(&id)) {
+                Some(Some(name)) => {
+                    names.insert(id, name.clone());
+                }
+                Some(None) => {}
+                None if matching.is_some_and(|entry| entry.complete) => {}
+                None => {
+                    pending.insert(id);
+                }
+            }
+        }
+        original.map(|entry| entry.version.clone())
     };
-    let pending = thread_ids.iter().filter(|id| !known.contains_key(*id))
-        .copied().collect::<HashSet<_>>();
-    let mut names = known.into_iter().filter_map(|(id, name)| name.map(|name| (id, name)))
-        .collect::<HashMap<_, _>>();
-    if pending.is_empty() { return Ok(names); }
-    // Known negatives must not force every new page to scan to the beginning.
-    // Scan only newly requested IDs, retaining the reverse reader's blank-name
-    // and malformed-line behavior.
-    // On a cache miss, sample the publication byte before scanning. The
-    // final overwrite can leave both length and a coarse mtime unchanged.
+    if pending.is_empty() {
+        return Ok(names);
+    }
+    // Sample the publication byte before scanning: the final overwrite can
+    // leave both length and a coarse mtime unchanged.
     let cacheable_tail = matches!(has_unpublished_tail(&mut file, version.length), Ok(false));
-    names.extend(scan_index_from_end_by_ids_on_file(&mut file, &pending)?);
-    let named_version = File::open(path).ok().and_then(|file| IndexVersion::read(&file));
-    if cacheable_tail
-        && IndexVersion::read(&file).as_ref() == Some(&version)
-        && named_version.as_ref() == Some(&version)
-        && thread_ids.len() <= 2048
-        && names.values().map(String::len).sum::<usize>() <= 4 * 1024 * 1024
+    let cacheable = cacheable_tail && thread_ids.len() <= MAX_CACHED_IDS;
+    let (found, complete) = scan_index_from_end_by_ids(&mut file, &pending, cacheable)?;
+    names.extend(found);
+    if !cacheable
+        || names.values().map(String::len).sum::<usize>() > MAX_CACHED_NAME_BYTES
+        || IndexVersion::read(&file).as_ref() != Some(&version)
+        || File::open(path)
+            .ok()
+            .and_then(|file| IndexVersion::read(&file))
+            .as_ref()
+            != Some(&version)
     {
-        let mut cached = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cached.len() >= 4 && !cached.contains_key(path)
-            && let Some(oldest) = cached.keys().next().cloned()
-        { cached.remove(&oldest); }
-        // The query result cache is deliberately bounded. Appends, truncation,
-        // replacement or same-length rewrites invalidate positive AND negative
-        // results together; no cross-process append/remove is hidden.
-        let mut observed = cached.remove(path).filter(|entry| entry.version == version)
-            .map(|entry| entry.names).unwrap_or_default();
+        return Ok(names);
+    }
+
+    let mut cached = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(entry) = cached.get(path)
+        && (entry.version == version && entry.complete
+            || entry.version != version && Some(&entry.version) != original_version.as_ref())
+    {
+        // A complete same-version map needs no merge. A different version
+        // installed since this scan started must not be displaced by this fill.
+        return Ok(names);
+    }
+    if cached.len() >= 4
+        && !cached.contains_key(path)
+        && let Some(oldest) = cached.keys().next().cloned()
+    {
+        cached.remove(&oldest);
+    }
+    // Only the same verified file version may reuse positive or negative names.
+    let is_complete = complete.is_some();
+    let observed = complete.unwrap_or_else(|| {
+        let mut observed = cached
+            .remove(path)
+            .filter(|entry| entry.version == version)
+            .map(|entry| entry.names)
+            .unwrap_or_default();
         observed.extend(thread_ids.iter().map(|id| (*id, names.get(id).cloned())));
-        if observed.len() > 2048
-            || observed.values().filter_map(Option::as_ref).map(String::len).sum::<usize>() > 4 * 1024 * 1024
+        if observed.len() > MAX_CACHED_IDS
+            || observed.values().filter_map(Option::as_ref).map(String::len).sum::<usize>()
+                > MAX_CACHED_NAME_BYTES
         {
             observed = thread_ids.iter().map(|id| (*id, names.get(id).cloned())).collect();
         }
-        cached.insert(path.to_path_buf(), CachedNames { version, _file: file, names: observed });
-    }
+        observed
+    });
+    cached.insert(
+        path.to_path_buf(),
+        CachedNames {
+            version,
+            _file: file,
+            names: observed,
+            complete: is_complete,
+        },
+    );
     Ok(names)
 }
 
@@ -414,38 +496,45 @@ fn has_unpublished_tail(file: &mut File, length: u64) -> std::io::Result<bool> {
 }
 
 fn scan_index_from_end_by_ids(
-    path: &Path,
-    thread_ids: &HashSet<ThreadId>,
-) -> std::io::Result<HashMap<ThreadId, String>> {
-    match File::open(path) {
-        Ok(mut file) => scan_index_from_end_by_ids_on_file(&mut file, thread_ids),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(HashMap::new()),
-        Err(error) => Err(error),
-    }
-}
-
-fn scan_index_from_end_by_ids_on_file(
     file: &mut File,
     thread_ids: &HashSet<ThreadId>,
-) -> std::io::Result<HashMap<ThreadId, String>> {
+    cacheable: bool,
+) -> std::io::Result<(HashMap<ThreadId, String>, Option<ObservedNames>)> {
     let mut pending = thread_ids.clone();
     let mut names = HashMap::with_capacity(thread_ids.len());
-    match scan_index_from_end_for_each_file(file, |entry| {
-        let name = entry.thread_name.trim();
-        if pending.remove(&entry.id) {
-            if !name.is_empty() {
-                names.insert(entry.id, name.to_string());
-            }
-            if pending.is_empty() {
-                return Ok(Some(entry.clone()));
-            }
+    // An otherwise exhaustive scan can prove absences for future lookups of
+    // previously unseen IDs without increasing the cache's memory limits.
+    let mut complete = cacheable.then(ObservedNames::new);
+    let mut name_bytes = 0;
+    let exhausted = match scan_index_from_end_for_each_file(file, |entry| {
+        let requested = pending.remove(&entry.id);
+        if requested && pending.is_empty() {
+            names.insert(entry.id, entry.thread_name);
+            return false;
         }
-        Ok(None)
+        if let Some(all) = complete.as_mut()
+            && !all.contains_key(&entry.id)
+        {
+            name_bytes += entry.thread_name.len();
+            if all.len() < MAX_CACHED_IDS && name_bytes <= MAX_CACHED_NAME_BYTES {
+                if requested {
+                    names.insert(entry.id, entry.thread_name.clone());
+                }
+                all.insert(entry.id, Some(entry.thread_name));
+                return true;
+            }
+            complete = None;
+        }
+        if requested {
+            names.insert(entry.id, entry.thread_name);
+        }
+        true
     }) {
-        Ok(_) => Ok(names),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(HashMap::new()),
-        Err(error) => Err(error),
-    }
+        Ok(exhausted) => exhausted,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok((HashMap::new(), None)),
+        Err(error) => return Err(error),
+    };
+    Ok((names, complete.filter(|_| exhausted)))
 }
 
 fn stream_thread_ids_from_end_by_name(
@@ -454,56 +543,26 @@ fn stream_thread_ids_from_end_by_name(
     tx: tokio::sync::mpsc::Sender<ThreadId>,
 ) -> std::io::Result<()> {
     let mut seen = HashSet::new();
-    scan_index_from_end_for_each(path, |entry| {
+    let mut file = File::open(path)?;
+    scan_index_from_end_for_each_file(&mut file, |entry| {
         if tx.is_closed() {
-            return Ok(Some(entry.clone()));
+            return false;
         }
         // The first row seen for an id is its latest name. Ignore older rows for that id so a
         // historical name cannot be treated as the current one after the thread is renamed.
-        if seen.insert(entry.id) && entry.thread_name == name && tx.blocking_send(entry.id).is_err()
-        {
-            return Ok(Some(entry.clone()));
-        }
-        Ok(None)
+        !seen.insert(entry.id) || entry.thread_name != name || tx.blocking_send(entry.id).is_ok()
     })?;
     Ok(())
 }
 
-fn scan_index_from_end<F>(
-    path: &Path,
-    mut predicate: F,
-) -> std::io::Result<Option<SessionIndexEntry>>
-where
-    F: FnMut(&SessionIndexEntry) -> bool,
-{
-    scan_index_from_end_for_each(path, |entry| {
-        if predicate(entry) {
-            return Ok(Some(entry.clone()));
-        }
-        Ok(None)
-    })
-}
-
-fn scan_index_from_end_for_each<F>(
-    path: &Path,
-    visit_entry: F,
-) -> std::io::Result<Option<SessionIndexEntry>>
-where
-    F: FnMut(&SessionIndexEntry) -> std::io::Result<Option<SessionIndexEntry>>,
-{
-    let mut file = File::open(path)?;
-    scan_index_from_end_for_each_file(&mut file, visit_entry)
-}
-
-fn scan_index_from_end_for_each_file<F>(
+/// Return true if the scan reached the start of the file, not if the visitor stopped it.
+fn scan_index_from_end_for_each_file(
     file: &mut File,
-    mut visit_entry: F,
-) -> std::io::Result<Option<SessionIndexEntry>>
-where
-    F: FnMut(&SessionIndexEntry) -> std::io::Result<Option<SessionIndexEntry>>,
-{
+    mut visit_entry: impl FnMut(SessionIndexEntry) -> bool,
+) -> std::io::Result<bool> {
     let mut remaining = file.metadata()?.len();
     let mut line_rev: Vec<u8> = Vec::new();
+    let mut discard_line = false;
     let mut buf = vec![0u8; READ_CHUNK_SIZE];
 
     while remaining > 0 {
@@ -515,50 +574,47 @@ where
 
         for &byte in buf[..read_size].iter().rev() {
             if byte == b'\n' {
-                if let Some(entry) = parse_line_from_rev(&mut line_rev, &mut visit_entry)? {
-                    return Ok(Some(entry));
+                if !discard_line && !visit_reversed_index_line(&mut line_rev, &mut visit_entry) {
+                    return Ok(false);
                 }
-                continue;
+                discard_line = false;
+            } else if !discard_line {
+                if byte < b' ' && !matches!(byte, b'\t'..=b'\r') {
+                    // This includes the raw NUL unpublished-row marker.
+                    line_rev.clear();
+                    discard_line = true;
+                } else if line_rev.is_empty() && byte.is_ascii() {
+                    match byte {
+                        b' ' | b'\t'..=b'\r' => {}
+                        b'}' | b']' => line_rev.push(byte),
+                        // A JSON struct must end with an object or sequence
+                        // delimiter. Don't buffer the prefix of a torn tail.
+                        _ => discard_line = true,
+                    }
+                } else {
+                    line_rev.push(byte);
+                }
             }
-            line_rev.push(byte);
         }
     }
 
-    if let Some(entry) = parse_line_from_rev(&mut line_rev, &mut visit_entry)? {
-        return Ok(Some(entry));
-    }
-
-    Ok(None)
+    Ok(discard_line || visit_reversed_index_line(&mut line_rev, &mut visit_entry))
 }
 
-
-
-
-fn parse_line_from_rev<F>(
+fn visit_reversed_index_line(
     line_rev: &mut Vec<u8>,
-    visit_entry: &mut F,
-) -> std::io::Result<Option<SessionIndexEntry>>
-where
-    F: FnMut(&SessionIndexEntry) -> std::io::Result<Option<SessionIndexEntry>>,
-{
+    visit_entry: &mut impl FnMut(SessionIndexEntry) -> bool,
+) -> bool {
     if line_rev.is_empty() {
-        return Ok(None);
+        return true;
     }
     line_rev.reverse();
-    let line = std::mem::take(line_rev);
-    let Ok(mut line) = String::from_utf8(line) else {
-        return Ok(None);
-    };
-    if line.ends_with('\r') {
-        line.pop();
-    }
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    let Ok(entry) = serde_json::from_str::<SessionIndexEntry>(trimmed) else {
-        return Ok(None);
-    };
-    visit_entry(&entry)
+    let entry = parse_index_line(line_rev);
+    line_rev.clear();
+    entry.is_none_or(visit_entry)
+}
+
+fn parse_index_line(line: &[u8]) -> Option<SessionIndexEntry> {
+    serde_json::from_str(std::str::from_utf8(line).ok()?.trim()).ok()
 }
 

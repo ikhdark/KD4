@@ -112,19 +112,32 @@ async fn main() -> anyhow::Result<()> {
     let db_path = resolve_db_path(&args)?;
     let filter = build_filter(&args)?;
     let runtime = LogReader::open(&db_path).await?;
-    let mut last_id = initial_cursor(&runtime, &filter, args.backfill, args.compact).await?;
+    let mut scanned_through = fetch_max_id(&runtime).await?;
+    if args.backfill != 0 {
+        print_backfill(&runtime, &filter, args.backfill, args.compact, scanned_through).await?;
+    }
 
     let poll_interval = Duration::from_millis(args.poll_ms);
     loop {
-        let rows = fetch_new_rows(&runtime, &filter, last_id).await?;
-        let caught_up = rows.len() < LIVE_BATCH_SIZE;
-        for row in rows {
-            last_id = last_id.max(row.id);
-            println!("{}", format_row(&row, args.compact));
+        let through_id = fetch_max_id(&runtime).await?;
+        if through_id > scanned_through {
+            // Drain all matching pages within this fixed range before advancing
+            // past its nonmatching tail. Logs inserted meanwhile use higher IDs.
+            let mut after_id = scanned_through;
+            loop {
+                let rows = fetch_new_rows(&runtime, &filter, after_id, through_id).await?;
+                let caught_up = rows.len() < LIVE_BATCH_SIZE;
+                for row in rows {
+                    after_id = row.id;
+                    println!("{}", format_row(&row, args.compact));
+                }
+                if caught_up || after_id == through_id {
+                    break;
+                }
+            }
+            scanned_through = through_id;
         }
-        if caught_up {
-            tokio::time::sleep(poll_interval).await;
-        }
+        tokio::time::sleep(poll_interval).await;
     }
 }
 
@@ -198,40 +211,25 @@ fn parse_timestamp(value: &str) -> anyhow::Result<i64> {
     Ok(dt.timestamp())
 }
 
-async fn initial_cursor(
-    runtime: &LogReader,
-    filter: &LogFilter,
-    backfill: usize,
-    compact: bool,
-) -> anyhow::Result<i64> {
-    if backfill == 0 {
-        fetch_max_id(runtime, filter).await
-    } else {
-        print_backfill(runtime, filter, backfill, compact).await
-    }
-}
-
 async fn print_backfill(
     runtime: &LogReader,
     filter: &LogFilter,
     backfill: usize,
     compact: bool,
-) -> anyhow::Result<i64> {
-    let mut rows = fetch_backfill(runtime, filter, backfill).await?;
-    rows.reverse();
-
-    let mut last_id = 0;
-    for row in rows {
-        last_id = last_id.max(row.id);
+    through_id: i64,
+) -> anyhow::Result<()> {
+    let rows = fetch_backfill(runtime, filter, backfill, through_id).await?;
+    for row in rows.into_iter().rev() {
         println!("{}", format_row(&row, compact));
     }
-    Ok(last_id)
+    Ok(())
 }
 
 async fn fetch_backfill(
     runtime: &LogReader,
     filter: &LogFilter,
     backfill: usize,
+    through_id: i64,
 ) -> anyhow::Result<Vec<LogRow>> {
     let query = to_log_query(
         filter,
@@ -240,7 +238,7 @@ async fn fetch_backfill(
         /*descending*/ true,
     );
     runtime
-        .query_logs(&query)
+        .query_logs_through(&query, through_id)
         .await
         .context("failed to fetch backfill logs")
 }
@@ -249,6 +247,7 @@ async fn fetch_new_rows(
     runtime: &LogReader,
     filter: &LogFilter,
     last_id: i64,
+    through_id: i64,
 ) -> anyhow::Result<Vec<LogRow>> {
     let query = to_log_query(
         filter,
@@ -257,17 +256,14 @@ async fn fetch_new_rows(
         /*descending*/ false,
     );
     runtime
-        .query_logs(&query)
+        .query_logs_through(&query, through_id)
         .await
         .context("failed to fetch new logs")
 }
 
-async fn fetch_max_id(runtime: &LogReader, filter: &LogFilter) -> anyhow::Result<i64> {
-    let query = to_log_query(
-        filter, /*limit*/ None, /*after_id*/ None, /*descending*/ false,
-    );
+async fn fetch_max_id(runtime: &LogReader) -> anyhow::Result<i64> {
     runtime
-        .max_log_id(&query)
+        .max_log_id(&LogQuery::default())
         .await
         .context("failed to fetch max log id")
 }

@@ -1,13 +1,13 @@
 //! Independent index/worktree views from Git's NUL-delimited porcelain status.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::historical::ReadCancellation;
 use crate::historical::disabled_filter_config;
 use crate::historical::read_git_command_with;
 use crate::historical::relative_git_path;
+use crate::historical::spawn_git_read;
 use crate::inspection::MAX_INSPECTION_ENTRIES;
 use crate::inspection::bounded_warnings;
 use crate::inspection::private_index_copy;
@@ -58,6 +58,15 @@ pub struct GitStatus {
     pub warnings: String,
 }
 
+impl GitStatus {
+    pub(crate) fn push_warning(&mut self, warning: &str) {
+        if !self.warnings.is_empty() && !self.warnings.ends_with('\n') {
+            self.warnings.push('\n');
+        }
+        self.warnings.push_str(warning);
+    }
+}
+
 /// Capture status without allowing Git to refresh the caller's index. Reuse
 /// the bounded read/process owner and cancel its blocking work on future drop.
 pub async fn inspect_status(
@@ -65,25 +74,34 @@ pub async fn inspect_status(
     paths: Vec<String>,
     max_files: usize,
 ) -> Result<GitStatus, String> {
-    capture_status(cwd, paths, max_files, false, false).await
+    capture_status(cwd, paths, max_files, false).await
 }
 
-pub(crate) async fn inspect_status_with_identity(cwd: PathBuf, paths: Vec<String>, max_files: usize) -> Result<GitStatus, String> {
-    capture_status(cwd, paths, max_files, false, true).await
+pub(crate) async fn inspect_status_with_identity(
+    cwd: PathBuf,
+    paths: Vec<String>,
+    max_files: usize,
+) -> Result<GitStatus, String> {
+    capture_status(cwd, paths, max_files, true).await
 }
 
-/// Display metadata must not run repository filters or refresh the live index
-/// before an otherwise read-only tool executes. Keep metadata's ordinary
-/// untracked/submodule configuration instead of expanding the native tool view.
+/// Display metadata must not run repository filters, probe nested dirty
+/// worktrees, or refresh the live index. Keep metadata's configured
+/// untracked-file mode and use only the existence of a porcelain record.
 pub(crate) async fn has_changes(cwd: PathBuf) -> Result<bool, String> {
-    Ok(capture_status(cwd, Vec::new(), 1, true, false).await?.total_files != 0)
+    spawn_git_read(move |control| {
+        let (_, output, _) = read_status(&cwd, &[], true, control)?;
+        let mut changed = false;
+        visit_status(&output.stdout, |_, _, _| changed = true)?;
+        Ok(changed)
+    })
+    .await
 }
 
 async fn capture_status(
     cwd: PathBuf,
     paths: Vec<String>,
     max_files: usize,
-    metadata_only: bool,
     capture_identity: bool,
 ) -> Result<GitStatus, String> {
     if !(1..=MAX_INSPECTION_ENTRIES).contains(&max_files) || paths.len() > 64 {
@@ -93,51 +111,17 @@ async fn capture_status(
         .iter()
         .map(|path| relative_git_path(path))
         .collect::<Result<Vec<_>, _>>()?;
-    let control = GitCommandControl::new();
-    let _cancellation = ReadCancellation(control.clone());
-    tokio::task::spawn_blocking(move || {
-        let root = repository_root(&cwd, &control)?;
-        let filters = disabled_filter_config(&root, &control)?;
-        let (_directory, index) = private_index_copy(&root, &control)?;
-        let mut args = vec![
-            "--literal-pathspecs",
-            "-c",
-            "core.splitIndex=false",
-            "-c",
-            "core.safecrlf=false",
-            "-c",
-            "diff.renameLimit=1000",
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--ignored=no",
-            "--find-renames=50%",
-        ];
-        if !metadata_only {
-            args.extend(["--untracked-files=all", "--ignore-submodules=dirty"]);
-        }
-        args.push("--");
-        args.extend(paths.iter().map(String::as_str));
-        let output = read_git_command_with(
-            &root,
-            &args,
-            Some(&index),
-            &filters,
-            8 * 1024 * 1024,
-            &control,
-        )?;
-        if !output.status.success() {
-            return Err(format!(
-                "Git status failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
-        let entries = parse_status(&output.stdout)?;
+    spawn_git_read(move |control| {
+        let (root, output, filters_suppressed) = read_status(&cwd, &paths, false, control)?;
         let mut result = GitStatus {
-            status_sha256: if capture_identity { crate::working_tree::hex(Sha256::digest(&output.stdout)) } else { String::new() },
+            status_sha256: if capture_identity {
+                crate::working_tree::hex(Sha256::digest(&output.stdout))
+            } else {
+                String::new()
+            },
             repository_root: root,
             paths,
-            total_files: entries.len(),
+            total_files: 0,
             staged: GitStatusView::default(),
             unstaged: GitStatusView::default(),
             untracked: GitStatusView::default(),
@@ -145,46 +129,99 @@ async fn capture_status(
             coherent_snapshot_verified: false,
             warnings: bounded_warnings(&output.stderr),
         };
-        for entry in entries {
-            let xy = (entry.index_status.as_str(), entry.worktree_status.as_str());
-            if xy == ("?", "?") {
+        if filters_suppressed {
+            result.push_warning("Configured clean/process filter settings were suppressed. For paths using those filters, the worktree column is not filter-normalized and can differ from ordinary Git status (including clean versus modified).");
+        }
+        visit_status(&output.stdout, |xy, path, original_path| {
+            result.total_files += 1;
+            let entry = GitStatusEntry {
+                path: path.to_owned(),
+                original_path: original_path.map(str::to_owned),
+                index_status: (xy[0] as char).to_string(),
+                worktree_status: (xy[1] as char).to_string(),
+            };
+            if xy == *b"??" {
                 result.untracked.push(&entry, max_files);
-            } else if matches!(
-                xy,
-                ("D", "D")
-                    | ("A", "U")
-                    | ("U", "D")
-                    | ("U", "A")
-                    | ("D", "U")
-                    | ("A", "A")
-                    | ("U", "U")
-            ) {
+            } else if matches!(&xy, b"DD" | b"AU" | b"UD" | b"UA" | b"DU" | b"AA" | b"UU") {
                 result.conflicted.push(&entry, max_files);
             } else {
-                if entry.index_status != " " {
+                if xy[0] != b' ' {
                     result.staged.push(&entry, max_files);
                 }
-                if entry.worktree_status != " " {
+                if xy[1] != b' ' {
                     result.unstaged.push(&entry, max_files);
                 }
             }
-        }
+        })?;
         Ok(result)
     })
     .await
-    .map_err(|error| error.to_string())?
 }
 
-fn parse_status(bytes: &[u8]) -> Result<Vec<GitStatusEntry>, String> {
+fn read_status(
+    cwd: &Path,
+    paths: &[String],
+    metadata_only: bool,
+    control: &GitCommandControl,
+) -> Result<(PathBuf, std::process::Output, bool), String> {
+    let root = repository_root(cwd, control)?;
+    let filters = disabled_filter_config(&root, control)?;
+    let (_directory, index) = private_index_copy(&root, control)?;
+    let mut args = vec![
+        "--literal-pathspecs",
+        "-c",
+        "core.splitIndex=false",
+        "-c",
+        "core.safecrlf=false",
+        "-c",
+        "diff.renameLimit=1000",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--ignored=no",
+        // The parent filter configuration does not cover child repositories.
+        // Keep gitlink commit changes but never probe child worktree dirtiness.
+        "--ignore-submodules=dirty",
+    ];
+    if metadata_only {
+        // Rename pairing cannot change whether at least one change exists.
+        args.push("--no-renames");
+    } else {
+        args.extend(["--untracked-files=all", "--find-renames=50%"]);
+    }
+    args.push("--");
+    args.extend(paths.iter().map(String::as_str));
+    #[cfg(windows)]
+    crate::inspection::check_inspection_argv(&args)?;
+    let output = read_git_command_with(
+        &root,
+        &args,
+        Some(&index),
+        &filters,
+        8 * 1024 * 1024,
+        control,
+    )?;
+    if !output.status.success() {
+        return Err(format!(
+            "Git status failed: {}",
+            crate::historical::git_diagnostic(&output.stderr)
+        ));
+    }
+    Ok((root, output, !filters.is_empty()))
+}
+
+fn visit_status(
+    bytes: &[u8],
+    mut visit: impl FnMut([u8; 2], &str, Option<&str>),
+) -> Result<(), String> {
     if bytes.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let text = std::str::from_utf8(bytes).map_err(|_| "Git status requires UTF-8 paths")?;
     let text = text
         .strip_suffix('\0')
         .ok_or("unterminated Git status record")?;
     let mut records = text.split('\0');
-    let mut entries = Vec::new();
     while let Some(record) = records.next() {
         let header = record.as_bytes();
         if header.len() < 4
@@ -200,18 +237,12 @@ fn parse_status(bytes: &[u8]) -> Result<Vec<GitStatusEntry>, String> {
                 records
                     .next()
                     .filter(|path| !path.is_empty())
-                    .ok_or("missing Git status rename/copy source path")?
-                    .to_string(),
+                    .ok_or("missing Git status rename/copy source path")?,
             )
         } else {
             None
         };
-        entries.push(GitStatusEntry {
-            path: record[3..].to_string(),
-            original_path,
-            index_status: (header[0] as char).to_string(),
-            worktree_status: (header[1] as char).to_string(),
-        });
+        visit([header[0], header[1]], &record[3..], original_path);
     }
-    Ok(entries)
+    Ok(())
 }

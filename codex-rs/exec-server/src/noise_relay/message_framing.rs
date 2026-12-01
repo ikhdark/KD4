@@ -1,9 +1,15 @@
+use std::time::Duration;
+
 use codex_exec_server_protocol::JSONRPCMessage;
+use tokio::time::Instant;
 
 use crate::ExecServerError;
 use crate::connection::MAX_JSONRPC_MESSAGE_LEN;
 
 const LENGTH_PREFIX_BYTES: usize = size_of::<u32>();
+const JSONRPC_PROGRESS_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const JSONRPC_PROGRESS_TIMEOUT_REASON: &str =
+    "Noise relay JSON-RPC frame progress timed out";
 pub(crate) const NOISE_RECORD_PLAINTEXT_LEN: usize = 60 * 1024;
 // Retain ordinary working buffers, but release occasional multi-megabyte responses.
 const MAX_RETAINED_BUFFER_CAPACITY: usize = 1024 * 1024;
@@ -25,10 +31,10 @@ fn frame_jsonrpc_message_with_limit(
     // Match stdio/WebSocket response-overflow semantics: a single oversized
     // operation result becomes an ID-bound error, not a shared Noise shutdown.
     // Requests/notifications still fail atomically at the same byte ceiling.
-    let encoded = crate::connection::serialize_jsonrpc_message_with_limit(message, limit)?;
-    let message_len = encoded.len();
-    let mut framed = encoded.into_bytes();
-    framed.splice(..0, (message_len as u32).to_be_bytes());
+    let mut framed =
+        crate::connection::serialize_jsonrpc_message_with_headroom(message, limit, LENGTH_PREFIX_BYTES)?;
+    let message_len = framed.len() - LENGTH_PREFIX_BYTES;
+    framed[..LENGTH_PREFIX_BYTES].copy_from_slice(&(message_len as u32).to_be_bytes());
     Ok(framed)
 }
 
@@ -39,9 +45,21 @@ fn frame_jsonrpc_message_with_limit(
 #[derive(Default)]
 pub(crate) struct JsonRpcMessageDecoder {
     buffered: Vec<u8>,
+    partial_progress_at: Option<Instant>,
 }
 
 impl JsonRpcMessageDecoder {
+    pub(crate) fn progress_deadline(&self) -> Option<Instant> {
+        self.partial_progress_at
+            .map(|at| at + JSONRPC_PROGRESS_TIMEOUT)
+    }
+
+    pub(crate) fn exclude_read_pause(&mut self, paused_at: Instant, now: Instant) {
+        if let Some(at) = &mut self.partial_progress_at {
+            *at += now.saturating_duration_since(paused_at.max(*at));
+        }
+    }
+
     /// Append one decrypted record and return all complete framed messages.
     pub(crate) fn push(
         &mut self,
@@ -100,6 +118,23 @@ impl JsonRpcMessageDecoder {
             return Err(ExecServerError::Protocol(
                 "Noise relay JSON-RPC reassembly buffer exceeds maximum length".to_string(),
             ));
+        }
+        // A complete frame retained by the delivery limit is local work, not
+        // missing peer data. An empty drain must not refresh a partial frame.
+        let partial = !self.buffered.is_empty()
+            && match self.buffered.first_chunk::<LENGTH_PREFIX_BYTES>() {
+                Some(prefix) => {
+                    let len = u32::from_be_bytes(*prefix) as usize;
+                    (1..=MAX_JSONRPC_MESSAGE_LEN).contains(&len)
+                        && self.buffered.len() - LENGTH_PREFIX_BYTES < len
+                }
+                None => true,
+            };
+        if !partial {
+            self.partial_progress_at = None;
+        } else if !plaintext_record.is_empty() || consumed != 0 || self.partial_progress_at.is_none()
+        {
+            self.partial_progress_at = Some(Instant::now());
         }
         Ok(messages)
     }

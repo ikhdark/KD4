@@ -16,6 +16,7 @@ mod windows_input;
 pub const DEFAULT_OUTPUT_BYTES_CAP: usize = 1024 * 1024;
 pub use stdin::MAX_STDIN_CHUNK_BYTES;
 pub use stdin::StdinPayload;
+pub use stdin::StdinSendError;
 pub use stdin::StdinSender;
 pub use stdin::stdin_channel;
 

@@ -491,8 +491,8 @@ pub struct ThreadResumeResponse {
     pub active_permission_profile: Option<ActivePermissionProfile>,
     pub reasoning_effort: Option<ReasoningEffort>,
     /// `thread/turns/list` page returned when requested by `initialTurnsPage`.
-    #[experimental("thread/resume.initialTurnsPage")]
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub initial_turns_page: Option<TurnsPage>,
 }
 
@@ -740,6 +740,8 @@ pub enum ThreadUnsubscribeStatus {
 #[ts(export_to = "v2/")]
 pub struct ThreadIncrementElicitationParams {
     /// Thread on which a connection-owned out-of-band elicitation lease should be acquired.
+    /// A new request acquires a distinct lease. If the result cannot be recovered,
+    /// close the logical connection to release its leases before trying again.
     pub thread_id: String,
     /// Also hold new tool handler admissions until this lease is released.
     #[serde(default)]
@@ -753,7 +755,8 @@ pub struct ThreadIncrementElicitationParams {
 pub struct ThreadIncrementElicitationResponse {
     /// Server-issued token that uniquely identifies this lease within the connection.
     pub lease_id: String,
-    /// Current active out-of-band elicitation lease count after the acquisition.
+    /// Active out-of-band elicitation lease count at acquisition, including the new lease.
+    #[schemars(range(min = 1))]
     pub count: i64,
     /// Whether timeout accounting is paused after acquiring the lease.
     pub paused: bool,
@@ -776,6 +779,7 @@ pub struct ThreadDecrementElicitationParams {
 #[ts(export_to = "v2/")]
 pub struct ThreadDecrementElicitationResponse {
     /// Current active out-of-band elicitation lease count after the idempotent release.
+    #[schemars(range(min = 0))]
     pub count: i64,
     /// Whether timeout accounting remains paused after releasing the lease.
     pub paused: bool,
@@ -831,6 +835,7 @@ pub struct ThreadMetadataGitInfoUpdateParams {
         serialize_with = "crate::protocol::serde_helpers::serialize_double_option",
         deserialize_with = "crate::protocol::serde_helpers::deserialize_double_option"
     )]
+    #[schemars(length(min = 1))]
     #[ts(optional = nullable, type = "string | null")]
     pub sha: Option<Option<String>>,
     /// Omit to leave the stored branch unchanged, set to `null` to clear it,
@@ -841,6 +846,7 @@ pub struct ThreadMetadataGitInfoUpdateParams {
         serialize_with = "crate::protocol::serde_helpers::serialize_double_option",
         deserialize_with = "crate::protocol::serde_helpers::deserialize_double_option"
     )]
+    #[schemars(length(min = 1))]
     #[ts(optional = nullable, type = "string | null")]
     pub branch: Option<Option<String>>,
     /// Omit to leave the stored origin URL unchanged, set to `null` to clear it,
@@ -851,6 +857,7 @@ pub struct ThreadMetadataGitInfoUpdateParams {
         serialize_with = "crate::protocol::serde_helpers::serialize_double_option",
         deserialize_with = "crate::protocol::serde_helpers::deserialize_double_option"
     )]
+    #[schemars(length(min = 1))]
     #[ts(optional = nullable, type = "string | null")]
     pub origin_url: Option<Option<String>>,
 }
@@ -919,7 +926,8 @@ pub struct ThreadBackgroundTerminalsListParams {
     /// Opaque pagination cursor returned by a previous call.
     #[ts(optional = nullable)]
     pub cursor: Option<String>,
-    /// Optional page size.
+    /// Maximum number of rows to return. Omit or pass null to return all remaining rows.
+    /// The server treats zero as one.
     #[ts(optional = nullable)]
     pub limit: Option<u32>,
 }
@@ -973,6 +981,8 @@ pub struct ThreadBackgroundTerminalsTerminateParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadBackgroundTerminalsTerminateResponse {
+    /// True if the server confirmed termination for the tracked process.
+    /// False if no matching process was tracked or termination could not be confirmed.
     pub terminated: bool,
 }
 
@@ -986,6 +996,7 @@ pub struct ThreadRollbackParams {
     ///
     /// This only modifies the thread's history and does not revert local file changes
     /// that have been made by the agent. Clients are responsible for reverting these changes.
+    #[schemars(range(min = 1))]
     pub num_turns: u32,
 }
 
@@ -1033,8 +1044,36 @@ pub enum ThreadActiveFlag {
 #[ts(export_to = "v2/")]
 pub struct ThreadInjectItemsParams {
     pub thread_id: String,
-    /// Raw Responses API items to append to the thread's model-visible history.
+    /// Supported Responses API items to append to the thread's model-visible history.
+    /// Submitting the same items in a new request appends them again. Do not retry
+    /// blindly when the first request may have committed.
+    #[schemars(length(min = 1), with = "Vec<InjectedResponseItem>")]
+    #[ts(as = "Vec<InjectedResponseItem>")]
     pub items: Vec<JsonValue>,
+}
+
+// Give schema clients the typed union without changing the server's indexed
+// invalid-item diagnostics or exporting the additional-tools extension globally.
+#[allow(dead_code)]
+#[derive(JsonSchema, TS)]
+#[serde(untagged)]
+#[ts(export_to = "v2/")]
+enum InjectedResponseItem {
+    ResponseItem(ResponseItem),
+    AdditionalTools(InjectedAdditionalTools),
+}
+
+#[allow(dead_code)]
+#[derive(JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[ts(export_to = "v2/")]
+enum InjectedAdditionalTools {
+    AdditionalTools {
+        #[ts(optional = nullable)]
+        id: Option<codex_protocol::ResponseItemId>,
+        role: String,
+        tools: Vec<JsonValue>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -1045,6 +1084,9 @@ pub struct ThreadInjectItemsResponse {}
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
+/// A thread snapshot scoped to a turn's publication, not a per-request receipt.
+/// For request attribution, use terminal turn timing or recorded sampling
+/// receipts keyed by logical request and physical attempt, when available.
 pub struct ThreadTokenUsageUpdatedNotification {
     pub thread_id: String,
     pub turn_id: String,
@@ -1055,7 +1097,10 @@ pub struct ThreadTokenUsageUpdatedNotification {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadTokenUsage {
+    /// Cumulative known thread consumption, including compaction; not a turn total.
     pub total: TokenUsageBreakdown,
+    /// Latest published provider usage (which may be compaction). This value may
+    /// be repeated across updates or replayed on attach; do not sum it per event.
     pub last: TokenUsageBreakdown,
     /// Local active-context estimate, not observed provider consumption.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1092,25 +1137,41 @@ impl From<ThreadTokenUsage> for CoreTokenUsageInfo {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct TokenUsageBreakdown {
+    /// Absent or null means coverage is unknown, not complete. Partial sums
+    /// (including zero) do not establish total consumption.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub coverage: Option<codex_protocol::protocol::TokenUsageCoverage>,
+    /// Cumulative delta bookkeeping; does not qualify mixed lifetime totals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub interval_coverage: Option<Box<codex_protocol::protocol::TokenUsageIntervalCoverage>>,
+    #[schemars(range(min = 0))]
     #[ts(type = "number")]
     pub total_tokens: i64,
+    #[schemars(range(min = 0))]
     #[ts(type = "number")]
     pub input_tokens: i64,
+    /// Cached subset of input for compatible receipts. Derive uncached input
+    /// only with complete coverage for both classes, no invalid receipts or
+    /// saturation, and a cached count no larger than the input count.
+    #[schemars(range(min = 0))]
     #[ts(type = "number")]
     pub cached_input_tokens: i64,
+    #[schemars(range(min = 0))]
     #[ts(type = "number")]
     pub output_tokens: i64,
+    #[schemars(range(min = 0))]
     #[ts(type = "number")]
     pub reasoning_output_tokens: i64,
 }
 
 impl From<CoreTokenUsage> for TokenUsageBreakdown {
-    fn from(value: CoreTokenUsage) -> Self {
+    fn from(mut value: CoreTokenUsage) -> Self {
+        value.discard_negative_counts();
         Self {
             coverage: value.coverage,
+            interval_coverage: value.interval_coverage,
             total_tokens: value.total_tokens,
             input_tokens: value.input_tokens,
             cached_input_tokens: value.cached_input_tokens,
@@ -1124,6 +1185,7 @@ impl From<TokenUsageBreakdown> for CoreTokenUsage {
     fn from(value: TokenUsageBreakdown) -> Self {
         Self {
             coverage: value.coverage,
+            interval_coverage: value.interval_coverage,
             total_tokens: value.total_tokens,
             input_tokens: value.input_tokens,
             cached_input_tokens: value.cached_input_tokens,
@@ -1145,6 +1207,9 @@ pub struct ThreadStartedNotification {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
+/// Current thread status, not a timing event. Harness phases can overlap;
+/// arrival time does not establish phase boundaries. Use the terminal turn's
+/// timing and its clocked activity intervals for wallclock attribution.
 pub struct ThreadStatusChangedNotification {
     pub thread_id: String,
     pub status: ThreadStatus,

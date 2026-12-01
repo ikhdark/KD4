@@ -1,5 +1,6 @@
 use super::RemoteControlEnableError;
 use super::RemoteControlHandle;
+use super::RemoteControlStartupMode;
 use super::RemoteControlUnavailable;
 use super::enroll::update_persisted_remote_control_enrollment;
 use super::protocol::normalize_remote_control_url;
@@ -13,6 +14,8 @@ use tokio::sync::SemaphorePermit;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RemoteControlDesiredState {
+    // No backend admission until managed requirements allow this startup intent.
+    DeferredStartup(RemoteControlStartupMode),
     // `Unknown` exists only on plain startup before auth and enrollment scope resolve. Persisted
     // `1` is `Enabled { persistence_preference: Some(true) }`; `0`, `NULL`, or no row are
     // `Disabled`. Runtime-only enable is `Enabled { persistence_preference: None }`, so new rows
@@ -26,6 +29,16 @@ pub(super) enum RemoteControlDesiredState {
     },
 }
 impl RemoteControlDesiredState {
+    pub(super) fn from_startup_mode(mode: RemoteControlStartupMode) -> Self {
+        match mode {
+            RemoteControlStartupMode::ResolvePersisted => Self::Unknown,
+            RemoteControlStartupMode::DisabledEphemeral => Self::Disabled,
+            RemoteControlStartupMode::EnabledEphemeral => Self::Enabled {
+                persistence_preference: None,
+            },
+        }
+    }
+
     pub(super) fn is_enabled(self) -> bool {
         matches!(self, Self::Enabled { .. })
     }

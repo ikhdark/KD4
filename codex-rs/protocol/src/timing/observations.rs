@@ -26,12 +26,17 @@ const MAX_SEGMENTS: u32 = 128;
 const LANES: [&str; 4] = ["runtime", "mobile", "lifecycle", "request"];
 
 struct Journal {
-    lanes: [Option<Lane>; 4],
+    lanes: [Option<SynchronousLane>; 4],
+    unavailable_lanes: Vec<&'static str>,
     directory: PathBuf,
     rollover: bool,
 }
 
-// Both writers share the receipt namespace, not a lock or a disk queue.
+const LANE_SUFFIXES: [&str; 4] = ["", "-mobile", "-lifecycle", "-request"];
+const LANE_LIMITS: [usize; 4] = [MAX_BYTES, MAX_BYTES, 64 * 1024, 4 * 1024 * 1024];
+const OVERFLOW_RESERVE: usize = 1024;
+
+// Writers share the receipt namespace, not a lock or a disk queue.
 // File order is tracked independently by each lane's lane_seq.
 fn next_sequence() -> Option<u64> {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -39,6 +44,11 @@ fn next_sequence() -> Option<u64> {
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |seq| seq.checked_add(1))
         .ok()
         .map(|previous| previous + 1)
+}
+
+struct SynchronousLane {
+    lane: Mutex<Lane>,
+    stopped: AtomicBool,
 }
 
 struct Lane {
@@ -49,6 +59,14 @@ struct Lane {
     segment: u32,
     last_id: Option<String>,
     previous_segment_last_id: Option<String>,
+}
+
+struct LaneTarget<'a> {
+    directory: &'a Path,
+    name: &'static str,
+    suffix: &'static str,
+    limit: usize,
+    rollover: bool,
 }
 
 struct JournalSelection {
@@ -108,26 +126,36 @@ fn journal_directory() -> Option<&'static Path> {
     Some(directory)
 }
 
-fn journal() -> Option<&'static Mutex<Journal>> {
+fn journal() -> Option<&'static Journal> {
     let directory = journal_directory()?;
-    static JOURNAL: OnceLock<Option<Mutex<Journal>>> = OnceLock::new();
+    static JOURNAL: OnceLock<Option<Journal>> = OnceLock::new();
     JOURNAL
         .get_or_init(|| {
             if !directory.is_dir() {
                 return None;
             }
             let directory = directory.to_path_buf();
+            let ordinary = Lane::open(&directory, LANE_SUFFIXES[0])?;
             let lanes = [
-                Some(Lane::open(&directory, "")?),
-                Lane::open(&directory, "-mobile"),
-                Lane::open(&directory, "-lifecycle"),
-                Lane::open(&directory, "-request"),
+                Some(ordinary),
+                Lane::open(&directory, LANE_SUFFIXES[1]),
+                Lane::open(&directory, LANE_SUFFIXES[2]),
+                Lane::open(&directory, LANE_SUFFIXES[3]),
             ];
-            Some(Mutex::new(Journal {
-                lanes,
+            let unavailable_lanes = LANES
+                .into_iter()
+                .zip(&lanes)
+                .filter_map(|(name, lane)| lane.is_none().then_some(name))
+                .collect();
+            Some(Journal {
+                lanes: lanes.map(|lane| lane.map(|lane| SynchronousLane {
+                    lane: Mutex::new(lane),
+                    stopped: AtomicBool::new(false),
+                })),
+                unavailable_lanes,
                 directory,
                 rollover: rollover_enabled(),
-            }))
+            })
         })
         .as_ref()
 }
@@ -142,13 +170,13 @@ pub fn startup_status() -> (bool, Option<PathBuf>, Vec<&'static str>) {
     let requested = selection().requested;
     let directory = selection().directory.as_ref().filter(|path| path.is_absolute()).cloned();
     let lanes = journal()
-        .and_then(|journal| journal.lock().ok())
         .map(|journal| {
             LANES
                 .into_iter()
                 .zip(&journal.lanes)
                 .filter_map(|(name, lane)| {
-                    lane.as_ref().filter(|lane| !lane.stopped).map(|_| name)
+                    let lane = lane.as_ref()?;
+                    (!lane.stopped.load(Ordering::Acquire)).then_some(name)
                 })
                 .collect()
         })
@@ -159,12 +187,14 @@ pub fn startup_status() -> (bool, Option<PathBuf>, Vec<&'static str>) {
 #[derive(Clone, Debug)]
 pub struct Receipt {
     pub id: String,
+    /// Owning-boundary occurrence, independent of file/admission order.
     pub at_ns: u64,
+    ordered_at_ns: u64,
 }
 
-/// Call only at an owning boundary. `data` must contain identities, counts and
+/// Call only at an owning boundary. data must contain identities, counts and
 /// outcomes, never commands, environment values, message bodies or credentials.
-/// Serialization, overflow and write failures return no receipt. No retry runs.
+/// A receipt confirms append, not a filesystem flush. No retry runs.
 pub fn record(
     kind: &str,
     thread: &str,
@@ -172,9 +202,24 @@ pub fn record(
     operation: &str,
     data: Value,
 ) -> Option<Receipt> {
+    if !selection().requested {
+        return None;
+    }
+    record_at(occurrence_now()?, kind, thread, turn, operation, data)
+}
+
+/// Append a receipt using an owning-boundary timestamp captured in this
+/// process's monotonic clock domain, e.g. before handing off to a writer.
+/// The same content and append-confirmation contract as [record] applies.
+pub fn record_at(
+    at_ns: u64,
+    kind: &str,
+    thread: &str,
+    turn: &str,
+    operation: &str,
+    data: Value,
+) -> Option<Receipt> {
     let journal = journal()?;
-    let mut journal = journal.lock().ok()?;
-    let journal = &mut *journal;
     // Frame detail must not exhaust the budget for request disposition or
     // socket lifecycle. Keep the retirement reserve independent of both.
     let requested_lane = if kind == "mobile_connection_retired" {
@@ -188,49 +233,182 @@ pub fn record(
     };
     // A secondary file failure must not disable ordinary observations. Fall
     // back to the original shared budget and explicitly report lost isolation.
-    let lane_index = if journal.lanes[requested_lane].is_some() { requested_lane } else { 0 };
-    let lane_name = LANES[lane_index];
-    let limit = match lane_index {
-        2 => 64 * 1024,
-        3 => 4 * 1024 * 1024,
-        _ => MAX_BYTES,
-    };
-    let unavailable_lanes: Vec<_> = LANES.into_iter()
-        .enumerate().filter_map(|(index, name)| journal.lanes[index].is_none().then_some(name)).collect();
-    if journal.lanes[lane_index].as_ref()?.stopped {
+    let index = if journal.lanes[requested_lane].is_some() { requested_lane } else { 0 };
+    let lane_handle = journal.lanes[index].as_ref()?;
+    if lane_handle.stopped.load(Ordering::Acquire) {
+        return None;
+    }
+    let facts = EventFacts::new(kind, [thread, turn, operation], &data, &journal.unavailable_lanes);
+    let row = PreparedRow::new(&facts)?;
+    let mut lane = lane_handle.lane.lock().ok()?;
+    if lane.stopped {
         return None;
     }
     let sequence = next_sequence()?;
-    let rollover = journal.rollover;
-    let directory = &journal.directory;
-    let lane = journal.lanes[lane_index].as_mut()?;
-    let lane_sequence = lane.sequence.checked_add(1)?;
-    let at_ns = u64::try_from(super::process_monotonic_ns()).ok()?;
-    let id = format!("{}:{sequence}", super::process_clock_domain_id());
-    let mut row = json!({"version":1, "pid":std::process::id(),
-        "clock_id":super::process_clock_domain_id(), "seq":sequence, "id":id,
-        "journal_lane":lane_name, "lane_seq":lane_sequence,
-        "at_ns":at_ns, "kind":kind, "thread_id":thread, "turn_id":turn,
-        "operation_id":operation, "data":data});
-    if !unavailable_lanes.is_empty() {
-        row["unavailable_journal_lanes"] = json!(unavailable_lanes);
+    let receipt = make_receipt(sequence, at_ns, occurrence_now()?)?;
+    let target = LaneTarget {
+        directory: &journal.directory,
+        name: LANES[index],
+        suffix: LANE_SUFFIXES[index],
+        limit: LANE_LIMITS[index],
+        rollover: journal.rollover,
+    };
+    let written = lane.write(row, sequence, &receipt, &target, &journal.unavailable_lanes);
+    if lane.stopped {
+        lane_handle.stopped.store(true, Ordering::Release);
     }
-    let receipt = Receipt { id, at_ns };
-    lane.write(
-        row,
-        &receipt,
-        directory,
-        ["", "-mobile", "-lifecycle", "-request"][lane_index],
-        limit,
-        rollover,
-    )?;
-    Some(receipt)
+    written.map(|()| receipt)
 }
 
 fn rollover_enabled() -> bool {
-    // The capture itself still requires explicit authorization and a destination.
     // An explicit non-"1" value preserves the original one-segment budget.
     std::env::var_os("CODEX_RUNTIME_OBSERVATIONS_ROLLOVER").is_none_or(|value| value == "1")
+}
+
+fn occurrence_now() -> Option<u64> {
+    u64::try_from(super::process_monotonic_ns()).ok()
+}
+
+#[derive(Serialize)]
+struct EventFacts<'a> {
+    kind: &'a str,
+    thread_id: &'a str,
+    turn_id: &'a str,
+    operation_id: &'a str,
+    data: &'a Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unavailable_journal_lanes: Option<&'a [&'static str]>,
+}
+
+impl<'a> EventFacts<'a> {
+    fn new(
+        kind: &'a str,
+        [thread_id, turn_id, operation_id]: [&'a str; 3],
+        data: &'a Value,
+        unavailable_journal_lanes: &'a [&'static str],
+    ) -> Self {
+        Self {
+            kind,
+            thread_id,
+            turn_id,
+            operation_id,
+            data,
+            unavailable_journal_lanes: (!unavailable_journal_lanes.is_empty())
+                .then_some(unavailable_journal_lanes),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct RowOrder<'a> {
+    version: u8,
+    pid: u32,
+    clock_id: &'static str,
+    id: &'a str,
+    seq: u64,
+    journal_lane: &'static str,
+    lane_seq: u64,
+    // Keep the v1 file-order clock nondecreasing even when concurrent owning
+    // boundaries reach serialization or admission out of occurrence order.
+    at_ns: u64,
+    occurred_at_ns: u64,
+    #[serde(flatten)]
+    segment: Option<Segment<'a>>,
+}
+
+#[derive(Serialize)]
+struct Segment<'a> {
+    journal_segment: u32,
+    previous_segment_last_id: Option<&'a str>,
+}
+
+// Exact JSON encoding, bounded before the serializer can grow the buffer or
+// traverse additional data. The same limit also applies to the assembled row.
+#[derive(Default)]
+struct RowBuffer {
+    bytes: Vec<u8>,
+    too_large: bool,
+}
+
+impl Write for RowBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let needed = self.bytes.len().saturating_add(bytes.len());
+        if needed > MAX_ROW_BYTES {
+            self.too_large = true;
+            return Err(std::io::Error::other("observation row exceeds byte limit"));
+        }
+        if needed > self.bytes.capacity() {
+            let target = needed.max(self.bytes.capacity().saturating_mul(2)).min(MAX_ROW_BYTES);
+            self.bytes.reserve_exact(target - self.bytes.len());
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct PreparedRow {
+    buffer: RowBuffer,
+    prefix_len: Option<usize>,
+}
+
+impl PreparedRow {
+    fn new(facts: &EventFacts<'_>) -> Option<Self> {
+        let mut buffer = RowBuffer::default();
+        let prefix_len = match serde_json::to_writer(&mut buffer, facts) {
+            Ok(()) => {
+                // Remove the closing brace so bounded order fields can be
+                // appended as siblings without reencoding the payload.
+                buffer.bytes.pop()?;
+                buffer.bytes.push(b',');
+                Some(buffer.bytes.len())
+            }
+            Err(_) if buffer.too_large => {
+                buffer = RowBuffer::default();
+                None
+            }
+            Err(_) => return None,
+        };
+        Some(Self { buffer, prefix_len })
+    }
+
+    fn finish(
+        &mut self,
+        lane: &Lane,
+        target: &LaneTarget<'_>,
+        sequence: u64,
+        receipt: &Receipt,
+    ) -> Option<()> {
+        let Some(prefix_len) = self.prefix_len else {
+            self.buffer.too_large = true;
+            return Some(());
+        };
+        self.buffer.bytes.truncate(prefix_len);
+        self.buffer.too_large = false;
+        let order = RowOrder {
+            version: 1,
+            pid: std::process::id(),
+            clock_id: super::process_clock_domain_id(),
+            id: &receipt.id,
+            seq: sequence,
+            journal_lane: target.name,
+            lane_seq: lane.sequence.checked_add(1)?,
+            at_ns: receipt.ordered_at_ns,
+            occurred_at_ns: receipt.at_ns,
+            segment: target.rollover.then_some(Segment {
+                journal_segment: lane.segment,
+                previous_segment_last_id: lane.previous_segment_last_id.as_deref(),
+            }),
+        };
+        let fields = serde_json::to_vec(&order).ok()?;
+        if self.buffer.write_all(&fields[1..]).is_err() && !self.buffer.too_large {
+            return None;
+        }
+        Some(())
+    }
 }
 
 impl Lane {
@@ -258,31 +436,21 @@ impl Lane {
 
     fn write(
         &mut self,
-        mut row: Value,
+        mut row: PreparedRow,
+        sequence: u64,
         receipt: &Receipt,
-        directory: &Path,
-        suffix: &str,
-        limit: usize,
-        rollover: bool,
+        target: &LaneTarget<'_>,
+        unavailable_lanes: &[&'static str],
     ) -> Option<()> {
-        if rollover {
-            row["journal_segment"] = json!(self.segment);
-            row["previous_segment_last_id"] = json!(self.previous_segment_last_id);
-        }
-        // The terminal handoff marker is final and can use the overflow reserve.
-        let reserve = if suffix == TERMINAL_SUFFIX && row["kind"] == "capture_overflow" {
-            1 // newline
-        } else {
-            1024
-        };
-        let mut bytes = serde_json::to_vec(&row).ok()?;
+        row.finish(self, target, sequence, receipt)?;
         let mut rollover_failed = false;
-        if rollover && bytes.len() <= MAX_ROW_BYTES && self.bytes + bytes.len() + reserve > limit
+        if target.rollover && !row.buffer.too_large
+            && !self.fits(row.buffer.bytes.len(), OVERFLOW_RESERVE, target.limit)
             && self.segment + 1 < MAX_SEGMENTS
         {
-            let path = directory.join(format!(
-                "runtime-{}-{}{suffix}-part{:06}.jsonl",
-                std::process::id(), super::process_clock_domain_id(), self.segment + 1
+            let path = target.directory.join(format!(
+                "runtime-{}-{}{}-part{:06}.jsonl",
+                std::process::id(), super::process_clock_domain_id(), target.suffix, self.segment + 1
             ));
             if let Ok(file) = OpenOptions::new().write(true).create_new(true).open(path) {
                 self.file = file;
@@ -290,35 +458,45 @@ impl Lane {
                 self.bytes = 0;
                 self.sequence = 0;
                 self.previous_segment_last_id = self.last_id.clone();
-                row["lane_seq"] = json!(1);
-                row["journal_segment"] = json!(self.segment);
-                row["previous_segment_last_id"] = json!(self.previous_segment_last_id);
-                bytes = serde_json::to_vec(&row).ok()?;
+                row.finish(self, target, sequence, receipt)?;
             } else {
                 rollover_failed = true;
             }
         }
-        if bytes.len() > MAX_ROW_BYTES || self.bytes + bytes.len() + reserve > limit {
-            let reason = if bytes.len() > MAX_ROW_BYTES { "row_too_large" }
+        let len = row.buffer.bytes.len();
+        if row.buffer.too_large || !self.fits(len, OVERFLOW_RESERVE, target.limit) {
+            let reason = if row.buffer.too_large { "row_too_large" }
                 else if rollover_failed { "rollover_create_failed" }
-                else if rollover { "segment_limit" }
+                else if target.rollover { "segment_limit" }
                 else { "byte_limit" };
-            if suffix == RUNTIME_ASYNC_SUFFIX {
+            if target.suffix == RUNTIME_ASYNC_SUFFIX {
                 // An admission ID never identifies a replacement gap record.
-                let _ = self.write_runtime_async_gap(receipt.at_ns, reason, rollover);
+                let _ = self.write_handoff_gap(receipt.at_ns, reason, target);
                 return None;
             }
-            row["kind"] = json!("capture_overflow");
-            row["data"] = json!({"row_bytes":bytes.len(), "retained_bytes":self.bytes,
-                "reason":reason, "first_dropped_at_ns":receipt.at_ns, "last_retained_event_id":self.last_id});
-            bytes = serde_json::to_vec(&row).ok()?;
-            self.stopped = true;
+            let mut data = json!({"retained_bytes":self.bytes, "reason":reason,
+                "first_dropped_at_ns":receipt.at_ns, "last_retained_event_id":self.last_id});
+            if row.buffer.too_large {
+                data["row_bytes_at_least"] = json!(MAX_ROW_BYTES + 1);
+            } else {
+                data["row_bytes"] = json!(len);
+            }
+            let _ = self.write_gap(sequence, receipt, target, &data, unavailable_lanes);
+            return None;
         }
-        self.append(bytes, receipt)?;
-        (!self.stopped).then_some(())
+        self.append(row.buffer.bytes, receipt, target.limit)
     }
 
-    fn append(&mut self, mut bytes: Vec<u8>, receipt: &Receipt) -> Option<()> {
+    fn fits(&self, len: usize, reserve: usize, limit: usize) -> bool {
+        len <= MAX_ROW_BYTES && len + reserve <= limit.saturating_sub(self.bytes)
+    }
+
+    fn append(&mut self, mut bytes: Vec<u8>, receipt: &Receipt, limit: usize) -> Option<()> {
+        if !self.fits(bytes.len(), 1, limit) {
+            self.stopped = true;
+            return None;
+        }
+        bytes.reserve_exact(1);
         bytes.push(b'\n');
         if self.file.write_all(&bytes).is_err() {
             self.stopped = true;
@@ -330,38 +508,39 @@ impl Lane {
         Some(())
     }
 
-    fn write_runtime_async_gap(
+    fn write_gap(
+        &mut self,
+        sequence: u64,
+        receipt: &Receipt,
+        target: &LaneTarget<'_>,
+        data: &Value,
+        unavailable_lanes: &[&'static str],
+    ) -> Option<()> {
+        self.stopped = true;
+        let facts = EventFacts::new("capture_overflow", ["", "", ""], data, unavailable_lanes);
+        let mut row = PreparedRow::new(&facts)?;
+        row.finish(self, target, sequence, receipt)?;
+        if row.buffer.too_large {
+            return None;
+        }
+        // Mark the retained segment in its existing reserve. Opening another
+        // file could itself be the cause of the gap.
+        self.append(row.buffer.bytes, receipt, target.limit)
+    }
+
+    fn write_handoff_gap(
         &mut self,
         first_dropped_at_ns: u64,
         reason: &str,
-        rollover: bool,
+        target: &LaneTarget<'_>,
     ) -> Option<()> {
         self.stopped = true;
         let sequence = next_sequence()?;
-        let receipt = runtime_async_receipt(sequence, runtime_async_now());
-        let mut row = runtime_async_row(
-            sequence,
-            &receipt,
-            self.sequence + 1,
-            "capture_overflow",
-            ["", "", ""],
-            json!({
-                "reason":reason,
-                "first_dropped_at_ns":first_dropped_at_ns,
-                "last_retained_event_id":self.last_id,
-            }),
-        );
-        if rollover {
-            row["journal_segment"] = json!(self.segment);
-            row["previous_segment_last_id"] = json!(self.previous_segment_last_id);
-        }
-        let bytes = serde_json::to_vec(&row).ok()?;
-        // Mark the end of the retained segment in the existing reserve.
-        // Opening another segment could itself be the cause of this gap.
-        if self.bytes + bytes.len() + 1 > MAX_BYTES {
-            return None;
-        }
-        self.append(bytes, &receipt)
+        let at_ns = runtime_async_now();
+        let receipt = make_receipt(sequence, at_ns, at_ns)?;
+        let data = json!({"reason":reason, "first_dropped_at_ns":first_dropped_at_ns,
+            "last_retained_event_id":self.last_id});
+        self.write_gap(sequence, &receipt, target, &data, &[])
     }
 }
 
@@ -455,6 +634,17 @@ pub fn enqueue_runtime(
     operation: &str,
     data: Value,
 ) -> Option<Receipt> {
+    enqueue_runtime_at(occurrence_now()?, kind, thread, turn, operation, data)
+}
+
+fn enqueue_runtime_at(
+    at_ns: u64,
+    kind: &str,
+    thread: &str,
+    turn: &str,
+    operation: &str,
+    data: Value,
+) -> Option<Receipt> {
     let sink = runtime_async_sink()?;
     let mut budget = MAX_RUNTIME_ASYNC_ROW_BYTES - 512; // fixed row envelope
     if kind == "capture_overflow"
@@ -464,16 +654,15 @@ pub fn enqueue_runtime(
             .is_none()
         || charge_runtime_async_value(&mut budget, &data, 0).is_none()
     {
-        sink.note_loss(runtime_async_now());
+        sink.note_loss(at_ns);
         return None;
     }
     let kind = kind.to_owned();
     let scope = [thread.to_owned(), turn.to_owned(), operation.to_owned()];
     let Ok(admission) = sink.state.admission.try_lock() else {
-        sink.note_loss(runtime_async_now());
+        sink.note_loss(at_ns);
         return None;
     };
-    let at_ns = runtime_async_now();
     if !sink.available() {
         return None;
     }
@@ -483,7 +672,7 @@ pub fn enqueue_runtime(
         sink.note_loss(at_ns);
         return None;
     };
-    let receipt = runtime_async_receipt(sequence, at_ns);
+    let receipt = make_receipt(sequence, at_ns, occurrence_now()?)?;
     if let Err(_rejected) = sink.sender.try_send(RuntimeAsyncRow {
         sequence,
         receipt: receipt.clone(),
@@ -566,11 +755,12 @@ fn runtime_async_now() -> u64 {
         .min(NO_RUNTIME_ASYNC_LOSS - 1)
 }
 
-fn runtime_async_receipt(sequence: u64, at_ns: u64) -> Receipt {
-    Receipt {
+fn make_receipt(sequence: u64, at_ns: u64, ordered_at_ns: u64) -> Option<Receipt> {
+    (at_ns <= ordered_at_ns).then(|| Receipt {
         id: format!("{}:{sequence}", super::process_clock_domain_id()),
         at_ns,
-    }
+        ordered_at_ns,
+    })
 }
 
 fn write_runtime_async_lane(
@@ -580,6 +770,13 @@ fn write_runtime_async_lane(
     receiver: &mpsc::Receiver<RuntimeAsyncRow>,
     state: &RuntimeAsyncState,
 ) {
+    let target = LaneTarget {
+        directory,
+        name: RUNTIME_ASYNC_LANE,
+        suffix: RUNTIME_ASYNC_SUFFIX,
+        limit: MAX_BYTES,
+        rollover,
+    };
     let mut first_loss = None;
     loop {
         if first_loss.is_none() {
@@ -596,30 +793,19 @@ fn write_runtime_async_lane(
         }
         match receiver.try_recv() {
             Ok(pending) => {
-                let row = runtime_async_row(
-                    pending.sequence,
-                    &pending.receipt,
-                    lane.sequence + 1,
+                let facts = EventFacts::new(
                     &pending.kind,
                     pending.scope.each_ref().map(String::as_str),
-                    pending.data,
+                    &pending.data,
+                    &[],
                 );
-                if lane
-                    .write(
-                        row,
-                        &pending.receipt,
-                        directory,
-                        RUNTIME_ASYNC_SUFFIX,
-                        MAX_BYTES,
-                        rollover,
-                    )
-                    .is_none()
-                {
+                let written = PreparedRow::new(&facts).and_then(|row| {
+                    lane.write(row, pending.sequence, &pending.receipt, &target, &[])
+                });
+                if written.is_none() {
                     if !lane.stopped {
-                        let _ = lane.write_runtime_async_gap(
-                            pending.receipt.at_ns,
-                            "row_serialization_failed",
-                            rollover,
+                        let _ = lane.write_handoff_gap(
+                            pending.receipt.at_ns, "row_serialization_failed", &target,
                         );
                     }
                     break;
@@ -627,10 +813,8 @@ fn write_runtime_async_lane(
             }
             Err(mpsc::TryRecvError::Empty) => {
                 if let Some(first_dropped_at_ns) = first_loss {
-                    let _ = lane.write_runtime_async_gap(
-                        first_dropped_at_ns,
-                        "runtime_async_handoff_loss",
-                        rollover,
+                    let _ = lane.write_handoff_gap(
+                        first_dropped_at_ns, "runtime_async_handoff_loss", &target,
                     );
                     break;
                 }
@@ -639,23 +823,6 @@ fn write_runtime_async_lane(
             Err(mpsc::TryRecvError::Disconnected) => break,
         }
     }
-}
-
-fn runtime_async_row(
-    sequence: u64,
-    receipt: &Receipt,
-    lane_sequence: u64,
-    kind: &str,
-    [thread, turn, operation]: [&str; 3],
-    data: Value,
-) -> Value {
-    let mut row = json!({"version":1, "pid":std::process::id(),
-        "clock_id":super::process_clock_domain_id(), "seq":sequence, "id":receipt.id,
-        "journal_lane":RUNTIME_ASYNC_LANE, "lane_seq":lane_sequence,
-        "at_ns":receipt.at_ns, "kind":kind, "thread_id":thread, "turn_id":turn,
-        "operation_id":operation});
-    row["data"] = data;
-    row
 }
 
 const TERMINAL_LANE: &str = "terminal";
@@ -753,14 +920,14 @@ impl TerminalSink {
         operation: &str,
         observation: TerminalObservation,
     ) -> Option<Receipt> {
+        let at_ns = occurrence_now()?;
         let Ok(_admission) = self.state.admission.try_lock() else {
-            self.note_loss_now();
+            self.note_loss(at_ns);
             return None;
         };
         if !self.available() {
             return None;
         }
-        let at_ns = u64::try_from(super::process_monotonic_ns()).ok()?;
         if [thread, turn, operation]
             .into_iter()
             .any(|id| id.len() > MAX_TERMINAL_ID_BYTES)
@@ -769,10 +936,7 @@ impl TerminalSink {
             return None;
         }
         let sequence = next_sequence()?;
-        let receipt = Receipt {
-            id: format!("{}:{sequence}", super::process_clock_domain_id()),
-            at_ns,
-        };
+        let receipt = make_receipt(sequence, at_ns, occurrence_now()?)?;
         if self
             .sender
             .try_send(TerminalRow {
@@ -803,10 +967,17 @@ pub fn note_terminal_scope_loss() {
 fn write_terminal_lane(
     directory: PathBuf,
     rollover: bool,
-    mut receiver: mpsc::Receiver<TerminalRow>,
+    receiver: mpsc::Receiver<TerminalRow>,
     state: &TerminalSinkState,
 ) -> Option<()> {
     let mut lane = Lane::open(&directory, TERMINAL_SUFFIX)?;
+    let target = LaneTarget {
+        directory: &directory,
+        name: TERMINAL_LANE,
+        suffix: TERMINAL_SUFFIX,
+        limit: MAX_BYTES,
+        rollover,
+    };
     loop {
         // On loss, write only the already admitted FIFO prefix, then one gap.
         // Checking the queue under admission once on this path prevents a
@@ -821,65 +992,21 @@ fn write_terminal_lane(
         match pending {
             Ok(pending) => {
                 let (kind, data) = pending.observation.into_parts();
-                let row = terminal_row(
-                    pending.sequence,
-                    &pending.receipt,
-                    lane.sequence + 1,
-                    kind,
-                    (&pending.thread, &pending.turn, &pending.operation),
-                    data,
+                let facts = EventFacts::new(
+                    kind, [&pending.thread, &pending.turn, &pending.operation], &data, &[],
                 );
                 // If a start cannot be retained, the writer cannot advance to
                 // its finish. No retry or later row can bridge a file failure.
-                lane.write(
-                    row,
-                    &pending.receipt,
-                    &directory,
-                    TERMINAL_SUFFIX,
-                    MAX_BYTES,
-                    rollover,
-                )?;
+                lane.write(PreparedRow::new(&facts)?, pending.sequence, &pending.receipt, &target, &[])?;
             }
             Err(mpsc::TryRecvError::Empty) if first_loss_ns != NO_TERMINAL_LOSS => {
-                let sequence = next_sequence()?;
-                let receipt = Receipt {
-                    id: format!("{}:{sequence}", super::process_clock_domain_id()),
-                    at_ns: u64::try_from(super::process_monotonic_ns()).ok()?,
-                };
-                let row = terminal_row(
-                    sequence,
-                    &receipt,
-                    lane.sequence + 1,
-                    "capture_overflow",
-                    ("", "", ""),
-                    json!({
-                        "reason":"terminal_handoff_loss",
-                        "first_dropped_at_ns":state.first_loss_ns.load(Ordering::Acquire),
-                        "last_retained_event_id":lane.last_id,
-                    }),
-                );
-                return lane.write(row, &receipt, &directory, TERMINAL_SUFFIX, MAX_BYTES, rollover);
+                let first_dropped_at_ns = state.first_loss_ns.load(Ordering::Acquire);
+                return lane.write_handoff_gap(first_dropped_at_ns, "terminal_handoff_loss", &target);
             }
             Err(mpsc::TryRecvError::Empty) => thread::park(),
             Err(mpsc::TryRecvError::Disconnected) => return None,
         }
     }
-}
-
-fn terminal_row(
-    sequence: u64,
-    receipt: &Receipt,
-    lane_sequence: u64,
-    kind: &str,
-    scope: (&str, &str, &str),
-    data: Value,
-) -> Value {
-    let (thread, turn, operation) = scope;
-    json!({"version":1, "pid":std::process::id(),
-        "clock_id":super::process_clock_domain_id(), "seq":sequence, "id":receipt.id,
-        "journal_lane":TERMINAL_LANE, "lane_seq":lane_sequence,
-        "at_ns":receipt.at_ns, "kind":kind, "thread_id":thread, "turn_id":turn,
-        "operation_id":operation, "data":data})
 }
 
 pub enum CoreTerminalOutcome {
@@ -1046,7 +1173,7 @@ impl TerminalObservation {
                 let (outcome, facts) = end.into_parts();
                 (
                     kind.finished_kind(),
-                    json!({"start_event_id":start.id, "start_ns":start.at_ns, "outcome":outcome, "facts":facts}),
+                    json!({"start_event_id":start.id, "start_ns":start.ordered_at_ns, "outcome":outcome, "facts":facts}),
                 )
             }
         }
@@ -1152,6 +1279,7 @@ impl Drop for QueuedTerminalSpan {
 /// This guard owns no task, permission, lock, cancellation token or retry.
 pub struct Span {
     start: Option<Receipt>,
+    operation_started_ns: Option<u64>,
     record_event: RecordSpanEvent,
     kind: String,
     thread: String,
@@ -1159,17 +1287,17 @@ pub struct Span {
     operation: String,
 }
 
-type RecordSpanEvent = fn(&str, &str, &str, &str, Value) -> Option<Receipt>;
+type RecordSpanEvent = fn(u64, &str, &str, &str, &str, Value) -> Option<Receipt>;
 
 impl Span {
     pub fn start(kind: &str, thread: &str, turn: &str, operation: &str, data: Value) -> Self {
-        Self::start_with(record, kind, thread, turn, operation, data)
+        Self::start_with(record_at, kind, thread, turn, operation, data)
     }
 
     /// Start, finish, and abandon on the prepared runtime-async lane. A finish
     /// relates to an admitted start, not necessarily to a retained start.
     pub fn start_queued(kind: &str, thread: &str, turn: &str, operation: &str, data: Value) -> Self {
-        Self::start_with(enqueue_runtime, kind, thread, turn, operation, data)
+        Self::start_with(enqueue_runtime_at, kind, thread, turn, operation, data)
     }
 
     fn start_with(
@@ -1180,10 +1308,17 @@ impl Span {
         operation: &str,
         data: Value,
     ) -> Self {
-        let start = record_event(&format!("{kind}_started"), thread, turn, operation, data);
+        let start = if selection().requested {
+            occurrence_now().and_then(|at_ns| {
+                record_event(at_ns, &format!("{kind}_started"), thread, turn, operation, data)
+            })
+        } else {
+            None
+        };
         if start.is_none() {
             return Self {
                 start: None,
+                operation_started_ns: None,
                 record_event,
                 kind: String::new(),
                 thread: String::new(),
@@ -1191,14 +1326,17 @@ impl Span {
                 operation: String::new(),
             };
         }
-        Self {
+        let mut span = Self {
+            operation_started_ns: None,
             start,
             record_event,
             kind: kind.into(),
             thread: thread.into(),
             turn: turn.into(),
             operation: operation.into(),
-        }
+        };
+        span.operation_started_ns = occurrence_now();
+        span
     }
 
     pub fn finish(mut self, outcome: &str, data: Value) {
@@ -1206,14 +1344,18 @@ impl Span {
     }
 
     fn close(&mut self, outcome: &str, data: Value) {
-        if let Some(start) = self.start.take() {
-            let facts = Value::Object(serde_json::Map::from_iter([
-                ("start_event_id".into(), start.id.into()),
-                ("start_ns".into(), start.at_ns.into()),
-                ("outcome".into(), outcome.into()),
-                ("facts".into(), data),
-            ]));
+        if let Some(start) = self.start.take()
+            && let Some(at_ns) = occurrence_now()
+        {
+            let mut facts = json!({"start_event_id":start.id, "start_ns":start.ordered_at_ns,
+                "outcome":outcome, "facts":data});
+            if let Some(operation_started_ns) = self.operation_started_ns {
+                // The owner cannot begin until the start call has returned.
+                // Keep the start receipt timestamp as independent evidence.
+                facts["operation_started_ns"] = operation_started_ns.into();
+            }
             let _ = (self.record_event)(
+                at_ns,
                 &format!("{}_finished", self.kind),
                 &self.thread,
                 &self.turn,
@@ -1230,9 +1372,11 @@ impl Drop for Span {
     }
 }
 
-/// Transfer this token with the exact output to its frontend. Call `scheduled`
-/// at actual UI dequeue and `painted` only after that output revision is painted.
+/// Transfer this token with the exact output to its frontend. Mark dequeue and
+/// scheduling at their owning boundaries, and paint only after that revision is painted.
 /// All endpoints use this process clock; cross-process timestamps are not mixed.
+/// The front end carries admitted IDs; verify retention and causal references
+/// in the journal before using a pair as paint or dequeue evidence.
 #[derive(Debug)]
 pub struct ClientRenderReceipt {
     receipt: Receipt,
@@ -1245,10 +1389,12 @@ pub struct ClientRenderReceipt {
 
 impl ClientRenderReceipt {
     pub fn received(thread: &str, turn: &str, output: &str, revision: &str) -> Option<Self> {
-        if !enabled() || output.is_empty() || revision.is_empty() {
+        if !runtime_async_enabled() || output.is_empty() || revision.is_empty() {
             return None;
         }
-        let receipt = record(
+        let at_ns = occurrence_now()?;
+        let receipt = enqueue_runtime_at(
+            at_ns,
             "client_output_received",
             thread,
             turn,
@@ -1266,8 +1412,11 @@ impl ClientRenderReceipt {
     }
 
     pub fn scheduled(&mut self, ui: &str, active_sessions: u32) {
-        if self.scheduled.is_none() {
-            self.scheduled = record(
+        if self.scheduled.is_none()
+            && let Some(at_ns) = occurrence_now()
+        {
+            self.scheduled = enqueue_runtime_at(
+                at_ns,
                 "client_output_scheduled",
                 &self.thread,
                 &self.turn,
@@ -1279,7 +1428,9 @@ impl ClientRenderReceipt {
     }
 
     pub fn dequeued(&self) {
-        let _ = record(
+        let Some(at_ns) = occurrence_now() else { return };
+        let _ = enqueue_runtime_at(
+            at_ns,
             "client_output_dequeued",
             &self.thread,
             &self.turn,
@@ -1289,13 +1440,19 @@ impl ClientRenderReceipt {
     }
 
     pub fn painted(self) {
-        let displayed_thread = self.thread.clone();
-        self.painted_in(&displayed_thread);
+        self.record_paint(None);
     }
 
     /// Prefer this when the frontend has an independently observed target view.
     pub fn painted_in(self, displayed_thread_id: &str) {
-        let _ = record(
+        self.record_paint(Some(displayed_thread_id));
+    }
+
+    fn record_paint(self, displayed_thread_id: Option<&str>) {
+        let Some(at_ns) = occurrence_now() else { return };
+        let displayed_thread_id = displayed_thread_id.unwrap_or(&self.thread);
+        let _ = enqueue_runtime_at(
+            at_ns,
             "client_output_painted",
             &self.thread,
             &self.turn,

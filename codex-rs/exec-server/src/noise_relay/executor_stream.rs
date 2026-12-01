@@ -18,9 +18,11 @@ use crate::connection::JsonRpcConnectionEvent;
 use crate::connection::JsonRpcTransport;
 use crate::noise_channel::NoiseTransport;
 use crate::noise_relay::NOISE_RELAY_RESET_REASON;
+use crate::noise_relay::message_framing::JSONRPC_PROGRESS_TIMEOUT_REASON;
 use crate::noise_relay::message_framing::JsonRpcMessageDecoder;
 use crate::noise_relay::message_framing::NOISE_RECORD_PLAINTEXT_LEN;
 use crate::noise_relay::message_framing::frame_jsonrpc_message;
+use crate::noise_relay::ordered_ciphertext::CIPHERTEXT_GAP_TIMEOUT_REASON;
 use crate::noise_relay::ordered_ciphertext::OrderedCiphertextFrames;
 use crate::noise_relay::take_next_sequence;
 use crate::relay::encode_relay_message_frame;
@@ -72,8 +74,18 @@ impl Drop for NoiseVirtualStream {
 }
 
 impl NoiseVirtualStream {
-    pub(crate) fn gap_deadline(&self) -> Option<tokio::time::Instant> {
-        self.inbound_ciphertexts.gap_deadline()
+    pub(crate) fn inbound_deadline(&self) -> Option<(tokio::time::Instant, &'static str)> {
+        [
+            self.inbound_ciphertexts
+                .gap_deadline()
+                .map(|at| (at, CIPHERTEXT_GAP_TIMEOUT_REASON)),
+            self.inbound_decoder
+                .progress_deadline()
+                .map(|at| (at, JSONRPC_PROGRESS_TIMEOUT_REASON)),
+        ]
+        .into_iter()
+        .flatten()
+        .min_by_key(|(at, _)| *at)
     }
     pub(crate) fn disconnect(self, reason: Option<String>) {
         let _ = self.disconnected_tx.send(true);
@@ -102,10 +114,11 @@ impl NoiseVirtualStream {
             for message in self.inbound_decoder.push(&plaintext)? {
                 self.incoming_tx
                     .try_send(JsonRpcConnectionEvent::Message(message))
-                    .map_err(|_| {
-                        ExecServerError::Protocol(
-                            "Noise virtual stream inbound queue is full or closed".to_string(),
-                        )
+                    .map_err(|error| match error {
+                        mpsc::error::TrySendError::Full(_) => ExecServerError::Protocol(
+                            "Noise virtual stream inbound queue is full".to_string(),
+                        ),
+                        mpsc::error::TrySendError::Closed(_) => ExecServerError::Closed,
                     })?;
             }
         }
