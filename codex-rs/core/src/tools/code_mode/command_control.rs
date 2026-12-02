@@ -71,18 +71,25 @@ pub(super) fn command_control_receipts(
         // A terminal process may still own an undrained pipe. Its handle is
         // actionable until the command owner removes it, even after exit.
         if command_owns_work(state) && !shows_session_handle(visible, state) {
-            items.push(FunctionCallOutputContentItem::InputText {
-                text: format!("Running command session_id: {}", state["session_id"]),
-            });
-            if state["session_capabilities"].is_object() {
+            let has_capabilities = state["session_capabilities"].is_object();
+            let running_receipt = has_capabilities && state["execution_state"] == "running";
+            if !running_receipt {
                 items.push(FunctionCallOutputContentItem::InputText {
-                    text: serde_json::json!({
-                        "session_id": state["session_id"],
-                        "session_capabilities": state["session_capabilities"],
-                        "continuation": state["continuation"],
-                    })
-                    .to_string(),
+                    text: format!("Running command session_id: {}", state["session_id"]),
                 });
+            }
+            if has_capabilities {
+                let mut receipt = serde_json::json!({
+                    "session_id": state["session_id"],
+                    "session_capabilities": state["session_capabilities"],
+                    "continuation": state["continuation"],
+                });
+                if running_receipt {
+                    // Rollout reconstruction recognizes the JSON session_id.
+                    // Keep the owned handle and state together in one item.
+                    receipt["execution_state"] = state["execution_state"].clone();
+                }
+                items.push(FunctionCallOutputContentItem::InputText { text: receipt.to_string() });
             }
         }
         // A failed stage can have owner advice even when a later shell stage
@@ -115,8 +122,20 @@ pub(super) fn command_control_receipts(
                 {
                     continue;
                 }
-                receipt["artifact_id"] = artifact_id.into();
-                receipt["recovery_tool"] = "read_tool_output".into();
+                // The exact callable recipe already names both the owner and
+                // its artifact. Keep the standalone locator for fallback-only
+                // receipts or when the recipe names something different.
+                let route_names_artifact = state.get("recovery").is_some_and(|recovery| {
+                    recovery["tool"] == "read_tool_output"
+                        && recovery.pointer("/arguments/artifact_id").and_then(JsonValue::as_str)
+                            == Some(artifact_id)
+                        && recovery.pointer("/arguments/selectors").and_then(JsonValue::as_array)
+                            .is_some_and(|selectors| !selectors.is_empty())
+                });
+                if !route_names_artifact {
+                    receipt["artifact_id"] = artifact_id.into();
+                    receipt["recovery_tool"] = "read_tool_output".into();
+                }
             } else {
                 // Do not offer a nonexistent locator or silently imply that
                 // omitted bytes can be recovered by another tool call.

@@ -275,6 +275,11 @@ impl CodeModeExecuteHandler {
         effective_contract_revisions: HashMap<codex_tools::ToolName, String>,
         registered: &[crate::tools::registry::RegisteredTool],
     ) -> Self {
+        let native_read_file = registered.iter().any(|tool| {
+            tool.authorization_class() != TypedToolClass::DynamicExternal
+                && tool.tool_name().namespace.is_none()
+                && tool.tool_name().name == "read_file"
+        });
         let mut native_routing = registered
             .iter()
             .filter(|tool| tool.authorization_class() != TypedToolClass::DynamicExternal)
@@ -321,11 +326,26 @@ impl CodeModeExecuteHandler {
                     .into();
                 }
                 definition.output_schema = None;
-                // Retain only a producer-owned schema annotation, not the large
-                // schema trees already rendered into the immutable description.
-                // Extensions cannot inject this policy through their input schema:
-                // it replaces whatever schema the collector carried.
-                definition.input_schema = native_routing.remove(&definition.tool_name);
+                // Send only the producer-owned metadata the host consumes, not
+                // the schema trees already rendered into the description. The
+                // native read capability must survive that projection; hosts use
+                // it to avoid preview custody without probing an older producer.
+                let full_snapshot = native_read_file
+                    && definition.tool_name.namespace.is_none()
+                    && definition.tool_name.name == "read_file"
+                    && definition.input_schema.as_ref().is_some_and(|schema| {
+                        schema
+                            .pointer("/properties/full_snapshot/type")
+                            .and_then(serde_json::Value::as_str)
+                            == Some("boolean")
+                    });
+                let mut metadata = native_routing.remove(&definition.tool_name);
+                if full_snapshot {
+                    metadata
+                        .get_or_insert_with(|| serde_json::json!({}))["properties"] =
+                        serde_json::json!({ "full_snapshot": { "type": "boolean" } });
+                }
+                definition.input_schema = metadata;
             }
             enabled_tools.into()
         });

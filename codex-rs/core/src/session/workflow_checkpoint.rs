@@ -52,8 +52,9 @@ pub(super) async fn maybe_record_workflow_checkpoint(
     base_policy: &str,
     activity: WorkflowCheckpointActivity,
 ) -> CodexResult<()> {
-    // Explicit authored policies retain their replacement semantics. Never load
-    // canonical rules over an effective base that does not opt into policy IDs.
+    // Authored replacements are eligible only for references they actually
+    // carry. The compiled policy's host-side reference source is selected by
+    // the same snapshot owner that provides the stripped request text.
     if !base_policy.contains("<!-- policy:") {
         return Ok(());
     }

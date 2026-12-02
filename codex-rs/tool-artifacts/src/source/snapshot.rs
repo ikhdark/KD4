@@ -1,8 +1,34 @@
 //! Canonical source snapshot assembly and recovery recipes.
-use codex_tools::CanonicalToolResult;
+use crate::exact_reuse::ExactResultCache;
 use crate::{ReadToolOutputResult, ReadToolOutputError, ToolOutputSelector, raw_json_pointer_index};
+use codex_tools::{CanonicalJsonPointer, CanonicalToolResult};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, OnceLock};
+
+type JsonPointerIndex = BTreeMap<String, CanonicalJsonPointer>;
+static FILE_POINTERS: OnceLock<ExactResultCache<String, JsonPointerIndex>> = OnceLock::new();
+
+fn file_pointer_index(canonical: &CanonicalToolResult) -> JsonPointerIndex {
+    if canonical.bytes.len() > 16 * 1024 {
+        return JsonPointerIndex::new();
+    }
+    let cache = FILE_POINTERS.get_or_init(|| ExactResultCache::new(16, 512 * 1024));
+    if let Some(index) = cache.get(&canonical.sha256) {
+        return (*index).clone();
+    }
+    let Some(index) = raw_json_pointer_index(&canonical.bytes) else {
+        return JsonPointerIndex::new();
+    };
+    use std::mem::size_of;
+    let charge = index.iter().map(|(key, _)| {
+        key.capacity() + size_of::<(String, CanonicalJsonPointer)>()
+    }).sum::<usize>() + 256;
+    if charge <= 128 * 1024 {
+        cache.insert(canonical.sha256.clone(), Arc::new(index.clone()), charge);
+    }
+    index
+}
 
 const RECOVERY_RECIPE_MAX_BYTES: usize = 16 * 1024;
 const SCRIPT_MAX_BYTES_PLACEHOLDER: usize = 1024 * 1024;
@@ -19,7 +45,7 @@ pub fn file_snapshot(
     {
         // Index failure belongs to JSON selectors, not the raw snapshot or its
         // independent line/byte/search siblings. The selector owner reports it.
-        canonical.json_pointers = raw_json_pointer_index(&canonical.bytes).unwrap_or_default();
+        canonical.json_pointers = file_pointer_index(&canonical);
     }
     Ok(canonical)
 }

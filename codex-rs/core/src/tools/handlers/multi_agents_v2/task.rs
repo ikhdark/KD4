@@ -155,7 +155,7 @@ async fn handle_get_agent_task(
     let arguments = function_arguments(payload)?;
     let args: GetAgentTaskArgs = parse_arguments(&arguments)?;
     let assignment_id = parse_assignment_id(GET_AGENT_TASK_TOOL, &args.assignment_id)?;
-    if args.compact_handoff && args.attempt_id.is_none() {
+    if args.compact_handoff == Some(true) && args.attempt_id.is_none() {
         return Err(FunctionCallError::structured(
             codex_protocol::tool_failure::ToolFailure::handler_refusal(
                 codex_protocol::tool_failure::ToolFailureCode::InvalidInput,
@@ -190,7 +190,7 @@ async fn handle_get_agent_task(
                 ),
                 error => task_store_error(GET_AGENT_TASK_TOOL, error),
             })?;
-        if args.compact_handoff
+        if args.compact_handoff != Some(false)
             && let Some(contract) = task.assignment.admission_origin.compact_handoff_for(&attempt)
             && let Some(receipt) = &receipt
             && receipt.status == AgentStatusClaim::Completed
@@ -208,7 +208,7 @@ async fn handle_get_agent_task(
                 compact_handoff,
                 full_receipt_recovery: json!({
                     "tool": GET_AGENT_TASK_TOOL,
-                    "arguments": { "assignment_id": assignment_id, "attempt_id": attempt_id },
+                    "arguments": { "assignment_id": assignment_id, "attempt_id": attempt_id, "compact_handoff": false },
                 }),
                 acceptance: "not_evaluated",
             }));
@@ -955,8 +955,7 @@ fn receipt_store_error(error: StoreError) -> FunctionCallError {
 struct GetAgentTaskArgs {
     assignment_id: String,
     attempt_id: Option<String>,
-    #[serde(default)]
-    compact_handoff: bool,
+    compact_handoff: Option<bool>,
     observation_limit: Option<usize>,
 }
 
@@ -984,16 +983,18 @@ impl SubmitAgentReceiptArgs {
             .into_iter()
             .map(|criterion| criterion.into_criterion_result(task))
             .collect::<Result<Vec<_>, _>>()?;
-        if matches!(
+        // An explicit empty list requests no automatic citation. Omission
+        // is the ordinary path and still resolves unambiguous recorded proof.
+        let auto_cite = self.validation_call_ids.as_ref().is_none_or(|ids| !ids.is_empty());
+        let mut validation_call_ids = self.validation_call_ids.unwrap_or_default();
+        if auto_cite && matches!(
             self.status,
             AgentStatusClaim::Completed | AgentStatusClaim::NeedsMain
-        ) && self.validation_call_ids.is_none()
-            && criterion_results.iter().all(|result| result.evidence_ref.is_none())
-        {
+        ) {
             let attempt = &task.current_attempt;
             let criteria = task.assignment.effective_criteria(attempt.amendment.as_ref());
             for result in &mut criterion_results {
-                if result.status != CriterionStatus::Passed {
+                if result.status != CriterionStatus::Passed || result.evidence_ref.is_some() {
                     continue;
                 }
                 let Some(policy) = criteria.iter()
@@ -1009,12 +1010,24 @@ impl SubmitAgentReceiptArgs {
                     _ => continue,
                 };
                 let Some(requirement) = policy.required_evidence.as_deref() else { continue; };
-                let mut acquisitions = task.validation_calls.iter().filter(|call| {
+                let candidates = || task.validation_calls.iter().filter(|call| {
                     call.attempt_id == attempt.attempt_id
                         && call.command_summary == requirement
                         && call.verified_evidence_kind() == Some(kind)
                 });
-                if let (Some(call), None) = (acquisitions.next(), acquisitions.next())
+                let mut all = candidates();
+                let candidate = match (all.next(), all.next()) {
+                    (Some(call), None) => Some(call),
+                    _ => {
+                        let mut selected = candidates()
+                            .filter(|call| validation_call_ids.contains(&call.call_id));
+                        match (selected.next(), selected.next()) {
+                            (Some(call), None) => Some(call),
+                            _ => None,
+                        }
+                    }
+                };
+                if let Some(call) = candidate
                     && let Some(evidence_epoch) = call.evidence.end_epoch
                 {
                     result.evidence_ref = Some(CriterionEvidenceRef {
@@ -1026,17 +1039,19 @@ impl SubmitAgentReceiptArgs {
                 }
             }
         }
-        // Include explicit or auto-bound citations, not every call the attempt executed.
-        // The store still validates ownership, success, epoch, and applicability.
-        let validation_call_ids = self.validation_call_ids.unwrap_or_else(|| {
-            criterion_results
-                .iter()
-                .filter_map(|criterion| criterion.evidence_ref.as_ref())
-                .map(|reference| reference.call_id.clone())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect()
-        });
+        // Criterion references imply their call IDs even when the worker also
+        // named other calls. The store still validates ownership, success,
+        // epoch and current applicability at the seal.
+        let referenced_ids: BTreeSet<_> = criterion_results
+            .iter()
+            .filter_map(|criterion| criterion.evidence_ref.as_ref())
+            .map(|reference| reference.call_id.clone())
+            .collect();
+        for call_id in referenced_ids {
+            if !validation_call_ids.contains(&call_id) {
+                validation_call_ids.push(call_id);
+            }
+        }
         Ok(ReceiptDraft {
             status: self.status,
             summary: self.summary,
@@ -2147,7 +2162,7 @@ fn get_agent_task_spec() -> ToolSpec {
         GET_AGENT_TASK_TOOL,
         "Read a durable task. In the full result, use result.task.current_attempt.state, result.task.receipt, and result.task for gates, evidence and recent observations. \
          With attempt_id, recover that exact result.attempt and its sealed result.receipt at the top level, even after a follow-up; this historical result is not acceptance or current gate state. \
-         Set compact_handoff:true with that attempt_id to decode a completed, unblocked opt-in message-only V1 handoff instead of repeating the receipt summary. Otherwise the exact full receipt is returned. \
+         Exact lookups automatically decode valid completed, unblocked message-only V1 handoffs admitted with that format. Use full_receipt_recovery to retrieve the original receipt; other attempts already return the full receipt. \
          Bound Reviewers, Verifiers and Integrators use their OWN assignment_id for compact \
          target/dependency handoffs. Recover only needed contract, receipt or evidence fields \
          with read_tool_output using canonical_recovery.artifact_id and the supplied JSON pointers. \
@@ -2181,7 +2196,7 @@ fn get_agent_task_spec() -> ToolSpec {
                 ),
                 (
                     "compact_handoff",
-                    JsonSchema::boolean(Some("Default false. With exact attempt_id, request structured findings from a valid, completed, unblocked compact-handoff opt-in. Includes full_receipt_recovery; not acceptance or evidence verification.".into())),
+                    JsonSchema::boolean(Some("Exact receipt view. Omit for automatic projection when the stored handoff contract applies. Pass false to recover the original full receipt. Neither view establishes acceptance.".into())),
                 ),
             ],
             &["assignment_id"],
@@ -2329,13 +2344,13 @@ fn submit_agent_receipt_spec() -> ToolSpec {
             (
                 "evidence",
                 JsonSchema::string(Some(
-                    "Optional short explanation when evidence needs interpretation. With no explicit evidence selection in a completed receipt, the harness can attach a unique owned source acquisition matching an inspect:path criterion. The store still validates its applicability; this does not infer execution coverage or correctness.".to_string(),
+                    "Optional short explanation when evidence needs interpretation. For each passing criterion without an explicit evidence reference, the harness attaches an unambiguous owned source-inspection or validation call for the required input unless validation_call_ids is explicitly empty. The store still validates freshness and applicability; this does not infer coverage or correctness.".to_string(),
                 )).allow_null(),
             ),
             (
                 "evidence_ref",
                 object_schema([
-                    ("call_id", JsonSchema::string(Some("Successful owned validation ID; included automatically when validation_call_ids is omitted.".to_string()))),
+                    ("call_id", JsonSchema::string(Some("Successful owned validation ID; automatically included in the receipt's validation call list.".to_string()))),
                     ("workspace_id", JsonSchema::string(Some("Omit to use the bound assignment's workspace.".to_string())).allow_null()),
                     ("evidence_epoch", JsonSchema {
                         minimum: Some(0.into()),
@@ -2403,7 +2418,7 @@ fn submit_agent_receipt_spec() -> ToolSpec {
                 (
                     "validation_call_ids",
                     string_array_schema(
-                        "Completed validation tool-call ids owned by this attempt. Omit to use the distinct calls cited by criterion evidence_ref fields; include a list only to select additional or different calls.",
+                        "Additional completed validation call IDs owned by this attempt. Omit for automatic citation; a listed ID may disambiguate. An explicit empty list does not infer missing criterion references.",
                     ).allow_null(),
                 ),
                 (

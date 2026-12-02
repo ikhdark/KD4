@@ -47,15 +47,33 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
   const commandEvidence = new WeakMap();
   const commandEvidenceOf = commandEvidence.get.bind(commandEvidence);
   const setCommandEvidence = commandEvidence.set.bind(commandEvidence);
-  const registerCommandEvidence = (value, completed = false) => setCommandEvidence(value, {
-    // Only a normally collected result owns a display alias. Errors and
-    // persisted/deserialized copies retain their ordinary representation.
-    terminal: completed ? value.terminal : undefined,
-    observations: completed ? value.observations : undefined,
-    count: completed ? value.observations.length : 0,
-    output: descriptor(value, 'output').get,
-    exitCode: descriptor(value, 'exit_code').value,
-  });
+  const defineProperty = Object.defineProperty;
+  const registerCommandEvidence = (value, completed = false) => {
+    const observations = value.observations;
+    const output = () => {
+      let joined = "";
+      for (let index = 0; index < observations.length; ++index)
+        joined += observations[index]?.output ?? "";
+      // A retained transcript is a fallback, not another display delta or
+      // exact separate pipe data.
+      const terminal = value.terminal;
+      return !joined && terminal?.retained_output_complete === true &&
+        typeof terminal.retained_output === "string" ? terminal.retained_output : joined;
+    };
+    defineProperty(value, 'output', {get: output, configurable: true});
+    setCommandEvidence(value, {
+      // Only fresh, normally collected results can use the display
+      // terminal/last-observation alias. Loading never confers completion.
+      terminal: completed ? value.terminal : undefined,
+      observations: completed ? observations : undefined,
+      count: completed ? observations.length : 0,
+      outputObservations: observations,
+      output,
+      exitCode: descriptor(value, 'exit_code')?.value,
+    });
+  };
+  const isCommandOutput = (value, field) => typeof field?.get === 'function' &&
+    field.get === commandEvidenceOf(value)?.output && !field.set && !field.enumerable;
   const sourceSnapshot = source => source.baseline?.original ??
     parseExact(source.baseline?.serialized ?? source.serialized);
   const lookup = projections.get.bind(projections);
@@ -361,7 +379,7 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
   // Root memoization is safe only if this serialization cannot execute user
   // code between rows. Inspect data descriptors without calling getters or
   // proxy traps, including roots referenced only by selected fragments.
-  function inert(value, seen, depth = 0) {
+  function inert(value, seen, depth = 0, allowCommandOutput = false) {
     if (typeof value === 'function') return false;
     if (value === null || typeof value !== 'object') return true;
     if (depth >= 128 || isProxy(value)) return false;
@@ -373,10 +391,11 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
         descriptor(objectPrototype, 'toJSON') || descriptor(arrayPrototype, 'toJSON')) return false;
     for (const name of keys(value)) {
       const field = descriptor(value, name);
-      if (!field || !('value' in field) || !inert(field.value, seen, depth + 1)) return false;
+      if (allowCommandOutput && name === 'output' && isCommandOutput(value, field)) continue;
+      if (!field || !('value' in field) || !inert(field.value, seen, depth + 1, allowCommandOutput)) return false;
     }
     const entry = get(value);
-    return !entry?.root || inert(entry.root, seen, depth + 1);
+    return !entry?.root || inert(entry.root, seen, depth + 1, allowCommandOutput);
   }
   // Native escaping won a narrow ASCII probe; this predicate instead avoids
   // allocating that full escaped copy. Match JSON's lone-surrogate rules.
@@ -884,8 +903,26 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
     return parseExact(encode({text, values, provenance: {tool: source.tool, runtime_tool_call_id: source.callId,
       source: identity, selection: options, pointers}}));
   }
+  function registerSourceRows(value, root, results) {
+    const rows = (values, path) => {
+      set(values, {recipeRoot: root, path, fragment: 'rows', root: value});
+      values.forEach((row, i) => {
+        if (row === null || typeof row !== 'object') return;
+        const rowPath = [...path, i];
+        set(row, {recipeRoot: root, path: rowPath, fragment: 'row', root: value});
+        if (row.selector?.kind === 'search' && isArray(row.value?.hydrated_ranges))
+          rows(row.value.hydrated_ranges, [...rowPath, 'value', 'hydrated_ranges']);
+      });
+    };
+    rows(results, ['results']);
+  }
   return function project(value, original, projected, sourceFragments) {
     if (arguments.length === 0) return registerCommandEvidence;
+    if (arguments.length === 3 && original === 'native_file_results') {
+      const root = lookup(value);
+      if (root?.sourceFragments && isArray(projected)) registerSourceRows(value, root, projected);
+      return;
+    }
     if (arguments.length === 5 || arguments.length === 6) {
       const native = arguments[5];
       setSource(value, {serialized: original, tool: {namespace: projected, name: sourceFragments}, callId: native?.callId});
@@ -900,26 +937,15 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
       source.baseline = root;
       delete source.serialized;
       set(value, root);
-      if (root.sourceFragments && Array.isArray(value.results)) {
-        const rows = (values, path) => {
-          set(values, {recipeRoot: root, path, fragment: 'rows', root: value});
-          values.forEach((row, i) => {
-            if (row === null || typeof row !== 'object') return;
-            const rowPath = [...path, i];
-            set(row, {recipeRoot: root, path: rowPath, fragment: 'row', root: value});
-            if (row.selector?.kind === 'search' && Array.isArray(row.value?.hydrated_ranges))
-              rows(row.value.hydrated_ranges, [...rowPath, 'value', 'hydrated_ranges']);
-          });
-        };
-        rows(value.results, ['results']);
-      }
+      if (root.sourceFragments && !native?.lazyFileResults && isArray(value.results))
+        registerSourceRows(value, root, value.results);
       return;
     }
     // Only the native store/load callbacks can export/import this metadata.
     // Keep a small edit recipe, not a second copy of source text. Arbitrary
     // lookalike JSON never gains tool provenance.
     if (arguments.length === 2 && original === 'capture_presentation') {
-      if (!inert(value, new Set())) return [];
+      if (!inert(value, new Set(), 0, true)) return [];
       const records = [];
       const delta = (before, after, path = [], edits = []) => {
         if (same(before, after)) return edits;
@@ -934,6 +960,16 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
       };
       const visit = (item, path, depth) => {
         if (!item || typeof item !== 'object' || depth >= 128) return;
+        const command = commandEvidenceOf(item);
+        if (command && isCommandOutput(item, descriptor(item, 'output'))) {
+          const observations = descriptor(item, 'observations');
+          if (observations?.value === command.outputObservations && observations.enumerable &&
+              descriptor(item, 'terminal')?.enumerable)
+            records.push({path, commandOutput: true});
+          // Persist only the alias recipe. Do not duplicate the presentation
+          // of packets reached through both terminal and observations.
+          return;
+        }
         const source = sourceOf(item);
         if (source && same(item, sourceSnapshot(source)))
           records.push({path, extractionTool: source.tool, extractionCallId: source.callId});
@@ -964,6 +1000,12 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
         let target = value;
         for (const key of record.path) target = descriptor(target, key)?.value;
         if (!target || typeof target !== 'object') continue;
+        if (record.commandOutput) {
+          if (isArray(descriptor(target, 'observations')?.value) &&
+              descriptor(target, 'terminal') && !descriptor(target, 'output'))
+            registerCommandEvidence(target);
+          continue;
+        }
         if (record.extractionTool) {
           setSource(target, {serialized: project(target, 'serialize'), tool: record.extractionTool,
             callId: record.extractionCallId});
@@ -1341,25 +1383,199 @@ fn compact_retained_stdout(raw: &Value, printed: &mut serde_json::Map<String, Va
             runs.push((1, line));
         }
     }
-    let replacement = serde_json::json!({
-        "stdout_line_runs": runs,
-        "raw_output_artifact_id": artifact_id,
-    });
-    // Require a material net saving, including the locator and run framing.
-    let Some(raw_size) = serde_json::to_string(&serde_json::json!({"output": stdout})).ok().map(|s| s.len()) else {
-        return;
-    };
-    let Some(replacement_size) = serde_json::to_string(&replacement).ok().map(|s| s.len()) else {
-        return;
-    };
-    if replacement_size * 4 <= raw_size * 3 {
+    let runs = serde_json::json!({"stdout_line_runs": runs});
+    let plain = serde_json::json!({"output": stdout}).to_string();
+    let mut plain_tokens = None;
+    let mut best = None;
+    for candidate in [
+        Some(runs),
+        compact_stdout_line_paths(stdout),
+        compact_stdout_search_hits(stdout),
+        compact_stdout_git_rows(stdout, GitStdoutLayout::ShortStatus),
+        compact_stdout_git_rows(stdout, GitStdoutLayout::NameStatus),
+        compact_stdout_git_rows(stdout, GitStdoutLayout::Numstat),
+    ].into_iter().flatten()
+    {
+        let mut candidate = candidate;
+        candidate["raw_output_artifact_id"] = Value::from(artifact_id);
+        let bytes = candidate.to_string().len();
+        if bytes * 4 > plain.len() * 3 {
+            continue;
+        }
+        use codex_utils_output_truncation::model_token_count;
+        let tokens = model_token_count(&candidate.to_string());
+        let plain_tokens = *plain_tokens.get_or_insert_with(|| model_token_count(&plain));
+        if tokens.saturating_add(8) <= plain_tokens
+            && best.as_ref().is_none_or(|(previous, _)| (tokens, bytes) < *previous)
+        {
+            best = Some(((tokens, bytes), candidate));
+        }
+    }
+    if let Some((_, Value::Object(replacement))) = best {
         printed.shift_remove("output");
         if printed.get("retained_output").and_then(Value::as_str) == Some(stdout) {
             printed.shift_remove("retained_output");
         }
-        printed.insert("stdout_line_runs".into(), replacement["stdout_line_runs"].clone());
-        printed.insert("raw_output_artifact_id".into(), Value::String(artifact_id.to_string()));
+        printed.extend(replacement);
     }
+}
+
+fn stdout_regular_lines(stdout: &str) -> Option<(&'static str, Vec<&str>)> {
+    let ending = if stdout.contains("\r\n") { "\r\n" } else { "\n" };
+    let body = stdout.strip_suffix(ending)?;
+    let lines: Vec<_> = body.split(ending).take(2049).collect();
+    if !(8..=2048).contains(&lines.len()) || lines.iter().any(|line| {
+        line.is_empty() || line.contains(['\r', '\n', '\u{0}', '\u{1b}'])
+    }) {
+        return None;
+    }
+    Some((ending, lines))
+}
+
+// The string is kept verbatim in native data. This merely factors a common
+// directory prefix out of a complete, newline-delimited path listing.
+fn compact_stdout_line_paths(stdout: &str) -> Option<Value> {
+    let (ending, lines) = stdout_regular_lines(stdout)?;
+    fn parts(line: &str) -> Option<(&str, &str)> {
+        let at = line.rfind(['/', '\\'])?;
+        let (dir, name) = line.split_at(at + 1);
+        if name.is_empty() || !name.contains('.') || name.contains([':', '\t']) {
+            return None;
+        }
+        // Avoid classifying diagnostic prose or grep hits as file names.
+        let path = if line.as_bytes().get(1) == Some(&b':') { &line[2..] } else { line };
+        (!path.contains([':', '\t'])).then_some((dir, name))
+    }
+    let mut parents = Vec::new();
+    let mut dictionary = std::collections::HashMap::new();
+    let mut entries = Vec::with_capacity(lines.len());
+    for line in lines {
+        let (parent, name) = parts(line)?;
+        let index = *dictionary.entry(parent).or_insert_with(|| {
+            let index = parents.len();
+            parents.push(parent);
+            index
+        });
+        entries.push((index, name));
+    }
+    Some(serde_json::json!({"stdout_path_lines":{
+        "line_ending": ending, "ends_with_line_ending": true,
+        "directory_prefixes": parents, "directory_index_and_basename": entries,
+    }}))
+}
+
+// Match only complete path:decimal:text rows. Keep every delimiter, the
+// exact decimal spelling, line order and text after the second colon.
+fn compact_stdout_search_hits(stdout: &str) -> Option<Value> {
+    let (ending, lines) = stdout_regular_lines(stdout)?;
+    let mut paths = Vec::new();
+    let mut dictionary = std::collections::HashMap::new();
+    let mut rows = Vec::with_capacity(lines.len());
+    for line in lines {
+        // A leading Windows drive colon cannot delimit a line number.
+        let offset = if line.as_bytes().get(1) == Some(&b':') { 2 } else { 0 };
+        let separator = offset + line[offset..].find(':')?;
+        let path = &line[..separator];
+        let (number, text) = line[separator + 1..].split_once(':')?;
+        if !path.contains(['/', '\\']) || path.contains('\t')
+            || number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        let index = *dictionary.entry(path).or_insert_with(|| {
+            let index = paths.len();
+            paths.push(path);
+            index
+        });
+        rows.push((index, number, text));
+    }
+    Some(serde_json::json!({"stdout_numbered_hits":{
+        "line_ending": ending, "ends_with_line_ending": true,
+        "paths": paths, "path_index_line_number_and_text": rows,
+    }}))
+}
+
+// These are display codecs for complete Git row shapes, not claims about
+// which executable ran. Ambiguous/multiline paths and partial output keep
+// their ordinary presentation.
+enum GitStdoutLayout {
+    ShortStatus,
+    NameStatus,
+    Numstat,
+}
+
+impl GitStdoutLayout {
+    fn columns<'a>(&self, line: &'a str) -> Option<(&'a str, &'a str)> {
+        let status = |byte| b" MADRCUT?!XB".contains(&byte);
+        let decimal = |s: &str| !s.is_empty() && s.bytes().all(|byte| byte.is_ascii_digit());
+        let path_start = match self {
+            Self::ShortStatus => {
+                let [a, b, b' ', ..] = line.as_bytes() else { return None; };
+                if !status(*a) || !status(*b) || (*a == b' ' && *b == b' ') { return None; }
+                3
+            }
+            Self::NameStatus => {
+                let (tag, _) = line.split_once('\t')?;
+                let (first, suffix) = tag.as_bytes().split_first()?;
+                if !b"MADRCUTXB".contains(first)
+                    || (!suffix.is_empty() && (!b"RCM".contains(first) || !suffix.iter().all(u8::is_ascii_digit)))
+                {
+                    return None;
+                }
+                tag.len() + 1
+            }
+            Self::Numstat => {
+                let (added, rest) = line.split_once('\t')?;
+                let (removed, _) = rest.split_once('\t')?;
+                if !(decimal(added) && decimal(removed) || added == "-" && removed == "-") {
+                    return None;
+                }
+                added.len() + removed.len() + 2
+            }
+        };
+        let (prefix, path) = line.split_at(path_start);
+        (!path.is_empty() && !path.contains('\t') && !path.contains(" -> ")).then_some((prefix, path))
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::ShortStatus => "short_status",
+            Self::NameStatus => "name_status",
+            Self::Numstat => "numstat",
+        }
+    }
+}
+
+fn compact_stdout_git_rows(stdout: &str, layout: GitStdoutLayout) -> Option<Value> {
+    let (ending, lines) = stdout_regular_lines(stdout)?;
+    fn intern<'a>(
+        key: &'a str,
+        lookup: &mut std::collections::HashMap<&'a str, usize>,
+        values: &mut Vec<&'a str>,
+    ) -> usize {
+        *lookup.entry(key).or_insert_with(|| {
+            let index = values.len();
+            values.push(key);
+            index
+        })
+    }
+    let (mut prefix_indices, mut dir_indices) = (std::collections::HashMap::new(), std::collections::HashMap::new());
+    let (mut prefixes, mut directories) = (Vec::new(), Vec::new());
+    let mut rows = Vec::with_capacity(lines.len());
+    for line in lines {
+        let (prefix, path) = layout.columns(line)?;
+        let name_start = path.rfind(['/', '\\']).map_or(0, |offset| offset + 1);
+        let (directory, basename) = path.split_at(name_start);
+        if basename.is_empty() { return None; }
+        let prefix_index = intern(prefix, &mut prefix_indices, &mut prefixes);
+        let directory_index = intern(directory, &mut dir_indices, &mut directories);
+        rows.push((prefix_index, directory_index, basename));
+    }
+    Some(serde_json::json!({"stdout_git_rows":{
+        "layout": layout.label(), "line_ending": ending, "ends_with_line_ending": true,
+        "row_prefixes": prefixes, "directory_prefixes": directories,
+        "prefix_index_directory_index_and_basename": rows,
+    }}))
 }
 
 pub(super) fn extract_result_callback(
@@ -1433,6 +1649,44 @@ pub(super) fn prepare(
     Ok(v8::Global::new(scope, function))
 }
 
+// A successful file envelope may be used only for its current source hash.
+// Keep the original serialization as the immutable baseline, but parse its
+// selected rows only when the script actually observes the results property.
+fn defer_file_results(raw: &Value, tool: &codex_protocol::ToolName) -> bool {
+    tool.namespace.is_none()
+        && tool.name == "read_file"
+        && raw["complete"] == true
+        && raw["results"].as_array().is_some_and(|rows| {
+            rows.iter()
+                .filter_map(|row| row.get("text").and_then(Value::as_str))
+                .map(str::len)
+                .sum::<usize>() >= 4 * 1024
+        })
+}
+
+fn file_results_callback(
+    scope: &mut v8::PinScope<'_, '_>,
+    key: v8::Local<'_, v8::Name>,
+    args: v8::PropertyCallbackArguments,
+    mut retval: v8::ReturnValue<v8::Value>,
+) {
+    let materialized = (|| {
+        let original = json_codec(scope, args.data(), "parse")?;
+        let original = v8::Local::<v8::Object>::try_from(original).ok()?;
+        let results = original.get(scope, key.into())?;
+        let function = scope.get_slot::<RuntimeState>()
+            .map(|state| v8::Local::new(scope, &state.output_projector))?;
+        let operation = v8::String::new(scope, "native_file_results")?;
+        let receiver = v8::undefined(scope).into();
+        function.call(scope, receiver, &[args.holder().into(), operation.into(), results])?;
+        Some(results)
+    })();
+    match materialized {
+        Some(results) => retval.set(results),
+        None => super::value::throw_type_error(scope, "failed to materialize native file selection"),
+    }
+}
+
 pub(super) fn tool_result_to_v8<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     raw: &Value,
@@ -1442,8 +1696,41 @@ pub(super) fn tool_result_to_v8<'s>(
     let serialized = serde_json::to_string(raw).map_err(|error| error.to_string())?;
     let json = v8::String::new(scope, &serialized)
         .ok_or_else(|| "failed to allocate tool response".to_string())?;
-    let value = json_codec(scope, json.into(), "parse")
+    let lazy_file_results = defer_file_results(raw, tool);
+    let header;
+    let wire = if lazy_file_results {
+        // Preserve key order: replace the results value in place, not the
+        // property. Serialize borrowed fields instead of cloning source text.
+        let fields = raw.as_object().expect("file result object");
+        let mut map = serde_json::Serializer::new(Vec::new());
+        let mut output = serde::Serializer::serialize_map(&mut map, Some(fields.len()))
+            .map_err(|error| error.to_string())?;
+        for (key, value) in fields {
+            serde::ser::SerializeMap::serialize_entry(
+                &mut output, key, if key == "results" { &Value::Null } else { value },
+            ).map_err(|error| error.to_string())?;
+        }
+        serde::ser::SerializeMap::end(output).map_err(|error| error.to_string())?;
+        header = v8::String::new_from_utf8(scope, &map.into_inner(), v8::NewStringType::Normal)
+            .ok_or_else(|| "failed to allocate native file result metadata".to_string())?;
+        header
+    } else {
+        json
+    };
+    let value = json_codec(scope, wire.into(), "parse")
         .ok_or_else(|| "failed to parse tool response".to_string())?;
+    if lazy_file_results {
+        let object = v8::Local::<v8::Object>::try_from(value)
+            .map_err(|_| "native file result metadata is not an object".to_string())?;
+        let key = v8::String::new(scope, "results")
+            .ok_or_else(|| "failed to allocate native file result key".to_string())?;
+        if object.set_lazy_data_property_with_data(
+            scope, key.into(), file_results_callback, json.into(), v8::PropertyAttribute::NONE,
+            v8::SideEffectType::HasSideEffect, v8::SideEffectType::HasSideEffect,
+        ) != Some(true) {
+            return Err("failed to defer native file selection".into());
+        }
+    }
     if !raw.is_object() && !raw.is_array() {
         return Ok(value);
     }
@@ -1453,11 +1740,12 @@ pub(super) fn tool_result_to_v8<'s>(
         && (tool.namespace.is_some() || tool.name.starts_with("mcp__")
             || matches!(tool.name.as_str(), "update_plan" | "apply_patch" | "read_file"
                 | "read_tool_output" | "exec_command" | "write_stdin" | "inspect_files" | "list_files"
-                | "get_agent_task" | "mcp_resources" | "list_mcp_resources"
+                | "get_agent_task" | "submit_agent_receipt" | "mcp_resources" | "list_mcp_resources"
                 | "list_mcp_resource_templates" | "read_mcp_resource"));
     let native = json_to_v8(scope, &serde_json::json!({
         "presentation": presentation,
         "callId": runtime_tool_call_id,
+        "lazyFileResults": lazy_file_results,
     })).ok_or_else(|| "failed to allocate native result identity".to_string())?;
     let namespace: v8::Local<v8::Value> = match tool.namespace.as_deref() {
         Some(namespace) => v8::String::new(scope, namespace)

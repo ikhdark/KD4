@@ -202,10 +202,20 @@ const __codex_paginate_search = (search) => {
     return result;
   };
   return async function search_files(pattern, options = {}) {
-    if (options.page_size === undefined && options.cursor === undefined)
-      return present(await search(pattern, options), pattern);
-    if (!Number.isInteger(options.page_size) || options.page_size < 1 || options.page_size > 1000)
-      throw new TypeError("paged search requires page_size from 1 through 1000 on every call");
+    if (!options || typeof options !== "object" || Array.isArray(options))
+      throw new TypeError("search_files expects an options object; specify the root as { path: ... }");
+    // Preferred paths only affect hydration. Keep an explicit false (and
+    // count-only searches), but do not silently drop an unqualified preference.
+    const defaultHydration = options.count_only !== true &&
+      Array.isArray(options.preferred_paths) && options.preferred_paths.length > 0;
+    if (options.page_size === undefined && options.cursor === undefined) {
+      const effective = options.hydrate === undefined && defaultHydration
+        ? { ...options, hydrate: true } : options;
+      return present(await search(pattern, effective), pattern);
+    }
+    const validPageSize = size => Number.isInteger(size) && size >= 1 && size <= 1000;
+    if (options.page_size !== undefined && !validPageSize(options.page_size))
+      throw new TypeError("page_size must be from 1 through 1000");
     if (options.count_only) throw new TypeError("count_only cannot paginate results");
     if (options.cursor !== undefined && typeof options.cursor !== "string")
       throw new TypeError("cursor must be an opaque search continuation string");
@@ -229,7 +239,9 @@ const __codex_paginate_search = (search) => {
       ignore_case: !semantics.case_sensitive, fixed: semantics.fixed,
       hidden: options.hidden ?? false, no_ignore: options.no_ignore ?? false,
       lines: true, max_per_file: options.max_per_file ?? 10,
-      force_fresh: true, hydrate: options.hydrate ?? false, enclosing: options.enclosing ?? false,
+      force_fresh: true,
+      hydrate: options.hydrate === undefined ? defaultHydration : options.hydrate ?? false,
+      enclosing: options.enclosing ?? false,
       context_lines: options.context_lines ?? 3, max_hydrated_files: options.max_hydrated_files ?? 8,
       preferred_paths: options.preferred_paths,
       count_only: false, overlapping: options.overlapping ?? false,
@@ -259,8 +271,16 @@ const __codex_paginate_search = (search) => {
         if (state?.version === 1 && Date.now() >= state.expires_at) deleteStored(prefix + id);
         return incomplete(pattern, "traversal_state_expired");
       }
-      if (!Number.isSafeInteger(index) || index < 1 || state.cursors[index] !== options.cursor)
+      if (!Number.isSafeInteger(index) || index < 1 || state.cursors[index] !== options.cursor ||
+          !validPageSize(state.request?.page_size) || typeof state.request?.options?.hydrate !== "boolean")
         return incomplete(pattern, "invalid_cursor");
+      // The bound traversal already chose its size and hydration. Omitted
+      // values reuse those choices; supplied values must still match below.
+      if (options.hydrate === undefined) opts.hydrate = state.request.options.hydrate;
+      if (request.page_size === undefined) {
+        request.page_size = state.request.page_size;
+        currentScope = __codex_search_scope({ ...opts, page_size: request.page_size });
+      }
       if (!same(request, state.request) && !same(comparisonKey(request), comparisonKey(state.request))) return incomplete(pattern, "search_parameters_changed");
     }
     try {

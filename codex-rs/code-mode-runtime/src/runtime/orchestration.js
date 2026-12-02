@@ -62,7 +62,7 @@
   const arraySome = Function.prototype.call.bind(Array.prototype.some);
   const arrayEvery = Function.prototype.call.bind(Array.prototype.every);
   const objectPrototype = Object.prototype;
-  const defineProperties = Object.defineProperties;
+  const defineProperty = Object.defineProperty;
   const arrayPrototype = Array.prototype;
   const nativeJSON = JSON;
   const nativeStringify = JSON.stringify;
@@ -359,8 +359,10 @@
   const sliceText = Function.prototype.call.bind(String.prototype.slice);
   // Index the exact delivered text without normalizing CRLF, Unicode, empty
   // lines or a final line without LF. A clipped or missing line is not a span.
-  function exactLineSpan(row) {
-    const { kind, start, end } = row?.selector ?? {};
+  function exactLineSpan(row, totalLines) {
+    const { kind, start, end: requestedEnd } = row?.selector ?? {};
+    if (!isLineWindow(kind, start, requestedEnd)) return null;
+    const end = totalLines === undefined ? requestedEnd : Math.min(requestedEnd, totalLines);
     const text = row?.text;
     if (!isLineWindow(kind, start, end) || typeof text !== "string") return null;
     const offsets = [0];
@@ -412,14 +414,16 @@
     },
   });
 
-  function restoreLineWindows(requested, results, reject) {
+  function restoreLineWindows(requested, results, reject, totalLines) {
     const spans = arrayMap(results, (row) => {
-      const span = exactLineSpan(row);
+      const span = exactLineSpan(row, totalLines);
       if (!span) reject("native line span cannot be sliced exactly");
       return span;
     });
     const cached = new Map();
-    return arrayMap(requested, ({ start, end }) => {
+    return arrayMap(requested, ({ start, end: requestedEnd }) => {
+      const end = totalLines === undefined ? requestedEnd : Math.min(requestedEnd, totalLines);
+      if (start > end) reject(`line window starts at ${start}, past EOF (${totalLines} lines)`);
       const key = start + ":" + end;
       let text = cached.get(key);
       if (text === undefined) {
@@ -428,7 +432,7 @@
         text = sliceText(span.text, span.offsets[start - span.start], span.offsets[end - span.start + 1]);
         cached.set(key, text);
       }
-      return { start, end, text };
+      return { start, end, text, ...(end !== requestedEnd && { requested_end: requestedEnd }) };
     });
   }
 
@@ -641,6 +645,10 @@
           !nativeIsArray(initial.results) || !initial.results.length)
         reject("selection evidence or retained capture is incomplete");
 
+      const invalid = initial.results.find(result =>
+        result.status === "invalid" && typeof result.message === "string" && result.message);
+      if (invalid) reject(`native selector rejected: ${invalid.message.replace(/[\r\n]+/g, " ").slice(0, 300)}`);
+
       const authenticity = initial.historical_authenticity;
       const stop = initial.continuation_stop;
       if (!stop && initial.delivered_selection_complete === true &&
@@ -800,11 +808,10 @@
       // are not canonicalized across aliases or environments.
       if (
         !Array.isArray(paths) ||
-        paths.length < 1 ||
         paths.length > 32 ||
         paths.some((path) => typeof path !== "string" || !path.trim())
       ) {
-        throw new TypeError("read_files requires 1–32 nonempty paths");
+        throw new TypeError("read_files requires an array of up to 32 nonempty paths");
       }
       integer(concurrency, 1, 16, "concurrency");
       if (typeof full !== "boolean")
@@ -847,7 +854,6 @@
           selected.set(path, selectors);
         }
       }
-      const read = capability("read_file");
       // Accept only an immutable declared commit, never resolve a mutable ref
       // independently for each file. Native reads retain their normal gates.
       if (revision !== undefined &&
@@ -883,12 +889,35 @@
           refresh.set(path, hash.toLowerCase());
         }
       }
+      // A filtered or partitioned batch can be empty. Validate options as
+      // usual, but no native capability or dispatch is needed for zero paths.
+      if (unique.length === 0) return [];
+      const read = capability("read_file");
       // Bound aggregate full-recovery data to 8 MiB, in addition to the normal
       // per-call payload cap. Oversize results retain their initial receipt.
-      let remainingBytes = 8 * 1024 * 1024;
-      // A first page may deliver up to 1 MiB before it can reserve its
-      // whole-file size. Keep wide batches on the small preview path.
-      const scriptSizedFirstPage = full && unique.length <= 8 && readFileFullSnapshot;
+      const fullReadBudget = 8 * 1024 * 1024;
+      let remainingBytes = fullReadBudget;
+      // Reserve a worst-case script first page before dispatch. When native
+      // custody reports a smaller source, return its unused content credit
+      // before admitting the next call. Wide batches of small files need not
+      // use a token preview and create an artifact just to get the suffix.
+      const scriptPageBytes = 1024 * 1024;
+      let firstPageCredits = fullReadBudget;
+      let firstPagesPending = 0;
+      let pageSettled;
+      let wakePageWaiters;
+      const reserveScriptPage = async () => {
+        while (firstPageCredits < scriptPageBytes) {
+          // Outstanding reservations can refund unused bytes. Only fall
+          // back to preview once that temporary pressure has cleared.
+          if (firstPagesPending === 0) return false;
+          pageSettled ??= new Promise(resolve => { wakePageWaiters = resolve; });
+          await pageSettled;
+        }
+        firstPageCredits -= scriptPageBytes;
+        ++firstPagesPending;
+        return true;
+      };
       // A file awaiting several recovery pages must not occupy a worker for
       // its entire lifetime. FIFO admission bounds individual nested calls,
       // allowing queued initial reads to overlap the first file's recovery.
@@ -920,11 +949,33 @@
         unique.map(async (path, branch) => {
           const prior = refresh.get(path);
           const selectors = selected.get(path);
-          const initial = await schedule(() => read({
-            path, revision, environment_id, ...(scriptSizedFirstPage ? { full_snapshot: true } : {}),
-            ...(selectors ? { selectors } : {}),
-            ...(prior === undefined ? {} : { if_source_hash: prior }),
-          }), branch);
+          // Wait outside the native scheduler so a waiting branch never
+          // occupies a call slot needed by the reads that can unblock it.
+          const scriptPage = full && readFileFullSnapshot && await reserveScriptPage();
+          let initial;
+          try {
+            initial = await schedule(() => read({
+              path, revision, environment_id, ...(scriptPage ? { full_snapshot: true } : {}),
+              ...(selectors ? { selectors } : {}),
+              ...(prior === undefined ? {} : { if_source_hash: prior }),
+            }), branch);
+          } finally {
+            if (scriptPage) {
+              const size = initial?.canonical_bytes;
+              if (Number.isSafeInteger(size) && size >= 0 && size < scriptPageBytes)
+                firstPageCredits += scriptPageBytes - size;
+              --firstPagesPending;
+              const wake = wakePageWaiters;
+              pageSettled = wakePageWaiters = undefined;
+              wake?.();
+            }
+          }
+          if (!initial || initial.tool_failure) {
+            const reason = initial?.tool_failure?.message;
+            fail(typeof reason === "string" && reason
+              ? `native file read failed: ${reason.replace(/[\r\n]+/g, " ").slice(0, 300)}`
+              : "native file read returned no usable receipt", { initial });
+          }
           const evidence = {
             initial,
             pages: [],
@@ -942,6 +993,8 @@
           // can still read it; every printed row would otherwise repeat it.
           if (revision === undefined && !expected.size)
             Object.defineProperty(evidence, "consistency", {enumerable: false});
+          const totalLines = Number.isSafeInteger(initial.total_lines) && initial.total_lines >= 0
+            ? initial.total_lines : undefined;
           if (prior !== undefined && initial.unchanged === true) {
             // This is a freshness observation, not newly acquired content.
             // Only the caller can establish prior coverage for the same scope.
@@ -949,11 +1002,9 @@
                 initial.retained_bytes !== 0 || initial.artifact_id ||
                 !Array.isArray(initial.results) || initial.results.length !== 0)
               fail("invalid unchanged read receipt", evidence);
-            // Native line selectors clamp at EOF. line_ranges promises exact
-            // windows even when there is no returned text to check.
-            if (line_ranges !== undefined && (!Number.isSafeInteger(initial.total_lines) ||
-                selectors.some(({ end }) => end > initial.total_lines)))
-              fail("incomplete file selection: native selection omitted a requested line window", evidence);
+            if (line_ranges !== undefined && (totalLines === undefined ||
+                selectors.some(({ start }) => start > totalLines)))
+              fail("incomplete file selection: no native coverage for a requested line window", evidence);
             evidence.unchanged = true;
             return evidence;
           }
@@ -980,12 +1031,18 @@
             if (revision === undefined)
               evidence.consistency.reason = "Per-file source identities match; sequential or concurrent opens are not atomic.";
           }
+          // For the native default full snapshot there are no user
+          // selectors to check. Its complete delivery receipt already proves
+          // all rows were admitted; a caller using only metadata need not
+          // materialize the selected text just to repeat that check here.
+          const defaultFullyDelivered =
+            full && selectors === undefined && evidence.file_complete &&
+            initial.delivered_selection_complete === true;
           if (
             initial.complete !== true ||
-            !Array.isArray(initial.results) ||
-            initial.results.some(
-              (r) => r.status !== "ok" || r.complete !== true,
-            )
+            (!defaultFullyDelivered &&
+              (!Array.isArray(initial.results) ||
+                initial.results.some(r => r.status !== "ok" || r.complete !== true)))
           ) {
             fail("incomplete file read", evidence);
           }
@@ -993,8 +1050,10 @@
             const reject = message => fail("incomplete file selection: " + message, evidence);
             if (typeof initial.source_sha256 !== "string" || !/^[a-f0-9]{64}$/i.test(initial.source_sha256))
               reject("missing source identity");
-            evidence.line_windows = restoreLineWindows(selectors, initial.results, reject);
-            evidence.selection_complete = true;
+            // Match the native EOF contract but never label an overhanging
+            // window as complete at the originally requested coordinates.
+            evidence.line_windows = restoreLineWindows(selectors, initial.results, reject, totalLines);
+            evidence.selection_complete = evidence.line_windows.every(window => window.requested_end === undefined);
             return evidence;
           }
           if (!full) return evidence;
@@ -1019,7 +1078,9 @@
             !initial.artifact_id ||
             initial.retained_artifact_complete !== true
           ) {
-            fail("full read requires a bounded, retained snapshot", evidence);
+            const reason = typeof initial.snapshot_error === "string"
+              ? `: ${initial.snapshot_error.replace(/[\r\n]+/g, " ").slice(0, 260)}` : "";
+            fail(`full read delivered only a prefix without a recoverable whole-file snapshot${reason}`, evidence);
           }
           let offset = 0;
           const consume = (page) => {
@@ -1984,26 +2045,10 @@
       while (true) {
         arrayPush(observations, current);
         const evidence = { terminal: current, observations };
-        // The fields an exec_command receipt offers, so one result shape serves
-        // both, including after storing the result. Don't serialize a second
-        // copy of the potentially large joined display output.
-        defineProperties(evidence, {
-          exit_code: { value: current?.exit_code, configurable: true, enumerable: true },
-          output: {
-            get: () => {
-              let joined = "";
-              for (let index = 0; index < observations.length; ++index)
-                joined += observations[index]?.output ?? "";
-              // A prior observer may already have drained the process. Use its
-              // bounded terminal transcript only in lieu of an empty display;
-              // never append it to deltas or promote it to exact pipe data.
-              const terminal = evidence.terminal;
-              return !joined && terminal?.retained_output_complete === true &&
-                typeof terminal.retained_output === "string"
-                ? terminal.retained_output : joined;
-            },
-            configurable: true,
-          },
+        // Keep the exact exit-code alias. The command evidence owner attaches
+        // the lazy joined display output when settling or rejecting collection.
+        defineProperty(evidence, "exit_code", {
+          value: current?.exit_code, configurable: true, enumerable: true,
         });
         // Concatenate only attributed, contiguous producer bytes. Equal text
         // at later offsets is new output; gaps/unknown slices never certify a

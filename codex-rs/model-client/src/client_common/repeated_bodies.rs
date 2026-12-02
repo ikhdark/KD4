@@ -186,17 +186,22 @@ fn packed_evidence_display(text: &str) -> Option<(String, usize)> {
         return None;
     }
     let rows = value.as_array()?;
-    let packet = codex_code_mode_protocol::pack_evidence_sequence(rows)?;
-    let instruction = if packet.get("ranges").is_some() {
-        "Packed JSON array: expand each inclusive [first,last] in order; do not fill gaps between ranges."
+    let (packet, instruction) = if let Some(packet) =
+        codex_code_mode_protocol::pack_evidence_sequence(rows)
+    {
+        let instruction = if packet.get("ranges").is_some() {
+            "Packed JSON array: expand each inclusive [first,last] in order; do not fill gaps between ranges."
+        } else {
+            // Different key orders would recover equal maps but not the original text.
+            let first = rows.first()?.as_object()?;
+            if !rows.iter().all(|row| row.as_object().is_some_and(|row| row.keys().eq(first.keys()))) {
+                return None;
+            }
+            "Packed JSON array: each row maps its cells to columns by position; preserve row order and JSON value types."
+        };
+        (packet, instruction)
     } else {
-        // The display also preserves the original field order. A table using
-        // different orders would recover equal maps but not the original text.
-        let first = rows.first()?.as_object()?;
-        if !rows.iter().all(|row| row.as_object().is_some_and(|row| row.keys().eq(first.keys()))) {
-            return None;
-        }
-        "Packed JSON array: each row maps its cells to columns by position; preserve row order and JSON value types."
+        pack_path_array(rows)?
     };
     let display = format!("{instruction}\n{packet}");
     if display.len() > 32 * 1024 {
@@ -204,6 +209,69 @@ fn packed_evidence_display(text: &str) -> Option<(String, usize)> {
     }
     let tokens = model_token_count(&display);
     (tokens.saturating_add(8) <= model_token_count(text)).then_some((display, tokens))
+}
+
+/// Share an exact directory prefix in a literal path array or in columns of
+/// a uniform tuple array. No platform normalization, sorting, or path probes.
+fn pack_path_array(rows: &[Value]) -> Option<(Value, &'static str)> {
+    if !(8..=512).contains(&rows.len()) {
+        return None;
+    }
+    if let Some(paths) = rows.iter().map(Value::as_str).collect::<Option<Vec<_>>>()
+        && let Some(prefix) = common_path_directory(paths.iter().copied())
+    {
+        let suffixes: Vec<_> = paths.iter().map(|path| &path[prefix.len()..]).collect();
+        return Some((
+            json!({"path_prefix": prefix, "suffixes": suffixes}),
+            "Packed JSON path array: prefix each suffix with path_prefix in order.",
+        ));
+    }
+    let tuples = rows.iter().map(Value::as_array).collect::<Option<Vec<_>>>()?;
+    let width = tuples.first()?.len();
+    if !(1..=16).contains(&width) || tuples.iter().any(|tuple| tuple.len() != width) {
+        return None;
+    }
+    let prefixes = (0..width)
+        .filter_map(|column| {
+            let paths = tuples.iter().map(|tuple| tuple[column].as_str()).collect::<Option<Vec<_>>>()?;
+            common_path_directory(paths.into_iter()).map(|prefix| (column, prefix))
+        })
+        .collect::<BTreeMap<_, _>>();
+    if prefixes.is_empty() {
+        return None;
+    }
+    let mut compact = rows.to_vec();
+    for row in &mut compact {
+        let row = row.as_array_mut()?;
+        for (column, prefix) in &prefixes {
+            let path = row[*column].as_str()?;
+            row[*column] = Value::from(path.strip_prefix(*prefix)?);
+        }
+    }
+    Some((
+        json!({"path_prefixes_by_column": prefixes, "rows": compact}),
+        "Packed JSON tuple array: prepend the exact prefix to cells in the named zero-based columns. Other cells and row order are unchanged.",
+    ))
+}
+
+fn common_path_directory<'a>(mut paths: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let first = paths.next()?;
+    let bytes = first.as_bytes();
+    let absolute = first.starts_with('/') || first.starts_with("\\\\")
+        || (bytes.first().is_some_and(u8::is_ascii_alphabetic)
+            && bytes.get(1) == Some(&b':')
+            && bytes.get(2).is_some_and(|byte| matches!(byte, b'/' | b'\\')));
+    if !absolute {
+        return None;
+    }
+    let mut common = first.len();
+    for path in paths {
+        common = bytes[..common].iter().zip(path.as_bytes())
+            .take_while(|(left, right)| left == right).count();
+    }
+    let end = bytes[..common].iter().rposition(|byte| matches!(byte, b'/' | b'\\'))? + 1;
+    // The slash/backslash is ASCII, so this boundary is valid for every path.
+    (end >= 8).then(|| &first[..end])
 }
 
 fn saves_tokens(original: &str, replacement: &str) -> bool {
@@ -473,7 +541,9 @@ impl<'a> IncludedContent<'a> {
         }
         // Never register the original bytes of a rewritten result: subsequent
         // references must not form chains to content that was removed above.
-        if is_exec_evidence && let Some(excerpt) = self.project_exec_excerpt(text, location) {
+        // Ordinary exec and completed wait results often use content items,
+        // not a single text body. Both can carry a literal earlier excerpt.
+        if is_code_mode_result && let Some(excerpt) = self.project_exec_excerpt(text, location) {
             return Some(excerpt);
         }
         let owners = self.exact.entry(digest).or_default();

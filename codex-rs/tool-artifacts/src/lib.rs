@@ -2836,15 +2836,24 @@ async fn commit_staged_canonical_output(
     let (root, semaphore) = retention_sweep_admission_for_directory(&staged.directory).await?;
     let deadline = tokio::time::Instant::now() + ARTIFACT_STAGE_ADMISSION_WAIT;
     loop {
-        let permit = match Arc::clone(&semaphore).acquire_owned().await {
+        let permit =
+            match tokio::time::timeout_at(deadline, Arc::clone(&semaphore).acquire_owned()).await {
+                Ok(Ok(permit)) => Ok(permit),
+                Ok(Err(error)) => Err(format!("failed to admit canonical artifact: {error}")),
+                Err(_) => Err("timed out waiting for canonical artifact retention admission".to_owned()),
+            };
+        let permit = match permit {
             Ok(permit) => permit,
             Err(error) => {
                 record_retention_sweep_permit_failure(&root, &error);
-                return Ok((staged.failed(format!("failed to admit canonical artifact: {error}")), None));
+                // Dropping staged also cleans its files and releases the native
+                // slot. Keep that I/O off the asynchronous executor.
+                return tokio::task::spawn_blocking(move || (staged.failed(error), None)).await;
             }
         };
         // The blocking worker owns admission even if the async coordinator is
-        // cancelled; on success the caller holds it through owned completion.
+        // cancelled. Release it after commit and staging cleanup, not after
+        // the separate registration or receipt-completion callback.
         let (result, admission) = tokio::task::spawn_blocking(move || {
             let admission = staged._stage_owner._admission.take();
             (commit(staged, permit, deadline), admission)
@@ -4243,9 +4252,11 @@ where
         let (artifact, admission) = commit_staged_canonical_output(staged, move |staged, permit, deadline| {
             commit_create_canonical_output_artifact(staged, permit, deadline, protection, require_vacant)
         }).await?;
-        let artifact = completion(artifact).await;
+        // A committed artifact no longer owns staging files, workspace or a
+        // native slot. The detached coordinator still owns completion; its
+        // history/receipt gate must not occupy the filesystem staging pool.
         drop(admission);
-        Ok(artifact)
+        Ok(completion(artifact).await)
     })
     .await
     .and_then(std::convert::identity)
@@ -4430,7 +4441,8 @@ fn commit_create_canonical_output_artifact(
     let canonical = &staged.canonical;
     let metadata_budget = staged.prepared.budget;
     let root = tool_output_root_for_directory(directory);
-    let _retention_permit = match retention_sweep_permit_blocking(&root, process_permit) {
+    let _retention_permit =
+        match retention_sweep_permit_blocking_with_deadline(&root, process_permit, Some(deadline)) {
         Ok(permit) => permit,
         Err(error) => {
             record_retention_sweep_permit_failure(&root, &error);
@@ -4960,7 +4972,8 @@ fn commit_attach_canonical_output_artifact(
     let existing_bytes = staged.existing_bytes.unwrap_or_default();
     let metadata_budget = staged.prepared.budget;
     let root = tool_output_root_for_directory(directory);
-    let _retention_permit = match retention_sweep_permit_blocking(&root, process_permit) {
+    let _retention_permit =
+        match retention_sweep_permit_blocking_with_deadline(&root, process_permit, Some(deadline)) {
         Ok(permit) => permit,
         Err(error) => {
             record_retention_sweep_permit_failure(&root, &error);
@@ -9261,6 +9274,41 @@ fn select_tool_output_snapshot_indexed(
     Ok(response)
 }
 
+type FileLineIndexKey = ExactReuseKey<(), (String, u64), &'static str, ()>;
+
+static FILE_LINE_INDEXES: OnceLock<ExactResultCache<FileLineIndexKey, Vec<u64>>> =
+    OnceLock::new();
+
+fn producer_line_starts(canonical: &CanonicalToolResult) -> Vec<u64> {
+    // Reuse LF coordinates across different queries on these same bytes. An
+    // absent index for newline-dense input is not a cached success.
+    if canonical.kind != CanonicalToolResultKind::Text
+        || !canonical.complete
+        || canonical.bytes.len() < 16 * 1024
+    {
+        return canonical_line_starts(&canonical.bytes).unwrap_or_default();
+    }
+    let key = ExactReuseKey {
+        operation: "source.line_starts",
+        inputs: (),
+        source_revision: (canonical.sha256.clone(), canonical.exact_bytes),
+        backend: "canonical_utf8",
+        configuration: (),
+    };
+    let cache = FILE_LINE_INDEXES.get_or_init(|| ExactResultCache::new(32, 1024 * 1024));
+    if let Some(starts) = cache.get(&key) {
+        return (*starts).clone();
+    }
+    let Ok(starts) = canonical_line_starts(&canonical.bytes) else {
+        return Vec::new();
+    };
+    let charge = starts.capacity() * std::mem::size_of::<u64>() + 256;
+    if charge <= 128 * 1024 {
+        cache.insert(key, Arc::new(starts.clone()), charge);
+    }
+    starts
+}
+
 fn producer_snapshot_metadata(
     canonical: &CanonicalToolResult,
     artifact_id: String,
@@ -9280,7 +9328,7 @@ fn producer_snapshot_metadata(
         sections: canonical.sections.clone(),
         // A newline-dense result keeps byte, pointer and section selection;
         // only its line and search selectors fail, explicitly.
-        line_starts: canonical_line_starts(&canonical.bytes).unwrap_or_default(),
+        line_starts: producer_line_starts(canonical),
         segments: Vec::new(),
     }
 }
@@ -9301,6 +9349,93 @@ pub fn select_producer_snapshot(
     )
 }
 
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileSelectionBudget {
+    Script,
+    Model(usize),
+}
+
+type FileSelectionKey =
+    ExactReuseKey<Option<Vec<ToolOutputSelector>>, (String, u64), &'static str, FileSelectionBudget>;
+
+type PreparedFileSelection = (ReadToolOutputResult, Option<ToolOutputSelector>);
+
+static FILE_SELECTIONS: OnceLock<ExactResultCache<FileSelectionKey, PreparedFileSelection>> =
+    OnceLock::new();
+
+/// Native read_file already opened and hashed the current authorized bytes.
+/// Only byte-derived preparation is reused; the caller remains responsible for
+/// paths, receipts, inspection, recovery artifacts and the current delivery.
+pub fn select_current_file_snapshot(
+    canonical: &CanonicalToolResult,
+    selectors: Option<Vec<ToolOutputSelector>>,
+    script: bool,
+    token_ceiling: usize,
+) -> Result<(ReadToolOutputResult, Option<ToolOutputSelector>), ReadToolOutputError> {
+    let budget = if script {
+        FileSelectionBudget::Script
+    } else {
+        FileSelectionBudget::Model(
+            token_ceiling.min(RECOVERY_AGGREGATE_TOKEN_CEILING.saturating_sub(1_000)),
+        )
+    };
+    // Cache only queries resolved from the current canonical bytes. JSON
+    // pointers here are lexical addresses validated by the selector owner.
+    // Structural indexes and other dependencies are not covered by this key.
+    let key = (canonical.kind == CanonicalToolResultKind::Text
+        && canonical.complete
+        && canonical.unavailable_ranges.is_empty()
+        && canonical.sections.is_empty()
+        && canonical.bytes.len() >= 1024
+        && selectors.as_ref().is_none_or(|selectors| {
+            selectors.iter().all(|selector| matches!(selector,
+                ToolOutputSelector::Lines { .. }
+                | ToolOutputSelector::Bytes { .. }
+                | ToolOutputSelector::Tail { .. }
+                | ToolOutputSelector::JsonPointer { .. }
+                | ToolOutputSelector::Search { regex: false, enclosing: false, .. }))
+        }))
+        .then(|| ExactReuseKey {
+            operation: "read_file.selection",
+            inputs: selectors.clone(),
+            source_revision: (canonical.sha256.clone(), canonical.exact_bytes),
+            backend: "current_file_text",
+            configuration: budget,
+        });
+    let cache = FILE_SELECTIONS.get_or_init(|| ExactResultCache::new(32, 2 * 1024 * 1024));
+    if let Some(result) = key.as_ref().and_then(|key| cache.get(key)) {
+        return Ok((*result).clone());
+    }
+    let (result, continuation) = match budget {
+        FileSelectionBudget::Script => select_file_snapshot_for_script(canonical, selectors)?,
+        FileSelectionBudget::Model(tokens) => {
+            select_file_snapshot_with_ceiling(canonical, selectors, tokens)?
+        }
+    };
+    // A normal default preview can have an exact continuation. It carries
+    // no artifact ID; the caller binds recovery to this new observation.
+    // Never cache an incomplete explicit selection or search cursor.
+    if let Some(key) = key
+        && (continuation.is_none()
+            || (key.inputs.is_none()
+                && matches!(continuation, Some(ToolOutputSelector::Bytes { .. }))))
+        && result.selection_status() == "complete"
+        && result.results.iter().all(|row| {
+            !row.selector.is_search()
+                || row.value.as_ref().is_some_and(|value| {
+                    value["coverage_complete"] == true && value["search_exhausted"] == true
+                })
+        })
+        && let Ok(encoded) = serde_json::to_vec(&result)
+        && let Ok(inputs) = serde_json::to_vec(&key.inputs)
+        && encoded.len().saturating_add(inputs.len()) <= 256 * 1024
+    {
+        let charge = encoded.len() + inputs.len() + 1024;
+        cache.insert(key, Arc::new((result.clone(), continuation.clone())), charge);
+    }
+    Ok((result, continuation))
+}
 
 /// Script consumers get exact data independently of the cell's display budget.
 /// Bound the serialized payload, including escaping, rather than its token estimate.

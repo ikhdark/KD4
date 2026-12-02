@@ -369,17 +369,22 @@ pub(super) async fn handle_runtime_response(
             || state["execution_state"] == "not_started"
             || state.get("error").is_some_and(|error| !error.is_null())
         {
+            let mut failure = serde_json::json!({
+                "call_id": state["call_id"],
+                "exit_code": state["exit_code"],
+                "execution_state": state["execution_state"],
+            });
+            // Never abbreviate an unknown or contradictory lifecycle fact.
+            if state["execution_state"] != "exited" || state["process_exited"] != true {
+                failure["process_exited"] = state["process_exited"].clone();
+            }
+            if let Some(error) = state.get("error").filter(|error| !error.is_null()) {
+                failure["error"] = serde_json::json!(
+                    error.as_str().map(|error| codex_utils_string::truncate_middle_chars(error, 1_024))
+                );
+            }
             post_tool_use_feedback.push(FunctionCallOutputContentItem::InputText {
-                text: serde_json::json!({"nested_command_failure": {
-                    "call_id": state["call_id"],
-                    "exit_code": state["exit_code"],
-                    "execution_state": state["execution_state"],
-                    "process_exited": state["process_exited"],
-                    "error": state.get("error").and_then(JsonValue::as_str).map(|error| {
-                        codex_utils_string::truncate_middle_chars(error, 1_024)
-                    }),
-                }})
-                .to_string(),
+                text: serde_json::json!({"nested_command_failure": failure}).to_string(),
             });
         }
     }

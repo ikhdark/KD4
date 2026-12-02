@@ -13,7 +13,7 @@ use crate::FunctionCallError;
 use crate::tools::command_output_artifact::CanonicalOutputArtifact;
 use crate::tools::command_output_artifact::RECOVERY_AGGREGATE_TOKEN_CEILING;
 use crate::tools::command_output_artifact::ToolOutputSelector;
-use crate::tools::command_output_artifact::select_file_snapshot_for_script;
+use codex_tool_artifacts::select_current_file_snapshot;
 use crate::tools::command_output_artifact::select_file_snapshot_with_ceiling;
 use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolInvocation;
@@ -957,11 +957,12 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                 }
                 let (selectors, selector_errors, selector_bindings) =
                     structure::resolve_batch(&structure_path, &mut canonical, args.selectors);
-                let selection = if script_consumer && (full_snapshot || !default_preview) {
-                    select_file_snapshot_for_script(&canonical, selectors)
-                } else {
-                    select_file_snapshot_with_ceiling(&canonical, selectors, selection_ceiling)
-                };
+                let selection = select_current_file_snapshot(
+                    &canonical,
+                    selectors,
+                    script_consumer && (full_snapshot || !default_preview),
+                    selection_ceiling,
+                );
                 selection.map(|(result, continuation)| {
                     let pages = match &continuation {
                         Some(ToolOutputSelector::Bytes { start, end }) => {

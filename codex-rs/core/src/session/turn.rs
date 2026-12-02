@@ -957,9 +957,13 @@ pub(crate) fn run_turn<'a>(
             let sampling_request_result: CodexResult<_> = async {
                 // Resolve once so checkpoint references and this request use
                 // the same effective policy, including any explicit override.
-                let base_instructions = validation_mode_base_instructions(&turn_context).await;
+                let (base_instructions, embedded_policy_source) = request_policy(&turn_context).await;
+                let checkpoint_policy = match embedded_policy_source {
+                    Some(source) => source,
+                    None => &base_instructions.text,
+                };
                 if generation_id.ordinal == 0 {
-                    super::workflow_checkpoint::audit_effective_policy_preflight(&base_instructions.text);
+                    super::workflow_checkpoint::audit_effective_policy_preflight(checkpoint_policy);
                 }
                 // The partial/unavailable turn-diff warning tells the model not to claim
                 // unchanged files; deliver it once, at this request boundary, not only to the UI.
@@ -977,7 +981,7 @@ pub(crate) fn run_turn<'a>(
                 super::workflow_checkpoint::maybe_record_workflow_checkpoint(
                     sess.as_ref(),
                     turn_context.as_ref(),
-                    &base_instructions.text,
+                    checkpoint_policy,
                     checkpoint_activity,
                 )
                 .await?;
@@ -2533,18 +2537,20 @@ fn no_prose_authorized(turn: &TurnContext) -> bool {
 /// Refresh the default policy for normal sampling and compaction alike. Explicit
 /// overrides and authored catalog policies retain their replacement semantics.
 pub(crate) async fn validation_mode_base_instructions(turn: &TurnContext) -> Arc<BaseInstructions> {
-    let source = if turn.model_info.uses_default_base_instructions {
-        match tokio::task::spawn_blocking(codex_protocol::models::default_base_instructions_shared)
-            .await
-        {
-            Ok(text) => RequestPolicySource::Live(text),
+    request_policy(turn).await.0
+}
+
+async fn request_policy(turn: &TurnContext) -> (Arc<BaseInstructions>, Option<&'static str>) {
+    let (source, embedded_policy_source) = if turn.model_info.uses_default_base_instructions {
+        match tokio::task::spawn_blocking(codex_protocol::models::default_base_policy_shared).await {
+            Ok((text, policy)) => (RequestPolicySource::Live(text), policy),
             Err(error) => {
                 tracing::warn!(%error, "retaining prepared default instructions after reload worker failure");
-                RequestPolicySource::Prepared(Arc::clone(&turn.base_instructions))
+                (RequestPolicySource::Prepared(Arc::clone(&turn.base_instructions)), None)
             }
         }
     } else {
-        RequestPolicySource::Prepared(Arc::clone(&turn.base_instructions))
+        (RequestPolicySource::Prepared(Arc::clone(&turn.base_instructions)), None)
     };
     let allow_no_prose = no_prose_authorized(turn);
     let cache = turn.extension_data.get_or_init(RequestPolicyCache::default);
@@ -2553,14 +2559,14 @@ pub(crate) async fn validation_mode_base_instructions(turn: &TurnContext) -> Arc
         && entry.allow_no_prose == allow_no_prose
         && entry.source.matches(&source)
     {
-        return Arc::clone(&entry.instructions);
+        return (Arc::clone(&entry.instructions), embedded_policy_source);
     }
 
     // Each request uses the policy it just observed. The single-entry cache
     // only avoids combining unchanged text and overlays again; it does not
     // participate in observing the file or deciding current turn authority.
     const DIRECTIVE: &str =
-        "Full .5 is the only validation policy. Compile checks and other task-authorized operations are allowed. Tests, full test suites, and test creation are forbidden in every language. Non-compilation checks are prohibited except for workflows explicitly permitted by the active validation policy; consult applicable project guidance for local workflows. Builds, formatting, editing, and benchmarks remain allowed unless they execute a prohibited workload. Preserve permissions and built-in safeguards. The base instructions define authorization and restrictions.";
+        "Full .5 is the only validation policy. Compile checks and other task-authorized operations are allowed. Tests, full test suites, and test creation are forbidden in every language. Non-compilation checks are prohibited except for workflows explicitly permitted by the active validation policy; consult applicable project guidance for local workflows. Builds, formatting, editing, and benchmarks remain allowed unless they execute a prohibited workload. Preserve permissions and built-in safeguards. When an authorized workflow uses an existing XCTest-based iOS runner, it may only transport app interaction, screenshots, accessibility capture, or gestures; never run or discover tests or provision. The base instructions define authorization and restrictions.";
     const VALIDATION_PREFIX: &str = "\n\n<validation_mode>\n";
     const VALIDATION_SUFFIX: &str = "\nFollow the base instructions for validation authorization, retry, evidence, and completion rules.\nThere is no validation attempt cap. When compilation is authorized, repair recompiles require changed relevant inputs. Explicit user restrictions still apply. Consume already-running work through its owner without launching duplicates.\n</validation_mode>";
     const ANSWER_DELIVERY: &str = "\n\n<answer_delivery>\nThe original turn/start request explicitly permits completion without prose. After completing all required work, you may declare that disposition with an exactly empty completed final_answer message, not an absent final item, commentary, or an interrupted response. This permission does not waive completion hooks or a truthful blocker. Later accepted input revokes this permission.\n</answer_delivery>";
@@ -2583,7 +2589,7 @@ pub(crate) async fn validation_mode_base_instructions(turn: &TurnContext) -> Arc
         allow_no_prose,
         instructions: Arc::clone(&instructions),
     });
-    instructions
+    (instructions, embedded_policy_source)
 }
 
 

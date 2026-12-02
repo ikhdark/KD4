@@ -86,7 +86,8 @@ impl OverrideSource {
             &mut reader.normalized_buffer,
         ) {
             Ok(text) => {
-                if self.published().as_ref() != text {
+                let published = self.published();
+                if Arc::ptr_eq(&published, embedded_prompt()) || published.as_ref() != text {
                     let text = Arc::from(text);
                     *self
                         .published
@@ -195,34 +196,64 @@ pub fn default_base_instructions_shared() -> Arc<str> {
     default_instructions(RefreshMode::Wait)
 }
 
-// Only the compiled policy uses these standalone source-management markers.
-// Do not rewrite operator-supplied text or strip other Markdown comments.
-fn embedded_prompt_text() -> Arc<str> {
-    let mut text = String::with_capacity(BASE_INSTRUCTIONS_DEFAULT.len());
-    for line in BASE_INSTRUCTIONS_DEFAULT.trim().split('\n') {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        let marker = line
-            .strip_prefix("<!-- policy:")
-            .or_else(|| line.strip_prefix("<!-- /policy:"))
-            .and_then(|marker| marker.strip_suffix(" -->"));
-        if marker.is_some_and(|name| {
-            !name.is_empty()
-                && name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-        }) {
-            continue;
+/// Refresh once and retain the checkpoint source only for the compiled policy
+/// snapshot. An authored replacement keeps its own annotations, if any.
+pub fn default_base_policy_shared() -> (Arc<str>, Option<&'static str>) {
+    let text = default_base_instructions_shared();
+    let references = Arc::ptr_eq(&text, embedded_prompt()).then(embedded_checkpoint_policy);
+    (text, references)
+}
+
+fn embedded_prompt() -> &'static Arc<str> {
+    static EMBEDDED: OnceLock<Arc<str>> = OnceLock::new();
+    EMBEDDED.get_or_init(|| Arc::from(BASE_INSTRUCTIONS_DEFAULT.trim().replace("\r\n", "\n")))
+}
+
+// Build a host-only compatibility view from the same Markdown that supplies
+// the request text. Authored replacements still use their original format.
+fn embedded_checkpoint_policy() -> &'static str {
+    static REFERENCES: OnceLock<String> = OnceLock::new();
+    REFERENCES.get_or_init(|| {
+        let Ok(mapping) = serde_json::from_str::<std::collections::BTreeMap<&str, &str>>(
+            include_str!("prompts/base_instructions/checkpoint_sections.json"),
+        ) else {
+            tracing::warn!("invalid embedded checkpoint section index");
+            return String::new();
+        };
+        let source = embedded_prompt();
+        let mut references = String::new();
+        for (id, heading) in mapping {
+            let title = format!("### {heading}");
+            if source.lines().filter(|line| *line == title).count() != 1 {
+                tracing::warn!(policy_id = id, "embedded checkpoint section is missing or ambiguous");
+                continue;
+            }
+            let body = source
+                .lines()
+                .skip_while(|line| *line != title)
+                .skip(1)
+                .take_while(|line| {
+                    !["# ", "## ", "### "]
+                        .iter()
+                        .any(|prefix| line.starts_with(prefix))
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !body.trim().is_empty() {
+                references.push_str(&format!(
+                    "<!-- policy:{id} -->\n{}\n<!-- /policy:{id} -->\n",
+                    body.trim()
+                ));
+            }
         }
-        text.push_str(line);
-        text.push('\n');
-    }
-    Arc::from(text.trim())
+        references
+    })
 }
 
 fn default_instructions(mode: RefreshMode) -> Arc<str> {
     static SOURCE: OnceLock<Source> = OnceLock::new();
     let source = SOURCE.get_or_init(|| {
-        let embedded = embedded_prompt_text();
+        let embedded = Arc::clone(embedded_prompt());
         let override_path = std::env::var_os("CODEX_DEFAULT_INSTRUCTIONS_FILE")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute());

@@ -181,10 +181,27 @@ struct ReconstructedStatuses {
     statuses: StatusMap,
 }
 
+fn valid_status_id(id: &str) -> bool {
+    matches!(id.as_bytes(), [b'F', b'0'..=b'9', b'0'..=b'9'])
+}
+
 fn valid_status_ids(statuses: &StatusMap) -> bool {
-    statuses.keys().all(|id| {
-        matches!(id.as_bytes(), [b'F', b'0'..=b'9', b'0'..=b'9'])
-    })
+    statuses.keys().all(|id| valid_status_id(id))
+}
+
+fn may_contain_status_publication(result: &AgentPartialResult) -> bool {
+    result.version == 2
+        && serde_json::from_str::<JsonValue>(&result.result.evidence)
+            .ok()
+            .and_then(|wire| {
+                wire.as_object().map(|fields| {
+                    (fields.contains_key("base")
+                        && fields.contains_key("set")
+                        && fields.contains_key("remove"))
+                        || fields.keys().all(|id| valid_status_id(id))
+                })
+            })
+            .unwrap_or(false)
 }
 
 fn reconstruct_statuses(
@@ -367,18 +384,39 @@ async fn get(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Function
         .await
         .map_err(|error| task_store_error(GET_TOOL, error))?;
     let mut response = output(assignment_id, result);
-    if args.reconstruct_statuses {
-        let next = response
-            .partial_result
-            .as_ref()
-            .ok_or_else(|| status_recovery_error("version 2 is unavailable"))?;
-        let base = store
-            .get_agent_partial_result(root.clone(), assignment_id, attempt_id, Some(1))
-            .await
-            .map_err(|error| task_store_error(GET_TOOL, error))?
-            .ok_or_else(|| status_recovery_error("version 1 is unavailable"))?;
-        response.reconstructed_statuses =
-            Some(reconstruct_statuses(&base, next).map_err(status_recovery_error)?);
+    if let Some(next) = &response.partial_result {
+        if args.reconstruct_statuses || may_contain_status_publication(next) {
+            let base = store
+                .get_agent_partial_result(root.clone(), assignment_id, Some(next.attempt_id), Some(1))
+                .await;
+            let base = match base {
+                Ok(base) => base,
+                Err(error) if args.reconstruct_statuses => {
+                    return Err(task_store_error(GET_TOOL, error));
+                }
+                Err(_) => None,
+            };
+            let reconstruction = base
+                .as_ref()
+                .ok_or("version 1 is unavailable")
+                .and_then(|base| reconstruct_statuses(base, next));
+            // Generic partial evidence is not a status contract. Do not let
+            // automatic enrichment prevent exact delivery of the raw report.
+            response.reconstructed_statuses = if args.reconstruct_statuses {
+                Some(reconstruction.map_err(status_recovery_error)?)
+            } else {
+                reconstruction.ok()
+            };
+            if !args.reconstruct_statuses
+                && response.reconstructed_statuses.is_some()
+                && crate::tools::context::ensure_exact_model_delivery(&response, &invocation)
+                    .is_err()
+            {
+                response.reconstructed_statuses = None;
+            }
+        }
+    } else if args.reconstruct_statuses {
+        return Err(status_recovery_error("version 2 is unavailable"));
     }
     if let Some(result) = &response.partial_result
         && crate::tools::context::ensure_exact_model_delivery(&response, &invocation).is_ok()
@@ -452,7 +490,7 @@ fn get_spec() -> ToolSpec {
             ("assignment_id", assignment_id_schema()),
             ("attempt_id", JsonSchema::string(Some("Optional exact producer attempt; omitted selects the current attempt.".into()))),
             ("version", JsonSchema::integer(Some("Optional exact version (>=1); omitted selects the latest publication for the selected attempt.".into()))),
-            ("reconstruct_statuses", JsonSchema::boolean(Some("With an exact attempt_id and version 2, return reconstructed_statuses beside the unchanged version-2 report. Reads the same attempt's immutable version-1 evidence as the F00–F99 pass/fail/unknown baseline. Version-2 evidence must be a full map or {base:1,set:{...},remove:[...]}. Missing or malformed inputs are refused; the result is provisional. The original baseline remains available by exact version-1 lookup.".into()))),
+            ("reconstruct_statuses", JsonSchema::boolean(Some("Recognized version-2 status reports automatically include reconstructed_statuses beside the unchanged report when the same attempt has a valid F00–F99 pass/fail/unknown version-1 baseline and the combined result fits delivery. Set true only to require reconstruction or an explicit refusal for an exact attempt_id and version 2. The original baseline remains available by exact version-1 lookup.".into()))),
         ], &["assignment_id"]),
     )
 }

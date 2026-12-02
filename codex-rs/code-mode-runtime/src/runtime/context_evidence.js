@@ -1,5 +1,5 @@
-// Opt-in adapters over native readers. No context or history is removed,
-// no new authority is granted, and no producer or source is reopened on restore.
+// Adapters over native readers. No context or history is removed.
+// No new authority is granted, and no producer or source is reopened on restore.
 (() => {
   const hash = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
   const tool = name => {
@@ -35,14 +35,15 @@
 
   Object.defineProperty(globalThis, "read_context", {
     value: async function read_context(path, {
-      detail, selectors, preview_lines, environment_id, previous,
+      selectors, preview_lines, environment_id, previous,
+      detail = selectors !== undefined ? "ranges" : preview_lines !== undefined ? "preview" : "full",
     } = {}) {
       if (typeof path !== "string" || !path || /^(?:context|skill):/.test(path))
         throw new TypeError("read_context requires a filesystem path");
       if (environment_id !== undefined && (typeof environment_id !== "string" || !environment_id))
         throw new TypeError("read_context requires a nonempty environment_id");
       if (!["ranges", "preview", "full", "defer"].includes(detail))
-        throw new TypeError("read_context requires explicit detail: ranges, preview, full or defer");
+        throw new TypeError("read_context detail must be ranges, preview, full or defer");
       if (detail === "ranges") {
         if (!Array.isArray(selectors) || !selectors.length)
           throw new TypeError("ranges requires native read_file selectors");
@@ -117,9 +118,11 @@
       const preferred_paths = [...new Set([...owners, ...consumers])];
       if (preferred_paths.length > 32 || preferred_paths.some(path => typeof path !== "string" || !path))
         throw new TypeError("search_context requires at most 32 distinct, nonempty result paths");
-      if (preferred_paths.length && options.hydrate === false)
+      if (preferred_paths.length && (options.hydrate === false || options.count_only === true))
         throw new TypeError("search_context preferences require hydration");
-      return search_files(pattern, { ...options, hydrate: options.hydrate ?? true,
+      // On continuation the cursor owns the original hydration choice.
+      const hydrate = options.hydrate ?? (options.cursor === undefined ? options.count_only !== true : undefined);
+      return search_files(pattern, { ...options, hydrate,
         ...(preferred_paths.length && { preferred_paths }) });
     },
   });
