@@ -6138,6 +6138,8 @@ impl ModelClientSession {
                 .turn_timing
                 .as_ref()
                 .map(|timing| timing.begin_local_phase(TurnLocalPhase::RequestTransformation));
+            // Resolve the predecessor before constructing the synchronous fallback builder.
+            self.resolve_pending_websocket_history().await;
             let tool_history_substitutions = prompt.tool_history_substitutions_for_request(
                 /* use_stable_context_fallback */ false,
             );
@@ -6168,7 +6170,6 @@ impl ModelClientSession {
                     Ok(fallback_request)
                 }))
             };
-            self.resolve_pending_websocket_history().await;
             let (mut ws_request, tool_history_fail_open_override, mut verified_history) =
                 self.prepare_websocket_request(
                     ws_payload,

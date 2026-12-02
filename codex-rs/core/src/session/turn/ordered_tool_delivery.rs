@@ -1,0 +1,495 @@
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use codex_protocol::error::CodexErr;
+use codex_protocol::error::Result as CodexResult;
+use codex_protocol::models::ResponseItem;
+use codex_protocol::protocol::NextSampleBlockReason;
+use codex_protocol::protocol::ToolLifecycleTimerWait;
+use futures::future::BoxFuture;
+use futures::StreamExt;
+use futures::stream::FuturesOrdered;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
+use tracing::error;
+use tracing::instrument;
+use tracing::trace;
+
+use crate::session::session::Session;
+use crate::session::turn_context::TurnContext;
+use crate::stream_events_utils::InFlightToolCall;
+use crate::stream_events_utils::InFlightToolResult;
+use crate::tools::context::RequiredToolTerminal;
+use crate::tools::parallel::ToolCallRuntime;
+use crate::turn_timing::TurnTimingState;
+
+/// Shared preview token budget for one background completion batch. The
+/// contextual envelope separately limits bytes after escaping.
+const BACKGROUND_COMPLETION_OUTPUT_TOKENS: usize = 700;
+const BACKGROUND_COMPLETION_LIMIT: usize = 4;
+pub(super) type BackgroundCommandCompletion = (u32, crate::tools::context::ExecCommandToolOutput);
+
+/// Render the results of ordinary empty polls. A short batch uses one
+/// fragment; oversized batches keep each terminal receipt intact rather than
+/// letting the envelope splice together fields from different commands.
+fn background_completion_receipts(
+    receipts: &[BackgroundCommandCompletion],
+) -> Vec<ResponseItem> {
+    use crate::context::AdditionalContextUserFragment;
+    use crate::context::ContextualUserFragment;
+
+    fn encode(entries: &[serde_json::Value]) -> String {
+        serde_json::json!({
+            "background_completion": entries,
+            "note": "Commands started earlier with a short yield exited before this result was returned. Each entry is the terminal result an empty poll returned, so no poll is needed to learn it; a later poll of a drained session returns only its completion status and output reference. When output_drained is false, poll that session_id only for the remainder. Recover omitted output with read_tool_output and raw_output_artifact_id; do not rerun the command.",
+        })
+        .to_string()
+    }
+
+    fn fragment(value: String) -> ResponseItem {
+        ContextualUserFragment::into(AdditionalContextUserFragment::new(
+            "background_completion".to_string(),
+            value,
+        ))
+    }
+
+    if receipts.is_empty() {
+        return Vec::new();
+    }
+    let per_receipt_tokens = (BACKGROUND_COMPLETION_OUTPUT_TOKENS / receipts.len()).max(120);
+    let entries = receipts
+        .iter()
+        .map(|(session_id, output)| {
+            let artifact_id = output
+                .raw_output_artifact
+                .as_ref()
+                .and_then(|artifact| artifact.model_projection().0.map(|id| id.to_string()));
+            serde_json::json!({
+                "session_id": session_id,
+                "command": output.hook_command.as_deref().map(|command| {
+                    command.chars().take(160).collect::<String>()
+                }),
+                "exit_code": output.exit_code,
+                "process_exited": output.process_exited,
+                "output_drained": output.process_id.is_none(),
+                "error": output.error,
+                "output": output.truncated_output(per_receipt_tokens),
+                "raw_output_artifact_id": artifact_id,
+            })
+        })
+        .collect::<Vec<_>>();
+    let batch = encode(&entries);
+    if !AdditionalContextUserFragment::value_requires_recovery(&batch) {
+        return vec![fragment(batch)];
+    }
+
+    entries
+        .into_iter()
+        .zip(receipts)
+        .map(|(mut entry, (_, output))| {
+            let mut value = encode(std::slice::from_ref(&entry));
+            if AdditionalContextUserFragment::value_requires_recovery(&value) {
+                // Command, error and output are display text; never truncate
+                // the handle, completion state or artifact identity.
+                for key in ["command", "error"] {
+                    if let Some(text) = entry[key].as_str()
+                        && let Some((end, _)) = text.char_indices().nth(64)
+                    {
+                        entry[key] = format!("{}…", &text[..end]).into();
+                    }
+                }
+                entry["output"] = output.truncated_output(64).into();
+                value = encode(std::slice::from_ref(&entry));
+                if AdditionalContextUserFragment::value_requires_recovery(&value) {
+                    entry["output"] = "Output preview omitted.".into();
+                    value = encode(std::slice::from_ref(&entry));
+                }
+            }
+            fragment(value)
+        })
+        .collect()
+}
+
+/// A sampling boundary can follow a response with no tool relay, or a
+/// validation can become ready after the relay's final sweep. Commit these
+/// receipts before history capture, without waiting for running commands.
+pub(super) async fn collect_ready_validation_before_history(
+    sess: &Arc<Session>,
+    turn_context: &Arc<TurnContext>,
+    process_ids: Vec<u32>,
+) -> std::io::Result<Vec<BackgroundCommandCompletion>> {
+    if process_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stop_collection = CancellationToken::new();
+    let _stop_collection_on_drop = stop_collection.clone().drop_guard();
+    let commit_owner = sess.retain_tool_dispatch_commit();
+    let sess = Arc::clone(sess);
+    let turn_context = Arc::clone(turn_context);
+    let terminal_tasks = sess.terminal_tasks.clone();
+    terminal_tasks
+        .spawn(async move {
+            let _commit_owner = commit_owner;
+            let mut receipts = Vec::with_capacity(BACKGROUND_COMPLETION_LIMIT);
+            tokio::select! {
+                biased;
+                _ = stop_collection.cancelled() => {}
+                () = sess.services.unified_exec_manager.collect_exited_background_results(
+                    turn_context.model_info.truncation_policy.into(),
+                    BACKGROUND_COMPLETION_OUTPUT_TOKENS,
+                    BACKGROUND_COMPLETION_LIMIT,
+                    Some(&process_ids),
+                    &mut receipts,
+                ) => {}
+            }
+            if !receipts.is_empty() {
+                let items = background_completion_receipts(&receipts);
+                sess.record_conversation_items(&turn_context, &items).await?;
+            }
+            Ok(receipts)
+        })
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+#[instrument(target = "codex_core::session::turn", level = "trace", skip_all)]
+pub(super) async fn drain_in_flight_with_buffer(
+    completed: &mut VecDeque<InFlightToolResult>,
+    in_flight: &mut FuturesOrdered<BoxFuture<'static, InFlightToolResult>>,
+    sess: Arc<Session>,
+    turn_context: Arc<TurnContext>,
+) -> CodexResult<(Option<RequiredToolTerminal>, Vec<BackgroundCommandCompletion>)> {
+    let mut first_error = None;
+    let mut first_required_terminal = None;
+    let mut background_completions = Vec::new();
+    let mut active_without_pending_passes = 0_u8;
+    loop {
+        let pending_tool_count = completed.len().saturating_add(in_flight.len());
+        let reason = reconcile_turn_progress(
+            &turn_context.turn_timing_state,
+            pending_tool_count,
+            &mut active_without_pending_passes,
+        );
+        turn_context.turn_timing_state.record_next_sample_block_reason(reason);
+        trace!(target: "codex_core::session::turn", ?reason, pending_tool_count, "tool relay reconciliation");
+        let completion = if let Some(completion) = completed.pop_front() {
+            completion
+        } else {
+            let Some(completion) = turn_context.turn_timing_state.observe_wait(
+                "sampling", "tool-relay:ordered-results",
+                codex_protocol::timing::TurnTimingBlockingCategory::DependencyWait,
+                in_flight.next(),
+            ).await else {
+                break;
+            };
+            completion
+        };
+        let expected_execution_id = completion.timing.execution_id().clone();
+        let stale_relay_error = (completion.execution_id != expected_execution_id).then(|| {
+            CodexErr::Fatal(format!(
+                "stale tool relay completion for {}: expected {}, received {}",
+                completion.call_id, expected_execution_id.0, completion.execution_id.0,
+            ))
+        });
+        if let Some(err) = stale_relay_error.as_ref() {
+            error!(target: "codex_core::session::turn", "{err}");
+            completion.timing.abandon_relay();
+        } else {
+            completion.timing.mark_relay_delivery(&completion.execution_id);
+            turn_context
+                .turn_timing_state
+                .update_tool_dispatch_lifecycle(
+                    &completion.call_id,
+                    &completion.execution_id,
+                    completion.timing.snapshot(tokio::time::Instant::now()),
+                );
+        }
+        let (response_input, required_terminal, completion_error, failure_detail, pending_continuation_ack) =
+            match stale_relay_error {
+                Some(err) => {
+                    let response_input = ToolCallRuntime::failure_response_for_message(
+                        &completion.call,
+                        err.to_string(),
+                    );
+                    (response_input, None, Some(err), None, None)
+                }
+                None => match completion.result {
+                    Ok(completion) => (
+                        completion.response,
+                        completion.required_terminal,
+                        None,
+                        completion.failure_detail,
+                        completion.pending_continuation_ack,
+                    ),
+                    Err(err) => {
+                        error!(target: "codex_core::session::turn", "in-flight tool future failed during drain: {err}");
+                        let response_input = ToolCallRuntime::failure_response_for_message(
+                            &completion.call,
+                            err.to_string(),
+                        );
+                        (response_input, None, Some(err), None, None)
+                    }
+                },
+            };
+        let mut response_items = vec![response_input.into()];
+        response_items.extend(failure_detail);
+        // Event-driven completion delivery: after the generation's final result,
+        // attach terminal results of yielded commands that already exited so
+        // the next request carries them without a model-issued poll.
+        let collect_background = completed.is_empty()
+            && in_flight.is_empty()
+            && first_error.is_none()
+            && first_required_terminal.is_none()
+            && completion_error.is_none()
+            && required_terminal.is_none();
+        let call_id = completion.call_id;
+        let commit = async {
+            if !collect_background {
+                sess.record_tool_completion_ordered(
+                    &turn_context, &call_id, &response_items, pending_continuation_ack,
+                )
+                .await?;
+                return Ok(Vec::new());
+            }
+
+            // Hand the final response and its background batch to an ordered
+            // commit owner before any poll can acknowledge output. If the turn
+            // worker is aborted, stop polling but commit the collected prefix
+            // under the same turn and call, before terminal history is flushed.
+            let stop_collection = CancellationToken::new();
+            let _stop_collection_on_drop = stop_collection.clone().drop_guard();
+            let commit_owner = sess.retain_tool_dispatch_commit();
+            let sess = Arc::clone(&sess);
+            let turn_context = Arc::clone(&turn_context);
+            let terminal_tasks = sess.terminal_tasks.clone();
+            terminal_tasks
+                .spawn(async move {
+                    let _commit_owner = commit_owner;
+                    let mut receipts = Vec::with_capacity(BACKGROUND_COMPLETION_LIMIT);
+                    tokio::select! {
+                        biased;
+                        _ = stop_collection.cancelled() => {}
+                        () = sess.services.unified_exec_manager.collect_exited_background_results(
+                            turn_context.model_info.truncation_policy.into(),
+                            BACKGROUND_COMPLETION_OUTPUT_TOKENS,
+                            BACKGROUND_COMPLETION_LIMIT,
+                            None,
+                            &mut receipts,
+                        ) => {}
+                    }
+                    response_items.extend(background_completion_receipts(&receipts));
+                    sess.record_tool_completion_ordered(
+                        &turn_context, &call_id, &response_items, pending_continuation_ack,
+                    )
+                    .await?;
+                    Ok::<_, std::io::Error>(receipts)
+                })
+                .await
+                .map_err(std::io::Error::other)?
+        };
+        tokio::pin!(commit);
+        let commit_result = loop {
+            tokio::select! {
+                biased;
+                result = &mut commit => break result,
+                Some(result) = in_flight.next(), if !in_flight.is_empty() => {
+                    // Keep admitted work progressing, but never deliver a
+                    // successor before this durable ordered commit finishes.
+                    completed.push_back(result);
+                }
+            }
+        };
+        match commit_result {
+            Ok(receipts) => background_completions.extend(receipts),
+            Err(err) => {
+                let interrupt_terminal = sess
+                    .active_turn
+                    .lock()
+                    .await
+                    .as_ref()
+                    .and_then(|active| active.terminal.clone())
+                    .filter(|terminal| terminal.interrupt_pending())
+                    .map(|terminal| {
+                        let generation = terminal.wake_generation_id();
+                        (terminal, generation)
+                    });
+                if let Some((terminal, generation)) = interrupt_terminal {
+                    let _ = terminal.mark_interrupt_persistence_failed(&generation);
+                    return Err(CodexErr::Fatal(format!(
+                        "failed to append interrupted tool output in order: {err}"
+                    )));
+                }
+                return Err(CodexErr::Fatal(format!(
+                    "failed to durably append tool output in order: {err}"
+                )));
+            }
+        }
+        record_reconciliation(
+            &turn_context.turn_timing_state,
+            completed.len().saturating_add(in_flight.len()),
+            &mut active_without_pending_passes,
+            if completion_error.is_some() {
+                "relay error delivery"
+            } else {
+                "relay delivery"
+            },
+        );
+        if first_error.is_none() {
+            first_error = completion_error;
+        }
+        if first_required_terminal.is_none() {
+            first_required_terminal = required_terminal;
+        }
+    }
+    first_error.map_or(Ok((first_required_terminal, background_completions)), Err)
+}
+
+pub(super) fn reconcile_turn_progress(
+    turn_timing_state: &TurnTimingState,
+    pending_tool_count: usize,
+    active_without_pending_passes: &mut u8,
+) -> NextSampleBlockReason {
+    let context = turn_timing_state.lifecycle_context();
+    if pending_tool_count == 0 && context.active_tool_count > 0 {
+        *active_without_pending_passes = active_without_pending_passes.saturating_add(1);
+        trace!(target: "codex_core::session::turn",
+            active_without_pending_passes = *active_without_pending_passes,
+            active_tool_count = context.active_tool_count,
+            "active tool lifecycle is awaiting a later reconciliation pass"
+        );
+    } else {
+        *active_without_pending_passes = 0;
+    }
+
+    if context.active_tool_count > 0 {
+        NextSampleBlockReason::WaitingForTool
+    } else if context.relay_queue_depth > 0 {
+        NextSampleBlockReason::WaitingForDelivery
+    } else if context.parallel_gate_waiter_count > 0 || context.sampling_gate_waiter_count > 0 {
+        NextSampleBlockReason::WaitingForGate
+    } else if context.process_output_waiter_count > 0 {
+        NextSampleBlockReason::WaitingForProcessCleanup
+    } else if pending_tool_count > 0 {
+        NextSampleBlockReason::WaitingForTool
+    } else {
+        NextSampleBlockReason::ReadyToSample
+    }
+}
+
+pub(super) fn hold_sampling_readiness_for_ordered_prefix(
+    reason: NextSampleBlockReason,
+) -> NextSampleBlockReason {
+    if reason == NextSampleBlockReason::ReadyToSample {
+        // The provider request is not dispatchable until its sampling boundary (and, when
+        // present, the matching tool manifest) has joined the ordered rollout. Keep the timing
+        // state blocked until that append and context binding both succeed.
+        NextSampleBlockReason::WaitingForDelivery
+    } else {
+        reason
+    }
+}
+
+// Completion, relay enqueue and tool admission must not wait for diagnostic
+// archive I/O. Keep their live reconciliation and reservation at the caller.
+pub(crate) fn reconcile_turn_progress_event(
+    turn_timing_state: &TurnTimingState,
+    pending_tool_count: usize,
+    event: &'static str,
+) -> NextSampleBlockReason {
+    let mut active_without_pending_passes = 0;
+    record_reconciliation(
+        turn_timing_state,
+        pending_tool_count,
+        &mut active_without_pending_passes,
+        event,
+    )
+}
+
+pub(crate) async fn reconcile_turn_progress_event_async(
+    turn_timing_state: &TurnTimingState,
+    pending_tool_count: usize,
+    event: &'static str,
+) {
+    let mut active_without_pending_passes = 0;
+    record_reconciliation_async(
+        turn_timing_state,
+        pending_tool_count,
+        &mut active_without_pending_passes,
+        event,
+    )
+    .await;
+}
+
+fn record_reconciliation(
+    turn_timing_state: &TurnTimingState,
+    pending_tool_count: usize,
+    active_without_pending_passes: &mut u8,
+    event: &'static str,
+) -> NextSampleBlockReason {
+    let reason = reconcile_turn_progress(
+        turn_timing_state,
+        pending_tool_count,
+        active_without_pending_passes,
+    );
+    turn_timing_state.record_next_sample_block_reason(reason);
+    trace_reconciliation(reason, pending_tool_count, event);
+    reason
+}
+
+async fn record_reconciliation_async(
+    turn_timing_state: &TurnTimingState,
+    pending_tool_count: usize,
+    active_without_pending_passes: &mut u8,
+    event: &'static str,
+) {
+    let reason = reconcile_turn_progress(
+        turn_timing_state,
+        pending_tool_count,
+        active_without_pending_passes,
+    );
+    turn_timing_state.record_next_sample_block_reason_async(reason).await;
+    trace_reconciliation(reason, pending_tool_count, event);
+}
+
+pub(super) async fn record_sampling_timer_reconciliation(
+    turn_timing_state: &TurnTimingState,
+    wait: ToolLifecycleTimerWait,
+    active_without_pending_passes: &mut u8,
+    event: &'static str,
+) {
+    let reason = turn_timing_state
+        .record_sampling_timer_wait_and_block_reason(wait, || {
+            reconcile_turn_progress(turn_timing_state, 0, active_without_pending_passes)
+        })
+        .await;
+    trace_reconciliation(reason, 0, event);
+}
+
+fn trace_reconciliation(reason: NextSampleBlockReason, pending_tool_count: usize, event: &'static str) {
+    trace!(target: "codex_core::session::turn", ?reason, pending_tool_count, event, "turn progress reconciled");
+}
+
+pub(super) fn start_eager_tool_future(future: InFlightToolCall) -> BoxFuture<'static, InFlightToolResult> {
+    // Dropping a raw Tokio JoinHandle detaches its task. Keeping the abort-on-drop
+    // wrapper inside the ordered future makes collection teardown abort eager work.
+    let call_id = future.call_id.clone();
+    let call = future.call.clone();
+    let execution_id = future.execution_id.clone();
+    let timing = Arc::clone(&future.timing);
+    let handle = AbortOnDropHandle::new(tokio::spawn(future.into_future()));
+    Box::pin(async move {
+        match handle.await {
+            Ok(result) => result,
+            Err(err) => {
+                timing.mark_relay_enqueue();
+                InFlightToolResult {
+                    call,
+                    call_id,
+                    execution_id,
+                    timing,
+                    result: Err(CodexErr::Fatal(format!("eager tool task failed: {err}"))),
+                }
+            }
+        }
+    })
+}

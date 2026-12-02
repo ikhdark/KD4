@@ -517,49 +517,51 @@ impl CommandExecutionLedger {
         epoch
     }
 
-    pub(crate) async fn current_workspace_identity_hash(
-        &self,
-        environment_id: &str,
-        cwd: &Path,
-    ) -> Option<String> {
-        if environment_id != codex_exec_server::LOCAL_ENVIRONMENT_ID {
-            return None;
-        }
-        let persisted_cwd = &self.persistence.as_ref()?.cwd;
-        let command_root = if persisted_cwd != cwd {
-            {
-                let state = self.state.lock().await;
-                let (epoch, _) = state.repository.observed_workspace_identity_hash.as_ref()?;
-                if *epoch != state.repository.epoch
-                    || state.repository.observed_workspace_identity.is_none()
+    pub(crate) fn current_workspace_identity_hash<'a>(
+        &'a self,
+        environment_id: &'a str,
+        cwd: &'a Path,
+    ) -> impl std::future::Future<Output = Option<String>> + Send + 'a {
+        async move {
+            if environment_id != codex_exec_server::LOCAL_ENVIRONMENT_ID {
+                return None;
+            }
+            let persisted_cwd = &self.persistence.as_ref()?.cwd;
+            let command_root = if persisted_cwd != cwd {
                 {
+                    let state = self.state.lock().await;
+                    let (epoch, _) = state.repository.observed_workspace_identity_hash.as_ref()?;
+                    if *epoch != state.repository.epoch
+                        || state.repository.observed_workspace_identity.is_none()
+                    {
+                        return None;
+                    }
+                }
+                let cwd = cwd.to_path_buf();
+                Some(
+                    tokio::task::spawn_blocking(move || {
+                        codex_git_utils::get_git_repo_root(&cwd)
+                            .and_then(|root| dunce::canonicalize(root).ok())
+                    })
+                    .await
+                    .ok()??,
+                )
+            } else {
+                None
+            };
+            let state = self.state.lock().await;
+            if let Some(root) = command_root {
+                let (_, identity) = state.repository.observed_workspace_identity.as_ref()?;
+                if identity.repository_root.as_deref() != root.to_str() {
                     return None;
                 }
             }
-            let cwd = cwd.to_path_buf();
-            Some(
-                tokio::task::spawn_blocking(move || {
-                    codex_git_utils::get_git_repo_root(&cwd)
-                        .and_then(|root| dunce::canonicalize(root).ok())
-                })
-                .await
-                .ok()??,
-            )
-        } else {
-            None
-        };
-        let state = self.state.lock().await;
-        if let Some(root) = command_root {
-            let (_, identity) = state.repository.observed_workspace_identity.as_ref()?;
-            if identity.repository_root.as_deref() != root.to_str() {
+            let (epoch, identity_hash) = state.repository.observed_workspace_identity_hash.as_ref()?;
+            if *epoch != state.repository.epoch {
                 return None;
             }
+            Some(identity_hash.clone())
         }
-        let (epoch, identity_hash) = state.repository.observed_workspace_identity_hash.as_ref()?;
-        if *epoch != state.repository.epoch {
-            return None;
-        }
-        Some(identity_hash.clone())
     }
 
 

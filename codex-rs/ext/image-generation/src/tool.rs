@@ -55,9 +55,8 @@ use codex_utils_image::MAX_PROMPT_IMAGE_SOURCE_BYTES;
 use codex_utils_image::PromptImageMode;
 use codex_utils_image::load_for_prompt_bytes;
 use codex_utils_path_uri::PathUri;
-use futures::StreamExt;
 use futures::TryStreamExt;
-use futures::stream;
+use futures::stream::FuturesOrdered;
 use serde::Deserialize;
 use serde_json::Map;
 use serde_json::Value;
@@ -772,11 +771,13 @@ async fn request_for_call_args(
                         .to_string(),
                 ));
             };
-            // Start the bounded set together, but yield results (and errors) in argument order.
-            stream::iter(paths.iter().map(|path| image_url(path, environment)))
-                .buffered(MAX_EDIT_IMAGES)
-                .try_collect()
-                .await?
+            // references() bounds this queue. Keep argument order without carrying a
+            // closure that returns a borrowing future across the await.
+            let mut pending = FuturesOrdered::new();
+            for path in paths {
+                pending.push_back(image_url(path, environment));
+            }
+            pending.try_collect().await?
         }
         ImageReferences::Recent(count) => {
             // An ordinal must never fall back to an older surviving image when

@@ -7,8 +7,8 @@ use super::prepare_v2_retained_input_source;
 use super::run_remote_compaction_request_v2;
 use crate::Prompt;
 use crate::client::ModelClientSession;
-use crate::compact::CompactionAnalyticsDetails;
-use crate::compact_remote::trim_function_call_history_to_fit_context_window_for_prompt;
+use crate::compact::analytics::CompactionAnalyticsDetails;
+use super::history::trim_function_call_history_to_fit_context_window_for_prompt;
 use crate::responses_metadata::CodexResponsesRequestKind;
 use crate::responses_metadata::CompactionTurnMetadata;
 use crate::responses_retry::ResponsesRecoveryWait;
@@ -34,7 +34,7 @@ fn budget_observation(value: serde_json::Value) {
 }
 
 pub(super) struct RemoteCompactV2Attempt {
-    pub(super) retained_input: crate::compact::TaskInputCheckpoint,
+    pub(super) retained_input: crate::compact::history::TaskInputCheckpoint,
     pub(super) compaction_output: ResponseItem,
     pub(super) token_usage: Option<TokenUsage>,
     /// Keeps a session created for standalone compaction alive through lifecycle completion.
@@ -126,7 +126,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
         };
         let estimates = prompt_token_estimates(sess, turn_context, &prompt).await;
         let calibrated_fits = turn_context.model_context_window().is_some_and(|window| {
-            estimates.calibrated_tokens < window.saturating_sub(crate::compact_remote::REMOTE_COMPACTION_TRANSPORT_RESERVE_TOKENS)
+            estimates.calibrated_tokens < window.saturating_sub(super::history::REMOTE_COMPACTION_TRANSPORT_RESERVE_TOKENS)
         });
         if let Some(id) = observation_id {
             budget_observation(serde_json::json!({
@@ -158,6 +158,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
         }
         let final_estimates = if rewritten_outputs > 0 {
             info!(
+                target: "codex_core::compact_remote_v2::attempt",
                 turn_id = %turn_context.sub_id,
                 rewritten_outputs,
                 "rewrote history outputs before remote compaction v2"
@@ -201,7 +202,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
         let current_history = sess.clone_history().await;
         let mut reference_items = current_history.raw_items().to_vec();
         reference_items.extend(retained_input.items.iter().cloned());
-        if let Some(plan) = crate::compact::retained_plan_context(sess).await? {
+        if let Some(plan) = crate::compact::recovery::retained_plan_context(sess).await? {
             reference_items.push(plan);
         }
         // Installation rechecks the live plan and pins after the provider wait.

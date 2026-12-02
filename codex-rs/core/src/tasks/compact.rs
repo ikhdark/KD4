@@ -39,7 +39,7 @@ impl SessionTask for CompactTask {
                     "remote_v2",
                     /*manual*/ true,
                 );
-                crate::compact_remote_v2::run_remote_compact_task(
+                crate::compact::remote::run_remote_compact_task(
                     session.clone(),
                     ctx,
                     &cancellation_token,

@@ -609,12 +609,24 @@ impl McpToolOutput {
     /// Only reduced direct results need an additional recoverable occurrence.
     pub(crate) async fn retain_reduced_result(
         mut self,
-        home: &std::path::Path,
-        thread_id: &str,
-        origin: Option<(&Session, &str)>,
+        home: std::path::PathBuf,
+        thread_id: String,
+        origin: Option<(Arc<Session>, String)>,
     ) -> Self {
         let mut payload = self.provider_payload().clone();
-        if self.projections.provider_reduced.get() != Some(&true) {
+        let reduced = self.projections.provider_reduced.get() == Some(&true);
+        // This trace counts only the owned text cloned at this boundary; it is
+        // disabled by default and collected by the dedicated MCP workload.
+        if let (Some((_, call_id)), FunctionCallOutputBody::Text(text)) = (&origin, &payload.body) {
+            tracing::trace!(
+                target: "codex_mcp_payload_copy",
+                call_id = %call_id,
+                reduced,
+                copied_text_bytes = text.len(),
+                "MCP provider payload cloned"
+            );
+        }
+        if !reduced {
             return self;
         }
         let notice = match self
@@ -626,14 +638,14 @@ impl McpToolOutput {
             Some(canonical) => {
                 let artifact =
                     crate::tools::command_output_artifact::create_canonical_output_artifact(
-                        home, thread_id, &canonical,
+                        &home, &thread_id, &canonical,
                     )
                     .await;
                 match artifact.artifact_id().filter(|_| artifact.complete) {
                     Some(id) => {
                         let registered = if let Some((session, call_id)) = origin {
                             session.try_register_tool_artifact_origin(
-                                id.clone(), call_id.to_string(), canonical.exact_bytes, canonical.sha256.clone(),
+                                id.clone(), call_id, canonical.exact_bytes, canonical.sha256.clone(),
                             ).await.is_ok()
                         } else { true };
                         if registered { serde_json::json!({

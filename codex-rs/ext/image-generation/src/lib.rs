@@ -1,3 +1,6 @@
+// The route-aware Images API future exceeds rustc's default layout query depth.
+#![recursion_limit = "256"]
+
 mod backend;
 mod extension;
 mod tool;

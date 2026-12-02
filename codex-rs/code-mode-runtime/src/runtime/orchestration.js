@@ -813,8 +813,8 @@
       const unique = [...new Set(requested)];
       const selected = new Map();
       if (selectors_by_path !== undefined) {
-        if (full || refresh_hashes !== undefined || line_ranges !== undefined)
-          throw new TypeError("selectors_by_path cannot combine with full, refresh_hashes or line_ranges");
+        if (full || line_ranges !== undefined)
+          throw new TypeError("selectors_by_path cannot combine with full or line_ranges");
         if (!selectors_by_path || typeof selectors_by_path !== "object" || nativeIsArray(selectors_by_path))
           throw new TypeError("selectors_by_path must declare selectors for every requested path");
         let count = 0;
@@ -827,8 +827,8 @@
         }
       }
       if (line_ranges !== undefined) {
-        if (full || refresh_hashes !== undefined)
-          throw new TypeError("line_ranges cannot combine with full or refresh_hashes");
+        if (full)
+          throw new TypeError("line_ranges cannot combine with full");
         if (!line_ranges || typeof line_ranges !== "object" || nativeIsArray(line_ranges))
           throw new TypeError("line_ranges must declare ranges for every requested path");
         let count = 0;
@@ -944,11 +944,16 @@
             Object.defineProperty(evidence, "consistency", {enumerable: false});
           if (prior !== undefined && initial.unchanged === true) {
             // This is a freshness observation, not newly acquired content.
-            // Only the caller can establish prior full coverage and matching scope.
+            // Only the caller can establish prior coverage for the same scope.
             if (initial.source_sha256 !== prior || initial.file_complete !== false ||
                 initial.retained_bytes !== 0 || initial.artifact_id ||
                 !Array.isArray(initial.results) || initial.results.length !== 0)
               fail("invalid unchanged read receipt", evidence);
+            // Native line selectors clamp at EOF. line_ranges promises exact
+            // windows even when there is no returned text to check.
+            if (line_ranges !== undefined && (!Number.isSafeInteger(initial.total_lines) ||
+                selectors.some(({ end }) => end > initial.total_lines)))
+              fail("incomplete file selection: native selection omitted a requested line window", evidence);
             evidence.unchanged = true;
             return evidence;
           }
@@ -1142,7 +1147,17 @@
       const byPath = new Map(unique.map((path, i) => [path, settled[i]]));
       return requested.map((path) => {
         const row = byPath.get(path);
-        return { path, ...row, file_complete: row.status === "fulfilled" && row.value.file_complete === true };
+        const file_complete = row.status === "fulfilled" && row.value.file_complete === true;
+        const result = { path, ...row, file_complete };
+        if (file_complete) {
+          // Coverage and identity have already been validated. Forward only the
+          // native proof from the receipt that completed the acquisition.
+          const { initial, pages } = row.value;
+          const ref = (pages[pages.length - 1] ?? initial).criterion_evidence;
+          if (ref !== undefined)
+            Object.defineProperty(result, "criterion_evidence", { value: ref, enumerable: false });
+        }
+        return result;
       });
       };
       return function read_files(paths, options) {

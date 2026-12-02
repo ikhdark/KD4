@@ -10,6 +10,7 @@ codex-network-types = { workspace = true }
 codex-utils-der = { workspace = true }
 codex-utils-rustls-provider = { workspace = true }
 futures = { workspace = true }
+hex = { workspace = true }
 http = { workspace = true }
 opentelemetry = { workspace = true }
 reqwest = { workspace = true, features = [

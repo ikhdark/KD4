@@ -18,8 +18,8 @@ use sha2::Sha256;
 use super::Prompt;
 use super::Session;
 use super::TurnContext;
-use super::project_provider_read_outputs;
-use super::unique_read_output;
+use super::prepared_prompt::project_provider_read_outputs;
+use super::prepared_prompt::unique_read_output;
 use crate::tools::handlers::read_tool_output_spec::READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES;
 
 #[derive(Default)]

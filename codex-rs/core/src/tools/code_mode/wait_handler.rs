@@ -29,9 +29,9 @@ use codex_tools::ToolSpec;
 
 use super::ExecContext;
 use super::WAIT_TOOL_NAME;
-use super::emit_failed_code_mode_cell_item;
 use super::execute_handler::CellDispatchLease;
-use super::handle_runtime_response;
+use super::runtime_response::emit_failed_code_mode_cell_item;
+use super::runtime_response::handle_runtime_response;
 use super::wait_spec::create_wait_tool;
 
 // The runtime may spend two seconds draining already-issued notifications.
@@ -197,14 +197,14 @@ impl CodeModeWaitHandler {
                             exit: OwnerHeldCodeModeExit::Runtime(
                                 terminate_interrupted_cell(&exec, &cell_id)
                                     .await
-                                    .unwrap_or_else(|error| codex_code_mode::WaitOutcome::LiveCell(super::observation_error_response(&cell_id, error))),
+                                    .unwrap_or_else(|error| codex_code_mode::WaitOutcome::LiveCell(super::runtime_response::observation_error_response(&cell_id, error))),
                             ),
                             drained_observations: error.drained_observations,
                         },
                         Err(error) => {
                             OwnerHeldCodeModeWait {
                                 exit: OwnerHeldCodeModeExit::Runtime(codex_code_mode::WaitOutcome::LiveCell(
-                                    super::observation_error_response(&cell_id, error.message))),
+                                    super::runtime_response::observation_error_response(&cell_id, error.message))),
                                 drained_observations: error.drained_observations,
                             }
                         }
@@ -219,13 +219,13 @@ impl CodeModeWaitHandler {
                     };
                     Ok((response, held.drained_observations))
                 }
-                .unwrap_or_else(|error| (codex_code_mode::WaitOutcome::LiveCell(super::observation_error_response(&cell_id, error)), 0));
+                .unwrap_or_else(|error| (codex_code_mode::WaitOutcome::LiveCell(super::runtime_response::observation_error_response(&cell_id, error)), 0));
                 let authoritative_wait_signal =
                     terminal_wait_owner_signal(&wait_response, &cell_id);
                 let keep_dispatch_open = matches!(
                     &wait_response,
                     codex_code_mode::WaitOutcome::LiveCell(response)
-                        if !super::runtime_response_is_terminal(response)
+                        if !super::runtime_response::runtime_response_is_terminal(response)
                 );
                 // Observation errors do not prove that the cell stopped. Only
                 // retire a confirmed terminal response, after packet formatting.
@@ -236,7 +236,7 @@ impl CodeModeWaitHandler {
                 }
                 let mut terminal_parent_call_id = None;
                 if let codex_code_mode::WaitOutcome::LiveCell(response) = &wait_response
-                    && super::runtime_response_is_terminal(response)
+                    && super::runtime_response::runtime_response_is_terminal(response)
                 {
                     // Only a live-cell wait can close a CodeCell. A missing
                     // cell is still an ordinary `wait` tool result, but there
@@ -273,19 +273,19 @@ impl CodeModeWaitHandler {
                     .session
                     .services
                     .code_mode_service
-                    .observe_packet_retention(&cell_id, args.terminate || super::observation_failed(&response), &cancellation_token)
+                    .observe_packet_retention(&cell_id, args.terminate || super::runtime_response::observation_failed(&response), &cancellation_token)
                     .await;
                 let (mut output, delivered_call_ids, delivery) =
                     handle_runtime_response(&exec, response, effective_max_tokens, context_token_limit, started_at)
                         .await
                         .map_err(FunctionCallError::RespondToModel)?;
                 if !retention_settled {
-                    super::attach_pending_retention(&mut output, &cell_id, &call_id);
+                    super::runtime_response::attach_pending_retention(&mut output, &cell_id, &call_id);
                 }
                 output =
                     attach_drained_wait_evidence(&exec, output, &cell_id, drained_observations);
                 if let Some(signal) = authoritative_wait_signal {
-                    output = super::merge_code_mode_signal(output, signal);
+                    output = super::response_projection::merge_code_mode_signal(output, signal);
                 }
                 super::execute_handler::attach_delivery_decision(&mut output, delivery);
                 exec.turn
@@ -391,7 +391,7 @@ fn terminal_wait_owner_signal(
         codex_code_mode::WaitOutcome::MissingCell(_) => return None,
     };
     let state = match response {
-        response if super::observation_failed(response) => return None,
+        response if super::runtime_response::observation_failed(response) => return None,
         codex_code_mode::RuntimeResponse::Terminated { .. } => "terminated",
         codex_code_mode::RuntimeResponse::Result { error_text, .. } => {
             if error_text.is_some() {

@@ -54,6 +54,17 @@ struct AdditionalArtifactReference {
     sha256: Option<serde_json::Value>,
 }
 
+impl AdditionalArtifactReference {
+    fn pin_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "artifact_id": self.id,
+            "reference_status": "no_matching_ledger_pin",
+            "bytes": self.bytes,
+            "sha256": self.sha256,
+        })
+    }
+}
+
 pub struct PreparedArtifactPins {
     pub payload: serde_json::Value,
     // Unadorned candidate values, scoped to this immutable preparation only.
@@ -3835,7 +3846,7 @@ impl ToolHistoryState {
     pub fn prepare_artifact_pin_payload_for_items(&self, items: &[ResponseItem]) -> Option<PreparedArtifactPins> {
         let ArtifactReferenceScan {
             candidate_positions,
-            additional_references,
+            mut additional_references,
         } = self.scan_artifact_references(items, true);
         let mut candidates = candidate_positions
             .into_iter()
@@ -3869,12 +3880,8 @@ impl ToolHistoryState {
                 .filter(|(id, _)| references.contains(*id) && seen.insert((*id).clone()))
                 .map(|(id, origin)| PinReference::Internal(id, origin)),
         );
-        pins.extend(
-            additional_references
-                .iter()
-                .filter(|reference| !seen.contains(&reference.id))
-                .map(PinReference::Additional),
-        );
+        additional_references.retain(|reference| !seen.contains(&reference.id));
+        pins.extend(additional_references.iter().map(PinReference::Additional));
         let total = pins.len();
         if total == 0 {
             return None;
@@ -3951,12 +3958,7 @@ impl ToolHistoryState {
                     }
                     pin
                 }
-                PinReference::Additional(reference) => serde_json::json!({
-                    "artifact_id": reference.id,
-                    "reference_status": "no_matching_ledger_pin",
-                    "bytes": reference.bytes,
-                    "sha256": reference.sha256,
-                }),
+                PinReference::Additional(reference) => reference.pin_value(),
             };
             if let Some(ranges) = pin["artifact_id"]
                 .as_str()
@@ -3995,7 +3997,14 @@ impl ToolHistoryState {
         let omitted_artifacts = total - artifacts.len();
         payload["omitted_artifact_count"] = omitted_artifacts.into();
         payload["omitted_detail_count"] = omitted_details.into();
-        Some(PreparedArtifactPins { payload, rendered_candidates, additional_references })
+        Some(PreparedArtifactPins {
+            payload,
+            rendered_candidates,
+            additional_references: additional_references
+                .iter()
+                .map(AdditionalArtifactReference::pin_value)
+                .collect(),
+        })
     }
 
     fn retain_retrievable_artifacts(

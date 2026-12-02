@@ -2271,12 +2271,28 @@ fn read_directory_for_walk<'a>(
                             .map_err(|error| refused_walk_directory_error(path.as_path(), error))?,
                     ),
                 };
-                let directory = below
-                    .last()
-                    .or_else(|| pinned.as_ref().and_then(|pinned| pinned.handles.last()))
+                let ancestors = pinned
+                    .as_ref()
+                    .map_or(&[][..], |pinned| pinned.handles.as_slice());
+                let mut chain = below.iter().rev().chain(ancestors.iter().rev());
+                let leaf = chain
+                    .next()
                     .ok_or_else(|| io::Error::other("walk directory was not pinned"))?;
+                let parent = chain.next();
+                // ReOpenFile requires a CreateFile-origin handle; directory
+                // chain members opened relative to their parent use NtCreateFile.
+                let directory =
+                    codex_file_system::open_pinned_directory_for_listing(path.as_path(), parent)?;
+                if parent.is_none()
+                    && native_file_identity(leaf)? != native_file_identity(&directory)?
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "walk root changed while opening its directory listing",
+                    ));
+                }
                 return read_pinned_walk_directory(
-                    directory,
+                    &directory,
                     path.as_path(),
                     native_children,
                     max_entries,
@@ -2369,7 +2385,7 @@ fn walk_directory_entry(
 }
 
 fn read_pinned_walk_directory(
-    pin: &std::fs::File,
+    directory: &std::fs::File,
     path: &Path,
     native_children: bool,
     max_entries: usize,
@@ -2378,31 +2394,11 @@ fn read_pinned_walk_directory(
 ) -> io::Result<ReadDirectoryOutcome<WalkDirectoryEntry>> {
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::io::AsRawHandle;
-    use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
     use windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES;
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem as win32;
 
     check_file_system_cancelled(cancel)?;
-    // Obtain list access and an independent enumeration cursor on the pinned
-    // object, not on a new resolution of its name. Ancestors only need traverse
-    // access. The original pins remain alive throughout this read.
-    // SAFETY: the borrowed handle is live and all flags are valid for ReOpenFile.
-    let handle = unsafe {
-        win32::ReOpenFile(
-            pin.as_raw_handle(),
-            win32::FILE_LIST_DIRECTORY | win32::FILE_READ_ATTRIBUTES,
-            win32::FILE_SHARE_READ | win32::FILE_SHARE_WRITE | win32::FILE_SHARE_DELETE,
-            win32::FILE_FLAG_BACKUP_SEMANTICS | win32::FILE_FLAG_OPEN_REPARSE_POINT,
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: ReOpenFile returned a new owned handle.
-    let directory = unsafe { std::fs::File::from_raw_handle(handle) };
-    codex_file_system::validate_pinned_directories(std::slice::from_ref(&directory))?;
 
     const NAME_OFFSET: usize = std::mem::offset_of!(win32::FILE_FULL_DIR_INFO, FileName);
     let invalid_record =

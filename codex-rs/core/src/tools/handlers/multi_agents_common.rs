@@ -19,6 +19,8 @@ use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::openai_models::ReasoningEffortPreset;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
+use codex_tools::DEFAULT_READ_ONLY_AGENT_MODEL;
+use codex_tools::DEFAULT_READ_ONLY_AGENT_REASONING_EFFORT;
 use codex_tools::ToolOutputProjectionMetadata;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
@@ -308,6 +310,12 @@ pub(crate) async fn worker_startup_preflight(
     ).await
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpawnAgentModelDefaults {
+    ReadOnly,
+    General,
+}
+
 /// Resolves explicit per-spawn model settings and built-in defaults.
 ///
 /// Provider catalogs may qualify the built-in model slug, so default resolution accepts a
@@ -318,6 +326,7 @@ pub(crate) async fn apply_spawn_agent_model_defaults_and_overrides(
     session: &Session,
     turn: &TurnContext,
     config: &mut Config,
+    defaults: SpawnAgentModelDefaults,
     requested_model: Option<&str>,
     requested_reasoning_effort: Option<ReasoningEffort>,
 ) -> Result<(), FunctionCallError> {
@@ -339,7 +348,11 @@ pub(crate) async fn apply_spawn_agent_model_defaults_and_overrides(
             find_spawn_agent_model_name(&available_models, requested_model)?
         }
         None => {
-            find_default_spawn_agent_model_name(&available_models, config.model.as_deref())?
+            find_default_spawn_agent_model_name(
+                &available_models,
+                config.model.as_deref(),
+                defaults,
+            )?
         }
     };
 
@@ -367,7 +380,17 @@ pub(crate) async fn apply_spawn_agent_model_defaults_and_overrides(
             })
         })
         .or_else(|| {
+            // The measured read-only effort belongs to the selected read-only model,
+            // not an explicitly chosen different model or a provider fallback.
+            let preferred = if defaults == SpawnAgentModelDefaults::ReadOnly
+                && matches_spawn_model_slug(&selected_model_name, DEFAULT_READ_ONLY_AGENT_MODEL)
+            {
+                DEFAULT_READ_ONLY_AGENT_REASONING_EFFORT
+            } else {
+                DEFAULT_SPAWN_AGENT_REASONING_EFFORT
+            };
             default_spawn_reasoning_effort(
+                preferred,
                 &selected_model_info.supported_reasoning_levels,
                 selected_model_info.default_reasoning_level.clone(),
             )
@@ -538,29 +561,29 @@ fn find_spawn_agent_model_name(
 fn find_default_spawn_agent_model_name(
     available_models: &[codex_protocol::openai_models::ModelPreset],
     effective_model: Option<&str>,
+    defaults: SpawnAgentModelDefaults,
 ) -> Result<String, FunctionCallError> {
-    if let Some(model) = available_models
-        .iter()
-        .find(|model| model.model == DEFAULT_SPAWN_AGENT_MODEL)
-        .or_else(|| {
-            available_models.iter().find(|model| {
-                model
-                    .model
-                    .strip_suffix(DEFAULT_SPAWN_AGENT_MODEL)
-                    .is_some_and(|prefix| {
-                        prefix
-                            .strip_suffix('.')
-                            .is_some_and(|provider| !provider.is_empty())
-                    })
+    let preferred = |slug: &str| {
+        available_models
+            .iter()
+            .find(|model| model.model == slug)
+            .or_else(|| {
+                available_models
+                    .iter()
+                    .find(|model| matches_spawn_model_slug(&model.model, slug))
             })
+    };
+    let read_only_model = match defaults {
+        SpawnAgentModelDefaults::ReadOnly => preferred(DEFAULT_READ_ONLY_AGENT_MODEL),
+        SpawnAgentModelDefaults::General => None,
+    };
+    read_only_model
+        .or_else(|| preferred(DEFAULT_SPAWN_AGENT_MODEL))
+        .or_else(|| {
+            available_models
+                .iter()
+                .find(|model| Some(model.model.as_str()) == effective_model)
         })
-    {
-        return Ok(model.model.clone());
-    }
-
-    available_models
-        .iter()
-        .find(|model| Some(model.model.as_str()) == effective_model)
         .or_else(|| available_models.iter().find(|model| model.is_default))
         .or_else(|| available_models.first())
         .map(|model| model.model.clone())
@@ -572,11 +595,20 @@ fn find_default_spawn_agent_model_name(
         })
 }
 
+fn matches_spawn_model_slug(model: &str, slug: &str) -> bool {
+    model == slug
+        || model
+            .strip_suffix(slug)
+            .and_then(|prefix| prefix.strip_suffix('.'))
+            .is_some_and(|provider| !provider.is_empty())
+}
+
 fn default_spawn_reasoning_effort(
+    preferred: ReasoningEffort,
     supported: &[ReasoningEffortPreset],
     default: Option<ReasoningEffort>,
 ) -> Option<ReasoningEffort> {
-    [Some(DEFAULT_SPAWN_AGENT_REASONING_EFFORT), default]
+    [Some(preferred), default]
         .into_iter()
         .flatten()
         .find(|effort| supported.iter().any(|preset| &preset.effort == effort))

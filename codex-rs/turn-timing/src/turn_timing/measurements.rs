@@ -735,7 +735,7 @@ impl TurnTimingState {
             "request_id":request, "attempt_id":attempt, "outputs":outputs, "complete":complete,
             "basis":"effective_logical_input_for_dispatched_attempt_v1",
         }));
-        state.refresh_completed_request_diagnostics();
+        state.refresh_completed_request_diagnostics(request);
     }
 
     pub fn record_context_retirement(&self, event: &str, started: std::time::Instant, facts: Value) {

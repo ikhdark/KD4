@@ -144,13 +144,15 @@ impl SkillProviders {
         previous: Option<&OrchestratorCatalogSnapshot>,
         retry_failed: bool,
     ) -> OrchestratorCatalogSnapshot {
+        // Put owned indices on the stream: mapping borrowed provider items here
+        // prevents the enclosing discovery future from satisfying Send.
         let mut observations = futures::stream::iter(
-            self.sources
-                .iter()
-                .filter(|source| source.kind == SkillSourceKind::Orchestrator)
+            (0..self.sources.len())
+                .filter(|&index| self.sources[index].kind == SkillSourceKind::Orchestrator)
                 .enumerate(),
         )
-        .map(|(index, source)| {
+        .map(|(index, source_index)| {
+            let source = &self.sources[source_index];
             let mut query = query.clone();
             // A continuation is opaque to every registration other than its owner.
             let prior = previous.and_then(|snapshot| snapshot.sources.get(index));
@@ -252,27 +254,35 @@ impl SkillProviders {
         deadline: Option<Instant>,
         should_list: impl Fn(&SkillProviderSource) -> bool + Send + Sync,
     ) -> ListedSkillCatalog {
-        let mut observations = futures::stream::iter(
-            self.sources.iter().filter(|source| should_list(source)).enumerate(),
-        )
-        .map(|(index, source)| async move {
-            let catalog = match deadline {
-                Some(deadline) => source.provider.list_shared_until(query.clone(), deadline).await,
-                None => source.provider.list_shared(query.clone()).await,
-            };
-            (index, source, catalog)
-        })
-        .buffer_unordered(MAX_CONCURRENT_DISCOVERY_PROVIDERS)
-        .collect::<Vec<_>>()
-        .await;
-        observations.sort_unstable_by_key(|(index, _, _)| *index);
+        let source_indices =
+            (0..self.sources.len()).filter(|&index| should_list(&self.sources[index]));
+        let mut observations = futures::stream::iter(source_indices)
+            .map(|index| async move {
+                let source = &self.sources[index];
+                let catalog = match deadline {
+                    Some(deadline) => {
+                        source
+                            .provider
+                            .list_shared_until(query.clone(), deadline)
+                            .await
+                    }
+                    None => source.provider.list_shared(query.clone()).await,
+                };
+                (index, catalog)
+            })
+            .buffer_unordered(MAX_CONCURRENT_DISCOVERY_PROVIDERS)
+            .collect::<Vec<_>>()
+            .await;
+        observations.sort_unstable_by_key(|(index, _)| *index);
 
         let all_sources_failed = !observations.is_empty()
-            && observations.iter().all(|(_, _, result)| result.is_err());
+            && observations.iter().all(|(_, result)| result.is_err());
         let sources: Vec<_> = observations
             .into_iter()
-            .map(|(_, source, result)| {
-                result.unwrap_or_else(|error| Arc::new(provider_warning(source, error)))
+            .map(|(index, result)| {
+                result.unwrap_or_else(|error| {
+                    Arc::new(provider_warning(&self.sources[index], error))
+                })
             })
             .collect();
         let mut catalog = SkillCatalog::default();

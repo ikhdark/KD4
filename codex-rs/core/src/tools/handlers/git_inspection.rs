@@ -319,6 +319,7 @@ impl ToolExecutor<ToolInvocation> for GitInspectionHandler {
                 paths: args.paths,
                 max_patch_bytes,
                 max_files: args.max_files.unwrap_or(default_files),
+                metadata_only: max_patch_bytes == 0 && args.source_ranges.is_none(),
                 source_ranges: args.source_ranges,
             };
             let operation = async {

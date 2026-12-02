@@ -1150,7 +1150,7 @@ pub async fn read_command_log_cancellable(
             let mut indexed_end = None;
             while line <= end {
                 let mut bytes = Vec::new();
-                let count = Read::by_ref(&mut reader).take(remaining.saturating_add(1) as u64)
+                let count = Read::by_ref(reader).take(remaining.saturating_add(1) as u64)
                     .read_until(b'\n', &mut bytes)
                     .map_err(|error| super::ReadToolOutputError::Io(error.to_string()))?;
                 if count == 0 { break; }

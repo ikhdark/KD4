@@ -92,6 +92,7 @@ pub(crate) fn record_model_fallback(
         ],
     );
     warn!(
+        target: "codex_core::compact_model_fallback",
         previous_model,
         current_model,
         ?reason,

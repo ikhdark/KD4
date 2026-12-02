@@ -916,8 +916,8 @@ fn build_code_mode_executors(
                         .then(crate::tools::handlers::shell_spec::unified_exec_eager_output_schema);
                 // Eager prompt projection only: registration and resolve_tool keep
                 // the full contract, and the handlers still decode these fields.
-                // Each is rare in real threads (5% or fewer) or is set from a ready recipe; a
-                // rejected update_plan names `superseded` and `scope_change_refs` when they apply.
+                // Keep legacy and specialized fields off the eager surface; a rejected
+                // update_plan names `superseded` and `scope_change_refs` when they apply.
                 let withdrawn: &[&str] = match &*definition.name {
                     "read_file" => &[
                         "file_path",
@@ -939,9 +939,12 @@ fn build_code_mode_executors(
                     ],
                     "exec_command" => &["login", "tty", "stall_timeout_ms", "shell"],
                     "update_plan" => &[
+                        "inventory",
                         "measurements",
+                        "report_blocked",
                         "scope_change_instructions",
                         "scope_change_refs",
+                        "scope_change_reviewed_revision",
                         "superseded",
                     ],
                     _ => &[],
@@ -951,6 +954,22 @@ fn build_code_mode_executors(
                     .as_mut()
                     .and_then(serde_json::Value::as_object_mut)
                 {
+                    if definition.name == "update_plan"
+                        && let Some(checklist) = schema
+                            .get_mut("oneOf")
+                            .and_then(serde_json::Value::as_array_mut)
+                            .and_then(|branches| {
+                                branches.iter_mut().find(|branch| {
+                                    branch.pointer("/properties/plan").is_some()
+                                })
+                            })
+                            .and_then(serde_json::Value::as_object_mut)
+                    {
+                        // Advertise the ordinary checklist branch, not report_blocked.
+                        *schema = std::mem::take(checklist);
+                        // These constraints involve only deferred inventory and scope changes.
+                        schema.remove("allOf");
+                    }
                     if let Some(properties) = schema
                         .get_mut("properties")
                         .and_then(serde_json::Value::as_object_mut)
@@ -966,9 +985,9 @@ fn build_code_mode_executors(
                             properties.remove("environment_id");
                         }
                     }
-                    // Argument alternatives (update_plan's checklist and report_blocked
-                    // branches) declare their own properties. A branch that requires a
-                    // withdrawn field is reachable only through it, so it is not advertised.
+                    // Argument alternatives (such as update_plan's action choices)
+                    // declare their own properties. Omit any branch that requires a
+                    // withdrawn field, but keep resolve's ordinary revision guard.
                     for combinator in ["oneOf", "anyOf"] {
                         let Some(branches) = schema
                             .get_mut(combinator)
@@ -1043,6 +1062,8 @@ fn build_code_mode_executors(
                 } else if definition.name == "read_file" && !hidden_description {
                     definition.description =
                         crate::tools::handlers::read_file::eager_read_file_description().into();
+                } else if definition.name == "update_plan" && !hidden_description {
+                    definition.description = "Update a progress checklist or pin task requirements. Unavailable in Plan mode. Use exactly one non-null plan, set, or nonempty pin; at most one checklist step may be in_progress. To resolve against stored rows without a checklist action, pass nonempty resolve and exact current expected_revision only. Checklist statuses are not proof of task correctness. For inventory (including native or worker proof), report_blocked, measurements, or scope changes, use resolve_tool(\"update_plan\").description.".into();
                 } else if definition.name == "read_file" {
                     definition.description = "Result fields: path, retained_bytes, complete, file_complete, retained_artifact_complete, results. Snapshot reads add total_lines, source_sha256, canonical_bytes and optional artifact_id, continuation, page_selectors, snapshot_error, canonical_sha256 (decoded UTF-16 snapshot identity; join recovery pages on it when present), unchanged; live byte pages instead add read_mode:byte_ranges, file_bytes, file_revision and, when incomplete, range_recovery. Each results[] item has selector, status, complete and text, value or data_hex/data_base64 (search hydrated_ranges), with recovery fields when incomplete.".into();
                 }

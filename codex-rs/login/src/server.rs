@@ -272,7 +272,7 @@ fn start_login_server(
         let shutdown_notify = shutdown_notify.clone();
         let admission = admission.clone();
         tokio::spawn(async move {
-            let (requests, mut incoming) = mpsc::channel(MAX_CONNECTIONS);
+            let (requests, mut incoming) = mpsc::channel::<CallbackRequest>(MAX_CONNECTIONS);
             let mut connections = JoinSet::new();
             let mut completion_tx = Some(completion_tx);
             let mut callback_result: Option<LoginCallbackResult> = None;

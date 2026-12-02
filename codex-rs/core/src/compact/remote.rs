@@ -1,3 +1,5 @@
+//! Remote Responses compaction and installation of the provider's opaque checkpoint.
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -5,13 +7,13 @@ use crate::Prompt;
 use crate::ResponseStream;
 use crate::client::ModelClientSession;
 use crate::client_common::ResponseEvent;
-use crate::compact::CompactionAnalyticsAttempt;
-use crate::compact::CompactionAnalyticsDetails;
+use super::analytics::CompactionAnalyticsAttempt;
+use super::analytics::CompactionAnalyticsDetails;
 use crate::compact::InitialContextInjection;
-use crate::compact::compaction_status_from_result;
-use crate::compact_model_fallback::record_model_fallback;
-use crate::compact_model_fallback::should_retry_with_current_model;
-use crate::compact_remote::process_compacted_history_with_retained_input;
+use super::analytics::compaction_status_from_result;
+use super::model_fallback::record_model_fallback;
+use super::model_fallback::should_retry_with_current_model;
+use self::history::process_compacted_history_with_retained_input;
 use crate::hook_runtime::run_post_compact_hook_gate;
 use crate::hook_runtime::run_pre_compact_hook_gate;
 use crate::responses_metadata::CodexResponsesMetadata;
@@ -44,8 +46,8 @@ use codex_protocol::protocol::WarningEvent;
 use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
 
-#[path = "compact_remote_v2_attempt.rs"]
 mod attempt;
+mod history;
 use attempt::RemoteCompactV2Attempt;
 use attempt::run_remote_compact_v2_attempt;
 
@@ -157,7 +159,7 @@ pub(crate) async fn run_remote_compact_task(
         Err(error @ CodexErr::TurnAborted) => return Err(error),
         Err(error) => error,
     };
-    if !crate::compact_model_fallback::should_retry_with_local_compaction(&error) {
+    if !super::model_fallback::should_retry_with_local_compaction(&error) {
         sess.send_event(
             &turn_context,
             EventMsg::Error(
@@ -565,7 +567,7 @@ async fn collect_compaction_output(
     let mut completed_token_usage = None;
     loop {
         let model_stream_wait_timing_guard =
-            timing_state.map(super::turn_timing::TurnTimingState::begin_model_stream_wait);
+            timing_state.map(TurnTimingState::begin_model_stream_wait);
         let next_event = tokio::select! {
             _ = cancellation_token.cancelled() => return Err(CodexErr::TurnAborted),
             event = stream.next() => event,
@@ -679,8 +681,8 @@ async fn prepare_v2_retained_input_source(
     sess: &Session,
     prompt_input: &[ResponseItem],
     untrimmed_items: &[ResponseItem],
-) -> CodexResult<crate::compact::TaskInputCheckpoint> {
-    crate::compact::prepare_remote_task_input_checkpoint(sess, prompt_input, untrimmed_items).await
+) -> CodexResult<super::history::TaskInputCheckpoint> {
+    super::recovery::prepare_remote_task_input_checkpoint(sess, prompt_input, untrimmed_items).await
 }
 
 fn persisted_v2_compacted_item(replacement_history: Vec<ResponseItem>) -> CompactedItem {

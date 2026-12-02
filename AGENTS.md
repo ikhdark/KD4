@@ -114,6 +114,18 @@ the cause in its owner, and verify the affected path.
   only for concrete risk. Correct or revert your regressions; retaining a
   material regression needs explicit user acceptance. Leave gaps unverified
   and continue other work.
+- **Implementation gate:** Before handing off a KD4 or KDR runtime change as
+  complete, verify it live against the final source or binary. Inventory the
+  affected behavior, representative valid behavior to preserve, and every
+  metric motivating or claimed for the change. Give each delegated implementer
+  the applicable criteria; root reconciles the complete inventory and runs any
+  missing permitted checks. Run the
+  [KDR live gate](../KDR/README.md#behavioral-verification) for eligible
+  criteria and the exact permitted owner workload for any it cannot run.
+  An unmeasured claimed improvement or failed check is unfinished work, not
+  a reporting caveat. Fix in-scope verification blockers and rerun; if no
+  permitted route remains, give the exact blocker and leave that scope
+  unverified. Link the verdict and any additional live evidence at handoff.
 - **Proof:** Inspect what actually ran and what the consumer used, including
   worker evidence. Archive equality isn't native retrieval or use; a partial
   read isn't recovery. Report behavior, final source/binary identity, preserved
@@ -121,6 +133,15 @@ the cause in its owner, and verify the affected path.
   not adjacent logs or text. Distinguish observations, inference, hypothetical
   savings and verified improvement; speed, token savings and a passing benchmark
   alone do not prove correctness, recovery or coverage.
+- **Observed behavior vs. potential consequences:** Apply this distinction
+  automatically in every finding and summary, without a user request, flag,
+  or template. Report what the evidence directly shows, with a source or run reference and
+  its scope. Source inspection can establish a defect without showing that it
+  occurred at runtime. Report unobserved downstream effects separately as
+  potential consequences: name the trigger and explain what could happen.
+  Do not imply that harm occurred or that its frequency or magnitude is known
+  without evidence. Missing downstream evidence does not negate an established
+  defect or count as verification.
 - **Reuse and cost:** Start with the most relevant retained observation and
   reuse source-matched analysis, hashes and evidence. Cite one direct observation
   per criterion; confirm applicability not established by native receipts or the
@@ -145,13 +166,33 @@ the cause in its owner, and verify the affected path.
   candidate. Continue separable repairs. Reopen non-adoption only on request or
   concrete contrary evidence, not a new revision or session.
 - **Benchmarks:** Follow the comparison method in the benchmark command help,
-  including fixed A/B lists. Find existing workloads first; reuse parameters and
-  named scenarios, preserve scenarios and reproducibility, and distinguish new
-  runs from historical baselines. Change shared logic for correctness or reliability,
+  including fixed A/B lists. Prove claimed improvements with live evidence from
+  the actual affected path on a representative workload. The live evidence must
+  meet the predefined improvement criteria and show preservation of required
+  behavior. Use A/B only when it fits the claim; if used, run both arms live
+  on the same representative workload with matched controls. A live run can
+  prove a claim without A/B when its observations satisfy the criteria. Offline
+  replays, mocks and proxies can support diagnosis but do not establish the
+  claimed improvement on their own. Find existing workloads first;
+  reuse parameters and named scenarios, preserve scenarios and reproducibility,
+  and distinguish new runs from historical baselines. Change shared logic for
+  correctness or reliability,
   not a script per measurement. For executable obligations exercise the real
   stopping decision; inspect the replay owner and its help listed under
   [Benchmarks and replays](../KDR/README.md#benchmarks-and-replays).
   For a KD4-versus-upstream request, use the [hosted KDvUP benchmark](../KDR/README.md#kd4-vs-upstream-benchmark).
+- **Reporting benchmark conclusions:** Before reporting a comparison, read the
+  KDR evidence owner's qualified assessment for the exact runs and claim. In
+  [KDvUP comparisons](../KDR/README.md#compare-saved-workloads), start with
+  `candidate_assessment` in the command result or at the top of the report;
+  open the saved evidence for material gaps, exclusions, or attribution. Cite
+  the assessment and preserve its status, scope, population, and limitations
+  in chat, handoffs, and written results. Use raw measurements to corroborate
+  or investigate, not to replace an unverified or descriptive finding with a
+  stronger conclusion. If the assessment is missing or appears wrong, use the
+  owning comparator on the retained evidence where possible; otherwise identify
+  the gap and keep that claim unverified. Do not withhold unrelated supported
+  conclusions.
 - **Validation limits:** Honor read-only, diagnosis-only, no-write and active
   harness limits. Inspect runners, current options and delegated workloads;
   names and admission grant no execution authority. KD4/KDR are test-free:
@@ -174,6 +215,37 @@ the cause in its owner, and verify the affected path.
   workers. Use the location in [Saved session evidence](../KDR/README.md#saved-session-evidence)
   to find recordings and the linked harness locator for relevant session-count and
   attribution definitions from any sibling checkout.
+
+## KDR diagnostic architecture
+
+Apply these defaults to KDR's ordinary analysis and reporting paths:
+
+- **Collect automatically.** The owning workflow gathers relevant evidence
+  for inputs it already analyzes, without a diagnostic flag. Reuse
+  source-matched captures and analysis. Bound time, memory and output; report
+  skipped or unavailable evidence instead of silently treating it as zero.
+  This does not authorize model calls, live monitoring, or extra workloads.
+- **Interpret automatically.** Surface actionable findings, measured
+  regressions and material evidence limitations in the ordinary result. Keep
+  candidates separate from confirmed findings, observed zero separate from
+  unknown, and measured effects separate from possible consequences. A model
+  should not have to discover a diagnostic or run it separately to learn that
+  a result needs attention.
+- **Deliver compactly.** Give the model the outcome, affected scope,
+  confidence or evidence limits, and the next useful action or evidence
+  locator. Keep detailed examples, traces and supporting measurements with
+  their saved report owner rather than repeating them in default output.
+- **Expand by reference.** From the ordinary result, provide a precise way to
+  retrieve relevant saved evidence by report, session, section or record.
+  Read existing evidence without reanalyzing or replaying. If it is absent or
+  no longer source-matched, report the gap before suggesting a fresh run.
+
+When changing a default, verify that the ordinary path surfaces the result
+without flags and that its evidence locator retrieves the right saved
+evidence without rerunning the workload. Account for collection, baseline
+matching and delivery overhead; distinguish report bytes from actual model
+input tokens. Discovery commands remain useful for exploration and focused
+work, not as a prerequisite for noticing findings.
 
 ## Prior fixes and learning
 
@@ -230,9 +302,15 @@ renderer admission and evidence contracts, including built-in help.
   neither close nor wait for separate product scans. Don't add closure criteria
   or block on unchanged conclusions or suggestions; track unrelated work separately.
 - Benchmark runs are evidence, not status: one `KDR/benchmarks/<task>/` folder per
-  run or task, linked from its case. No loose reports in library containers,
-  parallel roots, aliases, duplicate stores, status/per-agent indexes or separate
-  follow-up lists. Preserve tool-owned infrastructure and frozen reports,
+  run or task, linked from its case. Save one self-contained plain-text result
+  per benchmark run or comparison in [KDR/audits/benchmark-results/](../KDR/audits/benchmark-results/README.md),
+  including what ran, its inputs and versions, measured results and limits.
+  Link that file from the related case notes, if any, so future agents can
+  understand the result without the raw benchmark folder. A summary neither
+  replaces required verification evidence nor permits deleting artifacts;
+  follow the existing retention safeguards. No loose reports in library
+  containers, parallel roots, aliases, duplicate stores, status/per-agent
+  indexes or separate follow-up lists. Preserve tool-owned infrastructure and frozen reports,
   receipts, source snapshots and evidence byte-for-byte outside KDR's
   no-overwrite publication paths. Update only live locators when moving records;
   the task folder name identifies the case or run.

@@ -1,0 +1,310 @@
+//! Nested command lifecycle controls and model-visible recovery receipts.
+
+use codex_protocol::models::FunctionCallOutputContentItem;
+use codex_tools::ToolName;
+use serde_json::Value as JsonValue;
+use sha2::Digest;
+use sha2::Sha256;
+
+use crate::tools::context::ToolPayload;
+
+use super::CodeModePacketReceipt;
+use super::ExecContext;
+use super::command_owns_work;
+use super::command_result_state;
+
+pub(super) fn refresh_ready_command_states(exec: &ExecContext, packet: &mut CodeModePacketReceipt) {
+    use codex_tools::ToolOutput;
+    let hook_name = crate::tools::hook_names::HookToolName::exec_command();
+    if !exec.session.hooks()
+        .plan_post_tool_use(hook_name.name(), hook_name.matcher_aliases())
+        .is_empty()
+    {
+        // A first terminal observation must run the original command's hook
+        // through write_stdin's lifecycle. Ready-only projection cannot own it.
+        return;
+    }
+    for state in &mut packet.command_states {
+        let Some(process_id) = state["session_id"].as_u64().and_then(|id| u32::try_from(id).ok()) else { continue; };
+        let Some(incarnation) = state.pointer("/session_capabilities/incarnation")
+            .and_then(JsonValue::as_str).and_then(|id| uuid::Uuid::parse_str(id).ok()) else { continue; };
+        let Some(result) = exec.session.services.unified_exec_manager.try_finish_for_packet(
+            process_id, incarnation, exec.turn.model_info.truncation_policy.into(),
+            Some(codex_code_mode::MAX_NESTED_COMMAND_OUTPUT_TOKENS),
+        ) else { continue; };
+        let result = result.code_mode_result(&ToolPayload::Function { arguments: "{}".into() });
+        let Some(mut refreshed) = command_result_state(&result) else { continue; };
+        // Completion proof may be fresh even though the script saw only a live
+        // handle. New output still needs model attention before direct delivery.
+        if result["output"].as_str().is_some_and(|output| !output.is_empty())
+            || result["output_reduced"] == true
+        {
+            refreshed["unobserved_settlement_output"] = true.into();
+        }
+        for key in ["call_id", "tool", "polled_session_id", "pending_deferred_completions"] {
+            if let Some(value) = state.get(key) { refreshed[key] = value.clone(); }
+        }
+        // Ready-only settlement has no handler preflight context of its own.
+        if refreshed.get("repair").is_none()
+            && let Some(repair) = state.get("repair")
+        {
+            refreshed["repair"] = repair.clone();
+        }
+        packet.post_tool_use_feedback.push(FunctionCallOutputContentItem::InputText {
+            text: serde_json::json!({"nested_command_settlement": {
+                "call_id": state["call_id"], "result": result,
+                "notice": "This ready-only owner settlement supersedes the earlier command snapshot; no command was rerun.",
+            }}).to_string(),
+        });
+        *state = refreshed;
+    }
+}
+
+pub(super) fn command_control_receipts(
+    states: &[JsonValue],
+    visible: &str,
+    completed_cleanly: bool,
+) -> Vec<FunctionCallOutputContentItem> {
+    let mut items = Vec::new();
+    // A zero text budget must not erase the only handle for still-owned work.
+    for state in states {
+        // A terminal process may still own an undrained pipe. Its handle is
+        // actionable until the command owner removes it, even after exit.
+        if command_owns_work(state) && !shows_session_handle(visible, state) {
+            items.push(FunctionCallOutputContentItem::InputText {
+                text: format!("Running command session_id: {}", state["session_id"]),
+            });
+            if state["session_capabilities"].is_object() {
+                items.push(FunctionCallOutputContentItem::InputText {
+                    text: serde_json::json!({
+                        "session_id": state["session_id"],
+                        "session_capabilities": state["session_capabilities"],
+                        "continuation": state["continuation"],
+                    })
+                    .to_string(),
+                });
+            }
+        }
+        // A failed stage can have owner advice even when a later shell stage
+        // made the script exit zero. Preserve it without reclassifying the exit.
+        if let Some(repair) = state["repair"].as_str().filter(|repair| {
+            !visible_json_contains(visible, |value| value["repair"].as_str() == Some(*repair))
+        }) {
+            items.push(FunctionCallOutputContentItem::InputText {
+                text: serde_json::json!({
+                    "nested_command_diagnostic": true,
+                    "call_id": state["call_id"],
+                    "repair": repair,
+                }).to_string(),
+            });
+        }
+        // Printing only result.output must not discard the recovery route for
+        // bytes omitted by the nested command, even if the outer packet fits.
+        if state["output_reduced"] == true
+            && !(completed_cleanly && state["display_suppressed"] == true)
+        {
+            let mut receipt = serde_json::json!({
+                "nested_command_display_reduced": true,
+                "call_id": state["call_id"],
+                "cumulative_streams_complete": state["streams_complete"],
+            });
+            if let Some(artifact_id) = state["raw_output_artifact_id"].as_str() {
+                // A shown route does not show that its log stopped at the ceiling.
+                if shows_command_recovery(visible, state)
+                    && state["raw_output_artifact_retention_limit_reason"] != "per_command_log_ceiling"
+                {
+                    continue;
+                }
+                receipt["artifact_id"] = artifact_id.into();
+                receipt["recovery_tool"] = "read_tool_output".into();
+            } else {
+                // Do not offer a nonexistent locator or silently imply that
+                // omitted bytes can be recovered by another tool call.
+                receipt["recovery_available"] = false.into();
+            }
+            if let Some(error) = state["raw_output_artifact_error"].as_str() {
+                receipt["raw_output_artifact_error"] =
+                    codex_utils_string::truncate_middle_chars(error, 256).into();
+            }
+            // The command owner already knows the omitted range. Preserve its
+            // executable recovery route, not just a locator that forces another
+            // discovery round trip or a reread of already delivered bytes.
+            if let Some(recovery) = state.get("recovery") {
+                receipt["recovery"] = recovery.clone();
+            }
+            if let Some(scope) = state.get("recovery_scope") {
+                receipt["recovery_scope"] = scope.clone();
+            }
+            if state["raw_output_artifact_retention_limit_hit"] == true {
+                receipt["raw_output_artifact_retention_limit_hit"] = JsonValue::Bool(true);
+                // The flag alone does not say the retained log is only a prefix.
+                for key in ["raw_output_artifact_retention_limit_reason", "missing_bytes_reason"] {
+                    if let Some(value) = state.get(key).filter(|value| value.is_string()) {
+                        receipt[key] = value.clone();
+                    }
+                }
+            }
+            items.push(FunctionCallOutputContentItem::InputText {
+                text: receipt.to_string(),
+            });
+        }
+    }
+    items
+}
+
+/// Whether visible text already carries this live handle: in a printed result
+/// envelope or an earlier structured receipt. Quoted source/history is not a
+/// receipt, and an ID without its current capabilities is insufficient.
+fn shows_session_handle(visible: &str, state: &JsonValue) -> bool {
+    visible
+        .lines()
+        .filter_map(|line| serde_json::from_str::<JsonValue>(line).ok())
+        .any(|value| {
+            let mut pending = vec![&value];
+            while let Some(value) = pending.pop() {
+                if value.get("session_id") == state.get("session_id")
+                    && value["session_capabilities"].is_object()
+                    && value.get("session_capabilities") == state.get("session_capabilities")
+                    && (value["execution_state"] == "running"
+                        || value.get("continuation").is_some_and(|continuation| {
+                            !continuation.is_null()
+                                && Some(continuation) == state.get("continuation")
+                        }))
+                {
+                    return true;
+                }
+                match value {
+                    JsonValue::Object(fields) => pending.extend(fields.values()),
+                    JsonValue::Array(items) => pending.extend(items),
+                    _ => {}
+                }
+            }
+            false
+        })
+}
+
+fn shows_command_recovery(visible: &str, state: &JsonValue) -> bool {
+    visible_json_contains(visible, |value| {
+        if state.get("recovery_scope").is_some()
+            && value.get("recovery_scope") != state.get("recovery_scope")
+        {
+            return false;
+        }
+        if let Some(recovery) = state.get("recovery") {
+            value.get("recovery") == Some(recovery)
+                || (value.get("raw_output_artifact_id") == state.get("raw_output_artifact_id")
+                    && recovery.pointer("/arguments/selectors").and_then(JsonValue::as_array)
+                        .is_some_and(|selectors| {
+                            matches!(selectors.as_slice(), [selector]
+                                if value.get("recovery_selector") == Some(selector))
+                        }))
+        } else {
+            state["raw_output_artifact_id"].is_string()
+                && (value.get("artifact_id") == state.get("raw_output_artifact_id")
+                    || value.get("raw_output_artifact_id") == state.get("raw_output_artifact_id"))
+        }
+    })
+}
+
+fn visible_json_contains(visible: &str, mut matches: impl FnMut(&JsonValue) -> bool) -> bool {
+    // Batched envelopes can be nested, but quoted source and logs are data.
+    visible
+        .lines()
+        .filter_map(|line| serde_json::from_str::<JsonValue>(line).ok())
+        .any(|value| {
+            let mut pending = vec![&value];
+            while let Some(value) = pending.pop() {
+                if matches(value) {
+                    return true;
+                }
+                match value {
+                    JsonValue::Object(fields) => pending.extend(fields.values()),
+                    JsonValue::Array(items) => pending.extend(items),
+                    _ => {}
+                }
+            }
+            false
+        })
+}
+
+/// Remove nondeterministic diagnostics, not lifecycle or recovery controls.
+/// The unprojected result has already been retained for session diagnostics.
+pub(super) fn script_visible_nested_result(
+    tool: &ToolName,
+    mut value: JsonValue,
+    call_id: &str,
+    position: usize,
+) -> JsonValue {
+    if tool.namespace.is_none()
+        && matches!(tool.name.as_str(), "exec_command" | "write_stdin")
+        && let Some(object) = value.as_object_mut()
+    {
+        for key in [
+            "wall_time_seconds",
+            "original_token_count",
+            "original_token_count_is_approximate",
+        ] {
+            object.remove(key);
+        }
+        if object.contains_key("chunk_id") {
+            let mut hash = Sha256::new();
+            hash.update(b"command-chunk-v1\0");
+            hash.update((call_id.len() as u64).to_be_bytes());
+            hash.update(call_id.as_bytes());
+            hash.update((position as u64).to_be_bytes());
+            object.insert("chunk_id".to_string(), hex::encode(hash.finalize()).into());
+        }
+    }
+    value
+}
+
+pub(super) fn nested_command_state(
+    tool_name: Option<&ToolName>,
+    call_id: &str,
+    payload: &ToolPayload,
+    result: &JsonValue,
+) -> Option<JsonValue> {
+    let tool_name = tool_name?;
+    // A native reuse receipt is settled historical evidence, not a process
+    // lifecycle event. Keep the raw receipt and validation accounting, but
+    // don't project it as an unstarted command failure or block delivery on it.
+    if crate::validation_task::is_compilation_evidence_reuse(result) {
+        return None;
+    }
+    let mut state = command_result_state(result)?;
+    state["call_id"] = call_id.into();
+    state["tool"] = tool_name.name.clone().into();
+    if let ToolPayload::Function { arguments } = payload
+        && let Ok(arguments) = serde_json::from_str::<JsonValue>(arguments)
+    {
+        if tool_name.name == "write_stdin" {
+            state["polled_session_id"] = arguments["session_id"].clone();
+        }
+        // Display intent is not a claim that the script consumed the result.
+        if arguments["max_output_tokens"] == 0
+            && result["streams_complete"] == true
+            && result["exit_code"] == 0
+            && result["process_exited"] == true
+            && result["session_id"].is_null()
+            && result["error"].is_null()
+        {
+            state["display_suppressed"] = true.into();
+        }
+    }
+    Some(state)
+}
+
+/// The owner confirmed the cancellation it was asked for, tree cleanup included. The nonzero
+/// exit is then that cancellation's expected result, not a command failure to report.
+pub(super) fn cancellation_confirmed(state: &JsonValue) -> bool {
+    state["execution_state"] == "exited"
+        && state.pointer("/session_capabilities/shutdown")
+            == Some(&JsonValue::from("shutdown_confirmed"))
+}
+
+pub(super) fn command_state_session(state: &JsonValue) -> Option<&JsonValue> {
+    state
+        .get("polled_session_id")
+        .filter(|value| !value.is_null())
+        .or_else(|| state.get("session_id").filter(|value| !value.is_null()))
+}

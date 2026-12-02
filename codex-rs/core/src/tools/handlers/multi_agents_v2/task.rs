@@ -984,8 +984,10 @@ impl SubmitAgentReceiptArgs {
             .into_iter()
             .map(|criterion| criterion.into_criterion_result(task))
             .collect::<Result<Vec<_>, _>>()?;
-        if self.status == AgentStatusClaim::Completed
-            && self.validation_call_ids.is_none()
+        if matches!(
+            self.status,
+            AgentStatusClaim::Completed | AgentStatusClaim::NeedsMain
+        ) && self.validation_call_ids.is_none()
             && criterion_results.iter().all(|result| result.evidence_ref.is_none())
         {
             let attempt = &task.current_attempt;
@@ -1001,7 +1003,8 @@ impl SubmitAgentReceiptArgs {
                 let kind = match policy.kind {
                     CriterionEvidenceRequirement::SourceInspection => CriterionEvidenceKind::SourceInspection,
                     CriterionEvidenceRequirement::ValidationExecution
-                        if policy.freshness == codex_agent_task_store::EvidenceFreshness::Current =>
+                        if self.status == AgentStatusClaim::Completed
+                            && policy.freshness == codex_agent_task_store::EvidenceFreshness::Current =>
                         CriterionEvidenceKind::ValidationExecution,
                     _ => continue,
                 };

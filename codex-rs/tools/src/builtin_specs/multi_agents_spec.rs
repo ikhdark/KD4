@@ -8,6 +8,8 @@ use serde_json::Value;
 use serde_json::json;
 use std::collections::BTreeMap;
 
+use crate::DEFAULT_READ_ONLY_AGENT_MODEL;
+use crate::DEFAULT_READ_ONLY_AGENT_REASONING_EFFORT;
 use crate::DEFAULT_SPAWN_AGENT_MODEL;
 use crate::DEFAULT_SPAWN_AGENT_REASONING_EFFORT;
 
@@ -31,7 +33,7 @@ pub struct SpawnAgentToolOptions {
 
 fn spawn_agent_default_guidance() -> String {
     format!(
-        "All subagents are generic and use this chat's selected subagent preferences, or `{DEFAULT_SPAWN_AGENT_MODEL}` with `{DEFAULT_SPAWN_AGENT_REASONING_EFFORT}` reasoning when none are selected. Optional `model` and `reasoning_effort` override those defaults independently. Use `message` for read-only tasks or `assignment` for structured work; optional `assignment.role` selects a typed contract, never a model or permission override. If the built-in model is unavailable, the effective model or provider default is used with a supported reasoning effort."
+        "All subagents are generic. Explicit `model` and `reasoning_effort` override the chat's selected subagent preferences independently. With neither set, read-only tasks (`message` or an `assignment` with empty `write_scope`) prefer `{DEFAULT_READ_ONLY_AGENT_MODEL}` with `{DEFAULT_READ_ONLY_AGENT_REASONING_EFFORT}` reasoning. Other assignments prefer `{DEFAULT_SPAWN_AGENT_MODEL}` with `{DEFAULT_SPAWN_AGENT_REASONING_EFFORT}` reasoning. If the read-only model is unavailable, use the general default; if that model is also unavailable, use the effective model or provider fallback with supported reasoning effort. Optional `assignment.role` selects a typed contract, never a model or permission override."
     )
 }
 
@@ -743,15 +745,11 @@ fn spawn_agent_common_properties_v2() -> BTreeMap<String, JsonSchema> {
         ("assignment".into(), writable_assignment_schema()),
         (
             "model".into(),
-            JsonSchema::string(Some(format!(
-                "Optional exact model name from the effective provider catalog. Omit to use this chat's selected subagent model, otherwise `{DEFAULT_SPAWN_AGENT_MODEL}` when available; this override is local to the new worker."
-            ))),
+            JsonSchema::string(Some("Optional exact model name from the effective provider catalog. Omit to use this chat's selected subagent model or the task's built-in default. This override is local to the new worker.".into())),
         ),
         (
             "reasoning_effort".into(),
-            JsonSchema::string(Some(format!(
-                "Optional reasoning effort supported by the selected model (for example `low`, `medium`, `high`, or `xhigh`). Omit to use this chat's selected subagent effort when supported, otherwise prefer `{DEFAULT_SPAWN_AGENT_REASONING_EFFORT}` with a supported fallback; independent of the model override."
-            ))),
+            JsonSchema::string(Some("Optional reasoning effort supported by the selected model (for example `low`, `medium`, `high`, or `xhigh`). Omit to use this chat's selected subagent effort when supported, or the built-in preference for the selected model and task with a supported fallback. Independent of the model override.".into())),
         ),
         (
             "cwd".into(),

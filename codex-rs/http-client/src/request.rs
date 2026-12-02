@@ -60,7 +60,7 @@ impl EncodedJsonBody {
         let mut writer = DigestWriter::default();
         serde_json::to_writer(&mut writer, value)?;
         writer.hasher.update(&writer.bytes[writer.hashed..]);
-        let hash = format!("{:x}", writer.hasher.finalize());
+        let hash = hex::encode(writer.hasher.finalize());
         Ok((Self {
             bytes: Bytes::from(writer.bytes),
             prepared: false,

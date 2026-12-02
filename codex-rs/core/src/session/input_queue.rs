@@ -750,8 +750,8 @@ impl InputQueue {
     // steering and injection also need recovery and may hold the active turn.
     async fn observe_recovery_and_mailbox<T>(
         &self,
-        from_recovery: impl Fn(&TurnInputQueue) -> Option<T>,
-        from_both: impl FnOnce(&TurnInputQueue, &MailboxState) -> T,
+        from_recovery: fn(&TurnInputQueue) -> Option<T>,
+        from_both: fn(&TurnInputQueue, &MailboxState) -> T,
     ) -> T {
         loop {
             {

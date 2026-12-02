@@ -1,3 +1,5 @@
+//! Request trimming and retained history around opaque remote checkpoints.
+
 use std::collections::HashMap;
 use std::collections::HashSet;
 
@@ -41,7 +43,7 @@ pub(crate) async fn process_compacted_history_with_retained_input(
     let (initial_context, world_state_baseline, fragment_digests) =
         build_compaction_initial_context(sess, turn_context, initial_context_injection).await;
     if !crate::compact::has_authoritative_task_state_context(&initial_context)
-        && let Some(plan) = crate::compact::retained_plan_context(sess).await?
+        && let Some(plan) = crate::compact::recovery::retained_plan_context(sess).await?
     {
         retained_input.push(plan);
     }
@@ -97,7 +99,7 @@ fn append_remote_compaction_artifact_pins(
 /// Raw messages are consumed evidence after the remote endpoint has produced an opaque
 /// compaction item. Only that item and recoverable tool receipts remain eligible; fresh current
 /// instructions and durable task state are injected separately by the caller.
-pub(crate) fn should_keep_compacted_history_item(item: &ResponseItem) -> bool {
+fn should_keep_compacted_history_item(item: &ResponseItem) -> bool {
     matches!(
         item,
         ResponseItem::Compaction { .. }

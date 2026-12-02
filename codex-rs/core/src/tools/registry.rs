@@ -3272,14 +3272,24 @@ impl CodeModeArgumentPreflight {
         let validator = validator.as_ref().map_err(|message| {
             ToolFailure::no_effects(ToolFailureCode::Failed, message.clone())
         })?;
-        let diagnostic = validator.as_ref().and_then(|compiled| {
-            argument_schema_diagnostic(&compiled.validator, &compiled.schema, &value)
-        });
+        let focus_read_file_selectors =
+            native_compatibility && tool_name.namespace.is_none() && tool_name.name == "read_file";
+        let (diagnostic, focused) = validator
+            .as_ref()
+            .and_then(|compiled| {
+                argument_schema_diagnostic_with_focus(
+                    &compiled.validator,
+                    &compiled.schema,
+                    &value,
+                    focus_read_file_selectors,
+                )
+            })
+            .map_or((None, None), |(failure, focused)| (Some(failure), focused));
         match diagnostic.or_else(|| native_rejection.map(reject)) {
             Some(mut failure) => {
                 // A malformed tail selector is one error on that item, not
                 // a separate violation of every mutually exclusive branch.
-                if native_compatibility && tool_name.namespace.is_none() && tool_name.name == "read_file"
+                if focus_read_file_selectors
                     && let Some(compiled) = validator.as_ref()
                     && let Some(indices) = read_file_snapshot_tail_errors(&compiled.validator, &value)
                 {
@@ -3295,7 +3305,7 @@ impl CodeModeArgumentPreflight {
                         })
                         .collect();
                     failure.details = Some(serde_json::json!({"selector_branches": details}));
-                } else if native_compatibility && tool_name.namespace.is_none() && tool_name.name == "read_file"
+                } else if focus_read_file_selectors
                     && let Some(path) = misplaced_read_file_encoding(&value)
                 {
                     let details = serde_json::json!({"message": failure.message, "field_errors": failure.field_errors,
@@ -3307,8 +3317,7 @@ impl CodeModeArgumentPreflight {
                         correction: "Move encoding to /encoding; keep kind, start and end inside the bytes selector.".into(),
                     }];
                     failure.details = Some(serde_json::json!({"selector_branches": details}));
-                } else if native_compatibility && tool_name.namespace.is_none() && tool_name.name == "read_file"
-                    && misplaced_resume_filter(&value)
+                } else if focus_read_file_selectors && misplaced_resume_filter(&value)
                 {
                     let details = serde_json::json!({"message": failure.message, "field_errors": failure.field_errors,
                         "details": failure.details});
@@ -3319,6 +3328,36 @@ impl CodeModeArgumentPreflight {
                         correction: "Move the filter to /resume_filter and omit the selector wrapper.".into(),
                     }];
                     failure.details = Some(serde_json::json!({"selector_branches": details}));
+                } else if let Some(focused) = focused {
+                    let details = serde_json::json!({"message": failure.message, "field_errors": failure.field_errors,
+                        "details": failure.details});
+                    let examples = focused
+                        .fields
+                        .iter()
+                        .take(2)
+                        .map(|field| format!("${}: {}", field.path, field.expected))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    let guidance = if value["path"].as_str()
+                        == Some(codex_code_mode::EXEC_REFERENCE_LOCATOR)
+                        && value["selectors"].as_array().is_some_and(|selectors| {
+                            matches!(selectors.as_slice(), [selector]
+                                if selector["kind"].as_str() == Some("section"))
+                        })
+                    {
+                        r#"The workflow index is JSON, not a Markdown section document. For a named workflow use {kind:"json_pointer",pointer:"/workflows/<name>"}."#
+                    } else {
+                        "Correct the listed JSON Pointer locations."
+                    };
+                    failure.message = format!(
+                        "Invalid read_file selector fields for the declared kind: {}. {guidance} The native error retains the full schema diagnostic in tool_failure.details.selector_branches.",
+                        bounded_preflight_diagnostic(examples)
+                    );
+                    failure.field_errors = focused.fields;
+                    failure.details = Some(serde_json::json!({
+                        "field_errors_complete": focused.complete,
+                        "selector_branches": details,
+                    }));
                 }
                 failure.message = format!("tool `{tool_name}` rejected before execution: {}", failure.message);
                 Err(failure)
@@ -3420,9 +3459,59 @@ pub(crate) fn argument_schema_diagnostic(
     schema: &Value,
     value: &Value,
 ) -> Option<codex_protocol::tool_failure::ToolFailure> {
+    argument_schema_diagnostic_with_focus(validator, schema, value, false)
+        .map(|(failure, _)| failure)
+}
+
+#[derive(Default)]
+struct SelectorFieldSummary {
+    fields: Vec<codex_protocol::tool_failure::ToolFieldError>,
+    complete: bool,
+}
+
+fn argument_schema_diagnostic_with_focus(
+    validator: &jsonschema::Validator,
+    schema: &Value,
+    value: &Value,
+    focus_read_file_selectors: bool,
+) -> Option<(codex_protocol::tool_failure::ToolFailure, Option<SelectorFieldSummary>)> {
     use codex_protocol::tool_failure::{ToolFailure, ToolFailureCode, ToolFieldError};
 
     const MAX_FIELD_PATH_BYTES: usize = 1_024;
+    const MAX_FIELD_ERRORS: usize = 12;
+
+    // Only narrow a selector-item union with one explicit, unique kind.
+    // Do not suppress other errors (including unknown kinds and root errors).
+    fn selected_branch_errors<'a, 'i>(
+        error: &'a jsonschema::ValidationError<'i>,
+        schema: &Value,
+        value: &Value,
+    ) -> Option<&'a [jsonschema::ValidationError<'i>]> {
+        const SELECTOR_UNION: &str = "/properties/selectors/items/oneOf";
+        if error.schema_path().as_str() != SELECTOR_UNION {
+            return None;
+        }
+        let jsonschema::error::ValidationErrorKind::OneOfNotValid { context } = error.kind() else {
+            return None;
+        };
+        let kind = value.pointer(error.instance_path().as_str())?.get("kind")?;
+        kind.as_str()?;
+        let branches = schema.pointer(SELECTOR_UNION)?.as_array()?;
+        if context.len() != branches.len() {
+            return None;
+        }
+        let mut selected = branches.iter().enumerate().filter(|(_, branch)| {
+            let shape = &branch["properties"]["kind"];
+            shape.get("const") == Some(kind)
+                || shape["enum"].as_array().is_some_and(|values| values.len() == 1 && values.first() == Some(kind))
+        });
+        let (index, _) = selected.next()?;
+        if selected.next().is_some() {
+            return None;
+        }
+        let errors = context.get(index)?;
+        (!errors.is_empty()).then_some(errors.as_slice())
+    }
 
     // Do not put a truncated (and potentially different) JSON Pointer on the
     // wire. Compute the escaped length before copying any caller-provided key.
@@ -3542,8 +3631,8 @@ pub(crate) fn argument_schema_diagnostic(
         *remaining -= 1;
         messages.push(describe(error, schema));
         let (rejected_fields, incomplete_paths) = field_errors(error, schema);
-        let mut omitted = incomplete_paths || fields.len() + rejected_fields.len() > 12;
-        fields.extend(rejected_fields.into_iter().take(12_usize.saturating_sub(fields.len())));
+        let mut omitted = incomplete_paths || fields.len() + rejected_fields.len() > MAX_FIELD_ERRORS;
+        fields.extend(rejected_fields.into_iter().take(MAX_FIELD_ERRORS.saturating_sub(fields.len())));
         if let ValidationErrorKind::AnyOf { context }
         | ValidationErrorKind::OneOfNotValid { context } = error.kind()
         {
@@ -3561,15 +3650,42 @@ pub(crate) fn argument_schema_diagnostic(
         omitted
     }
 
-    let mut errors = validator.iter_errors(value);
+    let errors = validator.iter_errors(value);
     let mut messages = Vec::new();
     let mut fields = Vec::new();
-    let mut remaining = 12;
+    let mut remaining = MAX_FIELD_ERRORS;
     let mut omitted = false;
-    for error in errors.by_ref().take(4) {
-        omitted |= append(&error, schema, &mut messages, &mut fields, &mut remaining);
+    let mut focused = focus_read_file_selectors.then(|| SelectorFieldSummary {
+        complete: true,
+        ..Default::default()
+    });
+    for (index, error) in errors.enumerate() {
+        if index < 4 {
+            omitted |= append(&error, schema, &mut messages, &mut fields, &mut remaining);
+        } else {
+            // Keep the existing four-error budget and lookahead. A focus
+            // that would need to inspect more top-level errors is incomplete.
+            omitted = true;
+            focused = None;
+            break;
+        }
+        if let Some(summary) = &mut focused {
+            if let Some(selected) = selected_branch_errors(&error, schema, value) {
+                for child in selected {
+                    if summary.fields.len() == MAX_FIELD_ERRORS {
+                        summary.complete = false;
+                        break;
+                    }
+                    let (selected_fields, incomplete_paths) = field_errors(child, schema);
+                    let slots = MAX_FIELD_ERRORS - summary.fields.len();
+                    summary.complete &= !incomplete_paths && selected_fields.len() <= slots;
+                    summary.fields.extend(selected_fields.into_iter().take(slots));
+                }
+            } else {
+                focused = None;
+            }
+        }
     }
-    omitted |= errors.next().is_some();
     if messages.is_empty() {
         return None;
     }
@@ -3579,7 +3695,7 @@ pub(crate) fn argument_schema_diagnostic(
     let mut failure = ToolFailure::no_effects(ToolFailureCode::InvalidInput, messages.join("; "));
     failure.field_errors = fields;
     failure.details = Some(serde_json::json!({"field_errors_complete": !omitted}));
-    Some(failure)
+    Some((failure, focused.filter(|summary| !summary.fields.is_empty())))
 }
 
 fn function_hook_tool_input(arguments: &str) -> Value {

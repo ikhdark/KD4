@@ -1087,8 +1087,8 @@ impl UnifiedExecProcess {
         // Even an exited root can leave live descendants in the retained job.
         match &self.process_handle {
             ProcessHandle::Local(process_handle) => {
-                let process_handle = Arc::clone(process_handle);
-                tokio::task::spawn_blocking(move || process_handle.request_terminate())
+                let termination_handle = Arc::clone(process_handle);
+                tokio::task::spawn_blocking(move || termination_handle.request_terminate())
                     .await
                     .map_err(|err| {
                         UnifiedExecError::process_failed(format!(

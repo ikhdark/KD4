@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -33,6 +34,7 @@ use crate::tools::handlers::apply_patch_spec::create_apply_patch_freeform_tool;
 use crate::tools::handlers::resolve_tool_environment;
 use crate::tools::handlers::updated_hook_command;
 use crate::tools::hook_names::HookToolName;
+use crate::tools::orchestrator::OrchestratorRunResult;
 use crate::tools::orchestrator::ToolOrchestrator;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::PostToolUsePayload;
@@ -43,7 +45,9 @@ use crate::tools::registry::ToolExecutor;
 use crate::tools::registry::require_implementation_mode;
 use crate::tools::runtimes::apply_patch::ApplyPatchRequest;
 use crate::tools::runtimes::apply_patch::ApplyPatchRuntime;
+use crate::tools::runtimes::apply_patch::ApplyPatchRuntimeOutput;
 use crate::tools::sandboxing::ToolCtx;
+use crate::tools::sandboxing::ToolError;
 use codex_apply_patch::ApplyPatchAction;
 use codex_apply_patch::ApplyPatchFileChange;
 use codex_apply_patch::Hunk;
@@ -1462,6 +1466,23 @@ fn native_addition_paths(hunks: &[Hunk]) -> Option<Vec<PathBuf>> {
         .collect()
 }
 
+// Keep the Send contract at the concrete approval/runtime boundary, before
+// the returned future is captured by the terminal task's cancellation poller.
+fn orchestrate_patch<'a>(
+    orchestrator: &'a mut ToolOrchestrator,
+    runtime: &'a mut ApplyPatchRuntime,
+    req: &'a ApplyPatchRequest,
+    tool_ctx: &'a ToolCtx,
+) -> impl Future<Output = Result<OrchestratorRunResult<ApplyPatchRuntimeOutput>, ToolError>> + Send + 'a {
+    orchestrator.run(
+        runtime,
+        req,
+        tool_ctx,
+        tool_ctx.turn.as_ref(),
+        tool_ctx.turn.approval_policy.value(),
+    )
+}
+
 // An admitted patch owns its filesystem operations, mutation evidence and diff
 // publication until they settle, even if the dispatch waiter is force-aborted.
 async fn run_owned_patch(
@@ -1490,13 +1511,7 @@ async fn run_owned_patch(
             ApplyPatchRuntime::with_workspace_operation_permit(workspace_operation_permit);
         let mutation_in_progress = runtime.mutation_in_progress();
         let out = {
-            let execution = orchestrator.run(
-                &mut runtime,
-                &req,
-                &tool_ctx,
-                tool_ctx.turn.as_ref(),
-                tool_ctx.turn.approval_policy.value(),
-            );
+            let execution = orchestrate_patch(&mut orchestrator, &mut runtime, &req, &tool_ctx);
             tokio::pin!(execution);
             let cancelled = req.cancellation_token.cancelled();
             tokio::pin!(cancelled);

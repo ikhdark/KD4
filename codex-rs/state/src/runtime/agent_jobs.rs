@@ -81,7 +81,13 @@ async fn agent_job_runner_holds_lease(home: &Path, runner_id: &str) -> anyhow::R
 
 // Shared by ordinary settlement and restart recovery. Non-null bytes alone are
 // not a report. A retained current-attempt binding may not name another worker.
-const VALID_RETAINED_REPORT: &str = "status = 'running' AND attempt_count > 0 AND reported_at IS NOT NULL AND CASE WHEN json_valid(result_json) THEN json_type(result_json) = 'object' ELSE 0 END AND NOT EXISTS (SELECT 1 FROM agent_jobs WHERE id = agent_job_items.job_id AND status = 'cancelled') AND NOT EXISTS (SELECT 1 FROM agent_job_attempts a WHERE a.job_id = agent_job_items.job_id AND a.item_id = agent_job_items.item_id AND a.attempt_count = agent_job_items.attempt_count AND agent_job_items.assigned_thread_id IS NOT NULL AND a.thread_id <> agent_job_items.assigned_thread_id)";
+macro_rules! valid_retained_report {
+    () => {
+        "status = 'running' AND attempt_count > 0 AND reported_at IS NOT NULL AND CASE WHEN json_valid(result_json) THEN json_type(result_json) = 'object' ELSE 0 END AND NOT EXISTS (SELECT 1 FROM agent_jobs WHERE id = agent_job_items.job_id AND status = 'cancelled') AND NOT EXISTS (SELECT 1 FROM agent_job_attempts a WHERE a.job_id = agent_job_items.job_id AND a.item_id = agent_job_items.item_id AND a.attempt_count = agent_job_items.attempt_count AND agent_job_items.assigned_thread_id IS NOT NULL AND a.thread_id <> agent_job_items.assigned_thread_id)"
+    };
+}
+
+const VALID_RETAINED_REPORT: &str = valid_retained_report!();
 
 /// Repair assignments before deleting the selected worker threads. SQLite
 /// evaluates each CASE against the old running row and its report authority.
@@ -90,11 +96,13 @@ pub(super) async fn repair_agent_job_assignments_for_deleted_threads(
     thread_ids_json: &str,
     now: i64,
 ) -> anyhow::Result<bool> {
-    let result = sqlx::query(&format!(
+    let result = sqlx::query(concat!(
         r#"
 WITH affected AS MATERIALIZED (
     SELECT job_id, item_id,
-           ({VALID_RETAINED_REPORT}) AS settle_report,
+           ("#,
+        valid_retained_report!(),
+        r#") AS settle_report,
            EXISTS (SELECT 1 FROM agent_jobs
                    WHERE id = agent_job_items.job_id AND status IN ('pending', 'running')) AS can_retry
     FROM agent_job_items
@@ -115,7 +123,7 @@ SET status = CASE WHEN affected.settle_report THEN 'completed'
     updated_at = ?
 FROM affected
 WHERE agent_job_items.job_id = affected.job_id AND agent_job_items.item_id = affected.item_id
-        "#
+        "#,
     ))
     .bind(thread_ids_json)
     .bind(now)
@@ -492,20 +500,24 @@ RETURNING id
             }
 
             let updated_ids_json = serde_json::to_string(&updated_ids)?;
-            sqlx::query(&format!(
+            sqlx::query(concat!(
                 r#"
 UPDATE agent_job_items
-SET status = CASE WHEN ({VALID_RETAINED_REPORT}) THEN 'completed' ELSE 'failed' END,
+SET status = CASE WHEN ("#,
+                valid_retained_report!(),
+                r#") THEN 'completed' ELSE 'failed' END,
     assigned_thread_id = NULL,
     updated_at = ?,
     completed_at = ?,
-    last_error = CASE WHEN ({VALID_RETAINED_REPORT}) THEN NULL ELSE ? END
+    last_error = CASE WHEN ("#,
+                valid_retained_report!(),
+                r#") THEN NULL ELSE ? END
 WHERE job_id IN (SELECT value FROM json_each(?))
   AND (status = 'running' OR (status = 'pending' AND EXISTS (
     SELECT 1 FROM agent_jobs WHERE id = agent_job_items.job_id AND status = 'failed'
     AND last_error = ?
 )))
-                "#
+                "#,
             ))
             .bind(now)
             .bind(now)
@@ -1051,20 +1063,30 @@ WHERE
         error_message: Option<&str>,
     ) -> anyhow::Result<bool> {
         let now = Utc::now().timestamp();
-        let result = sqlx::query(&format!(
+        let result = sqlx::query(concat!(
             r#"
 UPDATE agent_job_items
 SET
-    status = CASE WHEN ({VALID_RETAINED_REPORT}) THEN 'completed' ELSE 'pending' END,
+    status = CASE WHEN ("#,
+            valid_retained_report!(),
+            r#") THEN 'completed' ELSE 'pending' END,
     assigned_thread_id = NULL,
     updated_at = ?,
-    completed_at = CASE WHEN ({VALID_RETAINED_REPORT}) THEN ? ELSE NULL END,
-    last_error = CASE WHEN ({VALID_RETAINED_REPORT}) THEN NULL ELSE ? END,
-    result_json = CASE WHEN ({VALID_RETAINED_REPORT}) THEN result_json ELSE NULL END,
-    reported_at = CASE WHEN ({VALID_RETAINED_REPORT}) THEN reported_at ELSE NULL END
+    completed_at = CASE WHEN ("#,
+            valid_retained_report!(),
+            r#") THEN ? ELSE NULL END,
+    last_error = CASE WHEN ("#,
+            valid_retained_report!(),
+            r#") THEN NULL ELSE ? END,
+    result_json = CASE WHEN ("#,
+            valid_retained_report!(),
+            r#") THEN result_json ELSE NULL END,
+    reported_at = CASE WHEN ("#,
+            valid_retained_report!(),
+            r#") THEN reported_at ELSE NULL END
 WHERE job_id = ? AND item_id = ? AND status = 'running'
   AND attempt_count = ? AND assigned_thread_id IS ?
-            "#
+            "#,
         ))
         .bind(now)
         .bind(now)

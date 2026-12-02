@@ -1731,7 +1731,7 @@ impl RmcpClient {
         if !self.managed_auth_scope_is_current() {
             return false;
         }
-        let authority = match &self.transport_recipe {
+        let authority = match self.transport_recipe.as_ref() {
             TransportRecipe::StreamableHttp { oauth_authority, .. } => oauth_authority
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)

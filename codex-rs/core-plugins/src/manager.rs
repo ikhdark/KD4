@@ -3338,10 +3338,9 @@ impl PluginsManager {
                     crate::installed_marketplaces::resolve_configured_marketplace_root(
                         &marketplace_name, marketplace, &crate::installed_marketplaces::marketplace_install_root(&codex_home),
                     ).ok_or_else(|| MarketplaceError::InvalidPlugin("marketplace source/ref no longer matches configuration".to_string()))?;
-                    let identity = crate::installed_marketplaces::configured_marketplace_source_identity(
+                    crate::installed_marketplaces::configured_marketplace_source_identity(
                         &marketplace_name, marketplace,
-                    ).map_err(MarketplaceError::InvalidPlugin)?;
-                    Ok(identity)
+                    ).map_err(MarketplaceError::InvalidPlugin)
                 }).transpose()?;
             let installation = if source.is_install_materialized() && installed {
                 let installation = store.read_plugin(&plugin_id_for_read)

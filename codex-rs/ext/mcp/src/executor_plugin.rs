@@ -300,31 +300,31 @@ impl McpServerContributor<Config> for SelectedExecutorPluginMcpContributor {
                 return Vec::new();
             };
             let state = thread_store.get_or_init(SelectedExecutorPluginMcpState::default);
-            let eligible_roots =
-                selected_roots
+            let bound_roots = context.bound_roots();
+            // Keep stream items owned so the enclosing contributor future is Send.
+            let eligible_roots = (0..selected_roots.len()).filter_map(|selection_order| {
+                let selected_root = &selected_roots[selection_order];
+                let CapabilityRootLocation::Environment { environment_id, .. } =
+                    &selected_root.location;
+                if context
+                    .available_environment_ids()
+                    .is_some_and(|available| !available.contains(environment_id))
+                {
+                    return None;
+                }
+                let binding_index = bound_roots
                     .iter()
-                    .enumerate()
-                    .filter_map(|(selection_order, selected_root)| {
-                        let CapabilityRootLocation::Environment { environment_id, .. } =
-                            &selected_root.location;
-                        if context
-                            .available_environment_ids()
-                            .is_some_and(|available| !available.contains(environment_id))
-                        {
-                            return None;
-                        }
-                        let binding = context
-                            .bound_roots()
-                            .iter()
-                            .find(|root| root.selected_root() == selected_root);
-                        if !context.bound_roots().is_empty() && binding.is_none() {
-                            return None;
-                        }
-                        Some((selection_order, selected_root, binding))
-                    });
+                    .position(|root| root.selected_root() == selected_root);
+                if !bound_roots.is_empty() && binding_index.is_none() {
+                    return None;
+                }
+                Some((selection_order, binding_index))
+            });
             let mut plugins = stream::iter(eligible_roots)
-                .map(|(selection_order, root, binding)| {
+                .map(|(selection_order, binding_index)| {
                     let state = &state;
+                    let root = &selected_roots[selection_order];
+                    let binding = binding_index.map(|index| &bound_roots[index]);
                     async move {
                         self.metadata_for_root(state, root, binding)
                             .await

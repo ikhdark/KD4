@@ -16,9 +16,9 @@ use std::sync::Weak;
 
 use super::ExecContext;
 use super::PUBLIC_TOOL_NAME;
-use super::emit_failed_code_mode_cell_item;
-use super::handle_runtime_response;
 use super::is_exec_tool_name;
+use super::runtime_response::emit_failed_code_mode_cell_item;
+use super::runtime_response::handle_runtime_response;
 use super::wait_handler::OwnerHeldCodeModeExit;
 use super::wait_handler::attach_drained_wait_evidence;
 use super::wait_handler::hold_until_state_change;
@@ -605,10 +605,10 @@ impl CodeModeExecuteHandler {
             biased;
             _ = cancellation_token.cancelled() => {
                 terminate_interrupted_cell(&exec, &cell_id).await
-                    .map(Into::into).unwrap_or_else(|error| super::observation_error_response(&cell_id, error))
+                    .map(Into::into).unwrap_or_else(|error| super::runtime_response::observation_error_response(&cell_id, error))
             }
             response = started_cell.initial_response() => {
-                response.unwrap_or_else(|error| super::observation_error_response(&cell_id, error))
+                response.unwrap_or_else(|error| super::runtime_response::observation_error_response(&cell_id, error))
             }
         };
         let initial_is_automatic_yield = matches!(
@@ -650,7 +650,7 @@ impl CodeModeExecuteHandler {
                         exit: OwnerHeldCodeModeExit::Runtime(
                             terminate_interrupted_cell(&exec, &cell_id)
                                 .await
-                                .unwrap_or_else(|error| codex_code_mode::WaitOutcome::LiveCell(super::observation_error_response(&cell_id, error))),
+                                .unwrap_or_else(|error| codex_code_mode::WaitOutcome::LiveCell(super::runtime_response::observation_error_response(&cell_id, error))),
                         ),
                         drained_observations: error.drained_observations,
                     }
@@ -658,7 +658,7 @@ impl CodeModeExecuteHandler {
                 Err(error) => {
                     super::wait_handler::OwnerHeldCodeModeWait {
                         exit: OwnerHeldCodeModeExit::Runtime(codex_code_mode::WaitOutcome::LiveCell(
-                            super::observation_error_response(&cell_id, error.message))),
+                            super::runtime_response::observation_error_response(&cell_id, error.message))),
                         drained_observations: error.drained_observations,
                     }
                 }
@@ -693,7 +693,7 @@ impl CodeModeExecuteHandler {
         // Observation failure is not terminal evidence. Transfer ownership
         // before fallible delivery/packaging so those failures cannot retire
         // a cell whose runtime may still be dispatching nested work.
-        if live_cell && !super::runtime_response_is_terminal(&response) {
+        if live_cell && !super::runtime_response::runtime_response_is_terminal(&response) {
             dispatch_lease.keep_open();
         }
         // Approval stays with the nested operation awaiting it. Packaging this
@@ -722,7 +722,7 @@ impl CodeModeExecuteHandler {
                 matches!(
                     &response,
                     codex_code_mode::RuntimeResponse::Terminated { .. }
-                ) || super::observation_failed(&response),
+                ) || super::runtime_response::observation_failed(&response),
                 &cancellation_token,
             )
             .await;
@@ -733,7 +733,7 @@ impl CodeModeExecuteHandler {
                 .await
                 .map_err(FunctionCallError::RespondToModel)?;
         if !retention_settled {
-            super::attach_pending_retention(&mut output, &cell_id, &call_id);
+            super::runtime_response::attach_pending_retention(&mut output, &cell_id, &call_id);
         }
         attach_delivery_decision(&mut output, delivery);
         // Packaging and retention may overlap presentation, but accepted

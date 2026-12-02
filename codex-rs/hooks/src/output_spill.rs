@@ -73,7 +73,8 @@ impl HookOutputSpiller {
     /// the user's home/profile directory. The original is returned verbatim
     /// if storage fails: completeness wins over the standalone inline budget.
     pub(crate) async fn maybe_spill_text(&self, thread_id: ThreadId, mut text: String) -> String {
-        self.spill_oversized(thread_id, [&mut text]).await;
+        self.spill_oversized(thread_id, std::slice::from_mut(&mut text), |text| text)
+            .await;
         text
     }
 
@@ -82,7 +83,8 @@ impl HookOutputSpiller {
         thread_id: ThreadId,
         mut texts: Vec<String>,
     ) -> Vec<String> {
-        self.spill_oversized(thread_id, &mut texts).await;
+        self.spill_oversized(thread_id, &mut texts, |text| text)
+            .await;
         texts
     }
 
@@ -91,36 +93,37 @@ impl HookOutputSpiller {
         thread_id: ThreadId,
         mut fragments: Vec<HookPromptFragment>,
     ) -> Vec<HookPromptFragment> {
-        self.spill_oversized(
-            thread_id,
-            fragments.iter_mut().map(|fragment| &mut fragment.text),
-        )
-        .await;
+        self.spill_oversized(thread_id, &mut fragments, |fragment| &mut fragment.text)
+            .await;
         fragments
     }
 
-    async fn spill_oversized<'a>(
+    async fn spill_oversized<T: Send>(
         &self,
         thread_id: ThreadId,
-        texts: impl IntoIterator<Item = &'a mut String>,
+        items: &mut [T],
+        text_of: fn(&mut T) -> &mut String,
     ) {
-        let mut oversized = texts
-            .into_iter()
-            .filter(|text| approx_token_count(text) > HOOK_OUTPUT_TOKEN_LIMIT)
-            .peekable();
-        if oversized.peek().is_none() {
-            return;
-        }
-
-        let Ok((root, thread_dir)) = prepare_spool(thread_id).await else {
-            return;
-        };
-
-        for text in oversized {
+        let mut spool = None;
+        // Avoid carrying closure-backed iterator adapters across awaits.
+        for item in items {
+            let text = text_of(item);
+            if approx_token_count(text) <= HOOK_OUTPUT_TOKEN_LIMIT {
+                continue;
+            }
+            let (_, thread_dir) = match spool {
+                Some(ref paths) => paths,
+                None => {
+                    let Ok(paths) = prepare_spool(thread_id).await else {
+                        return;
+                    };
+                    spool.insert(paths)
+                }
+            };
             // Retain ownership of the original even if the blocking task fails.
             let original = Arc::new(std::mem::take(text));
             let payload = Arc::clone(&original);
-            let path = write_output(thread_id, &thread_dir, move |dir| {
+            let path = write_output(thread_id, thread_dir, move |dir| {
                 write_spill(dir, payload.as_bytes())
             })
             .await;
@@ -133,10 +136,12 @@ impl HookOutputSpiller {
             };
         }
 
-        // Queue best-effort maintenance only after delivery has finished its
-        // filesystem work. Neither the pass nor its cross-process lock is
-        // awaited by a writer.
-        schedule_prune(root);
+        if let Some((root, _)) = spool {
+            // Queue best-effort maintenance only after delivery has finished its
+            // filesystem work. Neither the pass nor its cross-process lock is
+            // awaited by a writer.
+            schedule_prune(root);
+        }
     }
 }
 

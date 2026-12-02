@@ -7,13 +7,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::COMPACT_IMAGE_OMISSION_MARKER;
 use super::COMPACT_TASK_STATE_MAX_TOKENS;
-use super::CompactedUserMessage;
 use super::InitialContextInjection;
-use super::MAX_RETAINED_USER_IMAGE_BYTES;
-use super::MAX_RETAINED_USER_IMAGES;
-use super::TaskInputCheckpoint;
+use super::recovery::COMPACTION_RECOVERY_ARTIFACT_ID_ENVELOPE;
+use super::recovery::compaction_text_recovery_sidecar_token_reserve;
 use crate::context::is_legacy_compaction_warning_fragment;
 use crate::context::is_startup_contextual_user_fragment;
 use crate::stable_context::is_trusted_stable_context_item;
@@ -22,13 +19,41 @@ use codex_conversation::compact::compaction_summary_text;
 use codex_protocol::ResponseItemId;
 use codex_protocol::models::AgentMessageInputContent;
 use codex_protocol::models::ContentItem;
+use codex_protocol::models::InternalChatMessageMetadataPassthrough;
 use codex_protocol::models::ResponseItem;
+use codex_utils_image::MAX_PROMPT_IMAGE_SOURCE_BYTES;
 use codex_utils_output_truncation::approx_token_count;
 use codex_utils_output_truncation::truncate_text_to_token_ceiling;
 use codex_utils_string::TokenCountEstimate;
 use serde::Serialize;
 
 pub(crate) use codex_conversation::compact::is_compaction_summary_item;
+
+const MAX_RETAINED_USER_IMAGES: usize = 8;
+const MAX_RETAINED_USER_IMAGE_BYTES: usize =
+    MAX_PROMPT_IMAGE_SOURCE_BYTES / 3 * 4 + 4096;
+const COMPACT_IMAGE_OMISSION_MARKER: &str =
+    "[codex-local-compaction omitted user images: limits exceeded]";
+
+pub(crate) struct CompactedUserMessage<'a> {
+    source_item_id: Option<String>,
+    content: Vec<&'a ContentItem>,
+    internal_chat_message_metadata_passthrough: Option<InternalChatMessageMetadataPassthrough>,
+}
+
+pub(crate) struct TaskInputCheckpoint {
+    pub(crate) items: Vec<ResponseItem>,
+    pub(crate) retained_images: usize,
+    pub(crate) omitted_images: usize,
+    pub(crate) omitted_text: bool,
+    pub(crate) overflow_omissions: Vec<serde_json::Value>,
+}
+
+impl TaskInputCheckpoint {
+    pub(crate) fn needs_source_recovery(&self) -> bool {
+        self.omitted_text || self.omitted_images > 0
+    }
+}
 
 const COMPACTION_SUMMARY_ITEM_ID_BASE: &str = "msg_compaction_summary";
 const COMPACT_USER_MESSAGE_MAX_TOKENS: usize = 16_000;
@@ -898,7 +923,7 @@ fn bound_omission_receipt_tokens(text: &str) -> usize {
     // The native artifact ID is a canonical hyphenated UUID, whose JSON string
     // replaces the four-byte null. Estimate after that same-length substitution.
     TokenCountEstimate::from_byte_count(
-        text.len() + super::COMPACTION_RECOVERY_ARTIFACT_ID_ENVELOPE.len() + 2 - "null".len(),
+        text.len() + COMPACTION_RECOVERY_ARTIFACT_ID_ENVELOPE.len() + 2 - "null".len(),
     )
     .tokens()
 }
@@ -941,7 +966,7 @@ fn retain_omission_receipts(
     // Do not reserve space on an unchanged rebuild whose existing envelope
     // already fits: it owns its locators and needs no new recovery generation.
     if source_sidecar_required || new_omissions || all_tokens > remaining {
-        remaining = remaining.saturating_sub(super::compaction_text_recovery_sidecar_token_reserve());
+        remaining = remaining.saturating_sub(compaction_text_recovery_sidecar_token_reserve());
     }
     if all_tokens > remaining {
         // A bounded count and the final fixed-width artifact ID make this a

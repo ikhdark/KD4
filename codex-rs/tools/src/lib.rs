@@ -75,6 +75,8 @@ pub use tool_call::ToolCallSource;
 pub use tool_call::ToolEnvironment;
 pub use tool_call::TurnItemEmissionFuture;
 pub use tool_call::TurnItemEmitter;
+pub use tool_config::DEFAULT_READ_ONLY_AGENT_MODEL;
+pub use tool_config::DEFAULT_READ_ONLY_AGENT_REASONING_EFFORT;
 pub use tool_config::DEFAULT_SPAWN_AGENT_MODEL;
 pub use tool_config::DEFAULT_SPAWN_AGENT_REASONING_EFFORT;
 pub use tool_config::ToolEnvironmentMode;

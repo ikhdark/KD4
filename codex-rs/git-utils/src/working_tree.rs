@@ -305,10 +305,12 @@ pub async fn observe_working_tree_with_wait_observer(
             });
         }
     }
-    watches.push(WatchPath {
-        path: routes[2].clone(),
-        recursive: false,
-    });
+    if let Some(index) = routes.get(2) {
+        watches.push(WatchPath {
+            path: index.clone(),
+            recursive: false,
+        });
+    }
     watches.push(WatchPath {
         path: root.join(".git"),
         recursive: false,

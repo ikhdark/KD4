@@ -1821,15 +1821,18 @@ pub async fn sync_tool_output_artifacts(
         if pending.is_empty() {
             return Ok(());
         }
+        #[cfg(windows)]
+        let sharing_retry_deadline = OnceLock::new();
         sync_artifact_files(&pending, |path| {
             // Windows fsync needs write access even for immutable data.
             #[cfg(windows)]
             let _cache_mutation = immutable_snapshot_cache::shared().mutating_if_present(path);
-            match std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(path)
-            {
+            let open = || std::fs::OpenOptions::new().read(true).write(true).open(path);
+            let opened = open();
+            #[cfg(windows)]
+            let opened =
+                retry_artifact_sync_open(path, opened, &sharing_retry_deadline, open);
+            match opened {
                 Ok(file) => file.sync_all(),
                 // Only an owner-confirmed removal retires pending durability.
                 // A missing file by itself may be lost referenced evidence.
@@ -1844,6 +1847,9 @@ pub async fn sync_tool_output_artifacts(
                 }
                 Err(error) => Err(error),
             }
+            .inspect_err(|error| {
+                tracing::warn!(artifact = %path.display(), %error, "tool-output artifact sync failed");
+            })
         })?;
         sync_directory(&directory)?;
         let mut registry = lock_retention_registry();
@@ -1860,6 +1866,45 @@ pub async fn sync_tool_output_artifacts(
         Ok(())
     })
     .await
+}
+
+#[cfg(windows)]
+fn retry_artifact_sync_open(
+    path: &Path,
+    mut result: std::io::Result<File>,
+    deadline: &OnceLock<std::time::Instant>,
+    open: impl Fn() -> std::io::Result<File>,
+) -> std::io::Result<File> {
+    use std::time::Duration;
+    use std::time::Instant;
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+
+    let is_sharing_violation = |result: &std::io::Result<File>| {
+        result.as_ref().is_err_and(|error| {
+            error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+        })
+    };
+    if !is_sharing_violation(&result) {
+        return result;
+    }
+
+    // A reader can still hold an in-flight authentication lease after cache
+    // invalidation, or be in another process. Give those handles time to
+    // close without relaxing their sharing mode. All workers in this barrier
+    // share one contention window; queued files cannot each extend it.
+    let deadline = *deadline.get_or_init(|| Instant::now() + Duration::from_secs(1));
+    let mut delay = Duration::from_millis(10);
+    tracing::debug!(artifact = %path.display(), "waiting for tool-output artifact sharing");
+    while is_sharing_violation(&result) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(delay.min(remaining));
+        result = open();
+        delay = (delay * 2).min(Duration::from_millis(80));
+    }
+    result
 }
 
 /// Keep file fsyncs inside the blocking barrier, with bounded parallelism. The

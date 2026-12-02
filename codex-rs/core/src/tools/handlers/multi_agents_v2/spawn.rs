@@ -7,6 +7,7 @@ use crate::agent_communication::AgentCommunicationContext;
 use crate::agent_communication::AgentCommunicationKind;
 use crate::context::ContextualUserFragment;
 use crate::context::TaskCapsuleFragment;
+use crate::tools::handlers::multi_agents_common::SpawnAgentModelDefaults;
 use crate::tools::handlers::multi_agents_spec::SpawnAgentToolOptions;
 use crate::tools::handlers::multi_agents_spec::create_spawn_agent_tool_v2;
 use crate::tools::handlers::multi_agents_v2::message_tool::message_content;
@@ -411,10 +412,20 @@ async fn handle_spawn_agent(
     }
     // Generic subagents inherit runtime authority; configured role profiles cannot
     // replace their model, effort, instructions, or permissions.
+    let defaults = if args
+        .assignment
+        .as_ref()
+        .is_none_or(|assignment| assignment.write_scope.is_empty())
+    {
+        SpawnAgentModelDefaults::ReadOnly
+    } else {
+        SpawnAgentModelDefaults::General
+    };
     apply_spawn_agent_model_defaults_and_overrides(
         &session,
         turn.as_ref(),
         &mut config,
+        defaults,
         args.model.as_deref(),
         args.reasoning_effort.clone(),
     )

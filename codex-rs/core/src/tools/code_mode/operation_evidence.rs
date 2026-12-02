@@ -12,8 +12,9 @@ use codex_tools::ToolName;
 use futures::FutureExt;
 use serde_json::Value as JsonValue;
 
+use crate::tools::context::ToolPayload;
+
 use super::ExecContext;
-use super::ToolPayload;
 
 pub(super) const MAX_INLINE_RECEIPT_BYTES: usize = 64 * 1024;
 

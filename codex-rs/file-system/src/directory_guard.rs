@@ -25,6 +25,7 @@ use windows_sys::Win32::Security::SecurityIdentification;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+use windows_sys::Win32::Storage::FileSystem::FILE_LIST_DIRECTORY;
 use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
@@ -163,13 +164,40 @@ pub fn lock_directory_components_below(
     Ok(handles)
 }
 
+/// Open an independent enumeration cursor for a directory whose chain is
+/// still pinned. For a non-root, open only its native basename relative to
+/// the pinned parent. Without a parent, only an absolute filesystem root
+/// may be opened; the caller must check its identity against the root pin.
+pub fn open_pinned_directory_for_listing(path: &Path, parent: Option<&File>) -> io::Result<File> {
+    let access = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES;
+    if let Some(parent) = parent {
+        let name = path.file_name().ok_or_else(missing_guarded_root)?;
+        let handle = open_pinned_existing(
+            parent,
+            name,
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            true,
+        )?;
+        check_pinned_directory(&handle)?;
+        Ok(handle)
+    } else if path.is_absolute() && path.parent().is_none() {
+        pin_directory_by_path_with_access(path, access)
+    } else {
+        Err(missing_guarded_root())
+    }
+}
+
 fn pin_directory_by_path(current: &Path) -> io::Result<File> {
+    // Attribute-only handles do not participate in Windows sharing checks.
+    // Traverse access pins without requiring permission to list ancestors.
+    pin_directory_by_path_with_access(current, FILE_READ_ATTRIBUTES | FILE_TRAVERSE)
+}
+
+fn pin_directory_by_path_with_access(current: &Path, access: u32) -> io::Result<File> {
     let handle = OpenOptions::new()
         .read(true)
-        // Attribute-only handles do not participate in Windows sharing
-        // checks. Traverse access pins the directory without requiring
-        // permission to enumerate every ancestor's contents.
-        .access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE)
+        .access_mode(access)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(current)

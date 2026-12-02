@@ -1,7 +1,6 @@
 use crate::config::OtelExporter;
 use crate::metrics::Result;
-use crate::metrics::validation::validate_tag_key;
-use crate::metrics::validation::validate_tag_value;
+use crate::metrics::validation::validate_tag;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -56,8 +55,7 @@ impl MetricsConfig {
     pub fn with_tag(mut self, key: impl Into<String>, value: impl Into<String>) -> Result<Self> {
         let key = key.into();
         let value = value.into();
-        validate_tag_key(&key)?;
-        validate_tag_value(&value)?;
+        validate_tag(&key, &value)?;
         self.default_tags.insert(key, value);
         Ok(self)
     }

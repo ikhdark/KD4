@@ -593,7 +593,7 @@ async fn refresh_remote_installed_plugins_cache_after_install(
         )
         .await
     {
-        Ok(marketplaces) => Some(marketplaces),
+        Ok(outcome) => Some(outcome.marketplaces),
         Err(err) => {
             warn!(
                 "failed to refresh remote installed plugins cache after plugin install request for {tool_id}: {err:#}"

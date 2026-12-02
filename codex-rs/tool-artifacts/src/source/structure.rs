@@ -369,7 +369,7 @@ pub fn resolve_batch(
     let mut bindings = Vec::new();
     // All failure identities are preserved by index. Optional candidates and
     // excerpts share a separate byte allowance across the entire batch.
-    let mut diagnostic_bytes = 16 * 1024;
+    let mut diagnostic_bytes: usize = 16 * 1024;
     let mut import_bytes = 1024 * 1024;
     for (index, selector) in selectors.into_iter().enumerate() {
         let request = match &selector {

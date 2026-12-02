@@ -1,5 +1,20 @@
-//! Root of the `codex-core` library.
-//! See the [runtime navigation map](../README.md) for subsystem entry points.
+//! Core runtime: threads, sessions, model turns, and tool execution.
+//!
+//! Follow a request from `thread_manager.rs` through `session/session.rs`
+//! and `session/turn.rs`. Use the subsystem entry points below to find the
+//! implementation rather than following unrelated crate-level re-exports.
+//!
+//! | Responsibility | Start here (paths relative to `src/`) |
+//! | --- | --- |
+//! | Session state and usage | `session/mod.rs`, `state/`, `session/model_usage.rs` |
+//! | Sampling, retries, and tool results | `session/turn.rs`, `session/turn/` |
+//! | Execution control and stopping decisions | `session/turn_execution.rs`, `session/turn_execution/` |
+//! | Local and remote compaction | `compact.rs`, `compact/` |
+//! | Tool dispatch and Code Mode | `tools/router.rs`, `tools/registry.rs`, `tools/code_mode/` |
+//! | Process lifecycle | `unified_exec/` |
+//!
+//! Re-exports can point to sibling crates. For example, the model transport
+//! implementation lives in `codex-model-client`, not in this crate.
 
 // The Windows transport future exceeds the default trait-solver recursion depth.
 #![recursion_limit = "256"]
@@ -17,10 +32,7 @@ pub(crate) mod session;
 pub use responses_metadata::CodexResponsesMetadata;
 pub use session::SteerInputError;
 mod codex_thread;
-mod compact_model_fallback;
-mod compact_provenance;
-mod compact_remote;
-mod compact_remote_v2;
+pub mod compact;
 pub(crate) use codex_runtime_config::config_lock;
 pub use codex_thread::BackgroundTerminalInfo;
 pub use codex_thread::CodexThread;
@@ -193,5 +205,4 @@ pub use exec_policy::check_execpolicy_for_warnings;
 pub use exec_policy::format_exec_policy_error_with_source;
 pub use exec_policy::load_exec_policy;
 pub use installation_id::resolve_installation_id;
-pub mod compact;
 pub mod otel_init;

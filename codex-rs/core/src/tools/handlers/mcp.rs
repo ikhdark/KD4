@@ -112,12 +112,14 @@ impl McpDeferredJobs {
             drop(lease);
             return result;
         }
+        let cancelled = cancellation.cancelled_owned();
+        tokio::pin!(cancelled);
         loop {
             if let Some(result) = receiver.borrow_and_update().clone() {
                 return result;
             }
             tokio::select! {
-                _ = cancellation.cancelled() => return cancelled_mcp_result(input),
+                _ = &mut cancelled => return cancelled_mcp_result(input),
                 changed = receiver.changed() => {
                     if changed.is_err() { return cancelled_mcp_result(input); }
                 }
@@ -388,9 +390,9 @@ impl McpHandler {
         } else {
             output
                 .retain_reduced_result(
-                    &turn.config.codex_home,
-                    &session.thread_id.to_string(),
-                    Some((session.as_ref(), &call_id)),
+                    turn.config.codex_home.to_path_buf(),
+                    session.thread_id.to_string(),
+                    Some((session, call_id)),
                 )
                 .await
         };

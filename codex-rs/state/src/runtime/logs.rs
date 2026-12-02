@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeSet;
 
 const LOG_RETENTION_DAYS: i64 = 10;
 const MAX_PENDING_RETENTION_KEYS: usize = 256;
@@ -571,10 +572,18 @@ impl StateRuntime {
         let through = match through {
             Some(through) => through,
             None => {
-                let sql = format!(
-                    "SELECT {key} FROM logs WHERE {predicate} ORDER BY {key} DESC LIMIT 1"
-                );
-                let Some(through) = sqlx::query_scalar::<_, String>(&sql).fetch_optional(pool).await?
+                let mut query = QueryBuilder::<Sqlite>::new("SELECT ");
+                query
+                    .push(key)
+                    .push(" FROM logs WHERE ")
+                    .push(predicate)
+                    .push(" ORDER BY ")
+                    .push(key)
+                    .push(" DESC LIMIT 1");
+                let Some(through) = query
+                    .build_query_scalar::<String>()
+                    .fetch_optional(pool)
+                    .await?
                 else {
                     return Ok(None);
                 };

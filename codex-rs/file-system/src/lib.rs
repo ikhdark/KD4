@@ -33,6 +33,7 @@ pub use copy_failure::CopyFailure;
 pub use conditional_mutation::with_guard_memo;
 pub use directory_guard::lock_directory_chain;
 pub use directory_guard::lock_directory_components_below;
+pub use directory_guard::open_pinned_directory_for_listing;
 pub use directory_guard::validate_pinned_directories;
 pub use find_up::FindUpErrorPolicy;
 pub use find_up::find_nearest_ancestor_with_markers;

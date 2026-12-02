@@ -7,6 +7,7 @@ use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
+use crate::tools::handlers::multi_agents_common::SpawnAgentModelDefaults;
 use crate::tools::handlers::multi_agents_common::apply_spawn_agent_model_defaults_and_overrides;
 use crate::tools::handlers::multi_agents_common::apply_spawn_agent_service_tier;
 use crate::tools::handlers::multi_agents_common::build_agent_spawn_config_for_step;
@@ -262,6 +263,7 @@ async fn build_runner_options(
         session,
         turn.as_ref(),
         &mut spawn_config,
+        SpawnAgentModelDefaults::ReadOnly,
         /*requested_model*/ None,
         /*requested_reasoning_effort*/ None,
     )
@@ -499,7 +501,8 @@ async fn run_agent_job_loop(
             let mut spawns: FuturesUnordered<futures::future::BoxFuture<'static, SpawnResult>> =
                 FuturesUnordered::new();
             let mut reserved_rows = HashSet::new();
-            let mut failed_spawns = std::collections::VecDeque::new();
+            let mut failed_spawns =
+                std::collections::VecDeque::<(String, i64, Option<ThreadId>, CodexErr)>::new();
             let mut capacity_limited = false;
             loop {
                 if let Some((item_id, pending_attempt, spawned_thread, error)) = failed_spawns.pop_front() {
