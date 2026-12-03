@@ -13,6 +13,7 @@ node_modules
 
 # build
 /_build/
+/.builds/
 dist/
 build/
 # Tracked build tooling, not build output
