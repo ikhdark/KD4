@@ -217,12 +217,13 @@ pub(crate) async fn connect(
     proxy_route: OutboundProxyRoute,
     tcp_nodelay: TcpNodelay,
     direct_route_only: bool,
-) -> Result<(ConnectionInner, Response), WebSocketError> {
+) -> Result<(ConnectionInner, bool, Response), WebSocketError> {
     connect_route(request, config, tls_config, proxy_route, tcp_nodelay, direct_route_only)
         .await
         .map_err(redact_proxy_config_error)
 }
 
+/// The returned flag is true when the first TCP peer is a proxy.
 async fn connect_route(
     request: Request,
     config: WebSocketConfig,
@@ -230,7 +231,7 @@ async fn connect_route(
     proxy_route: OutboundProxyRoute,
     tcp_nodelay: TcpNodelay,
     direct_route_only: bool,
-) -> Result<(ConnectionInner, Response), WebSocketError> {
+) -> Result<(ConnectionInner, bool, Response), WebSocketError> {
     // Resolve the default environment path without rediscovering system policy.
     // Snapshot bypass matching below preserves the WebSocket transport contract.
     let proxy_route = match proxy_route {
@@ -246,8 +247,12 @@ async fn connect_route(
 
     let observer = current_transport_interval_observer();
     let mut routes = routes.into_iter().peekable();
-    let stream = loop {
+    let (stream, proxied) = loop {
         let route = routes.next().ok_or_else(invalid_proxy_config)?;
+        let proxied = matches!(&route, OutboundProxyRoute::Proxy { no_proxy, .. }
+            if !no_proxy.as_deref().is_some_and(|bypass| {
+                proxy_bypasses_url(bypass, &request.uri().to_string())
+            }));
         if direct_route_only {
             let direct = match &route {
                 OutboundProxyRoute::Direct => true,
@@ -287,7 +292,7 @@ async fn connect_route(
             if let Some(key) = warm_key {
                 schedule_warm_refill(key, &request, &tls_config, route, tcp_nodelay);
             }
-            break stream;
+            break (stream, proxied);
         }
         match connect_routed_stream(
             &request,
@@ -302,7 +307,7 @@ async fn connect_route(
                 if let Some(key) = warm_key {
                     schedule_warm_refill(key, &request, &tls_config, route, tcp_nodelay);
                 }
-                break stream;
+                break (stream, proxied);
             }
             Err(error) if routes.peek().is_some()
                 && !codex_http_client::is_permanent_connection_error(&error) => continue,
@@ -320,7 +325,7 @@ async fn connect_route(
         client_async_with_config(request, stream, Some(config)),
     )
     .await?;
-    Ok((stream, response))
+    Ok((stream, proxied, response))
 }
 
 async fn connect_routed_stream(

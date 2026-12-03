@@ -3548,26 +3548,137 @@ impl<'a> RolloutLineRef<'a> {
     }
 
     fn write_jsonl(&self, mut writer: impl Write) -> std::io::Result<()> {
-        if let RolloutItem::EventMsg(codex_protocol::protocol::EventMsg::ItemCompleted(event)) =
-            self.item
-            && let codex_protocol::items::TurnItem::CommandExecution(command) = &event.item
-            && command.stdout.as_ref().is_some_and(|s| s.len() >= crate::payload_artifact::INLINE_BYTES)
-            && command.stdout == command.aggregated_output
+        use codex_protocol::items::TurnItem;
+        use codex_protocol::protocol::EventMsg;
+        use codex_protocol::protocol::ItemCompletedEvent;
+
+        if let RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent {
+            thread_id,
+            turn_id,
+            item: TurnItem::CommandExecution(command),
+            completed_at_ms,
+        })) = self.item
+            && command.stdout.as_deref().is_some_and(|stdout| {
+                Some(stdout) == command.aggregated_output.as_deref()
+                    && stdout_alias_saves_bytes(stdout)
+            })
         {
-            // Keep the aggregate for raw readers; only the rollout projection
-            // omits the redundant stdout field.
-            let mut value = serde_json::to_value(self)?;
-            let item = value.pointer_mut("/payload/item").and_then(serde_json::Value::as_object_mut)
-                .ok_or_else(|| IoError::other("missing command completion item"))?;
-            if item.remove("stdout").is_none() {
-                return Err(IoError::other("command completion did not serialize stdout"));
-            }
-            item.insert("stdout_from_aggregated_output".into(), true.into());
-            serde_json::to_writer(&mut writer, &value)?;
+            let line = AliasedCommandLine {
+                timestamp: &self.timestamp,
+                format_version: self.format_version,
+                diagnostic_origin: self.diagnostic_origin,
+                kind: "event_msg",
+                payload: AliasedCommandCompletion {
+                    kind: "item_completed",
+                    thread_id,
+                    turn_id,
+                    item: CommandWithStdoutAlias(command),
+                    completed_at_ms: *completed_at_ms,
+                },
+            };
+            serde_json::to_writer(&mut writer, &line)?;
         } else {
             serde_json::to_writer(&mut writer, self)?;
         }
         writer.write_all(b"\n")
+    }
+}
+
+const STDOUT_ALIAS_KEY: &str = "stdout_from_aggregated_output";
+
+fn stdout_alias_saves_bytes(stdout: &str) -> bool {
+    // Key quotes, colons and separators cost the same. Compare the compact JSON
+    // field with the alias's literal true, counting escapes only near the cutoff.
+    const ALIAS_OVERHEAD: usize =
+        STDOUT_ALIAS_KEY.len() + "true".len() - "stdout".len() - "\"\"".len();
+    stdout.len() > ALIAS_OVERHEAD
+        || stdout
+            .bytes()
+            .map(|byte| match byte {
+                b'"' | b'\\' | b'\x08' | b'\t' | b'\n' | b'\x0c' | b'\r' => 2,
+                0..=0x1f => 6,
+                _ => 1,
+            })
+            .sum::<usize>()
+            > ALIAS_OVERHEAD
+}
+
+// Only the rollout writer substitutes the alias. Keep the aggregate and the
+// canonical event unchanged for raw capture, typed readers and live consumers.
+#[derive(serde::Serialize)]
+struct AliasedCommandLine<'a> {
+    timestamp: &'a str,
+    format_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnostic_origin: Option<&'a DiagnosticOrigin>,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    payload: AliasedCommandCompletion<'a>,
+}
+
+#[derive(serde::Serialize)]
+struct AliasedCommandCompletion<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    thread_id: &'a ThreadId,
+    turn_id: &'a str,
+    item: CommandWithStdoutAlias<'a>,
+    completed_at_ms: i64,
+}
+
+struct CommandWithStdoutAlias<'a>(&'a codex_protocol::items::CommandExecutionItem);
+
+impl serde::Serialize for CommandWithStdoutAlias<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use codex_protocol::items::CommandExecutionItem;
+        use serde::ser::SerializeMap;
+
+        // Match the canonical fields exhaustively so new metadata must be
+        // accounted for here. Only stdout is replaced; other fields are borrowed.
+        let CommandExecutionItem {
+            id,
+            environment,
+            output_metadata,
+            process_id,
+            parent_call_id,
+            parent_cell_id,
+            runtime_tool_call_id,
+            execution_id,
+            command,
+            cwd,
+            parsed_cmd,
+            source,
+            interaction_input,
+            status,
+            stdout: _,
+            stderr,
+            aggregated_output,
+            exit_code,
+            duration,
+            formatted_output,
+        } = self.0;
+        let mut item = serializer.serialize_map(None)?;
+        item.serialize_entry("type", "CommandExecution")?;
+        item.serialize_entry(STDOUT_ALIAS_KEY, &true)?;
+
+        macro_rules! fields {
+            ($($required:ident),*; $($optional:ident),* $(,)?) => {
+                $(item.serialize_entry(stringify!($required), $required)?;)*
+                $(if let Some(value) = $optional {
+                    item.serialize_entry(stringify!($optional), value)?;
+                })*
+            };
+        }
+        fields!(
+            id, command, cwd, parsed_cmd, source, status;
+            environment, output_metadata, process_id, parent_call_id, parent_cell_id,
+            runtime_tool_call_id, execution_id, interaction_input, stderr, aggregated_output,
+            exit_code, duration, formatted_output,
+        );
+        item.end()
     }
 }
 
@@ -3674,16 +3785,38 @@ impl JsonlWriter {
                 .map_err(IoError::other)??;
                 continue;
             }
+            let known_large_body = crate::payload_artifact::is_large_turn_diff(item)
+                || crate::payload_artifact::is_large_validation_context(item);
             if !crate::payload_artifact::is_artifact_candidate(item) {
                 line.write_jsonl(&mut bytes)?;
                 continue;
             }
-            let mut inline = InlineRolloutLine::default();
-            let serialized = line.write_jsonl(&mut inline);
-            if !inline.limit_reached {
-                serialized?;
-                bytes.extend_from_slice(&inline.bytes);
-                continue;
+            let stream_replay = line.diagnostic_origin.is_none()
+                && matches!(item.as_ref(), RolloutItem::ContextReplay { .. });
+            // JSON encoding cannot shrink a captured request string. Avoid
+            // buffering the flattened replay payload just to hit the inline limit.
+            let known_large_replay = stream_replay
+                && matches!(
+                    item.as_ref(),
+                    RolloutItem::ContextReplay { capture, .. }
+                        if capture.get("logical_request_json").and_then(Value::as_str)
+                            .is_some_and(|request| request.len() >= crate::payload_artifact::INLINE_BYTES)
+                );
+            let stream_body = line.diagnostic_origin.is_none()
+                && (stream_replay
+                    || known_large_body
+                    || matches!(
+                        item.as_ref(),
+                        RolloutItem::EventMsg(codex_protocol::protocol::EventMsg::PatchApplyEnd(_))
+                    ));
+            if !known_large_replay && !known_large_body {
+                let mut inline = InlineRolloutLine::default();
+                let serialized = line.write_jsonl(&mut inline);
+                if !inline.limit_reached {
+                    serialized?;
+                    bytes.extend_from_slice(&inline.bytes);
+                    continue;
+                }
             }
             let path = self.path.clone();
             let item = Arc::clone(item);
@@ -3698,12 +3831,22 @@ impl JsonlWriter {
                 let _custody = custody;
                 let mut line = RolloutLineRef::new(&item, captured_at)?;
                 line.diagnostic_origin = origin.as_deref();
-                // Build the large JSON tree on the same blocking worker that
-                // publishes it. Preserve the inline fallback on either failure.
-                match serde_json::to_value(&line)
-                    .map_err(IoError::other)
-                    .and_then(|value| crate::payload_artifact::store_value(&path, value))
-                {
+                // Stream the canonical body rather than materializing a JSON
+                // tree. Keep the envelope path for diagnostic origins.
+                let stored = if stream_body {
+                    crate::payload_artifact::store_replay(
+                        &path,
+                        &item,
+                        line.timestamp.clone(),
+                        line.format_version,
+                    )
+                    .map(Some)
+                } else {
+                    serde_json::to_value(&line)
+                        .map_err(IoError::other)
+                        .and_then(|value| crate::payload_artifact::store_value(&path, value))
+                };
+                match stored {
                     Ok(Some(stored)) => bytes.extend_from_slice(&stored),
                     Ok(None) => line.write_jsonl(&mut bytes)?,
                     Err(error) => {

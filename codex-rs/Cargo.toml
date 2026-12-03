@@ -233,7 +233,7 @@ codex-utils-string = { path = "utils/string" }
 codex-utils-template = { path = "utils/template" }
 
 # External
-age = "0.12.1"
+age = "0.13.0"
 anyhow = "1.0.104"
 arc-swap = "1.9.3"
 async-channel = "2.5.0"
@@ -254,7 +254,8 @@ chardetng = "1.0.0"
 chrono = "0.4.45"
 clap = "4.6.7"
 clap_complete = "4.6.11"
-clatter = { version = "2.3.0", default-features = false, features = [
+# Keep the Noise wire suite while using the same stable KEM API as age 0.13.
+clatter = { version = "3.0.0", git = "https://github.com/jmlepisto/clatter", rev = "9a8d15c4f80d5911ca0403aa22e0de99ea59df08", default-features = false, features = [
     "alloc",
     "getrandom",
     "use-25519",
@@ -302,8 +303,8 @@ jsonwebtoken = { version = "11.1.0", features = ["aws_lc_rs"] }
 keyring = { version = "3.6.3", default-features = false }
 # Keep SQLx's bundled SQLite on a version containing the WAL-reset corruption fix:
 # https://www.sqlite.org/wal.html#the_wal_reset_bug
-# SQLx 0.9 requires libsqlite3-sys <0.38, so newer releases cannot be linked yet.
-libsqlite3-sys = { version = "0.37.0", default-features = false }
+# SQLx 0.9.1 permits libsqlite3-sys 0.40, which also includes the fix for CVE-2026-119375.
+libsqlite3-sys = { version = "0.40.0", default-features = false }
 libc = "0.2.191"
 log = "0.4.35"
 lru = "0.19.0"
@@ -328,8 +329,8 @@ os_info = "3.15.0"
 owo-colors = "4.4.0"
 percent-encoding = "2.3.2"
 portable-pty = "0.9.0"
-prost = "0.14.4"
-prost-build = "=0.14.4"
+prost = "0.14.6"
+prost-build = "=0.14.6"
 protoc-bin-vendored = "=3.3.0"
 pulldown-cmark = "0.13.6"
 quick-xml = "0.42.0"
@@ -337,7 +338,7 @@ rand = "0.10.3"
 regex = "1.13.1"
 regex-lite = "0.1.9"
 reqwest = { version = "0.13.5", default-features = false }
-rmcp = { version = "3.8.0", default-features = false }
+rmcp = { version = "3.12.1", default-features = false }
 rustls = { version = "0.23.46", default-features = false, features = [
     "aws_lc_rs",
     "std",
@@ -361,7 +362,7 @@ sha2 = "0.11.1"
 shared_library = "0.1.9"
 shlex = "2.0.1"
 similar = "3.2.1"
-sqlx = { version = "0.9.0", default-features = false, features = [
+sqlx = { version = "0.9.1", default-features = false, features = [
     "chrono",
     "json",
     "macros",
@@ -370,7 +371,7 @@ sqlx = { version = "0.9.0", default-features = false, features = [
     "sqlite-bundled",
     "uuid",
 ] }
-# rmcp 3.8 exposes sse-stream 0.2 types in its StreamableHttpClient trait.
+# rmcp exposes sse-stream 0.2 types in its StreamableHttpClient trait.
 sse-stream = "0.2.6"
 starlark = { version = "0.14.2", default-features = false }
 strum = "0.28.0"
@@ -408,7 +409,7 @@ ts-rs = { version = "12.0.1", features = ["indexmap-impl"] }
 tungstenite = { version = "0.27.0", features = ["deflate", "proxy"] }
 uds_windows = "1.2.1"
 unicode-segmentation = "1.13.3"
-url = "2.5.8"
+url = "2.5.9"
 urlencoding = "2.1.3"
 uuid = "1.29.0"
 v8 = "=152.2.0"
@@ -525,8 +526,9 @@ hyper-util = { path = "../third_party/hyper-util" }
 hyper-rustls = { path = "../third_party/hyper-rustls" }
 # notify 9.0.0-rc.5, vendored from upstream 853729a63960392a02fd5fc2aae099e0e25bc0a9.
 notify = { path = "../third_party/notify" }
-# Keep the locked release; narrowly repair UDP wildcard endpoint binding and port pinning.
-tokio-tungstenite = { git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "0e5b2d73aa18dd9f0a50ee9ff199d5aef7594186" }
+# Keep the patched 0.28 line for proxy and deflate support. This revision
+# pairs with the vendored Tungstenite below for partial and fragmented writes.
+tokio-tungstenite = { git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "7a920470d62138955446b64220c7609e46ad770e" }
 # Same pinned production source; omit raw credential-bearing handshake diagnostics.
 tungstenite = { path = "../third_party/tungstenite" }
 

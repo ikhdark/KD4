@@ -4403,29 +4403,6 @@
       ],
       "type": "object"
     },
-    "SubagentModelSettings": {
-      "description": "Thread-local preferences for future generic workers, not per-spawn locks.",
-      "properties": {
-        "model": {
-          "type": "string"
-        },
-        "reasoningEffort": {
-          "$ref": "#/definitions/ReasoningEffort"
-        },
-        "serviceTier": {
-          "description": "Omit to follow the root's live tier; `default` pins Standard independently.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "model",
-        "reasoningEffort"
-      ],
-      "type": "object"
-    },
     "TextElement": {
       "properties": {
         "byteRange": {
@@ -4510,6 +4487,32 @@
       "required": [
         "processId",
         "threadId"
+      ],
+      "type": "object"
+    },
+    "ThreadCommandOutputReadParams": {
+      "properties": {
+        "cursor": {
+          "description": "Omit for the first page. Continue with the cursor from the same command.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "itemId": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": "string"
+        },
+        "turnId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "itemId",
+        "threadId",
+        "turnId"
       ],
       "type": "object"
     },
@@ -7157,6 +7160,30 @@
         "params"
       ],
       "title": "Thread/readRequest",
+      "type": "object"
+    },
+    {
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "thread/commandOutput/read"
+          ],
+          "title": "Thread/commandOutput/readRequestMethod",
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ThreadCommandOutputReadParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "title": "Thread/commandOutput/readRequest",
       "type": "object"
     },
     {

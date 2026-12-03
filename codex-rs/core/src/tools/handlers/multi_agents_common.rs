@@ -159,8 +159,8 @@ pub(crate) fn build_agent_spawn_config(turn: &TurnContext) -> Result<Config, Fun
     config.base_instructions = (!turn.model_info.uses_default_base_instructions)
         .then(|| turn.base_instructions.text.clone());
     // Do not freeze an inherited preference into a local override. None is
-    // persisted as such, so reloaded workers still follow the root. Chat-local
-    // preferences and per-spawn tiers are applied after the model is resolved.
+    // persisted as such, so reloaded workers still follow the root. Explicit
+    // per-spawn tiers are validated after the model is resolved.
     config.service_tier = None;
     Ok(config)
 }
@@ -330,9 +330,6 @@ pub(crate) async fn apply_spawn_agent_model_defaults_and_overrides(
     requested_reasoning_effort: Option<ReasoningEffort>,
 ) -> Result<(), FunctionCallError> {
     let models_manager = models_manager_for_spawn_config(session, turn, config);
-    let preferences = session.thread_config_snapshot().await.subagent_settings;
-    let requested_model = requested_model.or_else(|| preferences.as_ref().map(|s| s.model.as_str()));
-    let preferred_effort = preferences.as_ref().map(|s| s.reasoning_effort.clone());
     let available_models = models_manager
         .list_models_shared(RefreshStrategy::Offline, config.http_client_factory())
         .await
@@ -361,39 +358,22 @@ pub(crate) async fn apply_spawn_agent_model_defaults_and_overrides(
         .await;
     // Resolved catalog limits are not configuration overrides. Bounded forks
     // resolve their admission budget from the selected model at admission.
-    let reasoning_effort = requested_reasoning_effort
-        .or_else(|| {
-            preferred_effort.filter(|effort| {
-                // Check advertised support with only the Ultra/Max alias, not the
-                // request normalizer's fallback to lower effort levels.
-                let equivalent_effort = match effort {
-                    ReasoningEffort::Ultra => &ReasoningEffort::Max,
-                    effort => effort,
-                };
-                crate::client::validate_reasoning_effort(
-                    &selected_model_info.slug,
-                    &selected_model_info.supported_reasoning_levels,
-                    equivalent_effort,
-                )
-                .is_ok()
-            })
-        })
-        .or_else(|| {
-            // The measured read-only effort belongs to the selected read-only model,
-            // not an explicitly chosen different model or a provider fallback.
-            let preferred = if defaults == SpawnAgentModelDefaults::ReadOnly
-                && matches_spawn_model_slug(&selected_model_name, DEFAULT_READ_ONLY_AGENT_MODEL)
-            {
-                DEFAULT_READ_ONLY_AGENT_REASONING_EFFORT
-            } else {
-                DEFAULT_SPAWN_AGENT_REASONING_EFFORT
-            };
-            default_spawn_reasoning_effort(
-                preferred,
-                &selected_model_info.supported_reasoning_levels,
-                selected_model_info.default_reasoning_level.clone(),
-            )
-        });
+    let reasoning_effort = requested_reasoning_effort.or_else(|| {
+        // The measured read-only effort belongs to the selected read-only model,
+        // not an explicitly chosen different model or a provider fallback.
+        let preferred = if defaults == SpawnAgentModelDefaults::ReadOnly
+            && matches_spawn_model_slug(&selected_model_name, DEFAULT_READ_ONLY_AGENT_MODEL)
+        {
+            DEFAULT_READ_ONLY_AGENT_REASONING_EFFORT
+        } else {
+            DEFAULT_SPAWN_AGENT_REASONING_EFFORT
+        };
+        default_spawn_reasoning_effort(
+            preferred,
+            &selected_model_info.supported_reasoning_levels,
+            selected_model_info.default_reasoning_level.clone(),
+        )
+    });
 
     if let Some(reasoning_effort) = reasoning_effort.as_ref() {
         let wire_effort = crate::client::request_effort_for_model(
@@ -426,11 +406,9 @@ pub(crate) async fn apply_spawn_agent_service_tier(
     config: &mut Config,
     requested_service_tier: Option<&str>,
 ) -> Result<(), FunctionCallError> {
-    let preferences = session.thread_config_snapshot().await.subagent_settings;
     let candidate_service_tiers = [
         requested_service_tier.map(str::to_string),
         config.service_tier.clone(),
-        preferences.and_then(|settings| settings.service_tier),
     ];
     if candidate_service_tiers.iter().all(Option::is_none) {
         config.service_tier = None;

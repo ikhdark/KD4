@@ -1133,9 +1133,14 @@ fn build_code_mode_executors(
                 .join(", ")
         ));
     }
+    let has_nested_exec_command = code_mode_nested_tool_specs
+        .iter()
+        .chain(&deferred_code_mode_nested_tool_specs)
+        .any(|spec| matches!(spec, ToolSpec::Function(tool) if tool.name == "exec_command"));
     let mut code_mode_tool = create_code_mode_tool(
         tool_mode == ToolMode::CodeModeOnly,
         turn_context.config.features.enabled(Feature::Kd4Runtime),
+        has_nested_exec_command,
         has_deferred_tools,
         &direct_only_tool_names,
         &eager_nested_tool_descriptions,

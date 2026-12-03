@@ -814,7 +814,8 @@ pub(crate) fn is_artifact_candidate(item: &RolloutItem) -> bool {
         RolloutItem::SessionMeta(_) | RolloutItem::ToolManifest(_) => true,
         RolloutItem::SamplingBoundary(boundary) => boundary.timing_checkpoint.is_some(),
         RolloutItem::ContextReplay { .. } => true,
-        RolloutItem::EventMsg(event) => matches!(
+        RolloutItem::TurnContext(_) => is_large_validation_context(item),
+        RolloutItem::EventMsg(event) => is_large_turn_diff(item) || matches!(
             event,
             EventMsg::PatchApplyEnd(_) | EventMsg::TurnComplete(_) | EventMsg::TurnAborted(_)
         ),
@@ -822,6 +823,25 @@ pub(crate) fn is_artifact_candidate(item: &RolloutItem) -> bool {
     }
 }
 
+
+/// Keep ordinary diffs inline. Only large bodies warrant an independent durable
+/// object so history metadata scans can skip the bytes. JSON cannot shrink the
+/// UTF-8 string, so this decision needs no serialization pass.
+pub(crate) fn is_large_turn_diff(item: &RolloutItem) -> bool {
+    const MIN_DIFF_BYTES: usize = 256 * 1024;
+    matches!(item, RolloutItem::EventMsg(EventMsg::TurnDiff(event))
+        if event.unified_diff.len() >= MIN_DIFF_BYTES)
+}
+
+/// Only validation-input snapshots make these records large enough for chunking
+/// to pay off. Use their unescaped size as a cheap lower bound.
+pub(crate) fn is_large_validation_context(item: &RolloutItem) -> bool {
+    const MIN_CHECKPOINT_BYTES: usize = 128 * 1024;
+    matches!(item, RolloutItem::TurnContext(context)
+        if context.validation_attempts.iter().fold(0usize, |sum, (selection, revision)| {
+            sum.saturating_add(selection.len()).saturating_add(revision.len())
+        }) >= MIN_CHECKPOINT_BYTES)
+}
 
 /// Artifacts are content-addressed and atomically published before the referencing line.
 /// Each new body is synced before its rename; the durable rollout barrier syncs names.
@@ -838,10 +858,20 @@ pub(crate) fn store_value(
         .ok_or_else(|| io::Error::other("invalid rollout object"))?;
     let timestamp = fields.remove("timestamp");
     let format_version = fields.remove("format_version");
-    if item["type"] == "context_replay" {
+    let chunked_kind = match item["type"].as_str() {
+        Some("context_replay") => Some("context_replay"),
+        Some("turn_context") => Some("turn_context"),
+        Some("event_msg") if matches!(
+            item["payload"]["type"].as_str(),
+            Some("patch_apply_end" | "turn_diff")
+        ) => Some("event_msg"),
+        _ => None,
+    };
+    if let Some(kind) = chunked_kind {
         return replay_chunks::store(
             path,
             &item,
+            kind,
             timestamp.unwrap_or_default(),
             format_version.unwrap_or_default(),
         );
@@ -886,22 +916,27 @@ pub(crate) fn validate_replay_size(item: &RolloutItem) -> io::Result<()> {
     serde_json::to_writer(&mut Counter(0), item).map_err(io::Error::other)
 }
 
-/// Spool an oversized replay, terminal timing event, or patch observation
-/// directly to the existing artifact owner. Its full body never enters the
-/// pending-memory queue.
+/// Stream a replay or a large timing event, patch observation or turn diff into
+/// the existing artifact store without first building a JSON value tree.
 pub(crate) fn store_replay(
     path: &Path,
     item: &RolloutItem,
     timestamp: String,
     format_version: u32,
 ) -> io::Result<Vec<u8>> {
-    let item_type = match item {
-        RolloutItem::ContextReplay { .. } => {
-            return replay_chunks::store(path, item, timestamp.into(), format_version.into())?
-                .ok_or_else(|| {
-                    io::Error::other("spooled record exceeds rollout payload size limit")
-                });
+    let chunked_kind = match item {
+        RolloutItem::ContextReplay { .. } => Some("context_replay"),
+        RolloutItem::TurnContext(_) => Some("turn_context"),
+        RolloutItem::EventMsg(EventMsg::PatchApplyEnd(_) | EventMsg::TurnDiff(_)) => {
+            Some("event_msg")
         }
+        _ => None,
+    };
+    if let Some(kind) = chunked_kind {
+        return replay_chunks::store(path, item, kind, timestamp.into(), format_version.into())?
+            .ok_or_else(|| io::Error::other("spooled record exceeds rollout payload size limit"));
+    }
+    let item_type = match item {
         RolloutItem::EventMsg(event) if is_spooled_event(event) => "event_msg",
         _ => return Err(io::Error::other("unsupported spooled rollout payload")),
     };
@@ -948,7 +983,7 @@ fn is_spooled_event(event: &EventMsg) -> bool {
 
 /// Records whose complete body may exceed the pending queue's byte budget.
 pub(crate) fn is_spooled_before_admission(item: &RolloutItem) -> bool {
-    matches!(item, RolloutItem::ContextReplay { .. })
+    matches!(item, RolloutItem::ContextReplay { .. } | RolloutItem::TurnContext(_))
         || matches!(item, RolloutItem::EventMsg(event) if is_spooled_event(event))
 }
 

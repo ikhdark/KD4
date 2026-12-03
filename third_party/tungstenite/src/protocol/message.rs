@@ -1,4 +1,4 @@
-// KD4: production-only 4fffad30 vendor; test/doc examples omitted, handshake log redacted.
+// KD4: production-only vendor; upstream revision in Cargo.toml. Handshake logging redacted.
 use super::frame::{CloseFrame, Frame};
 use crate::{
     error::{CapacityError, Error, Result},
@@ -137,8 +137,8 @@ impl IncompleteMessage {
     /// Add more data to an existing message.
     pub fn extend<T: AsRef<[u8]>>(&mut self, tail: T, size_limit: Option<usize>) -> Result<()> {
         // Always have a max size. This ensures an error in case of concatenating two buffers
-        // of more than `usize::max_value()` bytes in total.
-        let max_size = size_limit.unwrap_or_else(usize::max_value);
+        // of more than `usize::MAX` bytes in total.
+        let max_size = size_limit.unwrap_or(usize::MAX);
         let my_size = self.len();
         let portion_size = tail.as_ref().len();
         // Be careful about integer overflows here.

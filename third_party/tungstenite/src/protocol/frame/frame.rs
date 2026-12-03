@@ -1,4 +1,4 @@
-// KD4: production-only 4fffad30 vendor; test/doc examples omitted, handshake log redacted.
+// KD4: production-only vendor; upstream revision in Cargo.toml. Handshake logging redacted.
 use log::*;
 use std::{
     default::Default,
@@ -18,7 +18,7 @@ use crate::{
     error::{Error, ProtocolError, Result},
     protocol::frame::Utf8Bytes,
 };
-use bytes::{Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 
 /// A struct representing the close command.
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -93,35 +93,39 @@ impl FrameHeader {
 
     /// Format a header for given payload size.
     pub fn format(&self, length: u64, output: &mut impl Write) -> Result<()> {
+        let mut buf = [0; Self::MAX_SIZE];
+        self.format_buf(length, &mut &mut buf[..]);
+        output.write_all(&buf[..self.len(length)])?;
+        Ok(())
+    }
+
+    fn format_buf(&self, length: u64, output: &mut impl BufMut) {
         let code: u8 = self.opcode.into();
 
-        let one = {
+        output.put_u8({
             code | if self.is_final { 0x80 } else { 0 }
                 | if self.rsv1 { 0x40 } else { 0 }
                 | if self.rsv2 { 0x20 } else { 0 }
                 | if self.rsv3 { 0x10 } else { 0 }
-        };
+        });
 
         let lenfmt = LengthFormat::for_length(length);
 
-        let two = { lenfmt.length_byte() | if self.mask.is_some() { 0x80 } else { 0 } };
+        output.put_u8(lenfmt.length_byte() | if self.mask.is_some() { 0x80 } else { 0 });
 
-        output.write_all(&[one, two])?;
         match lenfmt {
             LengthFormat::U8(_) => (),
             LengthFormat::U16 => {
-                output.write_all(&(length as u16).to_be_bytes())?;
+                output.put_u16(length as u16);
             }
             LengthFormat::U64 => {
-                output.write_all(&length.to_be_bytes())?;
+                output.put_u64(length);
             }
         }
 
         if let Some(ref mask) = self.mask {
-            output.write_all(mask)?;
+            output.put_slice(mask);
         }
-
-        Ok(())
     }
 
     /// Generate a random frame mask and store this in the header.
@@ -136,6 +140,7 @@ impl FrameHeader {
     /// Internal parse engine.
     /// Returns `None` if insufficient data.
     /// Payload size is returned along with the header.
+    #[inline]
     fn parse_internal(cursor: &mut impl Read) -> Result<Option<(Self, u64)>> {
         let (first, second) = {
             let mut head = [0u8; 2];
@@ -204,9 +209,19 @@ impl FrameHeader {
     }
 }
 
+/// Whether this frame ends the current WebSocket message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fragment {
+    /// At least one more frame follows in this message.
+    More,
+    /// This is the last frame of the message.
+    Final,
+}
+
 /// A struct representing a WebSocket frame.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct Frame {
+    encode_extensions: bool,
     header: FrameHeader,
     payload: Bytes,
 }
@@ -242,6 +257,12 @@ impl Frame {
     #[inline]
     pub fn payload(&self) -> &[u8] {
         &self.payload
+    }
+
+    /// Whether the writer should apply negotiated extensions to the payload.
+    #[inline]
+    pub(crate) fn should_encode_extensions(&self) -> bool {
+        self.encode_extensions
     }
 
     /// Test whether the frame is masked.
@@ -296,9 +317,21 @@ impl Frame {
     pub fn message(data: impl Into<Bytes>, opcode: OpCode, is_final: bool) -> Frame {
         debug_assert!(matches!(opcode, OpCode::Data(_)), "Invalid opcode for data frame.");
         Frame {
+            encode_extensions: false,
             header: FrameHeader { is_final, opcode, ..FrameHeader::default() },
             payload: data.into(),
         }
+    }
+
+    /// Create a message fragment for writing with negotiated extensions.
+    ///
+    /// Send the first fragment with `Data::Text` or `Data::Binary`, then send
+    /// `Data::Continue` fragments until the final one. When permessage-deflate
+    /// is negotiated, all fragments share one compression context for the message.
+    pub fn message_fragment(data: impl Into<Bytes>, opcode: Data, fragment: Fragment) -> Frame {
+        let mut frame = Self::message(data, OpCode::Data(opcode), fragment == Fragment::Final);
+        frame.encode_extensions = true;
+        frame
     }
 
     /// Create a new compressed data frame.
@@ -310,6 +343,7 @@ impl Frame {
     #[inline]
     pub(crate) fn compressed_message(data: Bytes, opcode: Data, is_final: bool) -> Frame {
         Frame {
+            encode_extensions: false,
             header: FrameHeader {
                 is_final,
                 opcode: OpCode::Data(opcode),
@@ -320,7 +354,7 @@ impl Frame {
                 //   Compressed" bit.  On a WebSocket connection where a PMCE is
                 //   in use, this bit indicates whether a message is compressed
                 //   or not.
-                rsv1: true,
+                rsv1: opcode != Data::Continue,
                 ..FrameHeader::default()
             },
             payload: data,
@@ -331,6 +365,7 @@ impl Frame {
     #[inline]
     pub fn pong(data: impl Into<Bytes>) -> Frame {
         Frame {
+            encode_extensions: false,
             header: FrameHeader {
                 opcode: OpCode::Control(Control::Pong),
                 ..FrameHeader::default()
@@ -343,6 +378,7 @@ impl Frame {
     #[inline]
     pub fn ping(data: impl Into<Bytes>) -> Frame {
         Frame {
+            encode_extensions: false,
             header: FrameHeader {
                 opcode: OpCode::Control(Control::Ping),
                 ..FrameHeader::default()
@@ -363,12 +399,12 @@ impl Frame {
             <_>::default()
         };
 
-        Frame { header: FrameHeader::default(), payload: payload.into() }
+        Frame { encode_extensions: false, header: FrameHeader::default(), payload: payload.into() }
     }
 
     /// Create a frame from given header and data.
     pub fn from_payload(header: FrameHeader, payload: Bytes) -> Self {
-        Frame { header, payload }
+        Frame { encode_extensions: false, header, payload }
     }
 
     /// Write a frame out to a buffer
@@ -386,8 +422,8 @@ impl Frame {
         Ok(())
     }
 
-    pub(crate) fn format_into_buf(mut self, buf: &mut Vec<u8>) -> Result<()> {
-        self.header.format(self.payload.len() as u64, buf)?;
+    pub(crate) fn format_into_buf(mut self, buf: &mut BytesMut) {
+        self.header.format_buf(self.payload.len() as u64, buf);
 
         let len = buf.len();
         buf.extend_from_slice(&self.payload);
@@ -395,8 +431,6 @@ impl Frame {
         if let Some(mask) = self.header.mask.take() {
             apply_mask(&mut buf[len..], mask);
         }
-
-        Ok(())
     }
 }
 

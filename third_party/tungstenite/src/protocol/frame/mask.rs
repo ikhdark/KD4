@@ -1,8 +1,9 @@
-// KD4: production-only 4fffad30 vendor; test/doc examples omitted, handshake log redacted.
+// KD4: production-only vendor; upstream revision in Cargo.toml. Handshake logging redacted.
 /// Generate a random frame mask.
 #[inline]
 pub fn generate_mask() -> [u8; 4] {
-    rand::random()
+    // `rand::random::<[u8; 4]>()` would draw a whole `u32` for each byte.
+    rand::random::<u32>().to_ne_bytes()
 }
 
 /// Mask/unmask a frame.

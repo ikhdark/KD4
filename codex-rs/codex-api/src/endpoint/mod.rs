@@ -3,6 +3,7 @@ pub(crate) mod models;
 pub(crate) mod responses;
 pub(crate) mod responses_websocket;
 mod responses_websocket_probe;
+pub(crate) mod responses_websocket_silence;
 pub(crate) mod search;
 mod session;
 

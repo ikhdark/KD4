@@ -183,10 +183,16 @@ use crate::error_code::method_not_found;
 use crate::thread_state::OutOfBandElicitationLeaseKey;
 use crate::thread_state::clone_turn_with_items_view;
 use crate::thread_state::turn_summary_item_indices;
+use base64::Engine as _;
 use codex_app_server_protocol_types::SelectedCapabilityRoot;
+use codex_app_server_protocol_types::ThreadCommandOutputReadParams;
+use codex_app_server_protocol_types::ThreadCommandOutputReadResponse;
+use codex_app_server_protocol_types::ThreadCommandOutputReadStatus;
 use codex_app_server_protocol_types::ThreadErrorData;
 use codex_app_server_protocol_types::ThreadErrorReason;
 use codex_app_server_protocol_types::ThreadSelectedEnvironment;
+use codex_core::RetainedCommandOutputPage;
+use codex_core::read_retained_command_output_page;
 use codex_extension_api::ExtensionDataInit;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::persisted_thread_settings::PersistedThreadSettings;
@@ -465,8 +471,6 @@ fn persisted_settings_override_mask(
         || has_override("permissions")
         || has_override("sandbox_mode");
     PersistedThreadSettingsOverrideMask {
-        // Worker preferences are set through thread/settings/update, not resume/fork config.
-        subagent_settings: false,
         model: typesafe_overrides.model.is_some() || has_override("model"),
         model_provider_id: typesafe_overrides.model_provider.is_some()
             || has_override("model_provider"),
@@ -1763,7 +1767,6 @@ impl ThreadRequestProcessor {
 
         let notif = thread_started_notification(&mut thread);
         let response = ThreadStartResponse {
-            subagent_settings: config_snapshot.subagent_settings,
             thread,
             model: config_snapshot.model,
             model_provider: config_snapshot.model_provider_id,
@@ -2721,6 +2724,122 @@ impl ThreadRequestProcessor {
             .await
             .map_err(thread_read_view_error)?;
         Ok(ThreadReadResponse { thread })
+    }
+
+    pub(crate) async fn thread_command_output_read(
+        &self,
+        params: ThreadCommandOutputReadParams,
+    ) -> Result<ThreadCommandOutputReadResponse, JSONRPCErrorError> {
+        use ThreadCommandOutputReadStatus::{Available, Incomplete, Unavailable};
+
+        let ThreadCommandOutputReadParams {
+            thread_id,
+            turn_id,
+            item_id,
+            cursor,
+        } = params;
+        let thread_id = ThreadId::from_string(&thread_id)
+            .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
+        let no_data = |status| ThreadCommandOutputReadResponse {
+            status,
+            data_base64: None,
+            next_cursor: None,
+            capture_complete: None,
+        };
+        let (cursor_owner, expected_sha256, offset) = match cursor.as_deref() {
+            None => (None, None, 0),
+            Some(cursor) => {
+                let invalid_cursor = || invalid_request("invalid command output cursor");
+                if cursor.len() > 128 {
+                    return Err(invalid_cursor());
+                }
+                let (owner, rest) = cursor.split_once(':').ok_or_else(invalid_cursor)?;
+                let (sha256, offset) = rest.split_once(':').ok_or_else(invalid_cursor)?;
+                let offset = offset.parse::<u64>().map_err(|_| invalid_cursor())?;
+                if owner.len() != 36
+                    || sha256.len() != 64
+                    || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    || offset == 0
+                {
+                    return Err(invalid_cursor());
+                }
+                (Some(owner), Some(sha256), offset)
+            }
+        };
+
+        // Resolve through the live projection or the same turn-scoped durable
+        // projection as thread/items/list. A cursor alone is never authority.
+        let Some(artifact_id) = self
+            .command_output_artifact_id(thread_id, &turn_id, &item_id)
+            .await?
+        else {
+            return Ok(no_data(Unavailable));
+        };
+        if cursor_owner.is_some_and(|owner| owner != artifact_id) {
+            return Ok(no_data(Incomplete));
+        }
+        let page = read_retained_command_output_page(
+            self.config.codex_home.as_path(),
+            &thread_id.to_string(),
+            &artifact_id,
+            offset,
+            expected_sha256,
+        )
+        .await;
+        Ok(match page {
+            RetainedCommandOutputPage::Available {
+                bytes,
+                source_sha256,
+                next_offset,
+                capture_complete,
+            } => ThreadCommandOutputReadResponse {
+                status: Available,
+                data_base64: Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
+                capture_complete: Some(capture_complete),
+                next_cursor: next_offset
+                    .map(|offset| format!("{artifact_id}:{source_sha256}:{offset}")),
+            },
+            RetainedCommandOutputPage::Incomplete => no_data(Incomplete),
+            RetainedCommandOutputPage::Unavailable => no_data(Unavailable),
+        })
+    }
+
+    async fn command_output_artifact_id(
+        &self,
+        thread_id: ThreadId,
+        turn_id: &str,
+        item_id: &str,
+    ) -> Result<Option<String>, JSONRPCErrorError> {
+        if let Some(state) = self.thread_state_manager.existing_thread_state(thread_id).await
+            && let Some(artifact_id) = state.lock().await.command_output_artifact_id(turn_id, item_id)
+        {
+            return Ok(Some(artifact_id.to_owned()));
+        }
+        let mut cursor = None;
+        loop {
+            let page = self
+                .thread_items_list(ThreadItemsListParams {
+                    thread_id: thread_id.to_string(),
+                    turn_id: Some(turn_id.to_owned()),
+                    cursor,
+                    limit: Some(100),
+                    sort_direction: Some(SortDirection::Desc),
+                })
+                .await?;
+            if let Some(item) = page.data.into_iter().find(|item| item.id() == item_id) {
+                return Ok(match item {
+                    ThreadItem::CommandExecution {
+                        output_metadata: Some(metadata),
+                        ..
+                    } => metadata.raw_output_artifact_id,
+                    _ => None,
+                });
+            }
+            let Some(next_cursor) = page.next_cursor else {
+                return Ok(None);
+            };
+            cursor = Some(next_cursor);
+        }
     }
 
     /// Builds the API view for `thread/read` from persisted metadata plus optional live state.
@@ -4117,7 +4236,6 @@ impl ThreadRequestProcessor {
                 };
                 let thread_originator = config_snapshot.originator.clone();
                 let response = ThreadResumeResponse {
-                    subagent_settings: config_snapshot.subagent_settings,
                     thread,
                     model: session_configured.model,
                     model_provider: session_configured.model_provider_id,

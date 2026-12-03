@@ -1,12 +1,14 @@
-// KD4: production-only 4fffad30 vendor; test/doc examples omitted, handshake log redacted.
+// KD4: production-only vendor; upstream revision in Cargo.toml. Handshake logging redacted.
 use std::{num::NonZeroU8, str::FromStr};
 
 use flate2::Compression;
 use log::*;
 use thiserror::Error;
 
-use crate::extensions::headers::{WebsocketExtensionParam, WebsocketProtocolExtension};
-use crate::protocol::Role;
+use crate::{
+    extensions::headers::{WebsocketExtensionParam, WebsocketProtocolExtension},
+    protocol::Role,
+};
 
 /// Name of the extension as it appears in the Sec-WebSocket-Extensions header.
 ///
@@ -41,14 +43,14 @@ const CLIENT_MAX_WINDOW_BITS: &str = "client_max_window_bits";
 ///
 /// Defined by RFC 7692 Sections 7.1.2.1 and 7.1.2.2.
 const ALLOWED_WINDOW_BITS: std::ops::RangeInclusive<NonZeroU8> =
-    unsafe { NonZeroU8::new_unchecked(8)..=NonZeroU8::new_unchecked(15) };
+    NonZeroU8::new(8).unwrap()..=NonZeroU8::new(15).unwrap();
 
 /// The supported range of window bit sizes.
 ///
 /// This subset of [`ALLOWED_WINDOW_BITS`] is the range of sizes that this
 /// implementation can support.
 pub const SUPPORTED_WINDOW_BITS: std::ops::RangeInclusive<NonZeroU8> =
-    unsafe { NonZeroU8::new_unchecked(9) }..=*ALLOWED_WINDOW_BITS.end();
+    NonZeroU8::new(9).unwrap()..=*ALLOWED_WINDOW_BITS.end();
 
 /// Errors from `permessage-deflate` extension negotiation.
 #[derive(Copy, Clone, Debug, Error)]

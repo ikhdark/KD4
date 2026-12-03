@@ -1,11 +1,15 @@
 //! Proxy-aware WebSocket connection setup shared by Codex API clients.
 
 mod dialer;
+mod tcp_path;
+
+pub use tcp_path::TcpPathState;
 
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
+use std::time::Duration;
 
 use codex_http_client::BuildCustomCaTransportError;
 use codex_http_client::HttpClientFactory;
@@ -15,6 +19,8 @@ use futures::Stream;
 use rustls::ClientConfig;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
+use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
 use tokio_tungstenite::WebSocketStream as TungsteniteStream;
 use tokio_tungstenite::tungstenite::Error as WebSocketError;
 use tokio_tungstenite::tungstenite::Message;
@@ -111,7 +117,7 @@ impl WebSocketConnector {
                 DispatchRejected(error),
             ))
         })?;
-        let (inner, response) = match result {
+        let (inner, proxied, response) = match result {
             Ok(connected) => connected,
             Err(error) => {
                 // Connection/upgrade setup has not sent a model request. Retire
@@ -122,7 +128,7 @@ impl WebSocketConnector {
                 return Err(error);
             }
         };
-        Ok((WebSocketConnection { inner }, response))
+        Ok((WebSocketConnection { inner, proxied }, response))
     }
 }
 
@@ -146,6 +152,20 @@ impl std::error::Error for DispatchRejected {}
 /// without knowing which concrete network stream route selection produced.
 pub struct WebSocketConnection {
     inner: ConnectionInner,
+    proxied: bool,
+}
+
+impl WebSocketConnection {
+    /// The kernel's current view of the underlying TCP connection, where the platform offers one.
+    pub fn tcp_path_state(&self) -> Option<TcpPathState> {
+        tcp_path::read(self.inner.get_ref().tcp_stream(), self.proxied)
+    }
+
+    /// Sets how long unacknowledged data may wait before the system fails the connection. None
+    /// restores the system default.
+    pub fn set_tcp_resend_limit(&self, limit: Option<Duration>) {
+        tcp_path::set_resend_limit(self.inner.get_ref().tcp_stream(), limit);
+    }
 }
 
 impl Stream for WebSocketConnection {
@@ -188,7 +208,26 @@ impl Sink<Message> for WebSocketConnection {
 pub(crate) type ConnectionInner = TungsteniteStream<Box<dyn AsyncIo>>;
 
 /// Async network I/O carried through optional proxy and target TLS handshakes.
-pub(crate) trait AsyncIo: AsyncRead + AsyncWrite + Send + Unpin {}
+pub(crate) trait AsyncIo: AsyncRead + AsyncWrite + Send + Unpin {
+    /// The TCP connection under any TLS and proxy layers.
+    fn tcp_stream(&self) -> &TcpStream;
+}
 
-impl<T> AsyncIo for T where T: AsyncRead + AsyncWrite + Send + Unpin {}
+impl AsyncIo for TcpStream {
+    fn tcp_stream(&self) -> &TcpStream {
+        self
+    }
+}
+
+impl<S: AsyncIo> AsyncIo for TlsStream<S> {
+    fn tcp_stream(&self) -> &TcpStream {
+        self.get_ref().0.tcp_stream()
+    }
+}
+
+impl AsyncIo for Box<dyn AsyncIo> {
+    fn tcp_stream(&self) -> &TcpStream {
+        (**self).tcp_stream()
+    }
+}
 

@@ -19,10 +19,14 @@ pub(super) fn manifest(payload: &serde_json::Value) -> io::Result<Option<Vec<Blo
     let invalid = || io::Error::other("invalid chunked replay reference");
     let blocks: Vec<Block> = serde_json::from_value(value.clone())?;
     let bytes = payload["bytes"].as_u64().ok_or_else(invalid)?;
-    if payload["item_type"] != "context_replay" || !valid_manifest(&blocks, bytes) {
+    if !supports_kind(payload["item_type"].as_str()) || !valid_manifest(&blocks, bytes) {
         return Err(invalid());
     }
     Ok(Some(blocks))
+}
+
+fn supports_kind(kind: Option<&str>) -> bool {
+    matches!(kind, Some("context_replay" | "event_msg" | "turn_context"))
 }
 
 pub(super) fn valid_manifest(blocks: &[Block], bytes: u64) -> bool {
@@ -62,9 +66,13 @@ const GEAR: [u64; 256] = gear();
 pub(super) fn store(
     path: &Path,
     item: &impl serde::Serialize,
+    kind: &str,
     timestamp: serde_json::Value,
     format: serde_json::Value,
 ) -> io::Result<Option<Vec<u8>>> {
+    if !supports_kind(Some(kind)) {
+        return Err(io::Error::other("unsupported chunked rollout payload"));
+    }
     let mut sink = Sink {
         path,
         raw: Vec::new(),
@@ -89,7 +97,7 @@ pub(super) fn store(
         return payload_reference(
             sha,
             bytes,
-            "context_replay".into(),
+            kind.into(),
             Some(timestamp),
             Some(format),
         )
@@ -98,7 +106,7 @@ pub(super) fn store(
     sink.emit()?;
     let mut line = serde_json::to_vec(&serde_json::json!({
         "timestamp": timestamp, "format_version": format, "type": KIND,
-        "payload": {"item_type":"context_replay", "bytes":bytes, "sha256":sha,
+        "payload": {"item_type":kind, "bytes":bytes, "sha256":sha,
                     "replay_chunks_v1":sink.blocks}
     }))?;
     line.push(b'\n');

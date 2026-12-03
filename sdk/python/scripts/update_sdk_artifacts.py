@@ -818,6 +818,69 @@ def _retain_experimental_notifications(
     return retained_methods
 
 
+def _preserve_inline_scalar_titles(schema: Any) -> None:
+    """Keep titled scalar fields inline while retaining their Pydantic field titles."""
+    if isinstance(schema, list):
+        for item in schema:
+            _preserve_inline_scalar_titles(item)
+        return
+    if not isinstance(schema, dict):
+        return
+
+    scalar_types = ("string", "number", "integer", "boolean", "null")
+    properties = schema.get("properties")
+    if isinstance(properties, dict):
+        for field in properties.values():
+            if not isinstance(field, dict) or not isinstance(field.get("title"), str):
+                continue
+            variants = field.get("anyOf")
+            scalar = (
+                set(field) <= {"type", "enum", "const", "title", "description", "default"}
+                and field.get("type") in scalar_types
+                and len(field.get("enum", ())) <= 1
+            )
+            scalar_union = (
+                set(field) <= {"anyOf", "title", "description", "default"}
+                and isinstance(variants, list)
+                and bool(variants)
+                and all(
+                    isinstance(item, dict)
+                    and set(item) == {"type"}
+                    and item["type"] in scalar_types
+                    for item in variants
+                )
+            )
+            if scalar or scalar_union:
+                # Modern codegen turns a schema title into a separate RootModel.
+                # Feed it back as field metadata instead of changing the value type.
+                field["x-title"] = field.pop("title")
+
+    # Keep named object variants while leaving single-literal union branches inline.
+    for key in ("oneOf", "anyOf"):
+        variants = schema.get(key)
+        if isinstance(variants, list):
+            for variant in variants:
+                if (
+                    isinstance(variant, dict)
+                    and set(variant) <= {"type", "title", "description", "enum"}
+                    and variant.get("type") in scalar_types
+                    and len(variant.get("enum", ())) == 1
+                ):
+                    variant.pop("title", None)
+
+    # Walk schema positions, not schema-shaped default or example payloads.
+    for key in ("definitions", "$defs", "properties", "patternProperties", "dependentSchemas"):
+        children = schema.get(key)
+        if isinstance(children, dict):
+            for child in children.values():
+                _preserve_inline_scalar_titles(child)
+    for key in (
+        "oneOf", "anyOf", "allOf", "items", "prefixItems", "additionalProperties",
+        "additionalItems", "contains", "not", "if", "then", "else", "propertyNames",
+    ):
+        _preserve_inline_scalar_titles(schema.get(key))
+
+
 def _normalized_schema_bundle_text(schema_dir: Path) -> str:
     """Normalize the schema bundle before feeding it to the Python type generator."""
     schema = json.loads(schema_bundle_path(schema_dir).read_text())
@@ -825,6 +888,13 @@ def _normalized_schema_bundle_text(schema_dir: Path) -> str:
     definitions = schema["definitions"]
     _retain_experimental_notifications(definitions["ServerNotification"], definitions)
     _make_chatgpt_account_email_nullable(schema)
+    # Older app servers can omit the nullable project ID.
+    for model_name in ("Thread", "ThreadProjectUpdatedNotification"):
+        model = definitions.get(model_name, {})
+        project = model.get("properties", {}).get("projectId", {})
+        required = model.get("required", [])
+        if project.get("type") == ["string", "null"] and "projectId" in required:
+            required.remove("projectId")
     _normalize_nullable_typed_maps(schema)
     for name, definition in definitions.items():
         if isinstance(definition, dict):
@@ -834,6 +904,7 @@ def _normalized_schema_bundle_text(schema_dir: Path) -> str:
     # Normalize the schema into something datamodel-code-generator can map to
     # stable class names instead of anonymous numbered helpers.
     _annotate_schema(schema)
+    _preserve_inline_scalar_titles(schema)
     return json.dumps(schema, indent=2, sort_keys=True) + "\n"
 
 
@@ -861,6 +932,7 @@ def generate_v2_all(schema_dir: Path) -> None:
                 "pydantic_v2.BaseModel",
                 "--target-python-version",
                 "3.11",
+                "--no-use-specialized-enum",
                 "--use-standard-collections",
                 "--enum-field-as-literal",
                 "one",
@@ -868,9 +940,10 @@ def generate_v2_all(schema_dir: Path) -> None:
                 "--use-default-kwarg",
                 "--snake-case-field",
                 "--allow-population-by-field-name",
-                # Once the schema prepass has assigned stable titles, tell the
-                # generator to prefer those titles as the emitted class names.
+                # Preserve titles for generated model names and inline field metadata.
                 "--use-title-as-name",
+                "--field-extra-keys-without-x-prefix",
+                "x-title",
                 "--use-annotated",
                 "--use-union-operator",
                 "--disable-timestamp",
@@ -886,7 +959,45 @@ def generate_v2_all(schema_dir: Path) -> None:
     _preserve_open_error_enum(out_path, schema_dir)
     _discriminate_thread_items(out_path)
     _normalize_generated_timestamps(out_path)
+    _preserve_numeric_timing_map_values(out_path)
     _validate_generated_defaults(out_path)
+
+
+def _preserve_numeric_timing_map_values(out_path: Path) -> None:
+    """Keep native int map values with the generated nonnegative constraint."""
+    source = out_path.read_text()
+    tree = ast.parse(source)
+    expected = ast.parse("Annotated[int, Field(ge=0)]", mode="eval").body
+    for name in (
+        "ExclusiveNsAdditionalProperty",
+        "UnionsNsAdditionalProperty",
+        "SetupPhaseNsAdditionalProperty",
+    ):
+        annotation = f"dict[str, {name}]"
+        if annotation not in source:
+            continue
+        alias = next(
+            (
+                node
+                for node in tree.body
+                if isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == name
+            ),
+            None,
+        )
+        if (
+            alias is None
+            or not isinstance(alias.value, ast.Call)
+            or not isinstance(alias.value.func, ast.Name)
+            or alias.value.func.id != "TypeAliasType"
+            or len(alias.value.args) != 2
+            or ast.dump(alias.value.args[1]) != ast.dump(expected)
+        ):
+            raise RuntimeError(f"Unexpected generated timing map value: {name}")
+        source = source.replace(annotation, "dict[str, Annotated[int, Field(ge=0)]]")
+    out_path.write_text(source)
 
 
 def _validate_generated_defaults(out_path: Path) -> None:
@@ -945,11 +1056,21 @@ def _validate_generated_defaults(out_path: Path) -> None:
                 start, end = span(metadata)
                 edits.append((start, end, b"Annotated[" + raw[start:end] + b", Field(validate_default=True)]"))
             else:
-                first = extra.keywords[0]
-                start, _ = span(first)
-                separator = (b"\n" + b" " * first.col_offset
-                             if first.lineno != extra.lineno else b" ")
-                edits.append((start, start, b"validate_default=True," + separator))
+                validation = next(
+                    (keyword for keyword in extra.keywords if keyword.arg == "validate_default"),
+                    None,
+                )
+                if validation is not None:
+                    value = validation.value
+                    if not isinstance(value, ast.Constant) or value.value is not True:
+                        start, end = span(value)
+                        edits.append((start, end, b"True"))
+                else:
+                    first = extra.keywords[0]
+                    start, _ = span(first)
+                    separator = (b"\n" + b" " * first.col_offset
+                                 if first.lineno != extra.lineno else b" ")
+                    edits.append((start, start, b"validate_default=True," + separator))
             wire_defaults = True
         if wire_defaults:
             needs_wire_defaults = True
@@ -1136,8 +1257,11 @@ def _require_nullable_chatgpt_account_email(out_path: Path) -> None:
         class_end = len(source)
 
     class_source = source[class_start:class_end]
+    nullable_required = "    email: str | None"
+    if class_source.splitlines().count(nullable_required) == 1:
+        return
     nullable_with_default = "    email: str | None = None"
-    if class_source.count(nullable_with_default) != 1:
+    if class_source.splitlines().count(nullable_with_default) != 1:
         raise RuntimeError(
             "Generated ChatgptAccount email did not have the expected nullable shape"
         )

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 
+use codex_protocol::protocol::ValidationAttempt;
 use codex_shell_command::validation::KDR_CONTEXT_NETWORK_COARSE_SELECTION;
 use codex_shell_command::validation::KdrContextNetworkSelection;
 use codex_shell_command::validation::kdr_context_network_reservation;
@@ -149,7 +150,7 @@ struct PolicyAttempt {
     // Always the original scoped selection; only live reservations can refine it.
     selection: String,
     context_network_selection: Option<KdrContextNetworkSelection>,
-    source_revision: String,
+    source_revision: Arc<String>,
     compilation_inputs: Option<CompilationInputs>,
     retry: CompilationRetry,
 }
@@ -447,7 +448,7 @@ impl FullSuiteBudget {
                         previous.compilation_inputs.as_ref(), compilation_inputs.as_ref(),
                     )
                 } else {
-                    previous.source_revision == source_revision
+                    previous.source_revision.as_str() == source_revision.as_str()
                         && previous.selection == selection
                         && previous.context_network_selection.zip(context_network_selection)
                             .is_none_or(|(prior, current)| prior.conflicts_with(current))
@@ -482,7 +483,8 @@ impl FullSuiteBudget {
         state.insert(owner.clone(), SuiteReservation {
             generation: Some(Arc::clone(&generation)), started: false,
             policy: Some(PolicyAttempt {
-                selection, context_network_selection, source_revision, compilation_inputs, retry,
+                selection, context_network_selection, source_revision: Arc::new(source_revision),
+                compilation_inputs, retry,
             }),
             compilation_only, success: None,
         });
@@ -502,13 +504,13 @@ impl FullSuiteBudget {
             &policy.source_revision,
             &CompilationRetryCheckpoint::ConfirmedInterruption { command: command.clone() },
         ) else { return false; };
-        policy.source_revision = revision;
+        policy.source_revision = Arc::new(revision);
         policy.retry = CompilationRetry::ConfirmedInterruption(command.clone());
         true
     }
 
     /// These are admission facts, never passing validation evidence.
-    pub fn persisted_attempts(&self) -> Vec<(String, String)> {
+    pub fn persisted_attempts(&self) -> Vec<ValidationAttempt> {
         let mut attempts = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
             .values().filter(|entry| entry.started).filter_map(|entry| {
                 let policy = entry.policy.as_ref()?;
@@ -519,14 +521,14 @@ impl FullSuiteBudget {
                     // the original coarse identity so old and new launches collide.
                     policy.selection.clone()
                 };
-                Some((selection, policy.source_revision.clone()))
+                Some((selection, Arc::clone(&policy.source_revision)))
             })
             .collect::<Vec<_>>();
         attempts.sort();
         attempts
     }
 
-    pub fn restore_policy_attempts(&self, attempts: &[(String, String)]) {
+    pub fn restore_policy_attempts(&self, attempts: &[ValidationAttempt]) {
         // Seed the exact-edit clock before any new repair. Restored paths are
         // fingerprint candidates, never fresh change events by themselves.
         let mut restored_revision = 0;
@@ -543,6 +545,7 @@ impl FullSuiteBudget {
             changes.revision = changes.revision.max(restored_revision);
         }
         let mut state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut recovered_index = state.len();
         for (attempt, compilation, mut inputs) in parsed_attempts {
             let compilation_only = compilation.is_some();
             let selection = compilation.map(|value| value.compilation_selection_v1)
@@ -559,12 +562,21 @@ impl FullSuiteBudget {
                     }
                 _ => CompilationRetry::Ineligible,
             };
-            state.insert(format!("recovered-policy:{}", serde_json::json!(attempt)), SuiteReservation {
+            // Recovery keys only separate reservations in memory. Admission
+            // still compares the exact selection and revision above.
+            let slot = loop {
+                let key = format!("recovered-policy:{recovered_index}");
+                recovered_index += 1;
+                if let std::collections::hash_map::Entry::Vacant(slot) = state.entry(key) {
+                    break slot;
+                }
+            };
+            slot.insert(SuiteReservation {
                 generation: None, started: true,
                 policy: Some(PolicyAttempt {
                     selection,
                     context_network_selection: None,
-                    source_revision: attempt.1.clone(),
+                    source_revision: Arc::clone(&attempt.1),
                     compilation_inputs: if compilation_only { inputs } else { None },
                     retry,
                 }),

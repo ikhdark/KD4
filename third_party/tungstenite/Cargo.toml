@@ -12,7 +12,7 @@ documentation = "https://docs.rs/tungstenite/0.27.0"
 repository = "https://github.com/openai-oss-forks/tungstenite-rs"
 version = "0.27.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.95"
 autotests = false
 autobenches = false
 autoexamples = false
@@ -24,16 +24,11 @@ doctest = false
 bench = false
 
 [package.metadata.kd4.vendor]
-upstream-revision = "4fffad30fe373adbdcffab9545e9e9bf4f2fc19f"
+upstream-revision = "e19950ef7828cb311e6d51a6bedcebf0192e055c"
 upstream-client-handshake-sha256 = "9b7b6180e5203e44b58efcb66c8540e2599b305eb9a924c21c240ab2e7a28dfd"
 
 [package.metadata.docs.rs]
 all-features = true
-
-# Keep upstream source byte-identical: its `std::usize` uses are deprecated
-# aliases of `usize::MAX`, so do not report them in local builds.
-[lints.rust]
-deprecated = "allow"
 
 [features]
 default = ["handshake"]

@@ -3479,9 +3479,6 @@ impl TurnTimingState {
                     .map(|(accepted, queued)| accepted.saturating_add(queued))
             })
             .or(legacy_first_poll_at_ms);
-        let output_collected_at_ms = first_poll_at_ms
-            .zip(timing.first_poll_to_output_collected_ms)
-            .map(|(first_poll, duration)| first_poll.saturating_add(duration));
         let generation_index = timing
             .sampling_generation_id
             .0
@@ -3517,7 +3514,7 @@ impl TurnTimingState {
             parallel_gate_admitted_at_ms,
             handler_entry_at_ms,
             handler_exit_at_ms,
-            output_collected_at_ms,
+            output_collected_at_ms: timing.output_collected_at_ms,
             process_spawned_at_ms,
             process_exited_at_ms,
             delivered_at_ms,
@@ -3595,6 +3592,7 @@ impl TurnTimingState {
                 lifecycle_events: timing.lifecycle_events, timer_waits: timing.timer_waits,
                 retry_count: timing.retry_count, reentry_count: timing.reentry_count,
                 timer_waits_omitted_count: timing.timer_waits_omitted_count,
+                output_collected_at_ms: timing.output_collected_at_ms,
                 first_poll_to_output_collected_ms: timing.first_poll_to_output_collected_ms,
                 first_poll_to_output_collected_ns: timing.duration_ns.first_poll_to_output_collected,
                 process_alive_at_delivery: timing.exec_process_alive_at_delivery,
@@ -3646,10 +3644,7 @@ impl TurnTimingState {
             tool_call.duration_ns.exec_exit_to_delivery = timing.duration_ns.exec_exit_to_delivery;
             tool_call.duration_ns.exec_spawn_to_delivery = timing.duration_ns.exec_spawn_to_delivery;
         }
-        tool_call.output_collected_at_ms = tool_call
-            .first_poll_at_ms
-            .zip(timing.first_poll_to_output_collected_ms)
-            .map(|(first_poll, duration)| first_poll.saturating_add(duration));
+        tool_call.output_collected_at_ms = timing.output_collected_at_ms;
         true
     }
 

@@ -6,6 +6,9 @@ use crate::endpoint::responses_websocket_probe::ResponsesWebsocketProbeError;
 use crate::endpoint::responses_websocket_probe::ResponsesWebsocketProbeFailureStage;
 use crate::endpoint::responses_websocket_probe::is_probe_rejection;
 use crate::endpoint::responses_websocket_probe::probe_tracking_headers;
+use crate::endpoint::responses_websocket_silence::ConnectionEnd;
+use crate::endpoint::responses_websocket_silence::LinkProbe;
+use crate::endpoint::responses_websocket_silence::SilenceMonitor;
 use crate::error::ApiError;
 use crate::provider::Provider;
 use crate::response_event_channel::ResponseEventSender;
@@ -59,6 +62,7 @@ struct WsStream {
     retired: Arc<AtomicBool>,
     handshake_metadata_emitted: bool,
     tx_command: mpsc::Sender<WsCommand>,
+    link: LinkProbe,
     rx_message: WsIngressReceiver,
     rx_failure: Option<oneshot::Receiver<WsError>>,
     pending_failure: Option<WsError>,
@@ -71,6 +75,8 @@ const WEBSOCKET_INGRESS_MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
 const WEBSOCKET_DISPATCH_ADMISSION_TIMEOUT: Duration = Duration::from_secs(15);
 const WEBSOCKET_REQUEST_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const WEBSOCKET_CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// The socket task only has to read local state to answer.
+const WEBSOCKET_OBSERVE_TIMEOUT: Duration = Duration::from_secs(1);
 const WEBSOCKET_INGRESS_OVERFLOW_MESSAGE: &str =
     "responses websocket ingress queue exceeded its bounded capacity";
 
@@ -178,10 +184,16 @@ impl WsIngressReceiver {
     }
 }
 
-struct WsCommand {
-    message: Message,
-    dispatch_guard: Option<Arc<dyn codex_http_client::RequestDispatchGuard>>,
-    receipt: WsSendReceipt,
+enum WsCommand {
+    Send {
+        message: Message,
+        dispatch_guard: Option<Arc<dyn codex_http_client::RequestDispatchGuard>>,
+        receipt: WsSendReceipt,
+    },
+    /// Ask a quiet connection to prove it is alive.
+    Ping,
+    /// Refresh the TCP state behind the probe and prove this task is running.
+    Observe(oneshot::Sender<()>),
 }
 
 /// Dropping a queued command proves it was never handed to the socket. Dropping
@@ -233,6 +245,8 @@ impl WsStream {
             WEBSOCKET_INGRESS_MAX_QUEUED_BYTES,
         );
         let (tx_failure, rx_failure) = oneshot::channel();
+        let link = LinkProbe::default();
+        let pump_link = link.clone();
 
         let pump_task = tokio::spawn(async move {
             let mut inner = inner;
@@ -244,7 +258,20 @@ impl WsStream {
                         let Some(command) = command else {
                             break;
                         };
-                        let WsCommand { message, dispatch_guard, mut receipt } = command;
+                        let (message, dispatch_guard, mut receipt) = match command {
+                            WsCommand::Send { message, dispatch_guard, receipt } => {
+                                (message, dispatch_guard, receipt)
+                            }
+                            WsCommand::Ping => {
+                                pump_link.ping(&mut inner).await;
+                                continue;
+                            }
+                            WsCommand::Observe(observed) => {
+                                pump_link.observe(&inner);
+                                let _ = observed.send(());
+                                continue;
+                            }
+                        };
                         // A cancelled queued request must never be sent later.
                         if receipt.is_closed() {
                             continue;
@@ -254,6 +281,7 @@ impl WsStream {
                             continue;
                         }
                         receipt.dispatch_started = true;
+                        pump_link.request_starting(&inner);
                         let result = codex_http_client::with_dispatch_guard(dispatch_guard,
                             codex_http_client::admit_dispatch(inner.send(message))).await
                             .map_err(WsSendError::Admission)
@@ -311,7 +339,7 @@ impl WsStream {
                                     break;
                                 }
                             }
-                            Ok(Message::Pong(_)) => {}
+                            Ok(Message::Pong(payload)) => pump_link.pong(&payload, &inner),
                             Ok(message @ (Message::Text(_)
                             | Message::Binary(_)
                             | Message::Close(_)
@@ -344,6 +372,7 @@ impl WsStream {
             retired,
             handshake_metadata_emitted: false,
             tx_command,
+            link,
             rx_message,
             rx_failure: Some(rx_failure),
             pending_failure: None,
@@ -366,7 +395,7 @@ impl WsStream {
             })?
             .map_err(|_| websocket_closed_before_dispatch())?;
         let (tx_result, rx_result) = oneshot::channel();
-        permit.send(WsCommand {
+        permit.send(WsCommand::Send {
             message,
             dispatch_guard,
             receipt: WsSendReceipt { tx_result: Some(tx_result), dispatch_started: false },
@@ -391,6 +420,21 @@ impl WsStream {
                 "Model request outcome is unknown after dispatch ({reason}); automatic replay was stopped to avoid duplicate generation."
             ),
         })
+    }
+
+    /// Never waits: a full queue already shows that the socket task is not draining it.
+    fn request_ping(&self) {
+        self.link.requested();
+        let _ = self.tx_command.try_send(WsCommand::Ping);
+    }
+
+    /// Queue a diagnostic snapshot without borrowing the response reader while it runs. The
+    /// receiver resolves once it was taken, or at once if it cannot be queued.
+    fn request_link_observation(&self) -> oneshot::Receiver<()> {
+        let (tx_observed, rx_observed) = oneshot::channel();
+        self.link.requested();
+        let _ = self.tx_command.try_send(WsCommand::Observe(tx_observed));
+        rx_observed
     }
 
     async fn next(&mut self) -> Option<Result<StagedWsMessage, WsError>> {
@@ -1269,36 +1313,95 @@ async fn run_websocket_response_stream(
     let mut progress_deadline = tokio::time::Instant::now() + idle_timeout;
     let mut received_text = false;
     let mut response_accepted = false;
+    let mut silence = SilenceMonitor::new(ws_stream.link.clone(), idle_timeout);
+    let report_silence = |evidence| {
+        if let (Some(telemetry), Some(evidence)) = (telemetry.as_ref(), evidence) {
+            telemetry.on_response_silence(evidence);
+        }
+    };
     loop {
         if tokio::time::Instant::now() >= progress_deadline {
+            report_silence(Some(silence.timed_out()));
             return Err(ApiError::Stream(
                 "model progress timeout waiting for websocket".into(),
             ));
         }
         let poll_start = Instant::now();
-        let response = tokio::select! {
-            biased;
-            _ = tx_event.closed() => return Err(ApiError::Stream(
-                "response event consumer dropped".to_string(),
-            )),
-            response = tokio::time::timeout_at(progress_deadline, ws_stream.next()) => response,
-        }
-        .map_err(|_| {
-            ApiError::Stream(format!(
+        let response = loop {
+            let wake_at = silence.arm(progress_deadline.min(silence.next_probe_at()));
+            // Waking to probe only drops a wait. The read holds no message across an await.
+            let polled = tokio::select! {
+                biased;
+                _ = tx_event.closed() => {
+                    report_silence(silence.response_ended(/*end*/ None));
+                    return Err(ApiError::Stream(
+                        "response event consumer dropped".to_string(),
+                    ));
+                }
+                polled = tokio::time::timeout_at(wake_at, ws_stream.next()) => polled,
+            };
+            if let Ok(message) = polled {
+                break Ok(message);
+            }
+            silence.timer_fired();
+            if Instant::now() < progress_deadline {
+                silence.arm(progress_deadline);
+                let observation = ws_stream.request_link_observation();
+                // Keep consuming frames and honoring cancellation and the original
+                // watchdog while the socket task services the optional diagnostic.
+                tokio::select! {
+                    biased;
+                    _ = tx_event.closed() => {
+                        report_silence(silence.response_ended(/*end*/ None));
+                        return Err(ApiError::Stream("response event consumer dropped".into()));
+                    }
+                    response = tokio::time::timeout_at(progress_deadline, ws_stream.next()) => {
+                        if let Ok(message) = response {
+                            break Ok(message);
+                        }
+                        silence.timer_fired();
+                    }
+                    _ = tokio::time::timeout(WEBSOCKET_OBSERVE_TIMEOUT, observation) => {
+                        report_silence(silence.probe_due());
+                        ws_stream.request_ping();
+                        continue;
+                    }
+                };
+            }
+            report_silence(Some(silence.timed_out()));
+            break Err(ApiError::Stream(format!(
                 "idle timeout waiting for websocket after {}ms",
                 idle_timeout.as_millis()
-            ))
-        });
+            )));
+        };
         let dequeued_at = Instant::now();
         let mut raw_ingress_residence = None;
+        let mut received_at = None;
         let response = response.map(|result| {
             result.map(|result| {
                 result.map(|staged| {
                     raw_ingress_residence = Some(dequeued_at.duration_since(staged.received_at));
+                    received_at = Some(staged.received_at);
                     staged.message
                 })
             })
         });
+        // Before the poll telemetry: a `tracing::enabled!` check there can make a filtered
+        // subscriber drop the next event on this thread.
+        match (&response, received_at) {
+            (Ok(Some(Ok(Message::Text(_) | Message::Binary(_)))), Some(received_at)) => {
+                report_silence(silence.frame_received(received_at));
+            }
+            (Ok(Some(Ok(Message::Close(_)))), _) => {
+                report_silence(silence.response_ended(Some(ConnectionEnd::Closed)));
+            }
+            (Ok(Some(Err(error))), _) => {
+                report_silence(silence.response_ended(ConnectionEnd::from_error(error)));
+            }
+            (Ok(None), _) => report_silence(silence.response_ended(/*end*/ None)),
+            // A timeout has already been reported.
+            (Ok(Some(Ok(_))) | Err(_), _) => {}
+        }
         if let Some(t) = telemetry.as_ref() {
             t.on_ws_event_with_ingress(
                 &response,
@@ -1389,6 +1492,7 @@ async fn run_websocket_response_stream(
                     ws_stream.response_history = interpreter.into_connection_history();
                     return Ok(());
                 }
+                silence.retain_frame(text);
             }
             Message::Binary(_) => {
                 return Err(ApiError::invalid_response(

@@ -5,22 +5,19 @@ from __future__ import annotations
 from pydantic import model_validator, AliasChoices, BaseModel, ConfigDict, Field, RootModel
 from typing import Annotated, Any, Literal
 from enum import Enum
+from typing_extensions import TypeAliasType
 
 
 from .._wire_defaults import WireDefaultModel as _WireDefaultModel
 
 
 class CodexAppServerProtocolV2(BaseModel):
-    pass
     model_config = ConfigDict(
         populate_by_name=True,
     )
 
 
 class AbsolutePathBuf(RootModel[str]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: Annotated[
         str,
         Field(
@@ -150,16 +147,10 @@ class EncryptedContentAgentMessageInputContent(BaseModel):
 class AgentMessageInputContent(
     RootModel[InputTextAgentMessageInputContent | EncryptedContentAgentMessageInputContent]
 ):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: InputTextAgentMessageInputContent | EncryptedContentAgentMessageInputContent
 
 
 class AgentPath(RootModel[str]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: str
 
 
@@ -245,16 +236,12 @@ class AppToolSummary(BaseModel):
 
 
 class AppToolsConfig(BaseModel):
-    pass
     model_config = ConfigDict(
         populate_by_name=True,
     )
 
 
 class ApprovalsReviewer(RootModel[Literal["user"]]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: Annotated[
         Literal["user"],
         Field(
@@ -367,9 +354,6 @@ class GranularAskForApproval(BaseModel):
 
 
 class AskForApproval(RootModel[AskForApprovalValue | GranularAskForApproval]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: AskForApprovalValue | GranularAskForApproval
 
 
@@ -440,9 +424,6 @@ class EnvironmentCapabilityRootLocation(BaseModel):
 
 
 class CapabilityRootLocation(RootModel[EnvironmentCapabilityRootLocation]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: Annotated[
         EnvironmentCapabilityRootLocation,
         Field(description="Location used to resolve a selected capability root."),
@@ -591,7 +572,6 @@ class CollabAgentToolCallStatus(Enum):
 
 
 class CollaborationModeListParams(BaseModel):
-    pass
     model_config = ConfigDict(
         populate_by_name=True,
     )
@@ -630,7 +610,6 @@ class CommandExecOutputStream(Enum):
 
 
 class CommandExecResizeResponse(BaseModel):
-    pass
     model_config = ConfigDict(
         populate_by_name=True,
     )
@@ -650,7 +629,6 @@ class CommandExecTerminateParams(BaseModel):
 
 
 class CommandExecTerminateResponse(BaseModel):
-    pass
     model_config = ConfigDict(
         populate_by_name=True,
     )
@@ -681,7 +659,6 @@ class CommandExecWriteParams(BaseModel):
 
 
 class CommandExecWriteResponse(BaseModel):
-    pass
     model_config = ConfigDict(
         populate_by_name=True,
     )
@@ -857,9 +834,6 @@ class ConfigLayerSource(
         | LegacyManagedConfigTomlFromMdmConfigLayerSource
     ]
 ):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: (
         MdmConfigLayerSource
         | SystemConfigLayerSource
@@ -938,9 +912,6 @@ class ConfiguredHookHandler(
         | AgentConfiguredHookHandler
     ]
 ):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: (
         CommandConfiguredHookHandler
         | McpToolConfiguredHookHandler
@@ -1086,9 +1057,6 @@ class DynamicToolCallOutputContentItem(
         InputTextDynamicToolCallOutputContentItem | InputImageDynamicToolCallOutputContentItem
     ]
 ):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: InputTextDynamicToolCallOutputContentItem | InputImageDynamicToolCallOutputContentItem
 
 
@@ -1105,7 +1073,7 @@ class FunctionDynamicToolNamespaceTool(BaseModel):
     defer_loading: Annotated[bool | None, Field(alias="deferLoading")] = None
     description: str
     input_schema: Annotated[
-        dict[str, Any] | bool,
+        dict[str, Any] | Literal[True],
         Field(
             alias="inputSchema",
             description="JSON Schema object describing the function's arguments. The legacy `true` spelling is accepted and normalized like an empty object.",
@@ -1116,9 +1084,6 @@ class FunctionDynamicToolNamespaceTool(BaseModel):
 
 
 class DynamicToolNamespaceTool(RootModel[FunctionDynamicToolNamespaceTool]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: FunctionDynamicToolNamespaceTool
 
 
@@ -1129,7 +1094,7 @@ class FunctionDynamicToolSpec(BaseModel):
     defer_loading: Annotated[bool | None, Field(alias="deferLoading")] = None
     description: str
     input_schema: Annotated[
-        dict[str, Any] | bool,
+        dict[str, Any] | Literal[True],
         Field(
             alias="inputSchema",
             description="JSON Schema object describing the function's arguments. The legacy `true` spelling is accepted and normalized like an empty object.",
@@ -1150,9 +1115,6 @@ class NamespaceDynamicToolSpec(BaseModel):
 
 
 class DynamicToolSpec(RootModel[FunctionDynamicToolSpec | NamespaceDynamicToolSpec]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: FunctionDynamicToolSpec | NamespaceDynamicToolSpec
 
 
@@ -1310,9 +1272,6 @@ class FileSystemAccessModeValue(Enum):
 
 
 class FileSystemAccessMode(RootModel[FileSystemAccessModeValue | Literal["deny"]]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: Annotated[
         FileSystemAccessModeValue | Literal["deny"],
         Field(
@@ -1394,9 +1353,6 @@ class FileSystemSpecialPath(
         | FileSystemSpecialPath1
     ]
 ):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: (
         RootFileSystemSpecialPath
         | MinimalFileSystemSpecialPath
@@ -1408,9 +1364,6 @@ class FileSystemSpecialPath(
 
 
 class ForcedChatgptWorkspaceIds(RootModel[str | list[str]]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: Annotated[
         str | list[str],
         Field(
@@ -1456,7 +1409,6 @@ class FsCopyParams(BaseModel):
 
 
 class FsCopyResponse(BaseModel):
-    pass
     model_config = ConfigDict(
         populate_by_name=True,
     )
@@ -1474,7 +1426,6 @@ class FsCreateDirectoryParams(BaseModel):
 
 
 class FsCreateDirectoryResponse(BaseModel):
-    pass
     model_config = ConfigDict(
         populate_by_name=True,
     )
@@ -1615,7 +1566,6 @@ class FsRemoveParams(BaseModel):
 
 
 class FsRemoveResponse(BaseModel):
-    pass
     model_config = ConfigDict(
         populate_by_name=True,
     )
@@ -1632,7 +1582,6 @@ class FsUnwatchParams(BaseModel):
 
 
 class FsUnwatchResponse(BaseModel):
-    pass
     model_config = ConfigDict(
         populate_by_name=True,
     )
@@ -1676,7 +1625,6 @@ class FsWriteFileParams(BaseModel):
 
 
 class FsWriteFileResponse(BaseModel):
-    pass
     model_config = ConfigDict(
         populate_by_name=True,
     )
@@ -1727,9 +1675,6 @@ class FuzzyFileSearchParams(BaseModel):
 
 
 class Indice(RootModel[int]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: Annotated[int, Field(ge=0)]
 
 
@@ -2047,16 +1992,13 @@ class AdditionalToolsInjectedAdditionalTools(BaseModel):
     )
     id: str | None = None
     role: str
-    tools: list
+    tools: list[Any]
     type: Annotated[
         Literal["additional_tools"], Field(title="AdditionalToolsInjectedAdditionalToolsType")
     ]
 
 
 class InjectedAdditionalTools(RootModel[AdditionalToolsInjectedAdditionalTools]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: AdditionalToolsInjectedAdditionalTools
 
 
@@ -2099,9 +2041,6 @@ class InternalChatMessageMetadataPassthrough(BaseModel):
 
 
 class LegacyAppPathString(RootModel[str]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: str
 
 
@@ -2118,9 +2057,6 @@ class ExecLocalShellAction(BaseModel):
 
 
 class LocalShellAction(RootModel[ExecLocalShellAction]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: ExecLocalShellAction
 
 
@@ -2237,9 +2173,6 @@ class LoginAccountResponse(
         | ChatgptAuthTokensLoginAccountResponse
     ]
 ):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: Annotated[
         ApiKeyLoginAccountResponse
         | ChatgptLoginAccountResponse
@@ -2255,7 +2188,6 @@ class LoginAppBrand(Enum):
 
 
 class LogoutAccountResponse(BaseModel):
-    pass
     model_config = ConfigDict(
         populate_by_name=True,
     )
@@ -2275,7 +2207,9 @@ class ManagedHooksRequirements(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
-    interrupt: Annotated[list[ConfiguredHookMatcherGroup] | None, Field(alias="Interrupt")] = []
+    interrupt: Annotated[
+        list[ConfiguredHookMatcherGroup] | None, Field(alias="Interrupt", validate_default=True)
+    ] = []
     permission_request: Annotated[
         list[ConfiguredHookMatcherGroup], Field(alias="PermissionRequest")
     ]
@@ -2385,7 +2319,7 @@ class McpServerInfo(BaseModel):
         populate_by_name=True,
     )
     description: str | None = None
-    icons: list | None = None
+    icons: list[Any] | None = None
     name: str
     title: str | None = None
     version: str
@@ -2441,7 +2375,6 @@ class McpServerOauthLoginResponse(BaseModel):
 
 
 class McpServerRefreshResponse(BaseModel):
-    pass
     model_config = ConfigDict(
         populate_by_name=True,
     )
@@ -2456,9 +2389,6 @@ class McpServerStartupFailure(BaseModel):
 
 
 class McpServerStartupFailureReason(RootModel[Literal["reauthenticationRequired"]]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: Literal["reauthenticationRequired"]
 
 
@@ -2503,7 +2433,7 @@ class McpServerToolCallResponse(BaseModel):
         populate_by_name=True,
     )
     field_meta: Annotated[Any | None, Field(alias="_meta")] = None
-    content: list
+    content: list[Any]
     is_error: Annotated[bool | None, Field(alias="isError")] = None
     structured_content: Annotated[Any | None, Field(alias="structuredContent")] = None
 
@@ -2544,7 +2474,7 @@ class McpToolCallResult(BaseModel):
         populate_by_name=True,
     )
     field_meta: Annotated[Any | None, Field(alias="_meta")] = None
-    content: list
+    content: list[Any]
     is_error: Annotated[bool | None, Field(alias="isError")] = None
     structured_content: Annotated[Any | None, Field(alias="structuredContent")] = None
 
@@ -2599,7 +2529,6 @@ class ModelListParams(BaseModel):
 
 
 class ModelProviderCapabilitiesReadParams(BaseModel):
-    pass
     model_config = ConfigDict(
         populate_by_name=True,
     )
@@ -2615,9 +2544,6 @@ class ModelProviderCapabilitiesReadResponse(BaseModel):
 
 
 class ModelRerouteReason(RootModel[Literal["highRiskCyberActivity"]]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: Literal["highRiskCyberActivity"]
 
 
@@ -2665,9 +2591,6 @@ class ModelUpgradeInfo(BaseModel):
 
 
 class ModelVerification(RootModel[Literal["trustedAccessForCyber"]]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: Literal["trustedAccessForCyber"]
 
 
@@ -2756,16 +2679,10 @@ class UpdatePatchChangeKind(BaseModel):
 class PatchChangeKind(
     RootModel[AddPatchChangeKind | DeletePatchChangeKind | UpdatePatchChangeKind]
 ):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: AddPatchChangeKind | DeletePatchChangeKind | UpdatePatchChangeKind
 
 
 class PathUri(RootModel[str]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: str
 
 
@@ -3056,7 +2973,6 @@ class PluginShareDeleteParams(BaseModel):
 
 
 class PluginShareDeleteResponse(BaseModel):
-    pass
     model_config = ConfigDict(
         populate_by_name=True,
     )
@@ -3069,7 +2985,6 @@ class PluginShareDiscoverability(Enum):
 
 
 class PluginShareListParams(BaseModel):
-    pass
     model_config = ConfigDict(
         populate_by_name=True,
     )
@@ -3167,9 +3082,6 @@ class RemotePluginSource(BaseModel):
 class PluginSource(
     RootModel[LocalPluginSource | GitPluginSource | NpmPluginSource | RemotePluginSource]
 ):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: LocalPluginSource | GitPluginSource | NpmPluginSource | RemotePluginSource
 
 
@@ -3181,7 +3093,6 @@ class PluginUninstallParams(BaseModel):
 
 
 class PluginUninstallResponse(BaseModel):
-    pass
     model_config = ConfigDict(
         populate_by_name=True,
     )
@@ -3231,7 +3142,6 @@ class ProjectDeleteParams(BaseModel):
 
 
 class ProjectDeleteResponse(BaseModel):
-    pass
     model_config = ConfigDict(
         populate_by_name=True,
     )
@@ -3246,7 +3156,6 @@ class ProjectMoveParams(BaseModel):
 
 
 class ProjectMoveResponse(BaseModel):
-    pass
     model_config = ConfigDict(
         populate_by_name=True,
     )
@@ -3319,9 +3228,6 @@ class RateLimitWindow(BaseModel):
 
 
 class ReasoningEffort(RootModel[str]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: Annotated[
         str,
         Field(
@@ -3355,9 +3261,6 @@ class TextReasoningItemContent(BaseModel):
 
 
 class ReasoningItemContent(RootModel[ReasoningTextReasoningItemContent | TextReasoningItemContent]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: ReasoningTextReasoningItemContent | TextReasoningItemContent
 
 
@@ -3372,9 +3275,6 @@ class SummaryTextReasoningItemReasoningSummary(BaseModel):
 
 
 class ReasoningItemReasoningSummary(RootModel[SummaryTextReasoningItemReasoningSummary]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: SummaryTextReasoningItemReasoningSummary
 
 
@@ -3385,9 +3285,6 @@ class ReasoningSummaryValue(Enum):
 
 
 class ReasoningSummary(RootModel[ReasoningSummaryValue | Literal["none"]]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: Annotated[
         ReasoningSummaryValue | Literal["none"],
         Field(
@@ -3479,9 +3376,6 @@ class RemoteControlStatusChangedNotification(BaseModel):
 
 
 class RequestId1(RootModel[int]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: Annotated[
         int,
         Field(
@@ -3493,9 +3387,6 @@ class RequestId1(RootModel[int]):
 
 
 class RequestId(RootModel[str | RequestId1]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: Annotated[
         str | RequestId1,
         Field(
@@ -3505,9 +3396,6 @@ class RequestId(RootModel[str | RequestId1]):
 
 
 class ResidencyRequirement(RootModel[Literal["us"]]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: Literal["us"]
 
 
@@ -3518,7 +3406,7 @@ class Resource(BaseModel):
     field_meta: Annotated[Any | None, Field(alias="_meta")] = None
     annotations: Any | None = None
     description: str | None = None
-    icons: list | None = None
+    icons: list[Any] | None = None
     mime_type: Annotated[str | None, Field(alias="mimeType")] = None
     name: str
     size: int | None = None
@@ -3547,9 +3435,6 @@ class ResourceContent2(BaseModel):
 
 
 class ResourceContent(RootModel[ResourceContent1 | ResourceContent2]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: Annotated[
         ResourceContent1 | ResourceContent2,
         Field(description="Contents returned when reading a resource from an MCP server."),
@@ -3657,7 +3542,7 @@ class ToolSearchOutputResponseItem(BaseModel):
     internal_chat_message_metadata_passthrough: InternalChatMessageMetadataPassthrough | None = None
     omitted_result_count: Annotated[int | None, Field(ge=0)] = None
     status: str
-    tools: list
+    tools: list[Any]
     type: Annotated[Literal["tool_search_output"], Field(title="ToolSearchOutputResponseItemType")]
 
 
@@ -3766,9 +3651,6 @@ class ResponsesApiWebSearchAction(
         | OtherResponsesApiWebSearchAction
     ]
 ):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: (
         SearchResponsesApiWebSearchAction
         | OpenPageResponsesApiWebSearchAction
@@ -3814,7 +3696,9 @@ class WorkspaceWriteSandboxPolicy(BaseModel):
     exclude_tmpdir_env_var: Annotated[bool | None, Field(alias="excludeTmpdirEnvVar")] = False
     network_access: Annotated[bool | None, Field(alias="networkAccess")] = False
     type: Annotated[Literal["workspaceWrite"], Field(title="WorkspaceWriteSandboxPolicyType")]
-    writable_roots: Annotated[list[AbsolutePathBuf] | None, Field(alias="writableRoots")] = []
+    writable_roots: Annotated[
+        list[AbsolutePathBuf] | None, Field(alias="writableRoots", validate_default=True)
+    ] = []
 
 
 class SandboxPolicy(
@@ -3825,9 +3709,6 @@ class SandboxPolicy(
         | WorkspaceWriteSandboxPolicy
     ]
 ):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: (
         DangerFullAccessSandboxPolicy
         | ReadOnlySandboxPolicy
@@ -4144,7 +4025,6 @@ class SkillToolDependency(BaseModel):
 
 
 class SkillsChangedNotification(BaseModel):
-    pass
     model_config = ConfigDict(
         populate_by_name=True,
     )
@@ -4180,7 +4060,6 @@ class SkillsExtraRootsSetParams(BaseModel):
 
 
 class SkillsExtraRootsSetResponse(BaseModel):
-    pass
     model_config = ConfigDict(
         populate_by_name=True,
     )
@@ -4238,45 +4117,11 @@ class OtherSubAgentSource(BaseModel):
     other: str
 
 
-class SubagentDefaults(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    model: Annotated[
-        str,
-        Field(
-            description="Preferred model before provider-catalog fallback or a per-spawn override."
-        ),
-    ]
-    reasoning_effort: Annotated[
-        ReasoningEffort,
-        Field(
-            alias="reasoningEffort",
-            description="Preferred effort before model-capability fallback or a per-spawn override.",
-        ),
-    ]
-
-
 class SubagentMigration(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
     name: str
-
-
-class SubagentModelSettings(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    model: str
-    reasoning_effort: Annotated[ReasoningEffort, Field(alias="reasoningEffort")]
-    service_tier: Annotated[
-        str | None,
-        Field(
-            alias="serviceTier",
-            description="Omit to follow the root's live tier; `default` pins Standard independently.",
-        ),
-    ] = None
 
 
 class SurfacedToolResult(BaseModel):
@@ -4350,7 +4195,6 @@ class ThreadArchiveParams(BaseModel):
 
 
 class ThreadArchiveResponse(BaseModel):
-    pass
     model_config = ConfigDict(
         populate_by_name=True,
     )
@@ -4393,7 +4237,6 @@ class ThreadBackgroundTerminalsCleanParams(BaseModel):
 
 
 class ThreadBackgroundTerminalsCleanResponse(BaseModel):
-    pass
     model_config = ConfigDict(
         populate_by_name=True,
     )
@@ -4454,7 +4297,6 @@ class ThreadCompactStartParams(BaseModel):
 
 
 class ThreadCompactStartResponse(BaseModel):
-    pass
     model_config = ConfigDict(
         populate_by_name=True,
     )
@@ -4500,7 +4342,6 @@ class ThreadDeleteParams(BaseModel):
 
 
 class ThreadDeleteResponse(BaseModel):
-    pass
     model_config = ConfigDict(
         populate_by_name=True,
     )
@@ -4522,7 +4363,6 @@ class ThreadErrorReason(Enum):
 
 
 class ThreadExtra(BaseModel):
-    pass
     model_config = ConfigDict(
         populate_by_name=True,
     )
@@ -4599,9 +4439,6 @@ class ThreadHistoryMode(Enum):
 
 
 class ThreadId(RootModel[str]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: str
 
 
@@ -4648,7 +4485,6 @@ class ThreadIncrementElicitationResponse(BaseModel):
 
 
 class ThreadInjectItemsResponse(BaseModel):
-    pass
     model_config = ConfigDict(
         populate_by_name=True,
     )
@@ -4857,9 +4693,6 @@ class ThreadItemsListParams(BaseModel):
 
 
 class ThreadListCwdFilter(RootModel[str | list[str]]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: str | list[str]
 
 
@@ -5009,7 +4842,6 @@ class ThreadQueueReorderParams(BaseModel):
 
 
 class ThreadQueueReorderResponse(BaseModel):
-    pass
     model_config = ConfigDict(
         populate_by_name=True,
     )
@@ -5119,7 +4951,6 @@ class ThreadSetNameParams(BaseModel):
 
 
 class ThreadSetNameResponse(BaseModel):
-    pass
     model_config = ConfigDict(
         populate_by_name=True,
     )
@@ -5139,7 +4970,6 @@ class ThreadShellCommandParams(BaseModel):
 
 
 class ThreadShellCommandResponse(BaseModel):
-    pass
     model_config = ConfigDict(
         populate_by_name=True,
     )
@@ -5234,9 +5064,6 @@ class ThreadStatus(
         NotLoadedThreadStatus | IdleThreadStatus | SystemErrorThreadStatus | ActiveThreadStatus
     ]
 ):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: NotLoadedThreadStatus | IdleThreadStatus | SystemErrorThreadStatus | ActiveThreadStatus
 
 
@@ -5310,7 +5137,7 @@ class Tool(BaseModel):
     field_meta: Annotated[Any | None, Field(alias="_meta")] = None
     annotations: Any | None = None
     description: str | None = None
-    icons: list | None = None
+    icons: list[Any] | None = None
     input_schema: Annotated[Any, Field(alias="inputSchema")]
     name: str
     output_schema: Annotated[Any | None, Field(alias="outputSchema")] = None
@@ -5379,9 +5206,6 @@ class TurnEnvironmentParams(BaseModel):
 
 
 class TurnExecutionStopCause(RootModel[Literal["subagent_context_budget"]]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: Literal["subagent_context_budget"]
 
 
@@ -5404,7 +5228,6 @@ class TurnInterruptParams(BaseModel):
 
 
 class TurnInterruptResponse(BaseModel):
-    pass
     model_config = ConfigDict(
         populate_by_name=True,
     )
@@ -5500,13 +5323,23 @@ class TurnTimingActivityInterval(BaseModel):
     tool_active: Annotated[bool, Field(alias="toolActive")]
 
 
+ExclusiveNsAdditionalProperty = TypeAliasType(
+    "ExclusiveNsAdditionalProperty", Annotated[int, Field(ge=0)]
+)
+
+
+UnionsNsAdditionalProperty = TypeAliasType(
+    "UnionsNsAdditionalProperty", Annotated[int, Field(ge=0)]
+)
+
+
 class TurnTimingActivitySummary(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
     end_ns: Annotated[int, Field(alias="endNs", ge=0)]
     exclusive_ns: Annotated[
-        dict[str, int],
+        dict[str, Annotated[int, Field(ge=0)]],
         Field(
             alias="exclusiveNs",
             description="Canonical exclusive phase names to durations; sums to end minus start.",
@@ -5514,7 +5347,7 @@ class TurnTimingActivitySummary(BaseModel):
     ]
     start_ns: Annotated[int, Field(alias="startNs", ge=0)]
     unions_ns: Annotated[
-        dict[str, int],
+        dict[str, Annotated[int, Field(ge=0)]],
         Field(
             alias="unionsNs",
             description="Union durations named after interval flags, plus modelProcessOverlap and modelToolOverlap. Missing keys are measured zero, not unknown. Values overlap and must not be added to the exclusive partition.",
@@ -6011,6 +5844,11 @@ class TurnTimingMilestones(BaseModel):
     ] = None
 
 
+SetupPhaseNsAdditionalProperty = TypeAliasType(
+    "SetupPhaseNsAdditionalProperty", Annotated[int, Field(ge=0)]
+)
+
+
 class TurnTimingPerformanceCaptureSchema(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -6148,9 +5986,6 @@ class TurnTimingTerminalization(BaseModel):
 
 
 class TurnTimingTokenCategoryBasis(RootModel[Literal["full_logical_prompt"]]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: Annotated[
         Literal["full_logical_prompt"],
         Field(
@@ -6221,7 +6056,8 @@ class TextUserInput(BaseModel):
     text_elements: Annotated[
         list[TextElement] | None,
         Field(
-            description="UI-defined spans within `text` used to render or persist special elements."
+            description="UI-defined spans within `text` used to render or persist special elements.",
+            validate_default=True,
         ),
     ] = []
     type: Annotated[Literal["text"], Field(title="TextUserInputType")]
@@ -6282,9 +6118,6 @@ class UserInput(
         | MentionUserInput
     ]
 ):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: (
         TextUserInput
         | ImageUserInput
@@ -6356,9 +6189,6 @@ class WebSearchAction(
         | OtherWebSearchAction
     ]
 ):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: (
         SearchWebSearchAction
         | OpenPageWebSearchAction
@@ -6503,9 +6333,6 @@ class AmazonBedrockAccount(_WireDefaultModel):
 
 
 class Account(RootModel[ApiKeyAccount | ChatgptAccount | AmazonBedrockAccount]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: ApiKeyAccount | ChatgptAccount | AmazonBedrockAccount
 
 
@@ -7547,9 +7374,6 @@ class CodexErrorInfo(
         | dict[str, Any]
     ]
 ):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: Annotated[
         CodexErrorInfoValue
         | HttpConnectionFailedCodexErrorInfo
@@ -7624,9 +7448,6 @@ class CommandAction(
         ReadCommandAction | ListFilesCommandAction | SearchCommandAction | UnknownCommandAction
     ]
 ):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: ReadCommandAction | ListFilesCommandAction | SearchCommandAction | UnknownCommandAction
 
 
@@ -7908,9 +7729,6 @@ class ContentItem(
         InputTextContentItem | InputImageContentItem | OutputTextContentItem | RefusalContentItem
     ]
 ):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: InputTextContentItem | InputImageContentItem | OutputTextContentItem | RefusalContentItem
 
 
@@ -8048,9 +7866,6 @@ class FileSystemPathForAbsolutePathBuf(
         | SpecialFileSystemPathForAbsolutePathBuf
     ]
 ):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: (
         PathFileSystemPathForAbsolutePathBuf
         | GlobPatternFileSystemPathForAbsolutePathBuf
@@ -8105,9 +7920,6 @@ class FunctionCallOutputContentItem(
         | EncryptedContentFunctionCallOutputContentItem
     ]
 ):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: Annotated[
         InputTextFunctionCallOutputContentItem
         | InputImageFunctionCallOutputContentItem
@@ -8364,9 +8176,6 @@ class LoginAccountParams(
         | ChatgptAuthTokensLoginAccountParams
     ]
 ):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: Annotated[
         ApiKeyLoginAccountParams
         | ChatgptLoginAccountParams
@@ -8394,9 +8203,6 @@ class ManagedFileSystemPermissionsForAbsolutePathBuf(
         | UnrestrictedManagedFileSystemPermissionsForAbsolutePathBuf
     ]
 ):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: Annotated[
         RestrictedManagedFileSystemPermissionsForAbsolutePathBuf
         | UnrestrictedManagedFileSystemPermissionsForAbsolutePathBuf,
@@ -8466,13 +8272,15 @@ class MigrationDetails(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
-    commands: list[CommandMigration] | None = []
-    hooks: list[HookMigration] | None = []
-    mcp_servers: Annotated[list[McpServerMigration] | None, Field(alias="mcpServers")] = []
-    plugins: list[PluginsMigration] | None = []
-    sessions: list[SessionMigration] | None = []
-    skills: list[SkillMigration] | None = []
-    subagents: list[SubagentMigration] | None = []
+    commands: Annotated[list[CommandMigration] | None, Field(validate_default=True)] = []
+    hooks: Annotated[list[HookMigration] | None, Field(validate_default=True)] = []
+    mcp_servers: Annotated[
+        list[McpServerMigration] | None, Field(alias="mcpServers", validate_default=True)
+    ] = []
+    plugins: Annotated[list[PluginsMigration] | None, Field(validate_default=True)] = []
+    sessions: Annotated[list[SessionMigration] | None, Field(validate_default=True)] = []
+    skills: Annotated[list[SkillMigration] | None, Field(validate_default=True)] = []
+    subagents: Annotated[list[SubagentMigration] | None, Field(validate_default=True)] = []
 
 
 class Model(_WireDefaultModel):
@@ -8502,7 +8310,9 @@ class Model(_WireDefaultModel):
     ]
     is_default: Annotated[bool, Field(alias="isDefault")]
     model: str
-    service_tiers: Annotated[list[ModelServiceTier] | None, Field(alias="serviceTiers")] = []
+    service_tiers: Annotated[
+        list[ModelServiceTier] | None, Field(alias="serviceTiers", validate_default=True)
+    ] = []
     supported_reasoning_efforts: Annotated[
         list[ReasoningEffortOption], Field(alias="supportedReasoningEfforts")
     ]
@@ -8523,27 +8333,6 @@ class ModelListResponse(BaseModel):
             description="Opaque cursor to pass to the next call to continue after the last item. If None, there are no more items to return.",
         ),
     ] = None
-    subagent_defaults: Annotated[
-        SubagentDefaults | None,
-        Field(
-            alias="subagentDefaults",
-            description="Generic worker preferences, independent of the parent model/effort. Older servers omit this metadata; it is not the settings of every child.",
-        ),
-    ] = None
-    subagent_service_tier_supported: Annotated[
-        bool | None,
-        Field(
-            alias="subagentServiceTierSupported",
-            description="Whether subagentSettings.serviceTier is independently persisted and applied.",
-        ),
-    ] = False
-    subagent_settings_supported: Annotated[
-        bool | None,
-        Field(
-            alias="subagentSettingsSupported",
-            description="Whether thread/settings/update accepts and persists subagentSettings.",
-        ),
-    ] = False
 
 
 class NetworkRequirements(BaseModel):
@@ -8660,9 +8449,6 @@ class PermissionProfileForAbsolutePathBuf(
         | ExternalPermissionProfileForAbsolutePathBuf
     ]
 ):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: Annotated[
         ManagedPermissionProfileForAbsolutePathBuf
         | DisabledPermissionProfileForAbsolutePathBuf
@@ -9305,9 +9091,6 @@ class ThreadSpawnSubAgentSource(BaseModel):
 class SubAgentSource(
     RootModel[SubAgentSourceValue | ThreadSpawnSubAgentSource | OtherSubAgentSource]
 ):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: SubAgentSourceValue | ThreadSpawnSubAgentSource | OtherSubAgentSource
 
 
@@ -9838,9 +9621,9 @@ class ThreadSettings(_WireDefaultModel):
     approvals_reviewer: Annotated[
         ApprovalsReviewer | None,
         Field(
-            validate_default=True,
             alias="approvalsReviewer",
             description="Reviewer currently used for approval requests on this thread.",
+            validate_default=True,
         ),
     ] = "user"
     collaboration_mode: Annotated[CollaborationMode, Field(alias="collaborationMode")]
@@ -9857,13 +9640,6 @@ class ThreadSettings(_WireDefaultModel):
     personality: Personality | None = None
     sandbox_policy: Annotated[SandboxPolicy, Field(alias="sandboxPolicy")]
     service_tier: Annotated[str | None, Field(alias="serviceTier")] = None
-    subagent_settings: Annotated[
-        SubagentModelSettings | None,
-        Field(
-            alias="subagentSettings",
-            description="Omitted on older servers; no selection means the SOL/high built-in default.",
-        ),
-    ] = None
     summary: ReasoningSummary | None = None
 
 
@@ -10279,7 +10055,7 @@ class TurnTimingCounters(_WireDefaultModel):
     )
     approval_wait_count: Annotated[int, Field(alias="approvalWaitCount", ge=0)]
     attempts_by_kind: Annotated[
-        TurnTimingAttemptKindCounts | None, Field(validate_default=True, alias="attemptsByKind")
+        TurnTimingAttemptKindCounts | None, Field(alias="attemptsByKind", validate_default=True)
     ] = {"fallback": 0, "primary": 0, "retry": 0}
     attributable_recovery_generation_count: Annotated[
         int | None,
@@ -10320,10 +10096,12 @@ class TurnTimingCounters(_WireDefaultModel):
     failure_diagnosis_count: Annotated[int | None, Field(alias="failureDiagnosisCount", ge=0)] = 0
     failure_signature_count: Annotated[int | None, Field(alias="failureSignatureCount", ge=0)] = 0
     generations_by_disposition: Annotated[
-        TurnTimingGenerationDispositionCounts | None, Field(validate_default=True, alias="generationsByDisposition")
+        TurnTimingGenerationDispositionCounts | None,
+        Field(alias="generationsByDisposition", validate_default=True),
     ] = {"decisionBearing": 0, "deterministic": 0, "unknown": 0}
     generations_by_purpose: Annotated[
-        TurnTimingGenerationPurposeCounts | None, Field(validate_default=True, alias="generationsByPurpose")
+        TurnTimingGenerationPurposeCounts | None,
+        Field(alias="generationsByPurpose", validate_default=True),
     ] = {
         "artifactContinuation": 0,
         "compactionRecovery": 0,
@@ -10337,7 +10115,8 @@ class TurnTimingCounters(_WireDefaultModel):
         "wait": 0,
     }
     generations_by_reason: Annotated[
-        TurnTimingGenerationReasonCounts | None, Field(validate_default=True, alias="generationsByReason")
+        TurnTimingGenerationReasonCounts | None,
+        Field(alias="generationsByReason", validate_default=True),
     ] = {"compaction": 0, "initial": 0, "other": 0, "subagent": 0, "toolContinuation": 0}
     internally_drained_wait_count: Annotated[
         int | None, Field(alias="internallyDrainedWaitCount", ge=0)
@@ -10597,7 +10376,7 @@ class TurnTimingRequestTokenCategories(_WireDefaultModel):
         populate_by_name=True,
     )
     accounting_basis: Annotated[
-        TurnTimingTokenCategoryBasis | None, Field(validate_default=True, alias="accountingBasis")
+        TurnTimingTokenCategoryBasis | None, Field(alias="accountingBasis", validate_default=True)
     ] = "full_logical_prompt"
     base_instructions: Annotated[int | None, Field(alias="baseInstructions", ge=0)] = 0
     conversation_history: Annotated[int | None, Field(alias="conversationHistory", ge=0)] = 0
@@ -10827,6 +10606,7 @@ class TurnTimingToolCall(_WireDefaultModel):
         Field(
             alias="lifecycleEvents",
             description="Exact event-site lifecycle records. Older timestamp fields remain as compatibility projections of these boundaries.",
+            validate_default=True,
         ),
     ] = []
     model_resumed_at_ms: Annotated[
@@ -10911,7 +10691,9 @@ class TurnTimingToolCall(_WireDefaultModel):
     ] = None
     sampling_generation_id: Annotated[str | None, Field(alias="samplingGenerationId")] = ""
     source: Annotated[TurnTimingToolCallSource | None, Field(validate_default=True)] = "direct"
-    timer_waits: Annotated[list[ToolLifecycleTimerWait] | None, Field(alias="timerWaits")] = []
+    timer_waits: Annotated[
+        list[ToolLifecycleTimerWait] | None, Field(alias="timerWaits", validate_default=True)
+    ] = []
     tool_name: Annotated[str, Field(alias="toolName")]
     total_duration_ms: Annotated[int | None, Field(alias="totalDurationMs", ge=0)] = None
     workspace_evidence_after_ms: Annotated[
@@ -11469,9 +11251,6 @@ class FileChangePatchUpdatedNotification(BaseModel):
 
 
 class FunctionCallOutputBody(RootModel[str | list[FunctionCallOutputContentItem]]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: str | list[FunctionCallOutputContentItem]
 
 
@@ -11670,9 +11449,6 @@ class ResponseItem(
         | OtherResponseItem
     ]
 ):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: (
         MessageResponseItem
         | AgentMessageResponseItem
@@ -11804,9 +11580,6 @@ class SubAgentSessionSource(BaseModel):
 
 
 class SessionSource(RootModel[SessionSourceValue | CustomSessionSource | SubAgentSessionSource]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: SessionSourceValue | CustomSessionSource | SubAgentSessionSource
 
 
@@ -11880,9 +11653,6 @@ class ThreadItem(
         | ContextCompactionThreadItem
     ]
 ):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: Annotated[
         UserMessageThreadItem
         | HookPromptThreadItem
@@ -12053,9 +11823,6 @@ class TurnTimingMeasurementEvidenceSchema(
         | TurnTimingLegacyProcessWaitEvidenceSchema
     ]
 ):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: (
         TurnTimingMeasurementEvidenceV1Schema
         | TurnTimingLegacyArchiveEvidenceSchema
@@ -12239,7 +12006,7 @@ class TurnTimingModelRequest(_WireDefaultModel):
         ),
     ] = None
     setup_phase_ns: Annotated[
-        dict[str, int] | None,
+        dict[str, Annotated[int, Field(ge=0)]] | None,
         Field(
             alias="setupPhaseNs",
             description="Named setup-phase union durations in nanoseconds, frozen at dispatch. Measured from request preparation (or attempt start for retries), not cumulative across the turn. Phases can overlap and must not be summed. Empty for older records or attempts that never dispatched.",
@@ -12394,9 +12161,6 @@ class ExternalAgentConfigImportParams(BaseModel):
 
 
 class InjectedResponseItem(RootModel[ResponseItem | InjectedAdditionalTools]):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: ResponseItem | InjectedAdditionalTools
 
 
@@ -12634,9 +12398,9 @@ class TurnTiming(_WireDefaultModel):
     observational_nonprogress_latency: Annotated[
         TurnTimingDiagnosticLatencyAggregate | None,
         Field(
-            validate_default=True,
             alias="observationalNonprogressLatency",
             description="Latency observed on the same no-recorded-progress, unchanged-state generations as `observational_nonprogress_tokens`. Model-stream wait remains a model-side wall-clock measurement; `decision_latency_ns` narrows that to dispatch-to-first-actionable-output where observable.",
+            validate_default=True,
         ),
     ] = {
         "decisionLatencyNs": 0,
@@ -12650,9 +12414,9 @@ class TurnTiming(_WireDefaultModel):
     observational_nonprogress_tokens: Annotated[
         TurnTimingDiagnosticTokenAggregate | None,
         Field(
-            validate_default=True,
             alias="observationalNonprogressTokens",
             description="Provider usage observed on generations with no recorded progress kinds and unchanged relevant state. A changed next action alone is not progress under this predicate; useful inference or diagnosis may still occur. Final-answer publication is excluded. This observational diagnostic is neither measured avoidable savings nor authority to stop a turn.",
+            validate_default=True,
         ),
     ] = {
         "cachedInputTokens": 0,
@@ -12722,9 +12486,9 @@ class TurnTiming(_WireDefaultModel):
     tool_closure: Annotated[
         TurnTimingToolClosure | None,
         Field(
-            validate_default=True,
             alias="toolClosure",
             description="Exact accepted-call closure ledger. A terminal event is publishable only when every accepted direct and nested execution has timing, a terminal outcome, and exactly one persisted projection.",
+            validate_default=True,
         ),
     ] = {
         "acceptedCount": 0,
@@ -12885,9 +12649,6 @@ class ClientRequest(
         | FuzzyFileSearchSessionStopRequest
     ]
 ):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: Annotated[
         InitializeRequest
         | ThreadStartRequest
@@ -13014,7 +12775,8 @@ class PluginInstalledResponse(BaseModel):
         populate_by_name=True,
     )
     marketplace_load_errors: Annotated[
-        list[MarketplaceLoadErrorInfo] | None, Field(alias="marketplaceLoadErrors")
+        list[MarketplaceLoadErrorInfo] | None,
+        Field(alias="marketplaceLoadErrors", validate_default=True),
     ] = []
     marketplaces: list[PluginMarketplaceEntry]
 
@@ -13025,7 +12787,8 @@ class PluginListResponse(BaseModel):
     )
     featured_plugin_ids: Annotated[list[str] | None, Field(alias="featuredPluginIds")] = []
     marketplace_load_errors: Annotated[
-        list[MarketplaceLoadErrorInfo] | None, Field(alias="marketplaceLoadErrors")
+        list[MarketplaceLoadErrorInfo] | None,
+        Field(alias="marketplaceLoadErrors", validate_default=True),
     ] = []
     marketplaces: list[PluginMarketplaceEntry]
 
@@ -13271,9 +13034,9 @@ class ThreadForkResponse(_WireDefaultModel):
     approvals_reviewer: Annotated[
         ApprovalsReviewer | None,
         Field(
-            validate_default=True,
             alias="approvalsReviewer",
             description="Reviewer currently used for approval requests on this thread.",
+            validate_default=True,
         ),
     ] = "user"
     cwd: AbsolutePathBuf
@@ -13282,6 +13045,7 @@ class ThreadForkResponse(_WireDefaultModel):
         Field(
             alias="instructionSources",
             description="Environment-native paths to instruction source files currently loaded for this thread.",
+            validate_default=True,
         ),
     ] = []
     model: str
@@ -13347,9 +13111,9 @@ class ThreadResumeResponse(_WireDefaultModel):
     approvals_reviewer: Annotated[
         ApprovalsReviewer | None,
         Field(
-            validate_default=True,
             alias="approvalsReviewer",
             description="Reviewer currently used for approval requests on this thread.",
+            validate_default=True,
         ),
     ] = "user"
     cwd: AbsolutePathBuf
@@ -13365,6 +13129,7 @@ class ThreadResumeResponse(_WireDefaultModel):
         Field(
             alias="instructionSources",
             description="Environment-native paths to instruction source files currently loaded for this thread.",
+            validate_default=True,
         ),
     ] = []
     model: str
@@ -13377,9 +13142,6 @@ class ThreadResumeResponse(_WireDefaultModel):
         ),
     ]
     service_tier: Annotated[str | None, Field(alias="serviceTier")] = None
-    subagent_settings: Annotated[SubagentModelSettings | None, Field(alias="subagentSettings")] = (
-        None
-    )
     thread: Thread
 
 
@@ -13416,9 +13178,9 @@ class ThreadStartResponse(_WireDefaultModel):
     approvals_reviewer: Annotated[
         ApprovalsReviewer | None,
         Field(
-            validate_default=True,
             alias="approvalsReviewer",
             description="Reviewer currently used for approval requests on this thread.",
+            validate_default=True,
         ),
     ] = "user"
     cwd: AbsolutePathBuf
@@ -13427,6 +13189,7 @@ class ThreadStartResponse(_WireDefaultModel):
         Field(
             alias="instructionSources",
             description="Environment-native paths to instruction source files currently loaded for this thread.",
+            validate_default=True,
         ),
     ] = []
     model: str
@@ -13439,9 +13202,6 @@ class ThreadStartResponse(_WireDefaultModel):
         ),
     ]
     service_tier: Annotated[str | None, Field(alias="serviceTier")] = None
-    subagent_settings: Annotated[SubagentModelSettings | None, Field(alias="subagentSettings")] = (
-        None
-    )
     thread: Thread
 
 
@@ -13549,9 +13309,6 @@ class ServerNotification(
         | AccountLoginCompletedServerNotification
     ]
 ):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
     root: Annotated[
         ErrorServerNotification
         | ThreadStartedServerNotification

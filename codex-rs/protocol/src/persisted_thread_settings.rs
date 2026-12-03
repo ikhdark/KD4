@@ -30,7 +30,6 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 /// supply reasoning effort at all.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PersistedThreadSettings {
-    pub subagent_settings: Option<crate::openai_models::SubagentModelSettings>,
     pub model: Option<String>,
     pub model_provider_id: Option<String>,
     pub service_tier: Option<Option<String>>,
@@ -53,9 +52,6 @@ impl PersistedThreadSettings {
     /// Remove reconstructed values for fields supplied explicitly by a caller.
     /// The caller's already-loaded config therefore has final precedence.
     pub fn remove_explicit_overrides(&mut self, mask: &PersistedThreadSettingsOverrideMask) {
-        if mask.subagent_settings {
-            self.subagent_settings = None;
-        }
         if mask.model {
             self.model = None;
         }
@@ -110,7 +106,6 @@ impl PersistedThreadSettings {
 /// Persistent settings supplied explicitly by a resume/fork request or startup CLI.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PersistedThreadSettingsOverrideMask {
-    pub subagent_settings: bool,
     pub model: bool,
     pub model_provider_id: bool,
     pub service_tier: bool,
@@ -251,9 +246,6 @@ impl PersistedThreadSettingsReducer {
     }
 
     fn apply_snapshot(&mut self, snapshot: &ThreadSettingsSnapshot) {
-        if let Some(settings) = snapshot.subagent_settings.as_ref() {
-            self.settings.subagent_settings = Some(settings.clone());
-        }
         self.settings.model = Some(snapshot.model.clone());
         self.settings.model_provider_id = Some(snapshot.model_provider_id.clone());
         if let Some(service_tier) = snapshot.service_tier.as_ref() {

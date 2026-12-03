@@ -144,45 +144,69 @@ function Find-VSInstallation([string] $VsWhere, [string[]] $Filters, [string[]] 
   $paths | Where-Object { $_ }
 }
 
-function Select-VSInstallation([string] $VsWhere, [string[]] $Components, [string] $HostComponent, [switch] $AfterInstall) {
+function Find-VSInstallationWithSdk([string] $VsWhere, [string[]] $Filters, [string[]] $Components, [string[]] $SdkComponents) {
+  foreach ($sdk in $SdkComponents) {
+    $instPath = Find-VSInstallation $VsWhere $Filters ($Components + $sdk)
+    if ($instPath) { return @{ Path = $instPath; Sdk = $sdk } }
+  }
+}
+
+function Select-VSInstallation([string] $VsWhere, [string[]] $Components, [string[]] $SdkComponents, [string] $HostComponent, [switch] $AfterInstall) {
   $anyVersion = @('-latest', '-products', '*')
   $vs2022 = $anyVersion + @('-version', '[17.0,18.0)')
-  $instPath = Find-VSInstallation $VsWhere $vs2022 $Components
-  if ($instPath) { return @{ Path = $instPath; HasComponents = $true } }
-
   # Prefer a complete instance over making changes to a partial one.
-  $instPath = Find-VSInstallation $VsWhere $anyVersion $Components
-  if ($instPath) { return @{ Path = $instPath; HasComponents = $true } }
+  foreach ($filters in @($vs2022, $anyVersion)) {
+    $instance = Find-VSInstallationWithSdk $VsWhere $filters $Components $SdkComponents
+    if ($instance) {
+      $instance.HasComponents = $true
+      return $instance
+    }
+  }
 
   # Preserve the preference for repairing an existing 2022 installation.
+  $instance = Find-VSInstallationWithSdk $VsWhere $vs2022 @($HostComponent) $SdkComponents
+  if ($instance) {
+    $instance.HasComponents = $false
+    return $instance
+  }
   $instPath = Find-VSInstallation $VsWhere $vs2022 @($HostComponent)
   if (-not $instPath) {
     $instPath = Find-VSInstallation $VsWhere @('-latest', '-all', '-products', 'Microsoft.VisualStudio.Product.BuildTools', '-version', '[17.0,18.0)')
   }
-  if ($instPath) { return @{ Path = $instPath; HasComponents = $false } }
+  if ($instPath) { return @{ Path = $instPath; Sdk = $SdkComponents[0]; HasComponents = $false } }
+
+  # Reuse a newer installation with native tools and a compatible SDK when
+  # only additional target compilers are missing. Do not install another IDE.
+  $instance = Find-VSInstallationWithSdk $VsWhere $anyVersion @($HostComponent) $SdkComponents
+  if ($instance) {
+    $instance.HasComponents = $false
+    return $instance
+  }
   if ($AfterInstall) {
     $instPath = Find-VSInstallation $VsWhere $anyVersion @($HostComponent)
-    if ($instPath) { return @{ Path = $instPath; HasComponents = $false } }
+    if ($instPath) { return @{ Path = $instPath; Sdk = $SdkComponents[0]; HasComponents = $false } }
   }
 }
 
-function Ensure-VSComponents([string[]] $Components, [string] $HostComponent) {
+function Ensure-VSComponents([string[]] $Components, [string[]] $SdkComponents, [string] $HostComponent) {
   $installerRoot = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio\Installer'
   $vswhere = Join-Path $installerRoot 'vswhere.exe'
-  $instance = Select-VSInstallation $vswhere $Components $HostComponent
+  $instance = Select-VSInstallation $vswhere $Components $SdkComponents $HostComponent
   if (-not $instance) {
+    $installComponents = $Components + $SdkComponents[0]
     $vsOverride = @('--quiet', '--wait', '--norestart', '--nocache', '--add', 'Microsoft.VisualStudio.Workload.VCTools')
-    foreach ($component in $Components) { $vsOverride += @('--add', $component) }
-    Write-Host "-- Installing Visual Studio Build Tools: $($Components -join ', ')" -ForegroundColor DarkCyan
+    foreach ($component in $installComponents) { $vsOverride += @('--add', $component) }
+    Write-Host "-- Installing Visual Studio Build Tools: $($installComponents -join ', ')" -ForegroundColor DarkCyan
     Install-WingetPackage 'Microsoft.VisualStudio.2022.BuildTools' -PackageArgs @('--override', ($vsOverride -join ' '))
     if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
       throw "Visual Studio discovery tool is missing after Build Tools setup: $vswhere"
     }
-    $instance = Select-VSInstallation $vswhere $Components $HostComponent -AfterInstall
+    $instance = Select-VSInstallation $vswhere $Components $SdkComponents $HostComponent -AfterInstall
   }
   if (-not $instance) { throw 'No Visual Studio instance was found for MSVC setup.' }
 
   $instPath = $instance.Path
+  $Components += $instance.Sdk
   $vsDevCmd = Join-Path $instPath 'Common7\Tools\VsDevCmd.bat'
   if (-not $instance.HasComponents -or -not (Test-Path -LiteralPath $vsDevCmd -PathType Leaf)) {
     # Use the documented automation entry point rather than the UI launcher.
@@ -293,12 +317,15 @@ $arch = if ($env:PROCESSOR_ARCHITEW6432 -eq 'ARM64' -or $env:PROCESSOR_ARCHITECT
 $x64Component = 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64'
 $arm64Component = 'Microsoft.VisualStudio.Component.VC.Tools.ARM64'
 $hostComponent = if ($arch -eq 'arm64') { $arm64Component } else { $x64Component }
-$components = @($hostComponent, 'Microsoft.VisualStudio.Component.Windows11SDK.22000')
+# Keep 22000 for a fresh VS 2022 install; also accept a registered 26100 SDK.
+# Keep the KD Package Updates prerequisite inventory aligned with these IDs.
+$sdkComponents = @('Microsoft.VisualStudio.Component.Windows11SDK.22000', 'Microsoft.VisualStudio.Component.Windows11SDK.26100')
+$components = @($hostComponent)
 if (-not $HostOnly) {
   $components += if ($arch -eq 'arm64') { $x64Component } else { $arm64Component }
   $components += 'Microsoft.VisualStudio.Component.VC.Tools.ARM64EC'
 }
-$vsInstallation = Ensure-VSComponents $components $hostComponent
+$vsInstallation = Ensure-VSComponents $components $sdkComponents $hostComponent
 
 Add-CargoBinToPath
 if (-not (Resolve-SetupApplication 'rustup.exe') -or -not (Resolve-SetupApplication 'cargo.exe')) {

@@ -2342,6 +2342,30 @@
             },
             "method": {
               "enum": [
+                "thread/commandOutput/read"
+              ],
+              "title": "Thread/commandOutput/readRequestMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/ThreadCommandOutputReadParams"
+            }
+          },
+          "required": [
+            "id",
+            "method",
+            "params"
+          ],
+          "title": "Thread/commandOutput/readRequest",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "$ref": "#/definitions/RequestId"
+            },
+            "method": {
+              "enum": [
                 "thread/turns/list"
               ],
               "title": "Thread/turns/listRequestMethod",
@@ -11009,27 +11033,6 @@
             "string",
             "null"
           ]
-        },
-        "subagentDefaults": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/SubagentDefaults"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Generic worker preferences, independent of the parent model/effort. Older servers omit this metadata; it is not the settings of every child."
-        },
-        "subagentServiceTierSupported": {
-          "default": false,
-          "description": "Whether subagentSettings.serviceTier is independently persisted and applied.",
-          "type": "boolean"
-        },
-        "subagentSettingsSupported": {
-          "default": false,
-          "description": "Whether thread/settings/update accepts and persists subagentSettings.",
-          "type": "boolean"
         }
       },
       "required": [
@@ -16767,27 +16770,6 @@
         }
       ]
     },
-    "SubagentDefaults": {
-      "properties": {
-        "model": {
-          "description": "Preferred model before provider-catalog fallback or a per-spawn override.",
-          "type": "string"
-        },
-        "reasoningEffort": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/ReasoningEffort"
-            }
-          ],
-          "description": "Preferred effort before model-capability fallback or a per-spawn override."
-        }
-      },
-      "required": [
-        "model",
-        "reasoningEffort"
-      ],
-      "type": "object"
-    },
     "SubagentMigration": {
       "properties": {
         "name": {
@@ -16796,29 +16778,6 @@
       },
       "required": [
         "name"
-      ],
-      "type": "object"
-    },
-    "SubagentModelSettings": {
-      "description": "Thread-local preferences for future generic workers, not per-spawn locks.",
-      "properties": {
-        "model": {
-          "type": "string"
-        },
-        "reasoningEffort": {
-          "$ref": "#/definitions/ReasoningEffort"
-        },
-        "serviceTier": {
-          "description": "Omit to follow the root's live tier; `default` pins Standard independently.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "model",
-        "reasoningEffort"
       ],
       "type": "object"
     },
@@ -17321,6 +17280,76 @@
       ],
       "title": "ThreadClosedNotification",
       "type": "object"
+    },
+    "ThreadCommandOutputReadParams": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "cursor": {
+          "description": "Omit for the first page. Continue with the cursor from the same command.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "itemId": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": "string"
+        },
+        "turnId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "itemId",
+        "threadId",
+        "turnId"
+      ],
+      "title": "ThreadCommandOutputReadParams",
+      "type": "object"
+    },
+    "ThreadCommandOutputReadResponse": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "captureComplete": {
+          "description": "Whether the retained bytes cover the whole command capture.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "dataBase64": {
+          "description": "Exact capture bytes, present only for available pages. Decode UTF-8 across page boundaries without replacement or newline normalization.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "nextCursor": {
+          "description": "An available page with no next cursor ends the retained bytes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/definitions/ThreadCommandOutputReadStatus"
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "title": "ThreadCommandOutputReadResponse",
+      "type": "object"
+    },
+    "ThreadCommandOutputReadStatus": {
+      "enum": [
+        "available",
+        "unavailable",
+        "incomplete"
+      ],
+      "type": "string"
     },
     "ThreadCompactStartParams": {
       "$schema": "http://json-schema.org/draft-07/schema#",
@@ -19699,16 +19728,6 @@
             "null"
           ]
         },
-        "subagentSettings": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/SubagentModelSettings"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
         "thread": {
           "$ref": "#/definitions/Thread"
         }
@@ -19989,17 +20008,6 @@
             "string",
             "null"
           ]
-        },
-        "subagentSettings": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/SubagentModelSettings"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Omitted on older servers; no selection means the SOL/high built-in default."
         },
         "summary": {
           "anyOf": [
@@ -20306,16 +20314,6 @@
           "type": [
             "string",
             "null"
-          ]
-        },
-        "subagentSettings": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/SubagentModelSettings"
-            },
-            {
-              "type": "null"
-            }
           ]
         },
         "thread": {

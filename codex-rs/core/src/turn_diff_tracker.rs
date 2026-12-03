@@ -130,7 +130,6 @@ pub struct TurnDiffTracker {
     destination_by_origin: HashMap<TrackedPath, TrackedPath>,
     aggregate_dirty: bool,
     patch_modes: HashMap<TrackedPath, String>,
-    unified_diff: Option<String>,
     last_emitted_unified_diff: Option<String>,
 }
 
@@ -167,7 +166,6 @@ impl Default for TurnDiffTracker {
             destination_by_origin: HashMap::new(),
             aggregate_dirty: false,
             patch_modes: HashMap::new(),
-            unified_diff: None,
             last_emitted_unified_diff: None,
         }
     }
@@ -388,8 +386,7 @@ impl TurnDiffTracker {
         }
         self.valid = false;
         self.rendered_diffs.clear();
-        self.aggregate_dirty = false;
-        self.unified_diff = None;
+        self.aggregate_dirty = true;
     }
 
     /// Commands invalidate cached observations, not the apply-patch-only diff.
@@ -699,16 +696,18 @@ impl TurnDiffTracker {
     /// published diff being cleared. Publish `take_invalidation_warning` too:
     /// clearing an invalidated diff does not mean the workspace is unchanged.
     pub fn take_unified_diff_if_changed(&mut self) -> Option<String> {
-        if self.aggregate_dirty {
-            self.unified_diff = self.flatten_diff();
-            self.aggregate_dirty = false;
-        }
-        if self.unified_diff == self.last_emitted_unified_diff {
+        if !std::mem::take(&mut self.aggregate_dirty) {
             return None;
         }
-        self.last_emitted_unified_diff
-            .clone_from(&self.unified_diff);
-        Some(self.unified_diff.clone().unwrap_or_default())
+        let unified_diff = if self.valid { self.flatten_diff() } else { None };
+        if unified_diff == self.last_emitted_unified_diff {
+            return None;
+        }
+        // Retain only one full aggregate. A withdrawal still emits an empty
+        // diff, distinct from returning no update on an unchanged tracker.
+        let event_diff = unified_diff.clone().unwrap_or_default();
+        self.last_emitted_unified_diff = unified_diff;
+        Some(event_diff)
     }
 
     pub(crate) fn take_invalidation_warning(&mut self) -> Option<String> {

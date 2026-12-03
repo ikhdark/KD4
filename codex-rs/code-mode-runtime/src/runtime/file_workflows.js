@@ -57,9 +57,10 @@
   });
 
   Object.defineProperty(globalThis, "apply_patch_plan", {
-    value: async function apply_patch_plan({ update = [], replace = [], add = [], guard = [] }) {
-      if (![update, replace, add, guard].every(Array.isArray) || (!update.length && !replace.length && !add.length) ||
-          update.length + replace.length + add.length + guard.length > patchLimit)
+    value: async function apply_patch_plan({ update = [], replace = [], add = [], remove = [], guard = [] }) {
+      if (![update, replace, add, remove, guard].every(Array.isArray) ||
+          (!update.length && !replace.length && !add.length && !remove.length) ||
+          update.length + replace.length + add.length + 2 * remove.length + guard.length > patchLimit)
         throw new TypeError("expected 1–64 total edit and guard rows, including an edit");
       const tuple = (row, size) => {
         if (!Array.isArray(row) || row.length !== size || !patchPath(row[0]))
@@ -111,7 +112,13 @@
           ? exactTextAdd(path, content)
           : "*** Add File: " + path + "\n" + plus(content, true);
       });
-      return apply([...guards, ...updates, ...replacements, ...additions].join(""));
+      const removals = Array.from(remove, row => {
+        const [path, hash] = tuple(row, 2);
+        if (!patchHash(hash)) throw new TypeError("expected a full removal source hash");
+        guards.push("*** Guard File: " + path + "\n*** Expect: sha256:" + hash + "\n");
+        return "*** Delete File: " + path + "\n";
+      });
+      return apply([...guards, ...updates, ...replacements, ...additions, ...removals].join(""));
     },
   });
 

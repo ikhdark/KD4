@@ -762,6 +762,11 @@ client_request_definitions! {
         serialization: thread_id(params.thread_id),
         response: v2::ThreadReadResponse,
     },
+    ThreadCommandOutputRead => "thread/commandOutput/read" {
+        params: v2::ThreadCommandOutputReadParams,
+        serialization: None,
+        response: v2::ThreadCommandOutputReadResponse,
+    },
     ThreadTurnsList => "thread/turns/list" {
         params: v2::ThreadTurnsListParams,
         // Explicitly concurrent: this primarily reads append-only rollout storage.

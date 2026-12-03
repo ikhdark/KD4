@@ -1,4 +1,4 @@
-// KD4: production-only 4fffad30 vendor; test/doc examples omitted, handshake log redacted.
+// KD4: production-only vendor; upstream revision in Cargo.toml. Handshake logging redacted.
 //! Proxy support for blocking client connections.
 //!
 //! Async users can reuse `ProxyConfig::from_env` to resolve proxy settings and then
@@ -150,8 +150,7 @@ fn should_bypass_proxy(host: &str, port: u16) -> bool {
             return true;
         }
 
-        if token_host.starts_with('.') {
-            let token_host = &token_host[1..];
+        if let Some(token_host) = token_host.strip_prefix('.') {
             if host == token_host || host.ends_with(&format!(".{token_host}")) {
                 return true;
             }

@@ -109,7 +109,6 @@ export type { Settings } from "./Settings";
 export type { StdioConnectionRetiredNotification } from "./StdioConnectionRetiredNotification";
 export type { StdioConnectionRetiredReason } from "./StdioConnectionRetiredReason";
 export type { SubAgentSource } from "./SubAgentSource";
-export type { SubagentModelSettings } from "./SubagentModelSettings";
 export type { ThreadId } from "./ThreadId";
 export type { TokenUsageCoverage } from "./TokenUsageCoverage";
 export type { Tool } from "./Tool";

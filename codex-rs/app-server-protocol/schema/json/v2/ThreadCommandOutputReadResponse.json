@@ -1,0 +1,44 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "ThreadCommandOutputReadStatus": {
+      "enum": [
+        "available",
+        "unavailable",
+        "incomplete"
+      ],
+      "type": "string"
+    }
+  },
+  "properties": {
+    "captureComplete": {
+      "description": "Whether the retained bytes cover the whole command capture.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "dataBase64": {
+      "description": "Exact capture bytes, present only for available pages. Decode UTF-8 across page boundaries without replacement or newline normalization.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "nextCursor": {
+      "description": "An available page with no next cursor ends the retained bytes.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "status": {
+      "$ref": "#/definitions/ThreadCommandOutputReadStatus"
+    }
+  },
+  "required": [
+    "status"
+  ],
+  "title": "ThreadCommandOutputReadResponse",
+  "type": "object"
+}

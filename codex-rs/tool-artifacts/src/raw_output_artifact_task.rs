@@ -1072,7 +1072,13 @@ pub async fn read_command_log_cancellable(
             (None, None)
         } else {
             let (file, identity) = if ranges.is_empty() {
-                (File::open(&path).map_err(io_error)?, None)
+                let (file, len) = super::open_regular_artifact(&path)?;
+                if len != metadata.len() {
+                    return Err(super::ReadToolOutputError::Io(
+                        "command log changed during byte read".into(),
+                    ));
+                }
+                (file, None)
             } else {
                 open_command_log(&path).map_err(io_error)?
             };

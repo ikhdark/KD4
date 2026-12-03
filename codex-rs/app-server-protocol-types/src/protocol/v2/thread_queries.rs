@@ -230,6 +230,41 @@ pub struct ThreadReadResponse {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
+pub struct ThreadCommandOutputReadParams {
+    pub thread_id: String,
+    pub turn_id: String,
+    pub item_id: String,
+    /// Omit for the first page. Continue with the cursor from the same command.
+    #[ts(optional = nullable)]
+    pub cursor: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub enum ThreadCommandOutputReadStatus {
+    Available,
+    Unavailable,
+    Incomplete,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadCommandOutputReadResponse {
+    pub status: ThreadCommandOutputReadStatus,
+    /// Exact capture bytes, present only for available pages. Decode UTF-8 across
+    /// page boundaries without replacement or newline normalization.
+    pub data_base64: Option<String>,
+    /// An available page with no next cursor ends the retained bytes.
+    pub next_cursor: Option<String>,
+    /// Whether the retained bytes cover the whole command capture.
+    pub capture_complete: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
 pub struct ThreadTurnsListParams {
     pub thread_id: String,
     /// Opaque cursor to pass to the next call to continue after the last turn.

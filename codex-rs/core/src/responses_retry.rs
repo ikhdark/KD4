@@ -400,13 +400,16 @@ pub(crate) async fn handle_retryable_response_stream_error(
         record_decision(&err, RetryAction::FallbackHttp,
             Some(retry_after.map_or(Duration::ZERO, |advice| advice.remaining_delay())));
         turn_context.turn_timing_state.record_model_fallback();
+        let message = if retry_stream_failure(&err)
+            .is_some_and(|failure| matches!(failure.class, RetryStreamFailureClass::IdleTimeout))
+        {
+            "Falling back from WebSockets to HTTPS transport: no model progress before the WebSocket idle timeout."
+                .into()
+        } else {
+            format!("Falling back from WebSockets to HTTPS transport. Retry trigger: {:?}.", retry_trigger(&err))
+        };
         send_retry_notice_until(
-            sess.send_event(
-                turn_context,
-                EventMsg::Warning(WarningEvent {
-                    message: format!("Falling back from WebSockets to HTTPS transport. Retry trigger: {:?}.", retry_trigger(&err)),
-                }),
-            ),
+            sess.send_event(turn_context, EventMsg::Warning(WarningEvent { message })),
             wait_deadline,
             cancellation_token,
         )

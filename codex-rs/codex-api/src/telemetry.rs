@@ -1,3 +1,4 @@
+use crate::endpoint::responses_websocket_silence::ResponseSilence;
 use crate::error::ApiError;
 use codex_client::Request;
 use codex_client::RequestTelemetry;
@@ -134,6 +135,10 @@ pub trait WebsocketTelemetry: Send + Sync {
     /// A lifecycle-admitted response.created with a valid nested response ID.
     /// Called by the owning request stream before relaying the frame's events.
     fn on_response_created(&self) {}
+
+    /// A response went quiet long enough to probe the connection, or timed out. Reports of the
+    /// same silence grow until it recovers or ends the response.
+    fn on_response_silence(&self, _silence: ResponseSilence) {}
 
     /// Stable local connection correlation, not a provider receipt or credential.
     fn logical_transport_id(&self) -> Option<&str> {

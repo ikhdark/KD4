@@ -140,6 +140,7 @@ pub struct ToolDispatchTimingSnapshot {
     pub post_tool_hook_ms: Option<u64>,
     pub output_projection_ms: Option<u64>,
     pub history_persistence_ms: Option<u64>,
+    pub output_collected_at_ms: Option<u64>,
     pub first_poll_to_output_collected_ms: Option<u64>,
     pub exec_request_to_spawn_ms: Option<u64>,
     pub exec_spawn_to_exit_ms: Option<u64>,
@@ -178,7 +179,7 @@ pub struct ToolDispatchTiming {
     parallel_gate_admitted_at: OnceLock<Instant>,
     workspace_evidence_before_cache_hit: OnceLock<bool>,
     workspace_evidence_before_timed_out_git_dependencies: OnceLock<Vec<String>>,
-    output_collected_at: OnceLock<Instant>,
+    output_collected_at: OnceLock<(Instant, u64)>,
     exec_cleanup_state_recorded: AtomicBool,
     exec_background_process_expected: AtomicBool,
     exec_running_process_after_cleanup: AtomicBool,
@@ -438,7 +439,11 @@ impl ToolDispatchTiming {
     }
 
     pub fn mark_output_collected(&self) {
-        let _ = self.output_collected_at.set(Instant::now());
+        self.output_collected_at.get_or_init(|| {
+            // Use the same turn clock as HandlerStart and RelayDelivery. Adding
+            // two truncated millisecond values can place collection before entry.
+            (Instant::now(), self.turn_timing.monotonic_offset_ms())
+        });
     }
 
     pub fn mark_exec_process_spawned(&self) {
@@ -580,7 +585,7 @@ impl ToolDispatchTiming {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             (history.waits.clone(), history.omitted_count)
         };
-        let output_collected_at = self.output_collected_at.get().copied();
+        let output_collected = self.output_collected_at.get().copied();
         let item_to_first_poll =
             first_poll_at.map(|at| at.saturating_duration_since(self.item_accepted_at));
         let parallel_gate_wait = first_poll_at
@@ -601,7 +606,7 @@ impl ToolDispatchTiming {
         let output_projection = phases.output_projection.duration;
         let history_persistence = phases.history_persistence.duration;
         let first_poll_to_output_collected = first_poll_at
-            .zip(output_collected_at)
+            .zip(output_collected.map(|(at, _)| at))
             .map(|(polled, collected)| collected.saturating_duration_since(polled));
         let exec_request_to_spawn = exec_process_spawned_at
             .map(|spawned| spawned.saturating_duration_since(self.item_accepted_at));
@@ -671,6 +676,7 @@ impl ToolDispatchTiming {
             post_tool_hook_ms: post_tool_hook.and_then(duration_ms),
             output_projection_ms: output_projection.and_then(duration_ms),
             history_persistence_ms: history_persistence.and_then(duration_ms),
+            output_collected_at_ms: output_collected.map(|(_, at_ms)| at_ms),
             first_poll_to_output_collected_ms: first_poll_to_output_collected.and_then(duration_ms),
             exec_request_to_spawn_ms: exec_request_to_spawn.and_then(duration_ms),
             exec_spawn_to_exit_ms: exec_spawn_to_exit.and_then(duration_ms),

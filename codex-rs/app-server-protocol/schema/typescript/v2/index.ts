@@ -425,7 +425,6 @@ export type { SkillsListResponse } from "./SkillsListResponse";
 export type { SortDirection } from "./SortDirection";
 export type { SpendControlLimitSnapshot } from "./SpendControlLimitSnapshot";
 export type { SubAgentActivityKind } from "./SubAgentActivityKind";
-export type { SubagentDefaults } from "./SubagentDefaults";
 export type { SubagentMigration } from "./SubagentMigration";
 export type { SurfacedToolResult } from "./SurfacedToolResult";
 export type { TerminalInteractionNotification } from "./TerminalInteractionNotification";
@@ -445,6 +444,9 @@ export type { ThreadBackgroundTerminalsListResponse } from "./ThreadBackgroundTe
 export type { ThreadBackgroundTerminalsTerminateParams } from "./ThreadBackgroundTerminalsTerminateParams";
 export type { ThreadBackgroundTerminalsTerminateResponse } from "./ThreadBackgroundTerminalsTerminateResponse";
 export type { ThreadClosedNotification } from "./ThreadClosedNotification";
+export type { ThreadCommandOutputReadParams } from "./ThreadCommandOutputReadParams";
+export type { ThreadCommandOutputReadResponse } from "./ThreadCommandOutputReadResponse";
+export type { ThreadCommandOutputReadStatus } from "./ThreadCommandOutputReadStatus";
 export type { ThreadCompactStartParams } from "./ThreadCompactStartParams";
 export type { ThreadCompactStartResponse } from "./ThreadCompactStartResponse";
 export type { ThreadDecrementElicitationParams } from "./ThreadDecrementElicitationParams";

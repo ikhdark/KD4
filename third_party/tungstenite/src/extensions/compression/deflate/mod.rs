@@ -1,4 +1,4 @@
-// KD4: production-only 4fffad30 vendor; test/doc examples omitted, handshake log redacted.
+// KD4: production-only vendor; upstream revision in Cargo.toml. Handshake logging redacted.
 //! Implements "permessage-deflate" PMCE defined in [RFC 7692 Section 7]
 //!
 //! [RFC 7692 Section 7]: https://tools.ietf.org/html/rfc7692#section-7
@@ -6,7 +6,10 @@ use bytes::Bytes;
 use flate2::{Compress, Decompress, FlushCompress, FlushDecompress, Status};
 use thiserror::Error;
 
-use crate::{extensions::compression::DecompressionError, protocol::Role};
+use crate::{
+    extensions::compression::DecompressionError,
+    protocol::{frame::Fragment, Role},
+};
 
 mod config;
 #[cfg_attr(not(feature = "handshake"), allow(unused_imports))]
@@ -114,9 +117,13 @@ impl DeflateContext {
         }
     }
 
-    /// Compress the payload of an outgoing message.
-    pub(crate) fn compress(&mut self, data: &[u8]) -> Result<Bytes, DeflateError> {
-        self.compress.compress(data).map_err(|e| {
+    /// Compress one fragment, finishing the message on [`Fragment::Final`].
+    pub(crate) fn compress(
+        &mut self,
+        data: &[u8],
+        fragment: Fragment,
+    ) -> Result<Bytes, DeflateError> {
+        self.compress.compress(data, fragment).map_err(|e| {
             log::debug!("compression failed: {e}");
             DeflateError::Compress
         })
@@ -143,11 +150,8 @@ impl DeflateContext {
 const ELIDED_TRAILER_BLOCK_CONTENTS: &[u8] = &[0x00, 0x00, 0xff, 0xff];
 
 impl DeflateCompress {
-    /// Compress the contents of an entire message.
-    ///
-    /// This is asymmetric with [`DeflateDecompress::decompress`] in that it
-    /// operates on the contents of an entire message, not the comprising frames.
-    fn compress(&mut self, mut data: &[u8]) -> Result<Bytes, std::io::Error> {
+    /// Flush each fragment so the peer can decompress it as it arrives.
+    fn compress(&mut self, mut data: &[u8], fragment: Fragment) -> Result<Bytes, std::io::Error> {
         log::trace!("compressing message payload with {} bytes", data.len());
         if data.is_empty() {
             // Fast path for an empty payload: it gets DEFLATE compressed to a
@@ -155,6 +159,12 @@ impl DeflateCompress {
             // concat([0x00], ELIDED_TRAILER_BLOCK_CONTENTS). Then, per the RFC,
             // we elide the trailing 4 bytes to get a single 0x00 byte as the
             // compressed payload.
+            if fragment == Fragment::More {
+                return Ok(Bytes::new());
+            }
+            if !self.own_context_takeover {
+                self.compressor.reset();
+            }
             return Ok(Bytes::from_static(&[0x00]));
         }
 
@@ -258,12 +268,11 @@ impl DeflateCompress {
         //         "BTYPE" bits set to 00.
 
         debug_assert!(output.ends_with(ELIDED_TRAILER_BLOCK_CONTENTS), "output is {output:02x?}");
-        output.truncate(output.len() - ELIDED_TRAILER_BLOCK_CONTENTS.len());
-
-        if !self.own_context_takeover {
-            // Reset if the next frame isn't supposed to be starting with the
-            // same compression window.
-            self.compressor.reset();
+        if fragment == Fragment::Final {
+            output.truncate(output.len() - ELIDED_TRAILER_BLOCK_CONTENTS.len());
+            if !self.own_context_takeover {
+                self.compressor.reset();
+            }
         }
 
         log::trace!("finished compression into {} bytes", output.len());
@@ -365,7 +374,7 @@ impl DeflateDecompress {
             // flushes out any pending bytes that were part of the previous
             // block and doesn't leave any others since the trailer is explicitly
             // an empty block.
-            decompress_from(&ELIDED_TRAILER_BLOCK_CONTENTS)?;
+            decompress_from(ELIDED_TRAILER_BLOCK_CONTENTS)?;
 
             if !self.peer_context_takeover {
                 self.decompressor.reset(false);

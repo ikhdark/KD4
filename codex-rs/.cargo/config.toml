@@ -12,5 +12,10 @@
 [target.'cfg(all(windows, target_env = "msvc"))']
 rustflags = ["-C", "link-arg=/STACK:8388608", "-C", "target-feature=+crt-static", "-C", "target-cpu=native"]
 
+# rustc 1.99.1 (LLVM 23.1.1) can crash compiling p256/p384 with native
+# AVX-512 enabled (observed on Zen 5). Keep native tuning without AVX-512.
+[target.'cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))']
+rustflags = ["-C", "target-feature=-avx512f"]
+
 [target.'cfg(all(windows, target_env = "gnu"))']
 rustflags = ["-C", "link-arg=-Wl,--stack,8388608", "-C", "target-cpu=native"]

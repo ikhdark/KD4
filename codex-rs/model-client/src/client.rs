@@ -265,12 +265,14 @@ struct ModelAttemptOffsets {
     prompt_cache_comparison_response_id: Option<String>,
     request_model: Option<String>,
     request_dialect: Option<&'static str>,
+    selected_service_tier: Option<Option<String>>,
     requested_service_tier: Option<String>,
     /// Routing hint the carrying transport sent: the HTTP request's own header, or the
     /// handshake header of the WebSocket connection that carried this attempt.
     routing_hint_carrier: Option<&'static str>,
     routing_hint: Option<String>,
     token_receipts: Option<ModelTokenReceipts>,
+    response_silence: Option<codex_api::ResponseSilence>,
     stream_delivery_json: Option<String>,
     transport_attempt: u64,
     request_send_started_ns: Option<u64>,
@@ -306,9 +308,19 @@ struct ModelAttemptClock {
 }
 
 impl ModelAttemptClock {
-    fn record_request_projection(&self, request: &ResponsesApiRequest, use_responses_lite: bool) {
+    fn record_request_projection(
+        &self,
+        request: &ResponsesApiRequest,
+        use_responses_lite: bool,
+        selected_service_tier: Option<&str>,
+    ) {
         let mut offsets = self.offsets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         offsets.request_model = Some(request.model.clone());
+        offsets.selected_service_tier = match selected_service_tier {
+            None => Some(None),
+            Some(tier) if is_service_tier_label(tier) => Some(Some(tier.to_owned())),
+            Some(_) => None,
+        };
         offsets.requested_service_tier = request.service_tier.as_deref()
             .filter(|tier| is_service_tier_label(tier))
             .map(str::to_owned);
@@ -619,6 +631,16 @@ impl ModelAttemptClock {
             .websocket_send_duration_us = Some(u64::try_from(duration.as_micros()).unwrap_or(u64::MAX));
     }
 
+    /// Keeps the silence that ended the response, otherwise the longest one.
+    fn record_response_silence(&self, silence: codex_api::ResponseSilence) {
+        let mut offsets = self.offsets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if silence.state == "ended_response"
+            || offsets.response_silence.as_ref().is_none_or(|kept| silence.silence_us >= kept.silence_us)
+        {
+            offsets.response_silence = Some(silence);
+        }
+    }
+
     fn mark_websocket_first_message(&self) {
         if self.websocket_first_message_seen.swap(true, Ordering::Relaxed) {
             return;
@@ -778,6 +800,16 @@ impl ModelTokenReceipts {
     }
 }
 
+/// Nonempty output-text deltas only, timed at the mapper rather than at UI publication.
+#[derive(serde::Serialize)]
+struct ModelTextDeltaDelivery {
+    first_us: u64,
+    last_us: u64,
+    count: u64,
+    utf8_bytes: u64,
+    first_utf8_bytes: u64,
+}
+
 /// Constant-space mapper observations: deltas are chunks, never provider tokens.
 /// No per-delta mutex, allocation, logging or extra task is introduced.
 #[derive(Default, serde::Serialize)]
@@ -787,6 +819,11 @@ struct ModelStreamDelivery {
     request_model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     request_dialect: Option<&'static str>,
+    /// Selection at the transport entry, before projecting it onto the request body.
+    /// Null means no selection; omission means the selection was not recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selected_service_tier: Option<Option<String>>,
+    /// Legacy field name: value from the projected request, not the input selection.
     #[serde(skip_serializing_if = "Option::is_none")]
     requested_service_tier: Option<String>,
     /// `http_request` or `websocket_handshake`; with no `routing_hint`, that carrier sent none.
@@ -800,6 +837,9 @@ struct ModelStreamDelivery {
     token_receipts: Option<ModelTokenReceipts>,
     #[serde(skip_serializing_if = "Option::is_none")]
     provider_observations: Option<ProviderObservations>,
+    /// Absent when the response never went quiet long enough to probe the connection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_silence: Option<codex_api::ResponseSilence>,
     physical_attempt_id: String,
     clock_id: &'static str,
     dispatch_ready_us: Option<u64>,
@@ -821,6 +861,8 @@ struct ModelStreamDelivery {
     payload_measurement_version: u32,
     output_chunk_utf8_bytes: u64,
     first_output_chunk_utf8_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text_deltas: Option<ModelTextDeltaDelivery>,
     gap_histogram_version: u32,
     gap_histogram_upper_bounds_us: [u64; 13],
     gap_histogram_counts: [u64; 14],
@@ -929,6 +971,20 @@ impl ModelStreamDeliveryObserver {
         let now_us = clock.elapsed_us();
         let payload_bytes = u64::try_from(delta.len()).unwrap_or(u64::MAX);
         let summary = &mut self.summary;
+        if matches!(event, ResponseEvent::OutputTextDelta(_)) {
+            let text = summary.text_deltas.get_or_insert(ModelTextDeltaDelivery {
+                first_us: now_us,
+                last_us: now_us,
+                count: 0,
+                utf8_bytes: 0,
+                first_utf8_bytes: payload_bytes,
+            });
+            text.last_us = now_us;
+            text.count = text.count.saturating_add(1);
+            text.utf8_bytes = text.utf8_bytes.saturating_add(payload_bytes);
+            // The mixed-stream counters below include these deltas, so their
+            // saturation flag also covers the text-only counters.
+        }
         if let Some(previous) = summary.last_output_chunk_us {
             let gap = now_us.saturating_sub(previous);
             let bucket = MODEL_STREAM_GAP_BOUNDS_US.partition_point(|bound| gap > *bound);
@@ -980,8 +1036,10 @@ impl ModelStreamDeliveryObserver {
         self.summary.first_response_body_byte_ns = offsets.first_response_body_byte_ns;
         self.summary.provider_processing_us = offsets.provider_processing_us;
         self.summary.provider_observations = offsets.provider_observations.clone();
+        self.summary.response_silence = offsets.response_silence.clone();
         self.summary.request_model = offsets.request_model.clone();
         self.summary.request_dialect = offsets.request_dialect;
+        self.summary.selected_service_tier = offsets.selected_service_tier.clone();
         self.summary.requested_service_tier = offsets.requested_service_tier.clone();
         self.summary.prompt_cache_comparison_response_id = offsets.prompt_cache_comparison_response_id.clone();
         self.summary.routing_hint_carrier = offsets.routing_hint_carrier;
@@ -1489,6 +1547,7 @@ fn finish_queue_span(offsets: &mut ModelAttemptOffsets, now_us: u64) {
 fn redispatch_offsets(offsets: &mut ModelAttemptOffsets, now_us: u64) {
     offsets.provider_observations = None;
     offsets.token_receipts = None;
+    offsets.response_silence = None;
     offsets.request_send_started_ns = None;
     offsets.response_headers_received_ns = None;
     offsets.first_response_body_byte_ns = None;
@@ -5565,7 +5624,11 @@ impl ModelClientSession {
                             .extra_headers
                             .insert(X_CODEX_ROUTING_HINT_HEADER, routing_hint);
                     }
-                    attempt_clock.record_request_projection(&request, model_info.use_responses_lite);
+                    attempt_clock.record_request_projection(
+                        &request,
+                        model_info.use_responses_lite,
+                        service_tier.as_deref(),
+                    );
                     drop(request_transformation_guard);
                     let logical_context_hash = self.turn_timing.as_ref().map(|_| {
                         self.logical_context_hash.start(request.clone())
@@ -5989,7 +6052,11 @@ impl ModelClientSession {
                 self.client.attach_cache_comparison(&client_setup, model_info, &mut request)
             };
             if let Some(clock) = attempt_clock.as_ref() {
-                clock.record_request_projection(&request, model_info.use_responses_lite);
+                clock.record_request_projection(
+                    &request,
+                    model_info.use_responses_lite,
+                    service_tier.as_deref(),
+                );
             }
             let request_auth_context = AuthRequestTelemetryContext::new(
                 client_setup.auth.as_ref().map(CodexAuth::auth_mode),
@@ -8490,6 +8557,23 @@ impl WebsocketTelemetry for ApiTelemetry {
         {
             timing.record_retry_source_response_created(identity);
         }
+    }
+
+    fn on_response_silence(&self, silence: codex_api::ResponseSilence) {
+        let Some((identity, clock)) = &self.websocket_response else {
+            return;
+        };
+        tracing::info!(target: "codex_core::client",
+            { event.name = "codex.response_silence",
+            connection_id = %self.logical_request_id,
+            sampling_request_id = %identity.sampling_request_id,
+            physical_attempt_id = %identity.physical_attempt_id,
+            attribution = silence.attribution,
+            reason = silence.reason,
+            response_silence_json = %serde_json::to_string(&silence).unwrap_or_default() },
+            "quiet websocket response observation"
+        );
+        clock.record_response_silence(silence);
     }
 
     fn logical_transport_id(&self) -> Option<&str> {

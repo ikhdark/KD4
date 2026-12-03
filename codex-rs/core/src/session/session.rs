@@ -19,6 +19,7 @@ use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSource;
 use codex_protocol::protocol::TurnEnvironmentSelections;
+use codex_protocol::protocol::ValidationAttempt;
 use std::sync::OnceLock;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
@@ -834,7 +835,6 @@ pub(crate) struct TaskStartState {
 
 #[derive(Clone)]
 pub(crate) struct SessionConfiguration {
-    pub(super) subagent_settings: Option<codex_protocol::openai_models::SubagentModelSettings>,
     /// Provider identifier ("openai", "openrouter", ...).
     pub(super) provider: ModelProviderInfo,
 
@@ -845,7 +845,7 @@ pub(crate) struct SessionConfiguration {
     pub(super) service_tier: Option<String>,
     pub(super) validation_mode: codex_protocol::validation::ValidationMode,
     pub(super) validation_root_turn: Option<(String, String)>,
-    pub(super) validation_attempts: Vec<(String, String)>,
+    pub(super) validation_attempts: Vec<ValidationAttempt>,
 
     /// Developer instructions that supplement the base instructions.
     pub(super) developer_instructions: Option<String>,
@@ -938,7 +938,6 @@ impl SessionConfiguration {
 
     pub(super) fn thread_config_snapshot(&self) -> ThreadConfigSnapshot {
         ThreadConfigSnapshot {
-            subagent_settings: self.subagent_settings.clone(),
             model: self.collaboration_mode.model().to_string(),
             model_provider_id: self.original_config_do_not_use.model_provider_id.clone(),
             service_tier: self.service_tier.clone(),
@@ -979,10 +978,6 @@ impl SessionConfiguration {
 
     pub(crate) fn apply(&self, updates: &SessionSettingsUpdate) -> ConstraintResult<Self> {
         let mut next_configuration = self.clone();
-        if let Some(settings) = updates.subagent_settings.as_ref() {
-            next_configuration.subagent_settings = Some(settings.clone());
-        }
-
         if let Some(collaboration_mode) = updates.collaboration_mode.clone() {
             next_configuration.collaboration_mode = collaboration_mode;
         }
@@ -1060,7 +1055,6 @@ impl SessionConfiguration {
 
 #[derive(Default, Clone)]
 pub(crate) struct SessionSettingsUpdate {
-    pub(crate) subagent_settings: Option<codex_protocol::openai_models::SubagentModelSettings>,
     pub(crate) environments: Option<TurnEnvironmentSelections>,
     pub(crate) workspace_roots: Option<Vec<AbsolutePathBuf>>,
     pub(crate) profile_workspace_roots: Option<Vec<AbsolutePathBuf>>,
@@ -1080,8 +1074,7 @@ pub(crate) struct SessionSettingsUpdate {
 
 impl SessionSettingsUpdate {
     pub(crate) fn is_empty(&self) -> bool {
-        self.subagent_settings.is_none()
-            && self.environments.is_none()
+        self.environments.is_none()
             && self.workspace_roots.is_none()
             && self.profile_workspace_roots.is_none()
             && self.approval_policy.is_none()

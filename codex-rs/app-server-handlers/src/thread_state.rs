@@ -951,6 +951,25 @@ impl ThreadState {
             .items_page(turn_id_filter, anchor, page_size, sort_direction)
     }
 
+    pub(crate) fn command_output_artifact_id(&self, turn_id: &str, item_id: &str) -> Option<&str> {
+        if self.turn_index_source_partial || self.has_pending_rollback() {
+            return None;
+        }
+        let location = self.turn_index.item_locations.get(&IndexedItemKey {
+            turn_id: turn_id.to_owned(),
+            item_id: item_id.to_owned(),
+        })?;
+        let item = self.turn_index.turns.get(turn_id)?.items.get(location.offset)?;
+        let ThreadItem::CommandExecution {
+            output_metadata: Some(metadata),
+            ..
+        } = item
+        else {
+            return None;
+        };
+        metadata.raw_output_artifact_id.as_deref()
+    }
+
     pub(crate) fn turn_index_history_generation(&self) -> u64 {
         self.turn_index_rollback_generation
     }

@@ -661,6 +661,14 @@ fn variant_definition_name(base: &str, variant: &Value) -> Option<String> {
             });
         }
 
+        // Special-path variants may share a required `kind` and also carry
+        // optional fields. Use the literal rather than the shared field name.
+        if base == "V2FileSystemSpecialPath"
+            && let Some(kind) = literal_from_property(props, "kind")
+        {
+            return Some(format!("{}{base}", to_pascal_case(kind)));
+        }
+
         if props.len() == 1
             && let Some(key) = props.keys().next()
         {

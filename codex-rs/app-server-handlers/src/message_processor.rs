@@ -1711,6 +1711,11 @@ impl MessageProcessor {
                         .thread_read(params)
                         .await
                         .map(|response| Some(response.into())),
+                    ClientRequest::ThreadCommandOutputRead { params, .. } => self
+                        .thread_processor
+                        .thread_command_output_read(params)
+                        .await
+                        .map(|response| Some(response.into())),
                     ClientRequest::ThreadTurnsList { params, .. } => self
                         .thread_processor
                         .thread_turns_list(params)

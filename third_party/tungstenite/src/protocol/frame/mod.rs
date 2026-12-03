@@ -1,4 +1,4 @@
-// KD4: production-only 4fffad30 vendor; test/doc examples omitted, handshake log redacted.
+// KD4: production-only vendor; upstream revision in Cargo.toml. Handshake logging redacted.
 //! Utilities to work with raw WebSocket frames.
 
 pub mod coding;
@@ -9,7 +9,7 @@ mod mask;
 mod utf8;
 
 pub use self::{
-    frame::{CloseFrame, Frame, FrameHeader},
+    frame::{CloseFrame, Fragment, Frame, FrameHeader},
     utf8::Utf8Bytes,
 };
 
@@ -18,7 +18,7 @@ use crate::{
     protocol::frame::mask::apply_mask,
     Message,
 };
-use bytes::BytesMut;
+use bytes::{Buf, BytesMut};
 use log::*;
 use std::io::{self, Cursor, Error as IoError, ErrorKind as IoErrorKind, Read, Write};
 
@@ -107,7 +107,7 @@ pub(super) struct FrameCodec {
     in_buffer: BytesMut,
     in_buf_max_read: usize,
     /// Buffer to send packets to the network.
-    out_buffer: Vec<u8>,
+    out_buffer: BytesMut,
     /// Capacity limit for `out_buffer`.
     max_out_buffer_len: usize,
     /// Buffer target length to reach before writing to the stream
@@ -166,7 +166,7 @@ impl FrameCodec {
         unmask: bool,
         accept_unmasked: bool,
     ) -> Result<Option<Frame>> {
-        let max_size = max_size.unwrap_or_else(usize::max_value);
+        let max_size = max_size.unwrap_or(usize::MAX);
 
         let mut payload = loop {
             if self.header.is_none() {
@@ -255,10 +255,15 @@ impl FrameCodec {
             return Err(Error::WriteBufferFull(Message::Frame(frame).into()));
         }
 
-        trace!("writing frame {frame}");
+        trace!(
+            "writing frame: opcode={}, final={}, payload_len={}",
+            frame.header().opcode,
+            frame.header().is_final,
+            frame.payload().len()
+        );
 
         self.out_buffer.reserve(frame.len());
-        frame.format_into_buf(&mut self.out_buffer).expect("Bug: can't write to vector");
+        frame.format_into_buf(&mut self.out_buffer);
 
         if self.out_buffer.len() > self.out_buffer_write_len {
             self.write_out_buffer(stream)
@@ -284,7 +289,13 @@ impl FrameCodec {
                 )
                 .into());
             }
-            self.out_buffer.drain(0..len);
+            // `advance` also gives up the written capacity, which a later `reserve` must
+            // reclaim. A full write clears instead, so the next frame starts at the same place.
+            if len == self.out_buffer.len() {
+                self.out_buffer.clear();
+            } else {
+                self.out_buffer.advance(len);
+            }
         }
 
         Ok(())

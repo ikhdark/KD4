@@ -212,7 +212,6 @@ pub struct McpServerRefreshConfig {
 /// on their own.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ThreadSettingsOverrides {
-    pub subagent_settings: Option<crate::openai_models::SubagentModelSettings>,
     /// Updated fallback `cwd` and environments supplied together as a complete pair.
     pub environments: Option<TurnEnvironmentSelections>,
 
@@ -3945,9 +3944,6 @@ pub struct ThreadSettingsAppliedEvent {
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
 pub struct ThreadSettingsSnapshot {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub subagent_settings: Option<crate::openai_models::SubagentModelSettings>,
     pub model: String,
     pub model_provider_id: String,
     /// Outer `None` means an older snapshot did not supply this field; an
@@ -5840,6 +5836,11 @@ pub struct TurnContextNetworkItem {
     pub denied_domains: Vec<String>,
 }
 
+/// An admission selection and its opaque source checkpoint. The revision may
+/// contain a large fingerprint map, so overlapping context snapshots share its
+/// immutable bytes. The persisted tuple still contains two JSON strings.
+pub type ValidationAttempt = (String, Arc<String>);
+
 /// Persist once per real user turn after computing that turn's model-visible
 /// context updates, and again after mid-turn compaction when replacement
 /// history re-establishes full context, so resume/fork replay can recover the
@@ -5891,7 +5892,7 @@ pub struct TurnContextItem {
     pub validation_root_turn: Option<(String, String)>,
     /// Settled admission identities, retained across compaction and recovery.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub validation_attempts: Vec<(String, String)>,
+    pub validation_attempts: Vec<ValidationAttempt>,
     /// A missing legacy field supplies no evidence; `null` clears the setting.
     #[serde(
         default,

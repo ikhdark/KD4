@@ -1,4 +1,4 @@
-// KD4: production-only 4fffad30 vendor; test/doc examples omitted, handshake log redacted.
+// KD4: production-only vendor; upstream revision in Cargo.toml. Handshake logging redacted.
 //! Generic WebSocket message stream.
 
 pub mod frame;
@@ -10,7 +10,7 @@ pub use self::{frame::CloseFrame, message::Message};
 use self::{
     frame::{
         coding::{CloseCode, Control as OpCtl, Data as OpData, OpCode},
-        Frame, FrameCodec,
+        Fragment, Frame, FrameCodec,
     },
     message::{IncompleteMessage, MessageType},
 };
@@ -23,7 +23,6 @@ use log::*;
 use std::{
     io::{self, Read, Write},
     mem::replace,
-    usize,
 };
 
 /// Indicates a Client or Server role of the websocket
@@ -566,18 +565,18 @@ impl WebSocketContext {
             return Err(Error::Protocol(ProtocolError::SendAfterClosing));
         }
 
-        let mut prepare_data_frame = |data, opdata| -> Result<Frame, ProtocolError> {
-            const IS_FINAL: bool = true;
+        let mut prepare_data_frame = |data, opdata, fragment| -> Result<Frame, ProtocolError> {
+            let is_final = fragment == Fragment::Final;
             if let Some(compressor) = self.extensions.per_message_compressor() {
-                let compressed = compressor(&data)?;
-                return Ok(Frame::compressed_message(compressed, opdata, IS_FINAL));
+                let compressed = compressor(&data, fragment)?;
+                return Ok(Frame::compressed_message(compressed, opdata, is_final));
             }
-            Ok(Frame::message(data, OpCode::Data(opdata), IS_FINAL))
+            Ok(Frame::message(data, OpCode::Data(opdata), is_final))
         };
 
         let frame = match message {
-            Message::Text(data) => prepare_data_frame(data.into(), OpData::Text)?,
-            Message::Binary(data) => prepare_data_frame(data, OpData::Binary)?,
+            Message::Text(data) => prepare_data_frame(data.into(), OpData::Text, Fragment::Final)?,
+            Message::Binary(data) => prepare_data_frame(data, OpData::Binary, Fragment::Final)?,
             Message::Ping(data) => Frame::ping(data),
             Message::Pong(data) => {
                 self.set_additional(Frame::pong(data));
@@ -585,7 +584,14 @@ impl WebSocketContext {
                 return self._write(stream, None).map(|_| ());
             }
             Message::Close(code) => return self.close(stream, code),
-            Message::Frame(f) => f,
+            Message::Frame(frame) => match frame.header().opcode {
+                OpCode::Data(opcode) if frame.should_encode_extensions() => {
+                    let fragment =
+                        if frame.header().is_final { Fragment::Final } else { Fragment::More };
+                    prepare_data_frame(frame.into_payload(), opcode, fragment)?
+                }
+                _ => frame,
+            },
         };
 
         let should_flush = self._write(stream, Some(frame))?;
@@ -815,7 +821,7 @@ impl WebSocketContext {
                         }
 
                         let incomplete_compressed =
-                            self.incomplete.as_ref().map_or(false, IncompleteMessage::compressed);
+                            self.incomplete.as_ref().is_some_and(IncompleteMessage::compressed);
                         match (incomplete_compressed, &decompressor) {
                             (false, _) => None,
                             (true, Some(_)) => decompressor,
@@ -935,7 +941,12 @@ impl WebSocketContext {
             }
         }
 
-        trace!("Sending frame: {frame:?}");
+        trace!(
+            "Sending frame: opcode={}, final={}, payload_len={}",
+            frame.header().opcode,
+            frame.header().is_final,
+            frame.payload().len()
+        );
         self.frame.buffer_frame(stream, frame).check_connection_reset(self.state)
     }
 
@@ -944,7 +955,7 @@ impl WebSocketContext {
         let empty_or_pong = self
             .additional_send
             .as_ref()
-            .map_or(true, |f| f.header().opcode == OpCode::Control(OpCtl::Pong));
+            .is_none_or(|f| f.header().opcode == OpCode::Control(OpCtl::Pong));
         if empty_or_pong {
             self.additional_send.replace(add);
         }

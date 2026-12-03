@@ -127,6 +127,7 @@ pub(super) enum ArchiveEvent {
         retry_count: u32,
         reentry_count: u32,
         timer_waits_omitted_count: u32,
+        output_collected_at_ms: Option<u64>,
         first_poll_to_output_collected_ms: Option<u64>,
         first_poll_to_output_collected_ns: Option<u64>,
         process_alive_at_delivery: bool,
