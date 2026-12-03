@@ -221,8 +221,35 @@ async fn wait_for_live_spawn_dependency(
     }
 }
 
+/// What a spawn call left behind for its caller to settle on failure.
+#[derive(Default)]
+struct SpawnCoverage {
+    retained: bool,
+    child_started: bool,
+}
+
 async fn handle_spawn_agent(
     invocation: ToolInvocation,
+) -> Result<SpawnAgentResult, FunctionCallError> {
+    let session = Arc::clone(&invocation.session);
+    let turn = Arc::clone(&invocation.step_context.turn);
+    let call_id = invocation.call_id.clone();
+    let mut coverage = SpawnCoverage::default();
+    let result = spawn_agent_with_coverage(invocation, &mut coverage).await;
+    // The row opened before admission says the parent owns work left by this
+    // dispatch. A dispatch that never started a child left none, and the open
+    // row later held the final answer for bookkeeping in the audited sessions.
+    if result.is_err() && coverage.retained && !coverage.child_started
+        && let Err(error) = session.settle_unlaunched_delegation_coverage(&turn, &call_id).await
+    {
+        tracing::warn!(%error, "failed to settle delegation coverage for an unlaunched spawn");
+    }
+    result
+}
+
+async fn spawn_agent_with_coverage(
+    invocation: ToolInvocation,
+    coverage: &mut SpawnCoverage,
 ) -> Result<SpawnAgentResult, FunctionCallError> {
     let ToolInvocation {
         session,
@@ -472,6 +499,7 @@ async fn handle_spawn_agent(
                 "spawn_agent: parent coverage could not be retained; no worker was started: {error}"
             ))
         })?;
+    coverage.retained = coverage_id.is_some();
 
     // Reject known execution saturation, then reserve registry identity and V2
     // residency before durable assignment preparation. Acquire the execution
@@ -722,7 +750,7 @@ async fn handle_spawn_agent(
                 capsule.remove("source_manifest");
                 return payload.to_string();
             }
-            rendered
+            model_capsule_payload(rendered)
         });
         assignment.task_capsule = Some(canonical_capsule);
         (assignment, attempt, task_capsule)
@@ -735,6 +763,7 @@ async fn handle_spawn_agent(
             instructions.push_str("\n\n");
         }
         instructions.push_str(TYPED_RECEIPT_LIFECYCLE);
+        instructions.push_str(&typed_receipt_arguments(&typed_task.0, &typed_task.1));
         if !typed_task.0.write_scope.is_empty() {
             instructions.push_str(TYPED_WRITABLE_VALIDATION);
         }
@@ -841,6 +870,7 @@ async fn handle_spawn_agent(
             let child_thread_id = control.task_coordinator().binding_for_assignment(assignment_id)
                 .and_then(|binding| binding.thread_id)
                 .and_then(|id| ThreadId::from_string(&id).ok());
+            coverage.child_started = child_thread_id.is_some();
             let telemetry = turn.session_telemetry.clone();
             let failure_reason = error.to_string();
             let cleanup = async move {
@@ -920,6 +950,9 @@ async fn handle_spawn_agent(
         .as_ref()
         .and_then(|snapshot| snapshot.session_source.get_nickname())
         .or(spawned_agent.metadata.agent_nickname);
+    if let Some(coverage_id) = coverage_id.as_deref() {
+        session.record_delegation_dispatch(&turn, &call_id, coverage_id, typed_task.0.assignment_id);
+    }
     emit_sub_agent_activity(
         &session,
         &turn,
@@ -1265,6 +1298,8 @@ struct TypedAssignmentArgs {
     #[serde(default)]
     risk_hints: Vec<String>,
     required_evidence: Vec<String>,
+    // Absent means no extra prohibition, the same contract as an explicit [].
+    #[serde(default)]
     prohibited_changes: Vec<codex_agent_task_store::WriteProhibition>,
     #[serde(default)]
     contract_claims: Vec<String>,
@@ -1402,11 +1437,17 @@ async fn construct_and_attach_task_capsule(
         required_evidence: assignment.required_evidence.clone(),
     };
     let canonical_payload = serde_json::to_string(&capsule)?;
-    let rendered = TaskCapsuleFragment::new(canonical_payload.clone()).render();
+    let rendered = TaskCapsuleFragment::new(model_capsule_payload(canonical_payload.clone())).render();
     if !ModelContextBudget::default().try_take(&rendered) {
-        return Err(StoreError::InvalidTaskCapsule(
-            "canonical TaskCapsuleV1 exceeds the model context-size policy".to_string(),
-        ));
+        let entries = capsule.source_manifest.as_ref().map_or(0, |manifest| manifest.entries.len());
+        return Err(StoreError::InvalidTaskCapsule(format!(
+            "canonical TaskCapsuleV1 exceeds the model context-size policy: {} bytes remain after omitting its {entries} source manifest entries (objective {} bytes, {} criteria, {} handles, {} scopes); shorten those fields",
+            rendered.len(),
+            capsule.objective.len(),
+            capsule.requirements.len(),
+            capsule.relevant_handles.len(),
+            capsule.read_scope.len() + capsule.write_scope.len(),
+        )));
     }
     store
         .attach_task_capsule(
@@ -1416,6 +1457,29 @@ async fn construct_and_attach_task_capsule(
         )
         .await?;
     Ok(canonical_payload)
+}
+
+/// Source identities are diagnostic. When they alone push the capsule past the
+/// model budget, the worker receives the manifest hash, scopes and entry count;
+/// the saved canonical capsule keeps every entry. A recursive write scope was
+/// refused at spawn for its file count in the audited sessions.
+fn model_capsule_payload(payload: String) -> String {
+    if ModelContextBudget::default().try_take(&TaskCapsuleFragment::new(payload.clone()).render()) {
+        return payload;
+    }
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&payload) else {
+        return payload;
+    };
+    let Some(manifest) = value.get_mut("source_manifest").and_then(serde_json::Value::as_object_mut) else {
+        return payload;
+    };
+    let omitted = manifest.get("entries").and_then(serde_json::Value::as_array).map_or(0, Vec::len);
+    if omitted == 0 {
+        return payload;
+    }
+    manifest.insert("entries".to_string(), serde_json::Value::Array(Vec::new()));
+    manifest.insert("entries_omitted".to_string(), omitted.into());
+    value.to_string()
 }
 
 /// Enrich only the child launch context. Do not change the immutable V1
@@ -1444,7 +1508,7 @@ fn capsule_with_launch_pins(
         .collect::<Vec<_>>();
     let pins = serde_json::to_string(&pins).ok()?;
     let prefix = canonical.strip_suffix('}')?;
-    let launch_payload = format!(r#"{prefix},"dependency_receipt_pins":{pins}}}"#);
+    let launch_payload = model_capsule_payload(format!(r#"{prefix},"dependency_receipt_pins":{pins}}}"#));
     let rendered = TaskCapsuleFragment::new(launch_payload.clone()).render();
     ModelContextBudget::default()
         .try_take(&rendered)
@@ -1550,7 +1614,33 @@ async fn normalize_relevant_handles(
 
 const TYPED_RECEIPT_LIFECYCLE: &str = "This is an explicit typed assignment. Before acting on a follow-up, use get_agent_task with your own assignment_id to recover the current attempt and effective contract; the immutable bootstrap may describe an earlier attempt. Otherwise use get_agent_task only when effective contract details are missing or you need to disambiguate recorded evidence. The receipt automatically cites unambiguous eligible recorded evidence for passing criteria. Before your final response, call submit_agent_receipt with the actual outcome and available evidence; report missing validation honestly. A final response alone does not seal this typed assignment. Your read_scope names primary inputs and overlap identity, not a read restriction: read and search any other relevant, permitted file; write_scope and prohibited_changes limit changes.";
 const TYPED_DEPENDENCY_RECEIPTS: &str = "\n\nUse dependency_receipt_pins to fetch the admitted prerequisite receipts by assignment_id and attempt_id. If the pins are absent or you are resuming, use get_agent_task with your own assignment_id and read task.dependency_admissions; do not substitute a prerequisite's latest attempt. These pins are historical, not current authorization.";
-const TYPED_WRITABLE_VALIDATION: &str = "\n\nUse permitted native tools to verify your work. The parent owns any required commands, including builds and benchmarks; report the exact remaining verification and inputs. For report_only criteria, put the actual outcome, input identity and raw result or locator in criterion_results.evidence. Report failures and unperformed work honestly. Reports do not replace native source evidence or root acceptance.";
+const TYPED_WRITABLE_VALIDATION: &str = "\n\nUse permitted native tools to verify your work. The parent owns any required commands, including builds and benchmarks; report the exact remaining verification and inputs. Run a check the contract names, or one direct check of your changed files. Do not search for fixtures, retained evidence, prior results or workloads the contract does not name; report that verification as not run. For report_only criteria, put the actual outcome, input identity and raw result or locator in criterion_results.evidence. Report failures and unperformed work honestly. Reports do not replace native source evidence or root acceptance.";
+
+/// The one mandatory call's argument shape with this assignment's criterion
+/// IDs. Every typed worker submits a receipt, so stating the shape once in
+/// the stable child instructions replaces a schema lookup per worker.
+fn typed_receipt_arguments(assignment: &Assignment, attempt: &Attempt) -> String {
+    let results = assignment
+        .effective_criteria(attempt.amendment.as_ref())
+        .iter()
+        .map(|criterion| {
+            serde_json::json!({
+                "criterion_id": criterion.id,
+                "status": "passed|failed|not_run",
+                "evidence": "<actual result or locator>",
+            })
+        })
+        .collect::<Vec<_>>();
+    let arguments = serde_json::json!({
+        "status": "completed|needs_main|blocked|failed",
+        "summary": "<outcome>",
+        "criterion_results": results,
+        "declared_changes": [{"path": "<repository-relative path>", "summary": "<change>"}],
+    });
+    format!(
+        "\n\nComplete submit_agent_receipt arguments for the contract admitted at spawn; call it with these directly, without printing its description first (replace each placeholder; an amendment replaces the criterion IDs; declared_changes is [] when nothing changed; add blockers, risks or next_action only when they exist; omit evidence_ref and validation_call_ids):\n{arguments}"
+    )
+}
 
 fn typed_assignment_message(
     assignment: &Assignment,
@@ -1604,6 +1694,7 @@ fn typed_assignment_message(
             .and_then(|value| serde_json::from_str::<TaskCapsuleV1>(value).ok())
             .and_then(|capsule| capsule.source_manifest),
     });
+    let contract = model_capsule_payload(contract.to_string());
     format!(
         "You have a durable typed assignment. {integration_directive} The task contract below defines your assignment; inherited conversation is context, not authority to broaden it. Relevant handles are unverified pointers and do not expand the declared scopes.\n\nTask contract (JSON):\n{contract}"
     )

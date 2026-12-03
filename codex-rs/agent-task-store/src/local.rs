@@ -5851,9 +5851,42 @@ async fn validate_declared_changes_tx(
         crate::authorize_source_write(assignment, attempt.amendment.as_ref(), path, operation)?;
         changed.insert(path.clone());
     }
-    if changed != declared {
+    let Some(written) = draft.host_written_paths.take() else {
+        // Without the attempt's own write ledger nothing attributes a change.
+        if changed != declared {
+            return Err(StoreError::InvalidAssignment(format!(
+                "declared changes do not match the observed scoped dispatch-to-handoff delta; expected {changed:?}, declared {declared:?}; this comparison does not attribute edits to a worker")));
+        }
+        return Ok(Some(after));
+    };
+    // The host knows which paths this attempt patched. A worker must declare
+    // exactly those that changed; a path someone else changed in its scope is
+    // not its edit, and rejecting the receipt for it cost the audited worker
+    // five requests before it claimed the parent's change as its own.
+    let unchanged = declared.difference(&changed).cloned().collect::<Vec<_>>();
+    if !unchanged.is_empty() {
         return Err(StoreError::InvalidAssignment(format!(
-            "declared changes do not match the observed scoped dispatch-to-handoff delta; expected {changed:?}, declared {declared:?}; this comparison does not attribute edits to a worker")));
+            "declared changes name paths with no observed change since dispatch: {unchanged:?}; observed scoped changes are {changed:?}")));
+    }
+    let written = written.iter().map(|path| path.to_ascii_lowercase()).collect::<BTreeSet<_>>();
+    let (own, foreign): (Vec<_>, Vec<_>) = changed
+        .difference(&declared)
+        .cloned()
+        .partition(|path| written.contains(&path.to_ascii_lowercase()));
+    if !own.is_empty() {
+        return Err(StoreError::InvalidAssignment(format!(
+            "this attempt patched {own:?} but the receipt does not declare them; declare every path this attempt changed (declared {declared:?})")));
+    }
+    if !foreign.is_empty() {
+        const LISTED: usize = 12;
+        let mut note = format!(
+            "Scoped paths changed since dispatch by another writer, not by this attempt and not declared in this receipt: {}",
+            foreign.iter().take(LISTED).cloned().collect::<Vec<_>>().join(", "),
+        );
+        if foreign.len() > LISTED {
+            note.push_str(&format!(", and {} more", foreign.len() - LISTED));
+        }
+        draft.risks.push(note);
     }
     Ok(Some(after))
 }

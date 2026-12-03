@@ -192,6 +192,38 @@ pub(super) fn attach_delivery_decision(
     }
 }
 
+/// A cell that sealed the worker's typed receipt has produced the hand-off.
+/// Offer it as that turn's result so the settled cell ends the turn; the same
+/// completion proof as an explicit delivery still decides whether it is used,
+/// and a refused offer leaves the ordinary tool-free final generation.
+pub(super) fn attach_sealed_receipt_handoff(
+    output: &mut FunctionToolOutput,
+    turn: &crate::session::turn_context::TurnContext,
+) {
+    if output.success != Some(true) {
+        return;
+    }
+    let Some(sealed) = turn
+        .extension_data
+        .get::<crate::agent::task_coordinator::AuthoredReceiptSealed>()
+    else {
+        return;
+    };
+    let Some(signal) = output
+        .sampling_request_signal
+        .as_mut()
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    if signal.contains_key("explicit_completion_message") {
+        return;
+    }
+    let text_tokens = codex_utils_output_truncation::model_token_count(&sealed.handoff);
+    signal.insert("explicit_completion_message".into(), sealed.handoff.clone().into());
+    signal.insert("explicit_completion_text_tokens".into(), text_tokens.into());
+}
+
 /// Headroom added to the longest wait a nested tool can be asked to perform, so
 /// dispatch, hooks, transport, and lock queueing cannot turn a full-length
 /// cooperative yield into a guaranteed hard-timeout failure.
@@ -756,6 +788,7 @@ impl CodeModeExecuteHandler {
             super::runtime_response::attach_pending_retention(&mut output, &cell_id, &call_id);
         }
         attach_delivery_decision(&mut output, delivery);
+        attach_sealed_receipt_handoff(&mut output, &exec.turn);
         // Packaging and retention may overlap presentation, but accepted
         // finalization still joins every required lifecycle publication.
         let packaging_elapsed = packaging_started.elapsed();

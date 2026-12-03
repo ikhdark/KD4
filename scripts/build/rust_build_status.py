@@ -16,6 +16,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from dataclasses import field
 import errno
+import functools
 import hashlib
 import json
 import math
@@ -4165,25 +4166,167 @@ def _frozen_source_gaps(
     return list(dict.fromkeys(gaps))
 
 
-def _frozen_source_after_build(
+def _frozen_source_drift(
     root: Path, initial: _SourceManifest, context: Mapping[str, object],
     *, allow_new_lock: bool = True,
-) -> _SourceManifest:
+) -> tuple[_SourceManifest, list[str]]:
+    """The post-build capture and the paths that differ from the pre-build one."""
     current = _source_manifest(root, selected_manifest=context.get("selectedManifest"))
     if current.summary() == initial.summary():
-        return current
+        return current, []
+    changed = sorted(
+        key for key in initial.entries.keys() | current.entries.keys()
+        if initial.entries.get(key) != current.entries.get(key)
+        or initial.modes.get(key) != current.modes.get(key)
+    )
     # A first Cargo build can create the selected workspace lockfile.
     # Accept that known output only if all pre-existing inputs still match.
     if current.workspace is not None and current.workspace.is_relative_to(root.resolve()):
         lock = current.workspace.with_name("Cargo.lock").relative_to(root.resolve()).as_posix()
-        if (allow_new_lock and current.entries.keys() - initial.entries.keys() == {lock}
-                and all(current.entries.get(key) == digest for key, digest in initial.entries.items())
-                and all(current.modes.get(key) == mode for key, mode in initial.modes.items())):
-            return current
-    raise RuntimeError(
-        "source changed during the build; no bundle was frozen. "
-        "Coordinate source writes or use an isolated source workspace."
-    )
+        if allow_new_lock and changed == [lock] and lock not in initial.entries:
+            return current, []
+    return current, changed
+
+
+FROZEN_SOURCE_REBUILDS = 2
+SOURCE_DRIFT_PATH_LIMIT = 32
+# Cargo and rustup read these wherever they sit; a change can alter resolution
+# or the toolchain without appearing in any unit's dep-info.
+CARGO_CONTROL_FILES = frozenset({
+    "cargo.toml", "cargo.lock", "rust-toolchain", "rust-toolchain.toml", "clippy.toml", ".clippy.toml",
+})
+
+
+class _CompiledInputsChanged(RuntimeError):
+    """A finished in-place build whose own inputs moved under it; build again."""
+
+    def __init__(self, paths: Sequence[str], basis: str, cargo_ms: object) -> None:
+        self.paths, self.basis, self.cargo_ms = list(paths), basis, cargo_ms
+        super().__init__(f"compiled inputs changed during the build: {_path_preview(paths)}")
+
+
+def _path_preview(paths: Sequence[str], limit: int = 6) -> str:
+    more = len(paths) - limit
+    return ", ".join(paths[:limit]) + (f" (+{more} more)" if more > 0 else "")
+
+
+def _dep_info_prerequisites(path: Path, target: Path) -> set[str] | None:
+    """Absolute prerequisites Cargo recorded for an uplifted artifact, else None."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None
+    rules = [line for line in text.splitlines() if line.strip() and not line.startswith("#")]
+    if len(rules) != 1:
+        return None
+    recorded, separator, tail = rules[0].partition(": ")
+    if not separator and rules[0].endswith(":"):
+        recorded, tail = rules[0][:-1], ""
+    if source_root_identity(Path(recorded.replace("\\ ", " "))) != source_root_identity(target):
+        return None
+    found: set[str] = set()
+    run: list[str] = []
+    for piece in [*tail.split(" "), ""]:
+        if piece.endswith("\\"):
+            run.append(piece[:-1])
+            continue
+        run.append(piece)
+        merged = " ".join(run)
+        if merged.strip():
+            if not os.path.isabs(merged):
+                return None
+            # Cargo writes a space as "\ ". A path that really ends in a
+            # backslash reads the same, so keep both readings as prerequisites.
+            found.update(
+                os.path.normcase(os.path.abspath(candidate))
+                for candidate in (merged, *run) if os.path.isabs(candidate)
+            )
+        run = []
+    return found
+
+
+def _compiled_input_drift(
+    root: Path, changed: Sequence[str], messages: Path, executables: Sequence[Path],
+) -> tuple[list[str], str]:
+    """Changed paths this Cargo invocation may have compiled, and the evidence used.
+
+    A path is left out only when Cargo's own records exclude it: it is not a
+    Cargo or toolchain control file, it lies in no package this invocation
+    compiled, and no frozen executable's dep-info names it or a directory
+    above it. Missing evidence keeps every changed path.
+    """
+    if not executables:
+        return list(changed), "no frozen executable carries Cargo dep-info"
+    inputs: set[str] = set()
+    for executable in executables:
+        dep_info = executable.with_suffix(".d")
+        prerequisites = None if executable.parent.name == "deps" else _dep_info_prerequisites(dep_info, executable)
+        if prerequisites is None:
+            return list(changed), f"no transitive Cargo dep-info for {executable.name}"
+        inputs |= prerequisites
+    finished = False
+    try:
+        with messages.open(encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                if not line.startswith("{"):
+                    continue
+                try:
+                    message = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(message, dict):
+                    continue
+                if message.get("reason") == "build-finished":
+                    finished = message.get("success") is True
+                    break
+                manifest_path = message.get("manifest_path")
+                if message.get("reason") == "compiler-artifact" and isinstance(manifest_path, str) and manifest_path:
+                    inputs.add(os.path.normcase(os.path.abspath(os.path.dirname(manifest_path))))
+    except OSError:
+        return list(changed), "Cargo's artifact messages are unreadable"
+    if not finished:
+        return list(changed), "Cargo did not report a finished build"
+    base = os.path.normcase(os.path.abspath(root))
+    compiled = []
+    for relative in changed:
+        parts = relative.split("/")
+        if parts[-1].casefold() in CARGO_CONTROL_FILES or ".cargo" in parts[:-1]:
+            compiled.append(relative)
+            continue
+        candidate = os.path.normcase(os.path.abspath(os.path.join(root, *parts)))
+        while True:
+            if candidate in inputs:
+                compiled.append(relative)
+                break
+            parent = os.path.dirname(candidate)
+            if candidate == base or parent == candidate:
+                break
+            candidate = parent
+    return compiled, "Cargo dep-info of the frozen executables and the directories of every compiled package"
+
+
+def _rebuild_for_changed_inputs(run: Callable[..., int]) -> Callable[..., int]:
+    """Build again, from a fresh capture, when a finished build's inputs moved."""
+    @functools.wraps(run)
+    def wrapper(**options: object) -> int:
+        rebuilds: list[dict[str, object]] = []
+        while True:
+            try:
+                return run(**options, source_rebuilds=tuple(rebuilds))
+            except _CompiledInputsChanged as drift:
+                rebuilds.append({
+                    "changedInputs": drift.paths[:SOURCE_DRIFT_PATH_LIMIT],
+                    "changedInputCount": len(drift.paths),
+                    "basis": drift.basis,
+                    "discardedCargoMs": drift.cargo_ms,
+                })
+                print(
+                    f"Build advisory: {len(drift.paths)} compiled input(s) changed during the build "
+                    f"({_path_preview(drift.paths)}); no bundle was frozen from it. Building again from "
+                    f"the current source (rebuild {len(rebuilds)} of {FROZEN_SOURCE_REBUILDS}).",
+                    file=sys.stderr,
+                )
+    return wrapper
 
 
 def find_reusable_bundle(
@@ -4255,6 +4398,7 @@ def find_reusable_bundle(
     return (newest[0] if newest is not None else None), scanned
 
 
+@_rebuild_for_changed_inputs
 def run_in_cargo_lane(
     *,
     repo_root: Path,
@@ -4272,11 +4416,15 @@ def run_in_cargo_lane(
     observe_units: bool = False,
     rebuild: bool = False,
     materialize_internal_file_links: bool = False,
+    source_rebuilds: Sequence[Mapping[str, object]] = (),
 ) -> int:
-    """Reuse a compatible warm build directory and run the command once.
+    """Reuse a compatible warm build directory and run the command.
 
     Sealed external snapshots (no .git) freeze Cargo build executables. Only
-    qualified inputs may use a relocated mirror or skip Cargo altogether.
+    qualified inputs may use a relocated mirror or skip Cargo altogether. A
+    frozen in-place build stays bound to its pre-build capture when nothing it
+    compiled changed meanwhile; `source_rebuilds` lists the earlier attempts of
+    this call whose compiled inputs did change.
     """
     if not command:
         raise ValueError("run-lane requires a command after --")
@@ -4312,10 +4460,13 @@ def run_in_cargo_lane(
         "compilerCache": {"status": "not_run"},
     }
     record["cacheReuse"] = cache_reuse
+    if source_rebuilds:
+        record["sourceRebuilds"] = [dict(row) for row in source_rebuilds]
     if timing_path is not None:
         # Readers may observe a live build. Reserve the destination without
         # exposing an empty/partial JSON file or weakening no-overwrite admission.
-        write_json_atomic(timing_path, record, exclusive=True)
+        # A rebuild continues the record this call already reserved.
+        write_json_atomic(timing_path, record, exclusive=not source_rebuilds)
     try:
         if not repo_root.is_dir():
             # The lane is named for this root; a mistyped root would silently
@@ -4649,7 +4800,44 @@ def run_in_cargo_lane(
                         print(f"warning: could not record lane build context: {error}", file=sys.stderr)
                 if code == 0 and freeze:
                     assert source is not None and messages_path is not None
-                    manifest = _frozen_source_after_build(build_root, source, build_context).summary()
+                    current, changed = _frozen_source_drift(build_root, source, build_context)
+                    manifest = current.summary()
+                    source_drift = None
+                    if changed:
+                        # The mirror belongs to this lane; nothing else may write it.
+                        compiled, basis = (
+                            _compiled_input_drift(build_root, changed, messages_path, executables)
+                            if skipped is not None else (changed, "the source mirror is owned by this lane")
+                        )
+                        if compiled:
+                            # Only pure compilations may run twice; never a launched program or test.
+                            if (skipped is not None and subcommand in SOURCE_MIRROR_SUBCOMMANDS
+                                    and len(source_rebuilds) < FROZEN_SOURCE_REBUILDS):
+                                raise _CompiledInputsChanged(compiled, basis, record.get("cargoMs"))
+                            raise RuntimeError(
+                                "source changed during the build; no bundle was frozen. "
+                                + (f"Compiled inputs changed during each of {len(source_rebuilds) + 1} builds; "
+                                   if source_rebuilds else "Changed compiled inputs: ")
+                                + f"{_path_preview(compiled)} ({basis}). "
+                                "Coordinate source writes or use an isolated source workspace."
+                            )
+                        # Nothing this invocation compiled moved, so the binary is still
+                        # exactly the pre-build capture's. Bind the receipt to that capture,
+                        # never to the later checkout, and keep the excluded paths as evidence.
+                        manifest = source.summary()
+                        source_drift = {
+                            "ignoredPaths": changed[:SOURCE_DRIFT_PATH_LIMIT],
+                            "ignoredPathCount": len(changed),
+                            "postBuildSourceManifest": current.summary(),
+                            "basis": basis,
+                        }
+                        record["sourceDrift"] = source_drift
+                        print(
+                            f"Build advisory: {len(changed)} source path(s) changed during the build "
+                            f"({_path_preview(changed)}); none is a compiled input of this build, so the "
+                            "bundle is frozen for the pre-build source manifest.",
+                            file=sys.stderr,
+                        )
                     bundle_dir = freeze_bundle_dir
                     if bundle_dir is None and executables:
                         store = bundle_store_root()
@@ -4680,6 +4868,7 @@ def run_in_cargo_lane(
                             "sourceRoot": str(repo_root),
                             "buildRoot": str(build_root),
                             "sourceManifest": manifest,
+                            **({"sourceDrift": source_drift} if source_drift is not None else {}),
                             "buildContext": build_context,
                             "rustc": rustc,
                             "buildEnvironmentSha256": environment_digest,
@@ -5348,10 +5537,7 @@ def remove_tree_allow_readonly(path: Path) -> None:
         os.chmod(name, 0o700)
         function(name)
 
-    if sys.version_info >= (3, 12):
-        shutil.rmtree(path, onexc=handle_remove_error)
-    else:
-        shutil.rmtree(path, onerror=handle_remove_error)
+    shutil.rmtree(path, onexc=handle_remove_error)
 
 
 def prune_stray_cargo_target_dirs(

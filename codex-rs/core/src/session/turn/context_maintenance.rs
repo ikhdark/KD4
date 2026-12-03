@@ -693,8 +693,11 @@ pub(super) async fn retire_consumed_tool_outputs_before_limit(
     let rewritten = u64::try_from(history_tokens)
         .unwrap_or(0)
         .saturating_sub(saved);
+    let headroom =
+        u64::try_from(limit.saturating_sub(status.auto_compact_scope_tokens)).unwrap_or(0);
     observation.supporting_state = serde_json::json!({
         "target_tokens":target, "excess_tokens":excess,
+        "headroom_tokens":headroom,
         "carried_tokens":carried, "rewritten_tokens":rewritten,
         "charged_this_request_tokens":charged_this_request,
         "cached_cost_numerator":CACHED_INPUT_COST_NUMERATOR,

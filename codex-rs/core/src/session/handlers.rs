@@ -78,6 +78,7 @@ pub async fn update_thread_settings(
     let updates = thread_settings_update(sess, thread_settings).await;
     match sess.update_settings_durable(&updates).await {
         Ok(msg) => {
+            sess.select_reasoning_effort_for_unsampled_turn().await;
             let event = Event { id: sub_id, msg };
             sess.send_event_raw_with_persistence(event, /*persist*/ false)
                 .await;

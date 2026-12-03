@@ -61,6 +61,9 @@ struct BindingIndex {
     // A finalizer that exhausts its local retries transfers the actual event,
     // not a status-only fence, to the coordinator's recovery pass.
     retry_terminal_dispatches: HashMap<(AttemptId, String), TerminalDispatchRetry>,
+    // Repository paths each attempt's own patches wrote. Present only for an
+    // attempt admitted by this process, so an entry is a complete ledger.
+    attempt_writes: HashMap<AttemptId, std::collections::BTreeSet<String>>,
 }
 
 #[derive(Default)]
@@ -188,7 +191,10 @@ pub(crate) struct ValidationTurnContext {
 }
 
 /// This turn's bound attempt has sealed an authored receipt in the task store.
-pub(crate) struct AuthoredReceiptSealed;
+/// `handoff` is the parent-facing result built from that receipt.
+pub(crate) struct AuthoredReceiptSealed {
+    pub(crate) handoff: String,
+}
 
 /// Shared typed-task persistence and identity index for one root agent tree.
 ///
@@ -515,8 +521,45 @@ impl AgentTaskCoordinator {
             bound_at: admitted.attempt.created_at,
             updated_at: admitted.attempt.created_at,
         });
+        self.bindings
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .attempt_writes
+            .insert(admitted.attempt.attempt_id, Default::default());
         self.start_task_metrics(&admitted.assignment, admitted.attempt.attempt_id);
         Ok(admitted)
+    }
+
+    /// Record paths a patch of this attempt wrote. Ignored for an attempt this
+    /// process did not admit: a partial ledger must not look complete.
+    pub(crate) fn record_attempt_writes(&self, attempt_id: AttemptId, paths: Vec<String>) {
+        if let Some(written) = self
+            .bindings
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .attempt_writes
+            .get_mut(&attempt_id)
+        {
+            written.extend(paths);
+        }
+    }
+
+    /// The attempt's own patched paths, or `None` when they are not fully known.
+    pub(crate) fn attempt_written_paths(&self, attempt_id: AttemptId) -> Option<Vec<String>> {
+        self.bindings
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .attempt_writes
+            .get(&attempt_id)
+            .map(|written| written.iter().cloned().collect())
+    }
+
+    pub(crate) fn forget_attempt_writes(&self, attempt_id: AttemptId) {
+        self.bindings
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .attempt_writes
+            .remove(&attempt_id);
     }
 
     #[expect(
@@ -1209,6 +1252,18 @@ impl AgentTaskCoordinator {
         self.mark_attempt_terminal_inner(assignment_id, attempt_id, /*abandoned*/ false);
     }
 
+    /// Live hint only: the tracked attempt and whether it reached a terminal
+    /// boundary. `None` after the runtime was finalized or never created; the
+    /// durable task stays the authority for any decision.
+    pub(crate) fn tracked_attempt_terminal(&self, assignment_id: AssignmentId) -> Option<(AttemptId, bool)> {
+        self.metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .runtimes
+            .get(&assignment_id)
+            .map(|runtime| (runtime.attempt_id, runtime.terminal))
+    }
+
     fn mark_attempt_terminal_inner(&self, assignment_id: AssignmentId, attempt_id: AttemptId, abandoned: bool) {
         let mut metrics = self
             .metrics
@@ -1792,6 +1847,7 @@ impl AgentTaskCoordinator {
                 format!("Inspect assignment {} attempt {} and the linked validation calls; check evidence freshness and supply the missing criterion report before accepting the result.", binding.assignment_id, binding.attempt_id),
             ),
             architecture_contract: None,
+            host_written_paths: None,
         };
         if legacy_outcome {
             receipt.status = outcome;

@@ -76,6 +76,9 @@ pub struct ApplyPatchRuntime {
     failure: Option<codex_protocol::tool_failure::ToolFailure>,
     workspace_operation_permit: Option<Arc<crate::scoped_workspace_gate::WorkspaceLease>>,
     mutation_in_progress: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Typed-attempt endpoints this patch was admitted for; recorded in the
+    /// attempt's write ledger once the patch changed files.
+    admitted_writes: Option<(codex_agent_task_store::AttemptId, Vec<String>)>,
 }
 
 #[derive(Debug)]
@@ -228,6 +231,7 @@ impl ApplyPatchRuntime {
             })
             .collect::<Vec<_>>();
         let permit = self.workspace_operation_permit.clone();
+        let attempt_id = authorization.current_attempt.attempt_id;
         let result = tokio::task::spawn_blocking(move || {
             // The patch owner awaits these read-only checks before mutation.
             // Keep the same admission alive even if its waiter is dropped.
@@ -237,7 +241,10 @@ impl ApplyPatchRuntime {
         .await
         .map_err(|error| ToolError::Rejected(format!("apply_patch: endpoint validation task failed: {error}")))?;
         match result {
-            Ok(()) => Ok(()),
+            Ok(paths) => {
+                self.admitted_writes = Some((attempt_id, paths));
+                Ok(())
+            }
             Err(AssignmentEndpointError::Refused { endpoint, reason }) => {
                 Err(self.endpoint_denied(ctx, &endpoint, reason))
             }
@@ -248,7 +255,7 @@ impl ApplyPatchRuntime {
     fn check_assignment_endpoints(
         authorization: &AgentTaskAuthorization,
         endpoints: Vec<AssignmentEndpointCheck>,
-    ) -> Result<(), AssignmentEndpointError> {
+    ) -> Result<Vec<String>, AssignmentEndpointError> {
         use SourceWriteOperation as Op;
 
         let assignment = &authorization.assignment;
@@ -274,6 +281,7 @@ impl ApplyPatchRuntime {
                 })
         };
 
+        let mut admitted = Vec::new();
         for AssignmentEndpointCheck { path, operation, move_path } in endpoints {
             let absolute = path.to_abs_path()
                 .map_err(|error| AssignmentEndpointError::Rejected(error.to_string()))?;
@@ -289,9 +297,11 @@ impl ApplyPatchRuntime {
                 {
                     authorize(path, operation)?;
                 }
+                admitted.push(destination);
             }
+            admitted.push(relative);
         }
-        Ok(())
+        Ok(admitted)
     }
 
 
@@ -470,6 +480,13 @@ impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRunti
             };
             self.committed_delta.append(delta);
             let retry_safe = self.committed_delta.is_empty() && self.committed_delta.is_exact();
+            // A patch that provably wrote nothing adds nothing to the ledger.
+            if let Some((attempt_id, paths)) = self.admitted_writes.take()
+                && !retry_safe
+            {
+                ctx.session.services.agent_control.task_coordinator()
+                    .record_attempt_writes(attempt_id, paths);
+            }
             if failed && !retry_safe {
                 stderr.push_str("Automatic patch retry withheld because files changed or a failed write may have changed them.\n");
             }

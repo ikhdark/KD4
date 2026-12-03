@@ -98,7 +98,13 @@ pub struct RequestContext {
     parent_trace: Option<W3cTraceContext>,
     work_lease: Option<Arc<RequestWorkLease>>,
     mobile_observation_id: Option<String>,
+    received: std::time::Instant,
 }
+
+/// A request answered slower than this is logged with its outcome. Refusals
+/// are logged at any latency: a client only shows them as a failure, and the
+/// log otherwise holds nothing about a request after its receipt.
+const SLOW_REQUEST: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl RequestContext {
     pub fn new(
@@ -113,7 +119,12 @@ impl RequestContext {
             parent_trace,
             work_lease: None,
             mobile_observation_id: None,
+            received: std::time::Instant::now(),
         }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.received.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     /// Capture-only identity; never participates in request admission or replay.
@@ -2991,6 +3002,12 @@ impl OutgoingMessageSender {
         enqueue_deadline: Option<tokio::time::Instant>,
         route: DeliveryRoute,
     ) -> std::result::Result<bool, ResponseEnqueueDeadlineExpired> {
+        if let Some(context) = request_context.as_ref() {
+            let reason: String = error.message.chars().take(200).collect();
+            tracing::info!(target: "codex_request_outcome", parent: &context.span,
+                outcome = "error", code = error.code, elapsed_ms = context.elapsed_ms(), %reason,
+                "app-server request settled");
+        }
         let outgoing_message = OutgoingMessage::Error(OutgoingError {
             id: request_id.request_id,
             error,
@@ -3104,6 +3121,14 @@ impl OutgoingMessageSender {
         let enqueued = matches!(&send_result, Some(Ok(Ok(()))));
         if !enqueued && send_result.is_some() {
             self.fail_captured_delivery(connection_id, &route).await;
+        }
+        if message_kind == "response"
+            && let Some(context) = request_context.as_ref()
+            && context.received.elapsed() >= SLOW_REQUEST
+        {
+            tracing::info!(target: "codex_request_outcome", parent: &context.span,
+                outcome = "ok", elapsed_ms = context.elapsed_ms(), enqueued,
+                "app-server request settled");
         }
         // Keep the claim through admission or route failure. Cleanup from an
         // older delivery must never erase a same-ID successor after teardown.

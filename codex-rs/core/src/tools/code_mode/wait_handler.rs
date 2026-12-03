@@ -288,6 +288,7 @@ impl CodeModeWaitHandler {
                     output = super::response_projection::merge_code_mode_signal(output, signal);
                 }
                 super::execute_handler::attach_delivery_decision(&mut output, delivery);
+                super::execute_handler::attach_sealed_receipt_handoff(&mut output, &exec.turn);
                 exec.turn
                     .turn_timing_state
                     .record_code_mode_projection_delivery(&call_id, &delivered_call_ids);

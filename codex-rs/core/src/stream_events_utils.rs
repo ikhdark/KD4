@@ -162,6 +162,17 @@ pub(crate) async fn publish_deferred_final_output(
     }
 }
 
+/// Return withheld final items to the turn's buffer, so an answer released
+/// unchanged publishes through the normal accepted-message path.
+pub(crate) async fn restore_deferred_final_output(turn: &TurnContext, withheld: &DeferredFinalOutput) {
+    let items = std::mem::take(&mut *withheld.items.lock().await);
+    if items.is_empty() {
+        return;
+    }
+    let buffer = turn.extension_data.get_or_init(DeferredFinalOutput::default);
+    buffer.items.lock().await.extend(items);
+}
+
 pub(crate) struct HandleOutputCtx {
     pub sess: Arc<Session>,
     pub turn_context: Arc<TurnContext>,

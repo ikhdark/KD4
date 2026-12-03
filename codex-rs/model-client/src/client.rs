@@ -2485,6 +2485,9 @@ pub struct ModelClientSession {
     last_stream_transport: Option<ModelAttemptTransport>,
     // Per stream-open call; cancellation is conservative after transport handoff.
     request_entered_transport: bool,
+    /// Connect budget for the dial that replaces a socket retired by steering,
+    /// and when that budget stops applying.
+    steer_redial: Option<(Instant, Duration)>,
     /// Keep HTTP recovery sticky across ambiguous or post-dispatch retries. A new logical request
     /// or pre-dispatch connection recovery may retry WebSockets after the shared cooldown.
     http_for_turn: bool,
@@ -2662,6 +2665,14 @@ const SPAWNED_AGENT_ATTESTATION_WAIT: Duration = Duration::from_millis(100);
 /// A startup dial usually lands within this long of the first turn. Past it the connect
 /// timeout is what remains (15 s by default), so the turn starts a dial of its own.
 const STARTUP_DIAL_HEDGE: Duration = Duration::from_millis(400);
+/// A steer retires a socket that was carrying a request moments earlier, so its
+/// route is known to connect. The replacement dial gets four times that socket's
+/// own handshake, and at least this long (one retransmitted SYN plus a handshake),
+/// before the request moves to HTTPS through the ordinary pre-dispatch fallback.
+const STEER_REDIAL_CONNECT_FLOOR: Duration = Duration::from_secs(5);
+/// The bounded redial belongs to the request that follows the steer, not to a
+/// later reconnect of the same session.
+const STEER_REDIAL_WINDOW: Duration = Duration::from_secs(30);
 
 fn websocket_connection_expiring(connected_at: Option<Instant>, now: Instant) -> bool {
     connected_at.is_some_and(|connected_at| {
@@ -2681,6 +2692,8 @@ struct WebsocketSession {
     startup_observation: Option<codex_turn_timing::startup_timing::StartupConnectionObservation>,
     /// When `connection` was established; drives rotation before the server's age limit.
     connected_at: Option<Instant>,
+    /// How long `connection`'s handshake took, whichever owner dialed it.
+    dial_duration: Option<Duration>,
     /// `x-codex-routing-hint` sent in this connection's handshake (diagnostic receipt only).
     routing_hint: Option<HeaderValue>,
     /// `session-id` sent in this connection's handshake.
@@ -3279,6 +3292,7 @@ impl ModelClient {
             tool_history_fail_open_pending: false,
             last_stream_transport: None,
             request_entered_transport: false,
+            steer_redial: None,
             http_for_turn: false,
             effective_input: None,
             effective_consumption_input: None,
@@ -3313,6 +3327,7 @@ impl ModelClient {
             tool_history_fail_open_pending: false,
             last_stream_transport: None,
             request_entered_transport: false,
+            steer_redial: None,
             http_for_turn: false,
             effective_input: None,
             effective_consumption_input: None,
@@ -3923,6 +3938,7 @@ impl ModelClient {
         request_route_telemetry: RequestRouteTelemetry,
         routing_hint: Option<HeaderValue>,
         transport_session_id: &str,
+        connect_budget: Option<Duration>,
     ) -> std::result::Result<ApiWebSocketConnection, ApiError> {
         let websocket_telemetry = ModelClientSession::build_websocket_telemetry(
             session_telemetry,
@@ -3930,7 +3946,10 @@ impl ModelClient {
             request_route_telemetry,
             self.state.auth_env_telemetry.clone(),
         );
-        let websocket_connect_timeout = self.state.provider.info().websocket_connect_timeout();
+        // A caller's budget can only shorten the provider's own limit.
+        let provider_timeout = self.state.provider.info().websocket_connect_timeout();
+        let websocket_connect_timeout =
+            connect_budget.map_or(provider_timeout, |budget| budget.min(provider_timeout));
         let start = Instant::now();
         let result = match tokio::time::timeout(
             websocket_connect_timeout,
@@ -4204,6 +4223,7 @@ impl ModelClientSession {
             observation.release("connection_reset");
         }
         self.websocket_session.connected_at = None;
+        self.websocket_session.dial_duration = None;
         self.websocket_session.routing_hint = None;
         self.websocket_session.transport_session_id = None;
         self.websocket_session.setup_fingerprint = None;
@@ -4219,7 +4239,23 @@ impl ModelClientSession {
         if !self.request_entered_transport {
             return false;
         }
+        // Only a socket that carried this request proves the route. An HTTP
+        // request or an unmeasured handshake keeps the provider's full timeout.
+        let retired_dial = self
+            .websocket_session
+            .connection
+            .as_ref()
+            .filter(|_| {
+                self.last_stream_transport == Some(ModelAttemptTransport::ResponsesWebsocket)
+            })
+            .and(self.websocket_session.dial_duration);
         self.reset_websocket_session();
+        self.steer_redial = retired_dial.map(|dial| {
+            (
+                Instant::now() + STEER_REDIAL_WINDOW,
+                dial.saturating_mul(4).max(STEER_REDIAL_CONNECT_FLOOR),
+            )
+        });
         true
     }
 
@@ -5303,6 +5339,13 @@ impl ModelClientSession {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .epoch;
             }
+            // The first dial after a steer is the one the user is waiting on.
+            let connect_budget = self
+                .steer_redial
+                .take()
+                .filter(|(expires, _)| Instant::now() < *expires)
+                .map(|(_, budget)| budget);
+            let dial_started = Instant::now();
             let connect = self.client.connect_websocket(
                 session_telemetry,
                 api_provider,
@@ -5312,6 +5355,7 @@ impl ModelClientSession {
                 request_route_telemetry,
                 routing_hint.clone(),
                 &transport_session_id,
+                connect_budget,
             );
             let (result, preconnected_timing) = if preconnect {
                 // Initialize the process clock before the first connector callback,
@@ -5336,6 +5380,13 @@ impl ModelClientSession {
             } else {
                 (connect.await, None)
             };
+            tracing::info!(target: "codex_core::client",
+                elapsed = ?dial_started.elapsed(),
+                steer_budget = ?connect_budget,
+                preconnect,
+                connected = result.is_ok(),
+                "websocket dial finished"
+            );
             let new_conn = match result {
                 Ok(new_conn) => new_conn,
                 Err(err) => {
@@ -5359,6 +5410,7 @@ impl ModelClientSession {
             self.websocket_session.startup_observation = self.startup_timing.as_ref()
                 .and_then(|timing| timing.observe_connection_ready(self.websocket_cache_publication.is_none()));
             self.websocket_session.connected_at = Some(Instant::now());
+            self.websocket_session.dial_duration = Some(dial_started.elapsed());
             self.websocket_session.setup_fingerprint = setup_fingerprint;
             self.websocket_session
                 .set_connection_reused(/*connection_reused*/ false);

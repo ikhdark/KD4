@@ -89,6 +89,29 @@ pub(crate) enum TurnStartClaim {
     CapacityExceeded,
 }
 
+/// A re-sent turn/start folds into the start it repeats only this long after
+/// that start was answered. After that the same request is new input.
+const TURN_START_RESEND_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The direct turn/start that owns a thread's in-flight claim. A client that
+/// stopped waiting for a slow start sends the same request again under a new
+/// clientUserMessageId; this is what that re-send is matched against.
+struct InFlightTurnRequest {
+    identity: String,
+    turn_id: String,
+    answered: watch::Sender<Option<std::time::Instant>>,
+}
+
+impl InFlightTurnRequest {
+    fn repeated_by(&self, identity: &str) -> bool {
+        self.identity == identity
+            && self
+                .answered
+                .borrow()
+                .is_none_or(|at| at.elapsed() <= TURN_START_RESEND_WINDOW)
+    }
+}
+
 #[derive(Default)]
 struct TurnOriginState {
     by_turn_id: HashMap<String, ConnectionId>,
@@ -1453,6 +1476,7 @@ struct ThreadStateManagerInner {
     in_flight_tasks: HashMap<String, InFlightTaskReference>,
     in_flight_turn_starts: HashMap<ThreadId, String>,
     in_flight_client_submissions: HashMap<ThreadId, (String, String, String)>,
+    in_flight_turn_requests: HashMap<ThreadId, InFlightTurnRequest>,
     turn_start_cancellation: HashMap<ThreadId, tokio_util::sync::CancellationToken>,
 }
 
@@ -1579,12 +1603,56 @@ impl ThreadStateManager {
         }
     }
 
+    /// The request identity and turn of this thread's in-flight direct start,
+    /// while a re-send may still fold into it.
+    pub(crate) async fn resendable_turn_start(&self, thread_id: ThreadId) -> Option<(String, String)> {
+        let state = self.state.lock().await;
+        let request = state.in_flight_turn_requests.get(&thread_id)?;
+        request
+            .repeated_by(&request.identity)
+            .then(|| (request.identity.clone(), request.turn_id.clone()))
+    }
+
+    /// Records that the start owning `turn_id` was answered; opens its re-send window.
+    pub(crate) async fn turn_start_answered(&self, thread_id: ThreadId, turn_id: &str) {
+        let state = self.state.lock().await;
+        if let Some(request) = state.in_flight_turn_requests.get(&thread_id)
+            && request.turn_id == turn_id
+        {
+            request.answered.send_if_modified(|at| {
+                let first = at.is_none();
+                if first {
+                    *at = Some(std::time::Instant::now());
+                }
+                first
+            });
+        }
+    }
+
+    /// Waits until the start owning `turn_id` was answered or released, or `limit` passed.
+    pub(crate) async fn wait_turn_start_answered(
+        &self,
+        thread_id: ThreadId,
+        turn_id: &str,
+        limit: std::time::Duration,
+    ) {
+        let mut answered = {
+            let state = self.state.lock().await;
+            match state.in_flight_turn_requests.get(&thread_id) {
+                Some(request) if request.turn_id == turn_id => request.answered.subscribe(),
+                _ => return,
+            }
+        };
+        let _ = tokio::time::timeout(limit, answered.wait_for(Option::is_some)).await;
+    }
+
     pub(crate) async fn claim_turn_start(
         &self,
         fingerprint: Option<&str>,
         thread_id: ThreadId,
         turn_id: &str,
         client_submission: Option<(&str, &str)>,
+        request_identity: Option<&str>,
     ) -> TurnStartClaim {
         let mut state = self.state.lock().await;
         if let Some((client_id, fingerprint)) = client_submission
@@ -1593,6 +1661,12 @@ impl ThreadStateManager {
         {
             return if hash == fingerprint { TurnStartClaim::Replay(original.clone()) }
                 else { TurnStartClaim::SubmissionConflict };
+        }
+        if let Some(identity) = request_identity
+            && let Some(request) = state.in_flight_turn_requests.get(&thread_id)
+            && request.repeated_by(identity)
+        {
+            return TurnStartClaim::Replay(request.turn_id.clone());
         }
         if let Some(existing) = fingerprint.and_then(|key| state.in_flight_tasks.get(key)) {
             return TurnStartClaim::IdenticalTask(existing.clone());
@@ -1616,6 +1690,19 @@ impl ThreadStateManager {
         if let Some((client_id, fingerprint)) = client_submission {
             state.in_flight_client_submissions.insert(thread_id,
                 (client_id.to_owned(), fingerprint.to_owned(), turn_id.to_owned()));
+        }
+        match request_identity {
+            Some(identity) => {
+                state.in_flight_turn_requests.insert(thread_id, InFlightTurnRequest {
+                    identity: identity.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                    answered: watch::channel(None).0,
+                });
+            }
+            // Queued work is distinct by its acceptance identity and never folds.
+            None => {
+                state.in_flight_turn_requests.remove(&thread_id);
+            }
         }
         if let Some(fingerprint) = fingerprint {
             state.in_flight_tasks.insert(
@@ -1642,6 +1729,7 @@ impl ThreadStateManager {
         {
             state.in_flight_turn_starts.remove(&thread_id);
             state.in_flight_client_submissions.remove(&thread_id);
+            state.in_flight_turn_requests.remove(&thread_id);
         }
     }
 
@@ -1933,6 +2021,7 @@ impl ThreadStateManager {
             }
             state.in_flight_turn_starts.remove(&thread_id);
             state.in_flight_client_submissions.remove(&thread_id);
+            state.in_flight_turn_requests.remove(&thread_id);
             if let Some(cancellation) = state.turn_start_cancellation.remove(&thread_id) {
                 cancellation.cancel();
             }

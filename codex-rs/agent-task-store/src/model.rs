@@ -1130,6 +1130,10 @@ pub struct ReceiptDraft {
     pub next_action: Option<String>,
     #[serde(default)]
     pub architecture_contract: Option<ArchitectureContractV1>,
+    /// Host ledger, never model input: repository paths this attempt's own
+    /// patches wrote. `None` when the host cannot vouch for a complete ledger.
+    #[serde(skip)]
+    pub host_written_paths: Option<Vec<String>>,
 }
 
 

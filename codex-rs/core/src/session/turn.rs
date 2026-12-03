@@ -351,8 +351,21 @@ async fn completion_recovery_notice(
         recovery.insert("stale_validation_ids".into(), serde_json::json!(plan.stale_validation_ids));
     }
 
+    // State the exact argument shapes this debt needs. Without them the next
+    // request is spent printing the plan tool's description.
+    let mut shapes = String::new();
+    let inventory_debt = plan.obligations.unresolved.iter().any(|id| id.starts_with("inventory:"));
+    if inventory_debt {
+        shapes.push_str(" Inventory arguments: {\"expected_revision\":\"<revision>\",\"inventory\":{\"dispositions\":[{\"id\":\"<inventory ID>\",\"status\":\"verified\",\"evidence\":\"<proof or rationale>\"}]}}.");
+    }
+    if plan.obligations.unresolved.iter().any(|id| !id.starts_with("inventory:")) {
+        shapes.push_str(" Resolve arguments: {\"expected_revision\":\"<revision>\",\"resolve\":[\"<requirement ID>\"]}.");
+        if inventory_debt {
+            shapes.push_str(" Send resolve after the inventory update, with the revision that update returns.");
+        }
+    }
     let supplement = format!(
-        "\nUse the revision above as update_plan.expected_revision. If retained evidence already supports a disposition, make the applicable update directly rather than probing the plan. Preserve current rows and finish mapped descendants before resolving original IDs. For an unmapped pin use the unchanged plan plus resolve; for inventory use inventory.dispositions with current native proof when required. Scope retirement requires superseded and authentic accepted user authorization; reconcile any later input before citing earlier authority. Leave unsupported work unresolved. A user_message_from_deferral locator counts user messages backward from this notice (0 is the latest preceding one); content_index selects the matching part.\n<completion_recovery>\n{}\n</completion_recovery>",
+        "\nUse the revision above as update_plan.expected_revision. If retained evidence already supports a disposition, make the applicable update directly rather than probing the plan or its tool description.{shapes} Preserve current rows and finish mapped descendants before resolving original IDs. For an unmapped pin use the unchanged plan plus resolve; for inventory use inventory.dispositions with current native proof when required. Scope retirement requires superseded and authentic accepted user authorization; reconcile any later input before citing earlier authority. Leave unsupported work unresolved. A user_message_from_deferral locator counts user messages backward from this notice (0 is the latest preceding one); content_index selects the matching part.\n<completion_recovery>\n{}\n</completion_recovery>",
         serde_json::Value::Object(recovery),
     );
     let already_visible = previous_input.iter().rev().any(|item| {
@@ -639,6 +652,7 @@ pub(crate) fn run_turn<'a>(
         let mut output_state = TurnOutputState::default();
         // Keep each proof only for the immediately following admitted sample.
         let mut blocked_delivery: Option<BlockedNativeDelivery> = None;
+        let mut held_final: Option<HeldFinalAnswer> = None;
         let mut accepted_final_message = None;
         let mut completion_assessment: Option<codex_protocol::protocol::TurnCompletionAssessment>;
         let mut stop_hook_active = false;
@@ -759,6 +773,7 @@ pub(crate) fn run_turn<'a>(
                 turn_context.extension_data.remove::<NoProseAuthorization>();
                 output_state = TurnOutputState::default();
                 blocked_delivery = None;
+                held_final = None;
                 if kd4_runtime && turn_context.collaboration_mode.mode != ModeKind::Plan {
                     turn_execution.refresh_plan(sess.services.plan_store.execution_snapshot().await);
                 }
@@ -954,6 +969,12 @@ pub(crate) fn run_turn<'a>(
                 .as_ref()
                 .and_then(|_| turn_execution.unresolved_plan())
                 .map(|plan| plan.revision.clone());
+            let mut prior_held_final = held_final.take().filter(|held| {
+                held.user_intent_epoch == step_context.user_intent_epoch
+                    && sess.input_queue.is_current_user_intent(held.user_intent_epoch)
+                    && turn_execution.unresolved_plan().map(|plan| &plan.revision)
+                        == Some(&held.plan_revision)
+            });
             let sampling_request_result: CodexResult<_> = async {
                 // Resolve once so checkpoint references and this request use
                 // the same effective policy, including any explicit override.
@@ -1135,6 +1156,20 @@ pub(crate) fn run_turn<'a>(
                     let plan = if turn_context.collaboration_mode.mode == ModeKind::Plan {
                         None
                     } else {
+                        // A worker's completed receipt closes its coverage row
+                        // here, before this boundary reads the plan debt.
+                        sess.settle_completed_delegations().await;
+                        // The model has answered, now or in a withheld answer this
+                        // request only did plan bookkeeping for. Pins the host
+                        // opened on a plan the model added nothing to close with
+                        // that answer.
+                        let answered = !model_needs_follow_up
+                            || (prior_held_final.is_some() && request_signals.only_plan_bookkeeping());
+                        if answered
+                            && sess.input_queue.is_current_user_intent(step_context.user_intent_epoch)
+                        {
+                            sess.settle_answered_host_pins(step_context.user_intent_epoch).await;
+                        }
                         sess.services.plan_store.execution_snapshot().await
                     };
                     if kd4_runtime && !authored_receipt_sealed()
@@ -1373,11 +1408,42 @@ pub(crate) fn run_turn<'a>(
                             })
                         })
                         .flatten();
+                    // A final withheld only by plan debt is published unchanged once
+                    // the requests after it did nothing but close that debt.
+                    let held_final_reconciled = draft_reconciliation_eligible
+                        && needs_follow_up
+                        && tool_result_continuation
+                        && !sampled_assistant_output
+                        && !matches!(pending_continuation_cause, Some(ContinuationCause::Compaction))
+                        && request_signals.only_plan_bookkeeping()
+                        && prior_held_final.as_ref().is_some_and(|held| {
+                            held.scope.same_draft_scope(&request_baselines)
+                                && held.scope.same_draft_scope(&settled_draft_scope())
+                                && turn_execution.plan_snapshot().is_some_and(|plan| {
+                                    plan.obligations.superseded == held.superseded
+                                })
+                        });
+                    let release_held_final = held_final_reconciled
+                        && turn_execution.plan_snapshot().is_some_and(|plan| {
+                            plan.obligations.unresolved.is_empty()
+                        });
+                    if held_final_reconciled
+                        && !release_held_final
+                        && let Some(plan) = turn_execution.unresolved_plan()
+                        && let Some(mut held) = prior_held_final.take()
+                    {
+                        // Debt closed in steps: keep the answer for the next
+                        // plan-only request.
+                        held.plan_revision = plan.revision.clone();
+                        held_final = Some(held);
+                    }
                     let request_analysis = request_signals.analyze_settled_request();
                     let used_carried_delivery = carried_delivery.is_some();
                     let mut convergence_decision =
                         if used_carried_delivery {
                             carried_delivery
+                        } else if release_held_final {
+                            None
                         } else if kd4_runtime && needs_follow_up && !has_pending_input {
                             Some(turn_execution.evaluate_convergence_with_analysis(
                                 &request_baselines,
@@ -1418,6 +1484,17 @@ pub(crate) fn run_turn<'a>(
                         });
                     if authoritative_wait_terminal_surface.is_some() {
                         needs_follow_up = false;
+                    }
+                    let mut released_held_final = false;
+                    if release_held_final && let Some(held) = prior_held_final.take() {
+                        if let Some(items) = held.items.as_deref() {
+                            crate::stream_events_utils::restore_deferred_final_output(
+                                &turn_context, items,
+                            ).await;
+                        }
+                        output_state.restore_answer(held.message);
+                        needs_follow_up = false;
+                        released_held_final = true;
                     }
                     let mut next_generation_request = needs_follow_up.then(|| {
                         turn_execution.continuation_generation_request_with_analysis(
@@ -1720,13 +1797,42 @@ pub(crate) fn run_turn<'a>(
                                     last_agent_message = None;
                                     break 'sampling_loop;
                                 }
-                                let text = if let Some(plan) = turn_execution.unresolved_plan() {
+                                let mut text = if let Some(plan) = turn_execution.unresolved_plan() {
                                     completion_recovery_notice(
                                         &sess, &turn_context, plan, &sampling_request_input, text,
                                     ).await
                                 } else {
                                     text
                                 };
+                                let withheld_items = turn_context.extension_data
+                                    .remove::<crate::stream_events_utils::DeferredFinalOutput>();
+                                // Keep the withheld answer. When the following requests
+                                // only close this plan debt it is published unchanged;
+                                // the audited sessions generated it a second time.
+                                held_final = if ordinary_root
+                                    && let Some(message) = output_state.take_answer()
+                                    && let Some(plan) = turn_execution.unresolved_plan()
+                                {
+                                    let mut scope = turn_execution.baselines_with_tool_exposure_revision(
+                                        settled_state.mutation_revision,
+                                        settled_state.tool_exposure_revision,
+                                    );
+                                    scope.set_attributed_mutation_revision(settled_state.attributed_mutation_revision);
+                                    scope.set_command_mutation_intent_revision(settled_state.command_mutation_intent_revision);
+                                    Some(HeldFinalAnswer {
+                                        message,
+                                        items: withheld_items,
+                                        user_intent_epoch: step_context.user_intent_epoch,
+                                        scope,
+                                        plan_revision: plan.revision.clone(),
+                                        superseded: plan.obligations.superseded,
+                                    })
+                                } else {
+                                    None
+                                };
+                                if held_final.is_some() {
+                                    text.push_str("\nThe withheld answer is retained. If it is still exact, make only the plan update (no prose and no other tool call) and the runtime publishes it unchanged. If any part of it must change, continue normally.");
+                                }
                                 sess.record_conversation_items(&turn_context, &[ResponseItem::Message {
                                     id: None,
                                     role: "developer".to_string(),
@@ -1734,8 +1840,6 @@ pub(crate) fn run_turn<'a>(
                                     phase: None,
                                     internal_chat_message_metadata_passthrough: None,
                                 }]).await?;
-                                let _ = turn_context.extension_data
-                                    .remove::<crate::stream_events_utils::DeferredFinalOutput>();
                                 output_state.invalidate_for_repair();
                                 last_agent_message = None;
                                 pending_generation_request = Some(GenerationRequestDisposition {
@@ -2284,7 +2388,7 @@ pub(crate) fn run_turn<'a>(
                         // A native picker dismissal has the same publish-time
                         // steering race as a carried delivery. The original input
                         // still owns its eligibility through the history append.
-                        if reused_final || has_validation_receipts
+                        if reused_final || released_held_final || has_validation_receipts
                             || turn_execution.plan_snapshot().is_some_and(|plan| {
                                 kd4_runtime && !authored_receipt_sealed()
                                     && !plan.validation_receipts.is_empty()
@@ -2663,6 +2767,17 @@ async fn collect_post_sampling_state<A, B>(
 /// Tool-owned final text held for one ordinary plan-only reconciliation.
 struct BlockedNativeDelivery {
     result: AuthoritativeWaitOwnerResult,
+    user_intent_epoch: u64,
+    scope: SamplingRequestBaselines,
+    plan_revision: String,
+    superseded: usize,
+}
+
+/// A model-authored final withheld only by open plan obligations. It is
+/// published unchanged when the following requests do nothing but close them.
+struct HeldFinalAnswer {
+    message: codex_protocol::protocol::AcceptedFinalMessage,
+    items: Option<Arc<crate::stream_events_utils::DeferredFinalOutput>>,
     user_intent_epoch: u64,
     scope: SamplingRequestBaselines,
     plan_revision: String,
@@ -3632,7 +3747,7 @@ async fn track_turn_resolved_config_analytics(
             model_provider: turn_context.config.model_provider_id.clone(),
             permission_profile: turn_context.permission_profile(),
             permission_profile_cwd: turn_context.cwd().to_path_buf(),
-            reasoning_effort: turn_context.reasoning_effort.clone(),
+            reasoning_effort: turn_context.current_reasoning_effort(),
             reasoning_summary: Some(turn_context.reasoning_summary),
             service_tier: turn_context
                 .config
@@ -4989,11 +5104,12 @@ fn try_run_sampling_request<'a>(
             waiting_tool_cancellation_token.cancel();
         }
         if was_steered {
-            let request_may_have_been_sent = client_session.interrupt_response_for_steering();
+            // A staged context baseline stays staged, as after any attempt that
+            // ended before its first event: its items are already in history
+            // and the replay re-binds it. Clearing it made the replay append
+            // the full startup context a second time.
+            client_session.interrupt_response_for_steering();
             final_message_candidate = None;
-            if request_may_have_been_sent && !context_baseline_committed {
-                sess.mark_context_baseline_unknown().await;
-            }
         }
         drop(model_stream_processing_handoff);
         drop(sampling_timing_guard);

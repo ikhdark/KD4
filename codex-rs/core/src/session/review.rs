@@ -116,6 +116,7 @@ pub(super) async fn spawn_review_thread(
         provider: provider_for_context,
         configured_reasoning_effort: reasoning_effort.clone(),
         reasoning_effort,
+        late_reasoning_effort: Default::default(),
         reasoning_summary,
         session_source,
         history_mode: parent_turn_context.history_mode,

@@ -431,6 +431,43 @@ impl TurnContext {
     }
 }
 
+/// A reasoning effort selected after the turn was built. A client can send the
+/// composer's selection as a settings update right behind the turn start, so
+/// the turn takes it until it prepares its first model request. Later
+/// selections wait for the next turn.
+#[derive(Debug, Default)]
+pub(crate) struct LateReasoningEffort(std::sync::Mutex<LateReasoningEffortState>);
+
+#[derive(Debug, Default)]
+struct LateReasoningEffortState {
+    closed: bool,
+    selected: Option<Option<ReasoningEffortConfig>>,
+}
+
+impl LateReasoningEffort {
+    fn state(&self) -> std::sync::MutexGuard<'_, LateReasoningEffortState> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn selected(&self) -> Option<Option<ReasoningEffortConfig>> {
+        self.state().selected.clone()
+    }
+
+    /// False once the turn has prepared a model request.
+    fn select(&self, effort: Option<ReasoningEffortConfig>) -> bool {
+        let mut state = self.state();
+        if state.closed {
+            return false;
+        }
+        state.selected = Some(effort);
+        true
+    }
+
+    fn close(&self) {
+        self.state().closed = true;
+    }
+}
+
 /// The context needed for a single turn of the thread.
 #[derive(Debug)]
 pub struct TurnContext {
@@ -455,6 +492,9 @@ pub struct TurnContext {
     /// telemetry reports this independently from the effective request effort.
     pub(crate) configured_reasoning_effort: Option<ReasoningEffortConfig>,
     pub(crate) reasoning_effort: Option<ReasoningEffortConfig>,
+    /// Replaces both efforts above; read them through
+    /// `current_reasoning_effort` and `request_reasoning_effort`.
+    pub(crate) late_reasoning_effort: LateReasoningEffort,
     pub(crate) reasoning_summary: ReasoningSummaryConfig,
     pub(crate) session_source: SessionSource,
     pub(crate) history_mode: ThreadHistoryMode,
@@ -834,8 +874,22 @@ impl TurnContext {
     pub(crate) fn request_reasoning_effort(&self) -> Option<ReasoningEffortConfig> {
         crate::client::request_effort_for_model(
             &self.model_info,
-            self.configured_reasoning_effort.clone(),
+            self.current_configured_reasoning_effort(),
         )
+    }
+
+    fn current_configured_reasoning_effort(&self) -> Option<ReasoningEffortConfig> {
+        self.late_reasoning_effort
+            .selected()
+            .unwrap_or_else(|| self.configured_reasoning_effort.clone())
+    }
+
+    /// The effort this turn runs at: the one it was built with, or a later
+    /// selection it took before its first model request.
+    pub(crate) fn current_reasoning_effort(&self) -> Option<ReasoningEffortConfig> {
+        self.late_reasoning_effort
+            .selected()
+            .unwrap_or_else(|| self.reasoning_effort.clone())
     }
 
     pub(crate) fn model_context_window(&self) -> Option<i64> {
@@ -878,7 +932,8 @@ impl TurnContext {
             .iter()
             .map(|preset| preset.effort.clone())
             .collect::<Vec<_>>();
-        let reasoning_effort = if let Some(current_reasoning_effort) = self.reasoning_effort.clone()
+        let reasoning_effort = if let Some(current_reasoning_effort) =
+            self.current_reasoning_effort()
         {
             if supported_reasoning_levels.contains(&current_reasoning_effort) {
                 Some(current_reasoning_effort)
@@ -900,7 +955,7 @@ impl TurnContext {
         // Keep explicit custom/disabled settings and the request builder's
         // existing Max/Ultra downgrade behavior.
         let configured_reasoning_effort =
-            self.configured_reasoning_effort.clone().and_then(|effort| {
+            self.current_configured_reasoning_effort().and_then(|effort| {
                 if !model_info.used_fallback_model_metadata
                     && !supported_reasoning_levels.is_empty()
                     && matches!(
@@ -947,6 +1002,8 @@ impl TurnContext {
             provider: self.provider.clone(),
             configured_reasoning_effort,
             reasoning_effort,
+            // The variant's efforts above already carry this turn's selection.
+            late_reasoning_effort: Default::default(),
             reasoning_summary: self.reasoning_summary,
             session_source: self.session_source.clone(),
             history_mode: self.history_mode,
@@ -1128,14 +1185,21 @@ impl TurnContext {
             model: self.model_info.slug.clone(),
             comp_hash: self.model_info.comp_hash.clone(),
             personality: Some(self.personality),
-            collaboration_mode: Some(self.collaboration_mode.clone()),
+            collaboration_mode: Some(match self.late_reasoning_effort.selected() {
+                Some(effort) => self.collaboration_mode.with_updates(
+                    /*model*/ None,
+                    Some(effort),
+                    /*developer_instructions*/ None,
+                ),
+                None => self.collaboration_mode.clone(),
+            }),
             multi_agent_version: Some(self.multi_agent_version),
             multi_agent_mode: super::multi_agents::effective_multi_agent_mode(self)
                 .map(|mode| mode.to_persisted_mode()),
             validation_mode: Some(self.validation_mode),
             validation_root_turn: Some(self.validation_root_turn.clone()),
             validation_attempts: self.full_suite_budget.persisted_attempts(),
-            effort: Some(self.reasoning_effort.clone()),
+            effort: Some(self.current_reasoning_effort()),
             context_provenance: None,
         }
     }
@@ -1181,12 +1245,51 @@ impl Session {
             && !matches!(turn.session_source, SessionSource::Internal(_))
     }
 
+    /// A settings update that lands while a turn has not yet prepared a model
+    /// request selects that turn's effort, when it keeps the turn's model and
+    /// mode. Anything else in the update applies from the next turn.
+    pub(crate) async fn select_reasoning_effort_for_unsampled_turn(&self) {
+        let turn = {
+            let active_turn = self.active_turn.lock().await;
+            active_turn
+                .as_ref()
+                .and_then(|active_turn| active_turn.task.as_ref())
+                .filter(|task| task.kind == crate::state::TaskKind::Regular)
+                .map(|task| Arc::clone(&task.turn_context))
+        };
+        let Some(turn) = turn else {
+            return;
+        };
+        let selected = {
+            let state = self.state.lock().await;
+            let mode = &state.session_configuration.collaboration_mode;
+            (mode.mode == turn.collaboration_mode.mode
+                && mode.model() == turn.collaboration_mode.model())
+            .then(|| mode.reasoning_effort())
+        };
+        let Some(effort) = selected.filter(|effort| effort != &turn.current_reasoning_effort())
+        else {
+            return;
+        };
+        let applies_to_turn = turn.late_reasoning_effort.select(effort.clone());
+        tracing::info!(
+            target: "codex_task_observation",
+            thread_id = %self.thread_id,
+            turn_id = %turn.sub_id,
+            effort = ?effort,
+            applies_to_turn,
+            "reasoning effort selected during a turn"
+        );
+    }
+
     /// Append rather than rewrite the prefix. A new pin takes its baseline from
     /// the current turn, never from replay/import or replaced history.
     pub(crate) async fn record_reasoning_effort_override(
         &self,
         turn: &TurnContext,
     ) -> std::io::Result<()> {
+        // From here the turn's requests are built from its effort.
+        turn.late_reasoning_effort.close();
         let selected = turn.request_reasoning_effort();
         let Some(selected) = selected.filter(|effort| {
             Self::supports_effort_updates(turn)
@@ -1470,6 +1573,7 @@ impl Session {
             provider: provider_for_context,
             configured_reasoning_effort,
             reasoning_effort,
+            late_reasoning_effort: Default::default(),
             reasoning_summary,
             session_source,
             history_mode: session_configuration.history_mode,

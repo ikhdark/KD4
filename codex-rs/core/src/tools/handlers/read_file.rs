@@ -412,7 +412,8 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
         output["properties"]["source_bytes"] = json!({"type":"integer", "minimum":0, "description":"Original file byte count, including the UTF-16 BOM; canonical_bytes counts the decoded UTF-8 snapshot instead."});
         output["properties"]["selector_encoding"] = json!({"const":"utf-8"});
         output["properties"]["selector_coordinate_space"] = json!({"type":"string", "enum":["decoded_utf8","source_bytes"], "description":"Omitted for UTF-8 snapshots, whose selectors address canonical bytes. Decoded snapshot selectors, byte/search offsets, canonical_range and recovery address retained UTF-8 bytes, never original UTF-16 bytes or code units. Lines/structure refer to this decoded text. Live byte_ranges use source_bytes: original bytes, including with encoding:hex|base64."});
-        output["properties"]["read_mode"] = json!({"enum":["byte_ranges","unsupported_text"]});
+        output["properties"]["read_mode"] = json!({"enum":["byte_ranges","unsupported_text","not_found"]});
+        output["properties"]["existing_paths"] = json!({"type":"array", "items":{"type":"string"}, "description":"With read_mode:not_found: files of the same name observed to exist nearest to the missing README or AGENTS path."});
         output["properties"]["classification"] = json!({"type":"object", "properties":{
             "kind":{"enum":["unsupported_text","likely_binary"]},
             "confidence":{"enum":["low","medium","high"]},
@@ -572,7 +573,9 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                 "then":{"required":["file_bytes","classification","retained_bytes","retained_artifact_complete"],
                     "anyOf":[{"required":["binary_recovery"]},{"required":["artifact_id","source_sha256","canonical_bytes"],
                         "properties":{"artifact_id":{"type":"string"},"retained_artifact_complete":{"const":true}}}]},
-                "else":{"required":["source_sha256","canonical_bytes","total_lines"]}}
+                "else":{"if":{"required":["read_mode"], "properties":{"read_mode":{"const":"not_found"}}},
+                    "then":{"required":["delivery_note","existing_paths"]},
+                    "else":{"required":["source_sha256","canonical_bytes","total_lines"]}}}
         }]);
         #[expect(
             clippy::expect_used,
@@ -1650,6 +1653,14 @@ enum EnvironmentFileRead {
     Ranges(JsonToolOutput),
 }
 
+/// Project documents that instructions ask for "where present": `README*` and
+/// `AGENTS*` in any directory. Every other missing path stays a typed failure.
+fn is_optional_project_doc(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let stem = name.split('.').next().unwrap_or(name);
+    stem.eq_ignore_ascii_case("README") || stem.eq_ignore_ascii_case("AGENTS")
+}
+
 async fn unsupported_text_output(
     invocation: &ToolInvocation,
     path: &codex_utils_path_uri::PathUri,
@@ -1800,24 +1811,27 @@ async fn read_environment_file(
             // all, because only the metadata branch offered suggestions. That
             // is the common case for a path the model guessed, so the whole
             // rejection carried no way forward and the next turn guessed again.
-            let suggestion_note = async |kind: std::io::ErrorKind| -> Option<String> {
+            let existing_suggestions = async |kind: std::io::ErrorKind| -> Vec<std::path::PathBuf> {
                 if kind != std::io::ErrorKind::NotFound
                     || environment.environment.is_remote()
                     || !turn
                         .file_system_sandbox_policy()
                         .has_full_disk_read_access()
                 {
-                    return None;
+                    return Vec::new();
                 }
                 let (Ok(missing), Ok(cwd)) = (path.to_abs_path(), environment.cwd().to_abs_path())
                 else {
-                    return None;
+                    return Vec::new();
                 };
-                let suggestions = crate::tools::run_blocking_command_analysis(move || {
+                crate::tools::run_blocking_command_analysis(move || {
                     super::command_search::nearest_existing_paths(missing.as_path(), cwd.as_path())
                 })
                 .await
-                .unwrap_or_default();
+                .unwrap_or_default()
+            };
+            let suggestion_note = async |kind: std::io::ErrorKind| -> Option<String> {
+                let suggestions = existing_suggestions(kind).await;
                 (!suggestions.is_empty()).then(|| {
                     format!(
                         "\nPossible existing paths (not verified replacements): {}",
@@ -1834,12 +1848,62 @@ async fn read_environment_file(
             if let Some(err) = failure.as_ref().err()
                 && err.kind() == std::io::ErrorKind::NotFound
             {
-                let note = suggestion_note(err.kind()).await.unwrap_or_default();
                 let native_path = path.inferred_native_path_string();
                 crate::session::turn_execution::record_missing_prerequisite_read(
                     invocation, &args.path, path.to_string(), native_path.clone(),
                     &environment.environment_id,
                 ).await;
+                // README and AGENTS files are read "where present", so their
+                // absence is the answer and not a failed operation. Thrown, it
+                // ended the caller's whole cell and cost another request to
+                // redo the sibling work; the candidate list also read as
+                // unverified, which invited a retry of the same path.
+                if is_optional_project_doc(&args.path) {
+                    let name = args.path.rsplit(['/', '\\']).next().unwrap_or(&args.path);
+                    let cwd = environment.cwd().to_abs_path().ok();
+                    let existing = existing_suggestions(err.kind())
+                        .await
+                        .into_iter()
+                        .filter(|candidate| {
+                            candidate
+                                .file_name()
+                                .and_then(|candidate| candidate.to_str())
+                                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(name))
+                        })
+                        .map(|candidate| {
+                            cwd.as_ref()
+                                .and_then(|cwd| candidate.strip_prefix(cwd.as_path()).ok())
+                                .unwrap_or(candidate.as_path())
+                                .display()
+                                .to_string()
+                        })
+                        .collect::<Vec<_>>();
+                    let mut note = format!(
+                        "Not found: {native_path} does not exist, so nothing was read. This is a settled observation; do not retry this path."
+                    );
+                    if !existing.is_empty() {
+                        note.push_str(&format!(
+                            " Existing {name} files nearest to it: {}.",
+                            existing.join(", ")
+                        ));
+                    }
+                    *source_inspection = None;
+                    let output = JsonToolOutput::with_success(json!({
+                        "path": native_path, "canonical_uri": path.to_string(),
+                        "environment_id": environment.environment_id, "read_mode": "not_found",
+                        "complete": false, "delivered_selection_complete": false,
+                        "selection_status": "failed", "file_complete": false,
+                        "retained_bytes": 0, "retained_artifact_complete": false,
+                        // A script that prints only each row's text must still see
+                        // the observation: with no row it printed nothing, and the
+                        // live check spent two more requests establishing absence.
+                        "results": [{"status": "not_found", "complete": false, "text": note}],
+                        "existing_paths": existing, "delivery_note": note,
+                    }), Some(true));
+                    crate::tools::context::ensure_exact_model_delivery(&output, invocation)?;
+                    return Ok(EnvironmentFileRead::Ranges(output));
+                }
+                let note = suggestion_note(err.kind()).await.unwrap_or_default();
                 let mut error = codex_protocol::tool_failure::ToolFailure::no_effects(
                     codex_protocol::tool_failure::ToolFailureCode::Failed,
                     format!("{}{note}", primary_error.unwrap_or_else(|| format!("unable to read {native_path}"))),

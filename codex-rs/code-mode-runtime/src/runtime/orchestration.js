@@ -976,6 +976,10 @@
               ? `native file read failed: ${reason.replace(/[\r\n]+/g, " ").slice(0, 300)}`
               : "native file read returned no usable receipt", { initial });
           }
+          // A missing README or AGENTS file is a settled native observation.
+          // Report it as itself, not as an incomplete read worth retrying.
+          if (initial.read_mode === "not_found")
+            fail(typeof initial.delivery_note === "string" ? initial.delivery_note : "file not found", { initial });
           const evidence = {
             initial,
             pages: [],

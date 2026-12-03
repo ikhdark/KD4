@@ -155,15 +155,6 @@ async fn handle_get_agent_task(
     let arguments = function_arguments(payload)?;
     let args: GetAgentTaskArgs = parse_arguments(&arguments)?;
     let assignment_id = parse_assignment_id(GET_AGENT_TASK_TOOL, &args.assignment_id)?;
-    if args.compact_handoff == Some(true) && args.attempt_id.is_none() {
-        return Err(FunctionCallError::structured(
-            codex_protocol::tool_failure::ToolFailure::handler_refusal(
-                codex_protocol::tool_failure::ToolFailureCode::InvalidInput,
-                "get_agent_task: compact_handoff requires the exact attempt_id",
-                "get_agent_task_lookup",
-            ),
-        ));
-    }
     let observation_limit = args
         .observation_limit
         .unwrap_or(DEFAULT_OBSERVATION_LIMIT)
@@ -174,9 +165,17 @@ async fn handle_get_agent_task(
     let task = load_authorized_task(
         coordinator, &turn, assignment_id, observation_limit, GET_AGENT_TASK_TOOL,
     ).await?;
-    if let Some(attempt_id) = args.attempt_id {
-        let attempt_id = AttemptId::parse(&attempt_id)
-            .map_err(|error| task_store_error(GET_AGENT_TASK_TOOL, error))?;
+    // A compact view without an attempt means the task's current attempt. The
+    // loaded task already names it, so refusing would only cost a second call.
+    let exact_attempt = match args.attempt_id {
+        Some(attempt_id) => Some(
+            AttemptId::parse(&attempt_id)
+                .map_err(|error| task_store_error(GET_AGENT_TASK_TOOL, error))?,
+        ),
+        None if args.compact_handoff == Some(true) => Some(task.current_attempt.attempt_id),
+        None => None,
+    };
+    if let Some(attempt_id) = exact_attempt {
         let store = coordinator.store().ok_or_else(|| FunctionCallError::RespondToModel(
             "get_agent_task: task store is unavailable".into()))?;
         let (attempt, receipt) = store.get_agent_attempt(assignment_id, attempt_id).await
@@ -356,7 +355,9 @@ async fn handle_submit_agent_receipt(
             "{SUBMIT_AGENT_RECEIPT_TOOL}: the typed task store is unavailable"
         ))
     })?;
-    let draft = args.into_receipt_draft(&task)?;
+    let mut draft = args.into_receipt_draft(&task)?;
+    // The change check can only blame this worker for paths it patched itself.
+    draft.host_written_paths = coordinator.attempt_written_paths(binding.attempt_id);
     // Plan publication is session-local and can run outside workspace admission.
     // Order completed admission with that owner through the durable seal; a
     // durable plan update in flight must not be mistaken for an empty plan.
@@ -417,14 +418,67 @@ async fn handle_submit_agent_receipt(
         .submit_agent_receipt(binding.attempt_id, draft)
         .await
         .map_err(receipt_store_error)?;
+    coordinator.forget_attempt_writes(binding.attempt_id);
     turn.extension_data
-        .insert(crate::agent::task_coordinator::AuthoredReceiptSealed);
+        .insert(crate::agent::task_coordinator::AuthoredReceiptSealed {
+            handoff: receipt_handoff(&receipt),
+        });
     coordinator.mark_task_inactive(receipt.assignment_id, receipt.attempt_id);
     drop(plan_publication);
     coordinator
         .maybe_emit_terminal_metrics(binding.assignment_id, &turn.session_telemetry)
         .await;
     Ok(boxed_tool_output(SubmitAgentReceiptResult { receipt }))
+}
+
+/// The parent-facing result of a sealed receipt. The receipt is the hand-off:
+/// every audited worker spent one more request only restating it in prose.
+fn receipt_handoff(receipt: &AgentReceipt) -> String {
+    fn label<T: Serialize>(value: &T) -> String {
+        serde_json::to_value(value)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_default()
+    }
+    fn listed<'a>(items: impl Iterator<Item = &'a str>) -> String {
+        const LISTED: usize = 8;
+        let items = items.collect::<Vec<_>>();
+        let mut text = items.iter().take(LISTED).copied().collect::<Vec<_>>().join("; ");
+        if items.len() > LISTED {
+            text.push_str(&format!("; and {} more", items.len() - LISTED));
+        }
+        text
+    }
+    let mut text = format!(
+        "Receipt sealed with status {}. {}",
+        label(&receipt.status),
+        receipt.summary.trim()
+    );
+    let open = receipt
+        .criterion_results
+        .iter()
+        .filter(|result| result.status != CriterionStatus::Passed)
+        .map(|result| format!("{} {}", result.criterion_id, label(&result.status)))
+        .collect::<Vec<_>>();
+    if !open.is_empty() {
+        text.push_str(&format!("\nCriteria not passed: {}", listed(open.iter().map(String::as_str))));
+    }
+    if !receipt.declared_changes.is_empty() {
+        text.push_str(&format!(
+            "\nChanged: {}",
+            listed(receipt.declared_changes.iter().map(|change| change.path.as_str()))
+        ));
+    }
+    if !receipt.blockers.is_empty() {
+        text.push_str(&format!("\nBlockers: {}", listed(receipt.blockers.iter().map(String::as_str))));
+    }
+    if !receipt.risks.is_empty() {
+        text.push_str(&format!("\nRisks: {}", listed(receipt.risks.iter().map(String::as_str))));
+    }
+    if let Some(next_action) = receipt.next_action.as_deref().filter(|next| !next.trim().is_empty()) {
+        text.push_str(&format!("\nNext action: {}", next_action.trim()));
+    }
+    text
 }
 
 fn require_resolved_receipt_plan(
@@ -1023,6 +1077,13 @@ impl SubmitAgentReceiptArgs {
                             .filter(|call| validation_call_ids.contains(&call.call_id));
                         match (selected.next(), selected.next()) {
                             (Some(call), None) => Some(call),
+                            // Repeated reads or runs of one requirement: only the
+                            // newest recorded call can describe the current source.
+                            // A newer unverified call leaves the criterion uncited.
+                            (None, _) => task.validation_calls.iter().rev()
+                                .find(|call| call.attempt_id == attempt.attempt_id
+                                    && call.command_summary == requirement)
+                                .filter(|call| call.verified_evidence_kind() == Some(kind)),
                             _ => None,
                         }
                     }
@@ -1066,6 +1127,7 @@ impl SubmitAgentReceiptArgs {
             risks: self.risks,
             next_action: self.next_action,
             architecture_contract: self.architecture_contract,
+            host_written_paths: None,
         })
     }
 }

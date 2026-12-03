@@ -104,6 +104,8 @@ const MAX_ADDITIONAL_CONTEXT_AGGREGATE_RAW_BYTES: usize = 128 * 1_024;
 const MAX_ADDITIONAL_CONTEXT_AGGREGATE_RENDERED_BYTES: usize = 128 * 1_024;
 // Bound only the start request's observation, never the original terminal owner.
 const TURN_START_FINALIZATION_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+// Bound a re-sent start's wait for the start it repeats to reach core.
+const TURN_START_RESEND_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 // Context fragments cap each escaped value at approximately 4,000 tokens.
 const MAX_ADDITIONAL_CONTEXT_VALUE_RENDERED_BYTES: usize = 16 * 1_024;
 const ESTIMATED_ADDITIONAL_CONTEXT_WRAPPER_BYTES: usize = 96;
@@ -229,20 +231,43 @@ async fn environment_fallback_cwd(
     }
 }
 
-fn normalized_task_fingerprint(
-    params: &TurnStartParams,
-    workspace_identity: &str,
-    settings_identity: &str,
-) -> Option<String> {
+/// The request as sent, without the per-send clientUserMessageId.
+fn canonical_turn_request(params: &TurnStartParams) -> Value {
     let mut request = serde_json::to_value(params).unwrap_or(Value::Null);
     if let Value::Object(request) = &mut request {
         request.remove("clientUserMessageId");
     }
     canonicalize_task_fingerprint_json(&mut request);
-    let identity = task_fingerprint_envelope(request, workspace_identity, settings_identity);
+    request
+}
+
+fn sha256_json(value: &Value) -> Option<String> {
     let mut writer = Sha256Writer(Sha256::new());
-    serde_json::to_writer(&mut writer, &identity).ok()?;
+    serde_json::to_writer(&mut writer, value).ok()?;
     Some(hex::encode(writer.0.finalize()))
+}
+
+/// What one turn/start asked for on its thread: the request and its mapped
+/// additional context, without thread settings, so a re-send still matches
+/// after the first start has changed those settings.
+fn turn_request_identity(
+    request_sha256: &str,
+    additional_context: &IndexMap<String, CoreAdditionalContextEntry>,
+) -> Option<String> {
+    let context = serde_json::to_value(additional_context).ok()?;
+    Some(format!("{request_sha256}.{}", sha256_json(&context)?))
+}
+
+/// Returns (task fingerprint, sha256 of the request alone).
+fn normalized_task_fingerprint(
+    params: &TurnStartParams,
+    workspace_identity: &str,
+    settings_identity: &str,
+) -> Option<(String, String)> {
+    let request = canonical_turn_request(params);
+    let request_identity = sha256_json(&request)?;
+    let identity = task_fingerprint_envelope(request, workspace_identity, settings_identity);
+    Some((sha256_json(&identity)?, request_identity))
 }
 
 fn task_workspace_identity(
@@ -321,6 +346,7 @@ async fn claim_turn_start_before_connection_updates<F, Fut>(
     thread_id: ThreadId,
     turn_id: &str,
     client_submission: Option<(&str, &str)>,
+    request_identity: Option<&str>,
     apply_connection_updates: F,
 ) -> Result<TurnStartAdmission, JSONRPCErrorError>
 where
@@ -328,7 +354,7 @@ where
     Fut: std::future::Future<Output = Result<(), JSONRPCErrorError>>,
 {
     match thread_state_manager
-        .claim_turn_start(task_fingerprint, thread_id, turn_id, client_submission)
+        .claim_turn_start(task_fingerprint, thread_id, turn_id, client_submission, request_identity)
         .await
     {
         crate::thread_state::TurnStartClaim::Claimed => {}
@@ -337,9 +363,13 @@ where
             return Err(invalid_request("clientUserMessageId was already used with different turn/start contents"));
         }
         crate::thread_state::TurnStartClaim::IdenticalTask(existing) => {
+            tracing::info!(target: "codex_task_observation", %thread_id, existing_thread_id = %existing.thread_id,
+                existing_turn_id = %existing.turn_id, "turn/start rejected: identical task in flight");
             return Err(identical_task_in_flight_error(&existing));
         }
         crate::thread_state::TurnStartClaim::ActiveTurn(existing) => {
+            tracing::info!(target: "codex_task_observation", %thread_id, active_turn_id = %existing.turn_id,
+                "turn/start rejected: thread has a turn start in flight");
             return Err(active_turn_in_progress_error(Some(&existing.turn_id)));
         }
         crate::thread_state::TurnStartClaim::CapacityExceeded => {
@@ -1034,7 +1064,7 @@ impl TurnRequestProcessor {
         params: &TurnStartParams,
         thread: &CodexThread,
         additional_context: &IndexMap<String, CoreAdditionalContextEntry>,
-    ) -> Option<String> {
+    ) -> Option<(String, String)> {
         let snapshot = thread.config_snapshot().await;
         let workspace_identity =
             task_workspace_identity(params, snapshot.cwd(), &snapshot.workspace_roots);
@@ -1059,7 +1089,9 @@ impl TurnRequestProcessor {
             "historyMode": format!("{:?}", snapshot.history_mode),
         })
         .to_string();
-        normalized_task_fingerprint(params, &workspace_identity, &settings_identity)
+        let (task, request) =
+            normalized_task_fingerprint(params, &workspace_identity, &settings_identity)?;
+        Some((task, turn_request_identity(&request, additional_context)?))
     }
 
     pub(super) async fn replay_turn_start(
@@ -1183,6 +1215,28 @@ impl TurnRequestProcessor {
                 .await
                 .map_err(QueuedTurnStartError::OutcomeUnknown);
         }
+        let queued = reserved_turn_id.is_some();
+        // A client that stopped waiting for a slow start sends the same request
+        // again under a new clientUserMessageId. Attach it to the turn it
+        // repeats: rejecting it reports a failure for input that is running.
+        if !queued
+            && let Some((identity, original)) =
+                self.thread_state_manager.resendable_turn_start(thread_id).await
+            && sha256_json(&canonical_turn_request(&params))
+                .and_then(|request| turn_request_identity(&request, &additional_context))
+                .as_deref()
+                == Some(identity.as_str())
+        {
+            tracing::info!(target: "codex_task_observation", %thread_id, turn_id = %original,
+                has_client_user_message_id = params.client_user_message_id.is_some(),
+                "turn/start repeats the in-flight start; attached to its turn");
+            self.thread_state_manager
+                .wait_turn_start_answered(thread_id, &original, TURN_START_RESEND_WAIT_TIMEOUT)
+                .await;
+            return self.replay_turn_start(&request_id, thread_id, thread.as_ref(), original)
+                .await
+                .map_err(QueuedTurnStartError::OutcomeUnknown);
+        }
         // A finalizing turn is no longer steerable, but still fences its writes.
         // Wait for that owner rather than bouncing the client between a rejected
         // steer and a rejected start using the listener's lagging projection.
@@ -1207,6 +1261,9 @@ impl TurnRequestProcessor {
         })?;
         let active_turn_id = thread.active_turn_id().await;
         validate_turn_start_target(active_turn_id.as_deref()).inspect_err(|_| {
+            tracing::info!(target: "codex_task_observation", %thread_id, ?active_turn_id, queued,
+                has_client_user_message_id = params.client_user_message_id.is_some(),
+                "turn/start rejected: thread has an active turn");
             self.track_error_response(&request_id, /*error_type*/ None);
         })?;
         // Core can release interaction before the listener consumes its terminal
@@ -1228,7 +1285,6 @@ impl TurnRequestProcessor {
                 .release_turn_start(thread_id, &previous)
                 .await;
         }
-        let queued = reserved_turn_id.is_some();
         let turn_id = reserved_turn_id.unwrap_or_else(|| thread.reserve_turn_id());
         // Direct intake accepts responsibility before configuration/preparation
         // or execution admission can wait. Rejections remain censored attempts.
@@ -1249,8 +1305,11 @@ impl TurnRequestProcessor {
                 ),
             );
         }
-        let task_fingerprint =
-            Self::turn_task_fingerprint(&params, thread.as_ref(), &additional_context).await;
+        let (task_fingerprint, request_identity) =
+            match Self::turn_task_fingerprint(&params, thread.as_ref(), &additional_context).await {
+                Some((task, request)) => (Some(task), (!queued).then_some(request)),
+                None => (None, None),
+            };
         let environment_selections =
             resolve_turn_environment_selections(self.thread_manager.as_ref(), params.environments)?;
 
@@ -1323,6 +1382,7 @@ impl TurnRequestProcessor {
                         thread_id,
                         &turn_id,
                         client_user_message_id.as_deref().zip(submission_fingerprint.as_deref()),
+                        request_identity.as_deref(),
                         || async {
                             Self::set_app_server_client_info(
                                 thread.as_ref(),
@@ -1427,6 +1487,7 @@ impl TurnRequestProcessor {
                                 .unwrap_or(u64::MAX),
                         ),
                     );
+                    processor.thread_state_manager.turn_start_answered(thread_id, &turn_id).await;
                     Ok::<String, QueuedTurnStartError>(turn_id)
                 }
                 .instrument(tracing::Span::current()),
@@ -1444,6 +1505,10 @@ impl TurnRequestProcessor {
             })??;
 
         if turn_id != requested_turn_id {
+            // The original may still be on its way into core; answer once it is.
+            self.thread_state_manager
+                .wait_turn_start_answered(thread_id, &turn_id, TURN_START_RESEND_WAIT_TIMEOUT)
+                .await;
             return self.replay_turn_start(&request_id, thread_id, thread.as_ref(), turn_id)
                 .await
                 .map_err(QueuedTurnStartError::OutcomeUnknown);

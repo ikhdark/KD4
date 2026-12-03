@@ -1418,6 +1418,74 @@ pub(crate) fn session_loop_termination_from_handle(
     .shared()
 }
 
+/// Coverage rows this session opened for a known assignment and has not closed.
+/// In-memory only: after a restart the rows stay open for the parent as before.
+#[derive(Default)]
+pub(crate) struct DelegationDispatches(std::sync::Mutex<Vec<DelegationDispatch>>);
+
+#[derive(Clone)]
+struct DelegationDispatch {
+    coverage_id: String,
+    turn_id: String,
+    call_id: String,
+    assignment_id: codex_agent_task_store::AssignmentId,
+    /// A terminal attempt already found not to close the row.
+    examined_attempt: Option<codex_agent_task_store::AttemptId>,
+}
+
+/// How a terminal assignment closes the coverage row opened for it.
+enum DelegationSettlement {
+    /// The worker's own receipt reconciles the delegated work.
+    Completed(String),
+    /// The parent withdrew the delegation before it had any effect.
+    Withdrawn(String),
+}
+
+/// Evidence for closing a coverage row: the store sealed a completed typed
+/// receipt for the current attempt with every criterion passed, or the parent
+/// abandoned an attempt that had patched nothing. Anything else stays open.
+fn delegation_settlement(
+    task: &codex_agent_task_store::AgentTask,
+    patched_nothing: bool,
+) -> Option<DelegationSettlement> {
+    use codex_agent_task_store::AgentStatusClaim;
+    use codex_agent_task_store::AssignmentAdmissionOrigin;
+    use codex_agent_task_store::AttemptState;
+    use codex_agent_task_store::CriterionStatus;
+    if task.current_attempt.state == AttemptState::Abandoned {
+        return patched_nothing.then(|| {
+            DelegationSettlement::Withdrawn(format!(
+                "The parent abandoned assignment {} attempt {} before it changed any file; its scope stays with the parent's own requirements.",
+                task.assignment.assignment_id, task.current_attempt.attempt_id,
+            ))
+        });
+    }
+    let receipt = task.receipt.as_ref()?;
+    let complete = task.assignment.admission_origin == AssignmentAdmissionOrigin::Typed
+        && task.current_attempt.state == AttemptState::Completed
+        && receipt.attempt_id == task.current_attempt.attempt_id
+        && receipt.status == AgentStatusClaim::Completed
+        && receipt.blockers.is_empty()
+        && !receipt.criterion_results.is_empty()
+        && receipt.criterion_results.len() >= task.assignment.acceptance_criteria.len()
+        && receipt
+            .criterion_results
+            .iter()
+            .all(|result| result.status == CriterionStatus::Passed);
+    if !complete {
+        return None;
+    }
+    let summary = receipt.summary.trim();
+    let end = summary.char_indices().nth(600).map_or(summary.len(), |(offset, _)| offset);
+    Some(DelegationSettlement::Completed(format!(
+        "Worker assignment {} attempt {} sealed a completed receipt with all {} criteria passed. {}",
+        receipt.assignment_id,
+        receipt.attempt_id,
+        receipt.criterion_results.len(),
+        &summary[..end],
+    )))
+}
+
 async fn thread_title_from_thread_store(
     live_thread: Option<&LiveThread>,
     thread_store: &Arc<dyn ThreadStore>,
@@ -7376,6 +7444,190 @@ impl Session {
             crate::stream_events_utils::DeferredFinalOutput::default,
         );
         Ok(Some(id))
+    }
+
+    /// Close the coverage row of a dispatch that launched no worker.
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "Order durable delegation coverage with plan publication and steering"
+    )]
+    pub(crate) async fn settle_unlaunched_delegation_coverage(
+        self: &Arc<Self>,
+        turn: &TurnContext,
+        call_id: &str,
+    ) -> std::io::Result<()> {
+        let session = Arc::clone(self);
+        let turn_id = turn.sub_id.clone();
+        let call_id = call_id.to_string();
+        self.terminal_tasks.spawn(async move {
+            let store = &session.services.plan_store;
+            let _publication = store.publication_guard().await;
+            let (_history, _inputs) = session.plan_scope_inputs_for_turn(Some(&turn_id)).await?;
+            let (_id, staged) = store
+                .stage_unlaunched_delegation(
+                    &turn_id,
+                    &call_id,
+                    "The dispatch returned an error before any worker launched; nothing was delegated.",
+                )
+                .await?;
+            if let Some(staged) = staged {
+                session.persist_rollout_items_then_sync(&[
+                    RolloutItem::ResponseItem(staged.snapshot_item()),
+                ]).await?;
+                staged.commit_published();
+            }
+            Ok::<_, std::io::Error>(())
+        }).await.map_err(std::io::Error::other)?
+    }
+
+    /// Remember which assignment a coverage row was opened for, so the row can
+    /// close from that worker's own receipt.
+    pub(crate) fn record_delegation_dispatch(
+        &self,
+        turn: &TurnContext,
+        call_id: &str,
+        coverage_id: &str,
+        assignment_id: codex_agent_task_store::AssignmentId,
+    ) {
+        let dispatches = self
+            .services
+            .session_extension_data
+            .get_or_init(DelegationDispatches::default);
+        let mut open = dispatches.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // New work on an assignment makes an earlier examined attempt stale.
+        for dispatch in open.iter_mut().filter(|dispatch| dispatch.assignment_id == assignment_id) {
+            dispatch.examined_attempt = None;
+        }
+        if open.iter().all(|dispatch| dispatch.coverage_id != coverage_id) {
+            open.push(DelegationDispatch {
+                coverage_id: coverage_id.to_string(),
+                turn_id: turn.sub_id.clone(),
+                call_id: call_id.to_string(),
+                assignment_id,
+                examined_attempt: None,
+            });
+        }
+    }
+
+    /// Close coverage rows whose worker sealed a completed receipt with every
+    /// criterion passed. That receipt is the reconciliation the row asks for;
+    /// leaving it to the model cost a deferred final plus bookkeeping requests.
+    /// Any other outcome keeps the row open for the parent.
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "Order durable delegation coverage with plan publication and steering"
+    )]
+    pub(crate) async fn settle_completed_delegations(self: &Arc<Self>) {
+        let Some(dispatches) = self.services.session_extension_data.get::<DelegationDispatches>() else {
+            return;
+        };
+        let coordinator = self.services.agent_control.task_coordinator();
+        let candidates = dispatches
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|dispatch| match coordinator.tracked_attempt_terminal(dispatch.assignment_id) {
+                Some((_, false)) => false,
+                Some((attempt, true)) => dispatch.examined_attempt != Some(attempt),
+                None => dispatch.examined_attempt.is_none(),
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        for dispatch in candidates {
+            let task = match coordinator.get_agent_task(dispatch.assignment_id, Some(0)).await {
+                Ok(task) => task,
+                Err(error) => {
+                    debug!(%error, assignment_id = %dispatch.assignment_id, "delegation coverage left open: task unavailable");
+                    continue;
+                }
+            };
+            if !task.current_attempt.state.is_terminal() {
+                continue;
+            }
+            let patched_nothing = coordinator
+                .attempt_written_paths(task.current_attempt.attempt_id)
+                .is_some_and(|paths| paths.is_empty());
+            let Some(settlement) = delegation_settlement(&task, patched_nothing) else {
+                let mut open = dispatches.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(entry) = open.iter_mut().find(|entry| entry.coverage_id == dispatch.coverage_id) {
+                    entry.examined_attempt = Some(task.current_attempt.attempt_id);
+                }
+                continue;
+            };
+            let session = Arc::clone(self);
+            let staged_dispatch = dispatch.clone();
+            let settled = self.terminal_tasks.spawn(async move {
+                let store = &session.services.plan_store;
+                let _publication = store.publication_guard().await;
+                let (_history, _inputs) = session
+                    .plan_scope_inputs_for_turn(Some(&staged_dispatch.turn_id))
+                    .await?;
+                let (_id, staged) = match &settlement {
+                    DelegationSettlement::Completed(evidence) => store
+                        .stage_delegation_coverage(
+                            &staged_dispatch.turn_id,
+                            &staged_dispatch.call_id,
+                            Default::default(),
+                            Some(evidence),
+                        )
+                        .await?,
+                    DelegationSettlement::Withdrawn(evidence) => store
+                        .stage_unlaunched_delegation(
+                            &staged_dispatch.turn_id,
+                            &staged_dispatch.call_id,
+                            evidence,
+                        )
+                        .await?,
+                };
+                if let Some(staged) = staged {
+                    session.persist_rollout_items_then_sync(&[
+                        RolloutItem::ResponseItem(staged.snapshot_item()),
+                    ]).await?;
+                    staged.commit_published();
+                }
+                Ok::<_, std::io::Error>(())
+            }).await.map_err(std::io::Error::other).and_then(|result| result);
+            match settled {
+                Ok(()) => dispatches
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .retain(|entry| entry.coverage_id != dispatch.coverage_id),
+                Err(error) => warn!(%error, "completed delegation coverage could not be settled"),
+            }
+        }
+    }
+
+    /// Closes the input pins of a plan only the host ever wrote, at the
+    /// boundary where the model has answered with those inputs in context.
+    /// `answered_epoch` is the user-intent epoch that answer was sampled
+    /// under; input incorporated since then has not been answered, so its pin
+    /// stays open. Checked again under the history gate that orders steering.
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "Order the plan publication with steering"
+    )]
+    pub(crate) async fn settle_answered_host_pins(self: &Arc<Self>, answered_epoch: u64) {
+        let session = Arc::clone(self);
+        let settled = self.terminal_tasks.spawn(async move {
+            let store = &session.services.plan_store;
+            let _publication = store.publication_guard().await;
+            let (_history, _inputs) = session.plan_scope_inputs().await?;
+            if !session.input_queue.is_current_user_intent(answered_epoch) {
+                return Ok(());
+            }
+            if let Some(staged) = store.stage_answered_host_pins().await {
+                session.persist_rollout_items_then_sync(&[
+                    RolloutItem::ResponseItem(staged.snapshot_item()),
+                ]).await?;
+                staged.commit_published();
+            }
+            Ok::<_, std::io::Error>(())
+        }).await.map_err(std::io::Error::other).and_then(|result| result);
+        if let Err(error) = settled {
+            warn!(%error, "host-opened input pins could not be settled");
+        }
     }
 
     /// Pinning and scope retirement need input provenance. Hold the existing history

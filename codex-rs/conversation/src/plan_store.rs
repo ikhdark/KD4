@@ -437,7 +437,16 @@ impl PlanLineage {
         }
         seen.clear();
         for InventoryDispositionUpdate { id, status, evidence, validation_receipt_id, worker_proof } in update.dispositions {
-            let key = obligation_id(&id)?;
+            let mut key = obligation_id(&id)?;
+            // Unresolved lists, plan state and completion notices print the
+            // obligation key (`inventory:<id>`). Accept that exact key for an
+            // existing inventory row instead of refusing it as unknown.
+            if !self.requirements.contains_key(&key)
+                && id.starts_with(INVENTORY_ID_PREFIX)
+                && self.requirements.get(&id).is_some_and(|requirement| requirement.inventory.is_some())
+            {
+                key = id.clone();
+            }
             if !valid_text(&evidence) || !seen.insert(key.clone()) {
                 return Err(format!("duplicate inventory ID or invalid evidence for {id:?}; no changes were made"));
             }
@@ -788,6 +797,10 @@ struct PlanState {
     /// inventory and input pins only: checklist rows, step IDs and step
     /// revisions are exactly as the caller read them. Any other change clears it.
     delegation_predecessors: Vec<String>,
+    /// The plan exists only because a host dispatch or steering opened it, and
+    /// the model has added no checklist or pin of its own since. Live state
+    /// only; a resumed plan starts false.
+    host_opened: bool,
 }
 
 /// Retain the caller's pre-delegation revision and a bounded tail of recent revisions.
@@ -1844,6 +1857,7 @@ impl PlanStore {
                     checklist_observation: std::sync::Arc::new(()),
                     last_closure: None,
                     delegation_predecessors: Vec::new(),
+                    host_opened: false,
                 }
             })
             .unwrap_or_default();
@@ -1859,6 +1873,30 @@ impl PlanStore {
         call_id: &str,
         inputs: PlanScopeInputs,
         completed_batch: Option<&str>,
+    ) -> Result<(String, Option<StagedPlanUpdate<'_>>), serde_json::Error> {
+        let settled = completed_batch.map(|evidence| (InventoryStatus::Verified, evidence));
+        self.stage_delegation(turn_id, call_id, inputs, settled).await
+    }
+
+    /// A dispatch that launched no worker, or whose worker the parent withdrew
+    /// before it changed anything, delegated nothing. Close the row it opened
+    /// so it cannot hold the final answer later.
+    pub async fn stage_unlaunched_delegation(
+        &self,
+        turn_id: &str,
+        call_id: &str,
+        evidence: &str,
+    ) -> Result<(String, Option<StagedPlanUpdate<'_>>), serde_json::Error> {
+        let settled = Some((InventoryStatus::NotApplicable, evidence));
+        self.stage_delegation(turn_id, call_id, Default::default(), settled).await
+    }
+
+    async fn stage_delegation(
+        &self,
+        turn_id: &str,
+        call_id: &str,
+        inputs: PlanScopeInputs,
+        settled: Option<(InventoryStatus, &str)>,
     ) -> Result<(String, Option<StagedPlanUpdate<'_>>), serde_json::Error> {
         let dispatch = serde_json::to_vec(&(turn_id, call_id))?;
         let id = format!("{DELEGATION_ID_PREFIX}{}", hex::encode(Sha256::digest(dispatch)));
@@ -1884,14 +1922,14 @@ impl PlanStore {
         // A provisional blocked or unverified disposition still leaves this
         // row open. A final export can settle it without rewriting a closed
         // disposition or an accepted supersession.
-        if let Some(evidence) = completed_batch
+        if let Some((status, evidence)) = settled
             && requirement.status != StepStatus::Completed
             && requirement.superseded_reason.is_none()
             && let Some(item) = requirement.inventory.as_mut()
         {
             requirement.status = StepStatus::Completed;
             item.disposition = Some(InventoryDisposition {
-                status: InventoryStatus::Verified,
+                status,
                 evidence: evidence.to_string(),
                 validation_receipt_id: None,
                 worker_proof: None,
@@ -1924,6 +1962,7 @@ impl PlanStore {
             // An implicit first plan is visible structure, not an unchanged checklist.
             next.checklist_observation = std::sync::Arc::new(());
             next.sampling_owner = None;
+            next.host_opened = true;
         }
         next.last_closure = None;
         let update = PlanStoreUpdate {
@@ -1932,6 +1971,54 @@ impl PlanStore {
             effect: PlanUpdateEffect::StructuralRevision,
         };
         Ok((id, Some(StagedPlanUpdate { current, next: Some(next), update })))
+    }
+
+    /// Close the input pins of a plan the host opened and the model gave no
+    /// checklist or pin of its own, once nothing else is unresolved. Those
+    /// pins are the host's own bookkeeping for a dispatch or a steering
+    /// message; a turn without either holds none. The answer the model has
+    /// just given, with those inputs in its context, is its statement on
+    /// them. Withholding it for a plan update cost a model request each time,
+    /// and ended the turn as incomplete when the model, which had no plan of
+    /// its own, never made one.
+    ///
+    /// Returns `None` for a plan with steps or model pins, a resumed plan, or
+    /// one with open inventory or step debt.
+    pub async fn stage_answered_host_pins(&self) -> Option<StagedPlanUpdate<'_>> {
+        let current = self.current.lock().await;
+        if !current.host_opened {
+            return None;
+        }
+        let plan = current.plan.as_ref().filter(|plan| plan.plan.is_empty())?.clone();
+        let unresolved = current.lineage.obligation_summary(&plan).unresolved;
+        let only_input_pins = !unresolved.is_empty()
+            && unresolved.iter().all(|id| {
+                current.lineage.requirements.get(id).is_some_and(|requirement| {
+                    requirement.source.is_some() && requirement.inventory.is_none()
+                })
+            });
+        if !only_input_pins {
+            return None;
+        }
+        let mut next = current.clone();
+        let lineage = Arc::make_mut(&mut next.lineage);
+        for id in &unresolved {
+            lineage.resolved_requirements.insert(id.clone());
+            if let Some(requirement) = lineage.requirements.get_mut(id) {
+                requirement.status = StepStatus::Completed;
+                requirement.superseded_reason = None;
+            }
+            lineage.accepted_supersessions.remove(id);
+        }
+        next.derived = Default::default();
+        next.sampling_owner = None;
+        next.last_closure = None;
+        let update = PlanStoreUpdate {
+            current: plan,
+            lineage: next.lineage.clone(),
+            effect: PlanUpdateEffect::StructuralRevision,
+        };
+        Some(StagedPlanUpdate { current, next: Some(next), update })
     }
 
     /// Stage authentic steering with the existing obligation owner. The caller
@@ -1954,13 +2041,30 @@ impl PlanStore {
         if next.lineage == current.lineage {
             return Ok(None);
         }
+        if current.plan.is_none() {
+            next.host_opened = true;
+        }
         next.plan = Some(plan.clone());
         next.derived = Default::default();
         next.sampling_owner = None;
         next.last_closure = None;
         // Steering is new user scope, not delegation bookkeeping.
         next.checklist_observation = std::sync::Arc::new(());
-        next.delegation_predecessors.clear();
+        // It still only adds input pins: rows, step IDs and step revisions
+        // are exactly as the caller read them, and the new pin stays open.
+        // Keep the revision the caller holds usable for non-structural
+        // updates instead of refusing its next write as stale.
+        if current.plan.is_some() {
+            let previous = current.revision().to_string();
+            if !next.delegation_predecessors.contains(&previous) {
+                if next.delegation_predecessors.len() >= MAX_DELEGATION_PREDECESSORS {
+                    next.delegation_predecessors.remove(1);
+                }
+                next.delegation_predecessors.push(previous);
+            }
+        } else {
+            next.delegation_predecessors.clear();
+        }
         let update = PlanStoreUpdate {
             current: plan,
             lineage: next.lineage.clone(),
@@ -1970,10 +2074,29 @@ impl PlanStore {
     }
 
     /// Prepare an update without publishing the plan or its revision.
-    pub async fn stage_tool(&self, args: PlanToolArgs) -> Result<StagedPlanUpdate<'_>, String> {
+    pub async fn stage_tool(&self, mut args: PlanToolArgs) -> Result<StagedPlanUpdate<'_>, String> {
         args.validate_operation()?;
         let resolve_only = args.primary_action_count() == 0;
         let guard = self.current.lock().await;
+        // A revision is an opaque 64-hex identity the caller copies by hand.
+        // A 16-character exact prefix still names one revision this owner
+        // issued; do not refuse a truncated or mistyped tail as stale.
+        if let Some(expected) = args.expected_revision.as_mut() {
+            const IDENTIFYING_PREFIX: usize = 16;
+            let current_revision = guard.revision();
+            let known = expected.get(..IDENTIFYING_PREFIX)
+                .filter(|prefix| prefix.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .and_then(|prefix| {
+                    std::iter::once(current_revision)
+                        .chain(guard.delegation_predecessors.iter().map(String::as_str))
+                        .find(|known| known.starts_with(prefix))
+                });
+            if let Some(known) = known
+                && known != expected.as_str()
+            {
+                *expected = known.to_string();
+            }
+        }
         let anchor_input = guard.plan.is_none() || args.anchors_new_work(&guard);
         let closure = args.closure_fingerprint(&guard);
         let PlanToolArgs {
@@ -2028,11 +2151,13 @@ impl PlanStore {
                 && guard.plan.is_some()
                 && expected_revision.is_none()
                 && !unchanged_since_sampling;
-        // Only host delegation coverage separates this revision from the
-        // current one, so the checklist the caller read is intact and its
-        // status-only update is not stale. Replacements, pins, inventory and
-        // resolve keep the strict fence.
-        let delegation_only_since_expected = status_only
+        // Only host delegation coverage or steering pins separate this
+        // revision from the current one. Both add or settle inventory and
+        // input pins only, so the checklist the caller read is intact and an
+        // update addressing exact rows, inventory IDs or requirement IDs is
+        // not stale: every hidden addition stays open. Structural
+        // replacements keep the strict fence.
+        let delegation_only_since_expected = plan.is_none()
             && expected_revision.as_ref().is_some_and(|expected| {
                 guard.delegation_predecessors.contains(expected)
             });
@@ -2116,6 +2241,11 @@ impl PlanStore {
             });
         }
         let mut current = guard.clone();
+        // A checklist or a pin of its own makes this the model's plan, and it
+        // then closes its own requirements. Settling the host's rows does not.
+        if plan.is_some() || !pin.is_empty() {
+            current.host_opened = false;
+        }
         let mut lineage = std::mem::take(&mut current.lineage);
         // Anchor a checklist to the authentic request, not to its summary.
         // A replacement can start new work after a plan persisted across turns.

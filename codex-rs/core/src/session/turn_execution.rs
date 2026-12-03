@@ -1558,6 +1558,34 @@ impl SamplingRequestSignalCollector {
 
     /// Exactly one successful native status update, either direct or alone
     /// inside one settled exec. No sibling evidence or interpretation is covered.
+    /// The request did nothing but update the plan: every call was a successful
+    /// plan update, made directly or inside code-mode cells that ran no other tool.
+    pub(crate) fn only_plan_bookkeeping(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let expected = state.registered_count.saturating_add(state.code_mode_nested_tool_count);
+        if state.outcomes.len() != expected || state.explicit_completion.is_some() {
+            return false;
+        }
+        let mut updates = 0usize;
+        let mut cells = 0usize;
+        for outcome in &state.outcomes {
+            if outcome.kind != SamplingToolOutcomeKind::Success
+                || outcome.background_process_id.is_some()
+                || outcome.canonical_artifact_required
+            {
+                return false;
+            }
+            if outcome.plan.is_some() {
+                updates += 1;
+            } else if !outcome.nested_in_code_mode {
+                cells += 1;
+            } else {
+                return false;
+            }
+        }
+        updates > 0 && cells == state.direct_code_mode_exec_count
+    }
+
     pub(crate) fn reconciled_only_plan_status(&self, revision: &str) -> bool {
         let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let [first, rest @ ..] = state.outcomes.as_slice() else {

@@ -102,6 +102,11 @@ impl TurnOutputState {
         novelty
     }
 
+    /// Reinstate an answer the turn withheld and then found still exact.
+    pub(super) fn restore_answer(&mut self, message: codex_protocol::protocol::AcceptedFinalMessage) {
+        self.answer = AnswerDelivery::Message(message);
+    }
+
     pub(super) fn has_answer(&self) -> bool {
         !matches!(self.answer, AnswerDelivery::Missing)
     }

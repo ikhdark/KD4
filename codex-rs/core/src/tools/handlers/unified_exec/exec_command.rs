@@ -696,7 +696,8 @@ impl ExecCommandHandler {
         let shell_wrapper_is_owned = !command_invocation.is_argv();
         let command_for_display = hook_command.clone();
 
-        let yield_time_ms = args.observation_yield_time_ms(nested);
+        let nested_search_window = args.uses_nested_search_window(nested, search_no_match_eligible);
+        let yield_time_ms = args.observation_yield_time_ms(nested, search_no_match_eligible);
         let ExecCommandArgs {
             tty,
             pipe_stdin,
@@ -1134,6 +1135,19 @@ impl ExecCommandHandler {
                 if let Some(notice) = repair_notice {
                     response.repair_notice = Some(match response.repair_notice.take() {
                         Some(receipt) => format!("{notice}\n{receipt}"),
+                        None => notice,
+                    });
+                }
+                // A script that prints only `output` must not mistake the
+                // partial listing of a search that is still scanning for its
+                // complete answer or for a no-match result.
+                if nested_search_window && let Some(process_id) = response.process_id {
+                    let notice = format!(
+                        "Search still running after {} s: its targets are too large to scan quickly, so this output is partial and is not a no-match result. Stop it with write_stdin({{session_id:{process_id},terminate:true}}) and narrow the paths or globs, or keep waiting with write_stdin({{session_id:{process_id}}}).",
+                        super::NESTED_SEARCH_EXEC_YIELD_TIME_MS / 1000,
+                    );
+                    response.repair_notice = Some(match response.repair_notice.take() {
+                        Some(receipt) => format!("{receipt}\n{notice}"),
                         None => notice,
                     });
                 }

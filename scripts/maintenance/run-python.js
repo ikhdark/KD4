@@ -21,12 +21,12 @@ for (const [program, ...prefix] of candidates) {
   const key = JSON.stringify([program, ...prefix]);
   if (seen.has(key)) continue;
   seen.add(key);
-  const probe = spawnSync(program, [...prefix, "-c", "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)"], { stdio: "ignore" });
+  const probe = spawnSync(program, [...prefix, "-c", "import sys; sys.exit(0 if sys.version_info >= (3, 14) else 1)"], { stdio: "ignore" });
   if (probe.error || probe.status !== 0) continue;
   const result = spawnSync(program, [...prefix, ...args], { stdio: "inherit" });
   if (result.error) console.error(result.error.message);
   // A script failure is not an interpreter-discovery failure. Never rerun it.
   process.exit(result.status ?? 1);
 }
-console.error("Python 3.11+ is required; set PYTHON or install a compatible interpreter.");
+console.error("Python 3.14+ is required; set PYTHON or install a compatible interpreter.");
 process.exit(1);

@@ -962,7 +962,7 @@ fn writable_assignment_schema() -> JsonSchema {
             ("write_scope".into(), JsonSchema { description: Some("Required array. Empty for read-only roles; worker and integrator require explicit nonempty write scope. Role-specific authorization is enforced at admission.".into()), ..scopes }),
             ("stop_condition".into(), nonblank_text_schema()),
             ("required_evidence".into(), JsonSchema::array(JsonSchema::one_of(vec![inspection, validation_command], None), Some("Writable assignments must include owned source inspection. Each entry must bind an exact source_inspection or current validation_execution criterion; report_only does not bind entries.".into()))),
-            ("prohibited_changes".into(), JsonSchema::array(JsonSchema::one_of(vec![paths, operations], None), Some("Typed prohibitions only, e.g. [{\"kind\":\"delete\"},{\"kind\":\"move\"}]; use [] when no extra prohibition is needed. Free-text strings are not valid write contracts.".into()))),
+            ("prohibited_changes".into(), JsonSchema::array(JsonSchema::one_of(vec![paths, operations], None), Some("Typed prohibitions only, e.g. [{\"kind\":\"delete\"},{\"kind\":\"move\"}]; omit or use [] when no extra prohibition is needed. Free-text strings are not valid write contracts.".into()))),
             ("risk_hints".into(), strings.clone()),
             ("contract_claims".into(), strings.clone()),
             ("relevant_handles".into(), JsonSchema::array(JsonSchema::one_of(vec![
@@ -977,7 +977,7 @@ fn writable_assignment_schema() -> JsonSchema {
                 ]), Some(vec!["kind".into(), "path".into(), "symbol".into()]), Some(false.into())),
             ], None), Some("Optional repository-relative file or symbol hints within the declared task scopes. The child receives the locators and whether their paths existed at admission. Does not grant read or write authority.".into()))),
             ("dependencies".into(), strings),
-        ]), Some(vec!["objective".into(), "acceptance_criteria".into(), "read_scope".into(), "write_scope".into(), "stop_condition".into(), "required_evidence".into(), "prohibited_changes".into()]), Some(false.into()))
+        ]), Some(vec!["objective".into(), "acceptance_criteria".into(), "read_scope".into(), "write_scope".into(), "stop_condition".into(), "required_evidence".into()]), Some(false.into()))
     }
 }
 
@@ -995,6 +995,7 @@ fn spawn_agent_tool_description_v2(
         Spawns an agent to work on the specified task. Under `/root/task1`, task_name "task_3" creates `/root/task1/task_3`; its parent can use either name, other branches must use the full path.
 Registered leaf names take precedence over compact UUIDs; use a hyphenated UUID to select a concrete thread unambiguously.
 The spawned agent receives a durable task binding.
+Complete accepted worker call; replace the values and add optional fields only when needed: {{"task_name":"fix_parser","assignment":{{"role":"worker","objective":"<outcome>","read_scope":[{{"path":"src/parser.rs","recursive":false}}],"write_scope":[{{"path":"src/parser.rs","recursive":false}}],"acceptance_criteria":[{{"id":"edit","text":"<observable result>","evidence_policy":{{"kind":"source_inspection","required_evidence":"inspect:src/parser.rs"}}}}],"required_evidence":["inspect:src/parser.rs"],"stop_condition":"<when to stop>"}}}}
 {default_model_guidance}
 Only call this tool for a concrete, bounded subtask that can run independently alongside useful local work; otherwise continue locally.
 Apply the base instructions for audit/review scope, verification, validation, and completion, and applicable assignment restrictions.

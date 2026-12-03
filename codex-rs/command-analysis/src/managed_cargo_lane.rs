@@ -28,11 +28,44 @@ fn rejected_build(detail: &str, cwd: &Path, allow_native_filesystem_reads: bool)
     }
     match managed_target(cwd) {
         Ok(Some(root)) => format!(
-            "Raw Cargo launch rejected; no build started. {detail} Cargo admission resolves the command's effective target/build directories; this tree is reserved by a lane marker under {}, so use the managed test/build entrypoint documented for it rather than a raw Cargo command.",
-            root.display()
+            "Raw Cargo launch rejected; no build started. {detail} Cargo admission resolves the command's effective target/build directories; this tree is reserved by a lane marker under {}, so use the managed test/build entrypoint documented for it rather than a raw Cargo command.{}",
+            root.display(),
+            lane_entrypoint(cwd),
         ),
         _ => rejected(detail),
     }
+}
+
+/// The lane owner's runner recipe when the checkout publishes one, so a
+/// rejected launch can be reissued directly instead of searching build
+/// scripts for it. Observation only: admission is unchanged, and a checkout
+/// without the recipe keeps the neutral remediation.
+fn lane_entrypoint(cwd: &Path) -> String {
+    const RECIPE: &str = "cargo-lane";
+    const MAX_JUSTFILE_BYTES: u64 = 512 * 1024;
+    for root in cwd.ancestors() {
+        let justfile = root.join("justfile");
+        let Ok(file) = std::fs::File::open(&justfile) else {
+            continue;
+        };
+        let mut text = String::new();
+        if file.take(MAX_JUSTFILE_BYTES).read_to_string(&mut text).is_err() {
+            return String::new();
+        }
+        let published = text.lines().any(|line| {
+            line.strip_prefix(RECIPE)
+                .is_some_and(|rest| rest.starts_with([' ', ':']))
+        });
+        return if published {
+            format!(
+                " This checkout publishes it as a just recipe: from {}, run `just {RECIPE} auto cargo <the same Cargo arguments>`.",
+                root.display()
+            )
+        } else {
+            String::new()
+        };
+    }
+    String::new()
 }
 
 pub async fn check_managed_cargo_lane(
@@ -428,9 +461,10 @@ fn check(
     {
         if let Some(managed) = managed_target(path)? {
             return Err(rejected(&format!(
-                "Effective {kind} directory: {}. It belongs to managed Cargo directory {}. Use that workspace's documented managed build/test entrypoint to reserve it before launching Cargo.",
+                "Effective {kind} directory: {}. It belongs to managed Cargo directory {}. Use that workspace's documented managed build/test entrypoint to reserve it before launching Cargo.{}",
                 path.display(),
                 managed.display(),
+                lane_entrypoint(&cwd),
             )));
         }
     }

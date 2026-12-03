@@ -413,12 +413,20 @@ impl ExecCommandArgs {
         self.command = invocation.clone();
     }
 
-    fn observation_yield_time_ms(&self, nested: bool) -> u64 {
+    /// Whether a nested plain search runs under the short search window
+    /// instead of the build-sized one.
+    fn uses_nested_search_window(&self, nested: bool, plain_search: bool) -> bool {
+        nested && plain_search && !self.tty && !self.yield_time_requested
+    }
+
+    fn observation_yield_time_ms(&self, nested: bool, plain_search: bool) -> u64 {
         if !nested || self.yield_time_requested {
             return self.yield_time_ms;
         }
         if self.tty {
             self.yield_time_ms.max(NESTED_EXEC_YIELD_TIME_MS)
+        } else if plain_search {
+            NESTED_SEARCH_EXEC_YIELD_TIME_MS
         } else {
             NESTED_NONINTERACTIVE_EXEC_YIELD_TIME_MS
         }
@@ -455,6 +463,13 @@ pub(super) const NESTED_EXEC_YIELD_TIME_MS: u64 = 10_000;
 /// polling loop. Explicit yields still allow deliberate background work.
 pub(super) const NESTED_NONINTERACTIVE_EXEC_YIELD_TIME_MS: u64 =
     crate::tools::code_mode::NESTED_DEFAULT_POLL.as_millis() as u64;
+
+/// A plain `rg` search ends within seconds unless it was aimed at a tree too
+/// large to scan (887 recorded searches: p99 4 s, and the only three past
+/// 30 s never finished usefully). Under the build-sized window above such a
+/// search held its whole cell for minutes. Hand it back with its live handle
+/// and partial output so the cell continues; nothing is terminated.
+pub(super) const NESTED_SEARCH_EXEC_YIELD_TIME_MS: u64 = 30_000;
 
 fn default_write_stdin_yield_time_ms() -> u64 {
     250

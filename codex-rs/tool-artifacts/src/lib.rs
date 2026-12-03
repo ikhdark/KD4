@@ -143,6 +143,21 @@ const MAX_RETENTION_INDEX_RECORDS: usize = 262_144;
 const RETENTION_RECONCILIATION_INTERVAL: u64 = 128;
 const EXTERNAL_RETENTION_RECONCILIATION_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(5 * 60);
+// A root that sits at its count limit asks for a near-limit rescan after almost
+// every commit. Those rescans run in the background, at most this often.
+const DEFERRED_RETENTION_RECONCILIATION_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(30);
+const MAX_UNFINISHED_DEFERRED_REBUILDS: u8 = 3;
+// A commit phase at least this long is logged with its name, so a held tool
+// result can be attributed to admission, the shared lock, or bookkeeping.
+const SLOW_ARTIFACT_COMMIT_PHASE: std::time::Duration = std::time::Duration::from_millis(250);
+// One hold of the shared retention lock evicts for about this long, and always
+// at least one artifact. A root far over its limits (protections released in
+// bulk, another process's writes) is brought under them by a background drain
+// that takes the lock once per batch and rests in between; a commit, in any
+// process, polls for the lock every 50 ms, so the rest must be longer than that.
+const RETENTION_EVICTION_BATCH_TIME: std::time::Duration = std::time::Duration::from_millis(50);
+const RETENTION_EVICTION_DRAIN_REST: std::time::Duration = std::time::Duration::from_millis(75);
 const RETENTION_BYTE_GUARD_BAND: u64 = MAX_RAW_OUTPUT_ARTIFACT_BYTES as u64;
 pub const RECOVERY_AGGREGATE_TOKEN_CEILING: usize = 10_000;
 const RECOVERY_FRAGMENT_TOKEN_CEILING: usize = 1_000;
@@ -815,6 +830,13 @@ struct RetentionRootState {
     /// When this process last scheduled a rescan for other processes' writes.
     /// Kept outside the index, which each rescan replaces.
     last_external_reconciliation: Option<std::time::Instant>,
+    /// When a commit last handed a forced or near-limit rescan of a usable
+    /// index to the background refresh instead of running it inline.
+    last_deferred_reconciliation: Option<std::time::Instant>,
+    /// Index rebuilds handed to the background refresh that have not finished.
+    /// At the bound the next rebuild runs inline, so a root that keeps being
+    /// invalidated, or cannot be indexed, still gets a complete scan.
+    unfinished_deferred_rebuilds: u8,
 }
 
 #[derive(Debug, Default)]
@@ -850,6 +872,48 @@ enum RetentionScanCandidate {
 struct RetentionUsage {
     thread_bytes: u64,
     global_bytes: u64,
+}
+
+/// Bounds one hold of the shared retention lock by an eviction pass. The first
+/// eviction is always allowed, so every pass makes progress. When a pass stops
+/// with a limit still exceeded it records which one; the remainder belongs to
+/// the background drain, never to the commit that happened to find it.
+struct EvictionBudget {
+    started: std::time::Instant,
+    limit: std::time::Duration,
+    attempted: usize,
+    removed: usize,
+    thread_backlog: bool,
+    global_backlog: bool,
+}
+
+impl EvictionBudget {
+    fn new() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            limit: RETENTION_EVICTION_BATCH_TIME,
+            attempted: 0,
+            removed: 0,
+            thread_backlog: false,
+            global_backlog: false,
+        }
+    }
+
+    /// A scan lists the root before it can evict, so the listing's cost buys an
+    /// equally long eviction. Otherwise a root of N candidates would be scanned
+    /// N times to evict N artifacts.
+    fn listed(&mut self) {
+        self.limit = self.limit.max(self.started.elapsed());
+        self.started = std::time::Instant::now();
+    }
+
+    fn spent(&self) -> bool {
+        self.attempted > 0 && self.started.elapsed() >= self.limit
+    }
+
+    fn backlog(&self) -> bool {
+        self.thread_backlog || self.global_backlog
+    }
 }
 
 pub(crate) fn max_retained_artifacts_per_thread() -> usize {
@@ -971,6 +1035,8 @@ fn insert_dirty_root(registry: &mut RetentionRegistry, root: PathBuf) -> Option<
             mode: RetentionRootMode::Dirty,
             last_access: registry.access_clock,
             last_external_reconciliation: None,
+            last_deferred_reconciliation: None,
+            unfinished_deferred_rebuilds: 0,
         },
     );
     Some(generation)
@@ -2836,12 +2902,14 @@ async fn commit_staged_canonical_output(
     let (root, semaphore) = retention_sweep_admission_for_directory(&staged.directory).await?;
     let deadline = tokio::time::Instant::now() + ARTIFACT_STAGE_ADMISSION_WAIT;
     loop {
+        let admission_started = std::time::Instant::now();
         let permit =
             match tokio::time::timeout_at(deadline, Arc::clone(&semaphore).acquire_owned()).await {
                 Ok(Ok(permit)) => Ok(permit),
                 Ok(Err(error)) => Err(format!("failed to admit canonical artifact: {error}")),
                 Err(_) => Err("timed out waiting for canonical artifact retention admission".to_owned()),
             };
+        record_slow_artifact_commit_phase(&root, "process_admission", admission_started);
         let permit = match permit {
             Ok(permit) => permit,
             Err(error) => {
@@ -4441,8 +4509,11 @@ fn commit_create_canonical_output_artifact(
     let canonical = &staged.canonical;
     let metadata_budget = staged.prepared.budget;
     let root = tool_output_root_for_directory(directory);
-    let _retention_permit =
-        match retention_sweep_permit_blocking_with_deadline(&root, process_permit, Some(deadline)) {
+    let lock_started = std::time::Instant::now();
+    let retention_permit =
+        retention_sweep_permit_blocking_with_deadline(&root, process_permit, Some(deadline));
+    record_slow_artifact_commit_phase(&root, "shared_lock", lock_started);
+    let _retention_permit = match retention_permit {
         Ok(permit) => permit,
         Err(error) => {
             record_retention_sweep_permit_failure(&root, &error);
@@ -4484,6 +4555,7 @@ fn commit_create_canonical_output_artifact(
             protection.label(),
         )));
     }
+    let retention_started = std::time::Instant::now();
     let usage = if protected_source {
         Ok(None)
     } else {
@@ -4495,6 +4567,7 @@ fn commit_create_canonical_output_artifact(
         )
         .map(|usage| Some(usage.unwrap_or_else(|| retention_usage_locked_blocking(directory))))
     };
+    record_slow_artifact_commit_phase(&root, "retention", retention_started);
     let usage = match usage {
         _ if !retention_shared_lock_held(&root) => Err("lost the canonical artifact retention lock"),
         other => other,
@@ -4972,8 +5045,11 @@ fn commit_attach_canonical_output_artifact(
     let existing_bytes = staged.existing_bytes.unwrap_or_default();
     let metadata_budget = staged.prepared.budget;
     let root = tool_output_root_for_directory(directory);
-    let _retention_permit =
-        match retention_sweep_permit_blocking_with_deadline(&root, process_permit, Some(deadline)) {
+    let lock_started = std::time::Instant::now();
+    let retention_permit =
+        retention_sweep_permit_blocking_with_deadline(&root, process_permit, Some(deadline));
+    record_slow_artifact_commit_phase(&root, "shared_lock", lock_started);
+    let _retention_permit = match retention_permit {
         Ok(permit) => permit,
         Err(error) => {
             record_retention_sweep_permit_failure(&root, &error);
@@ -5006,6 +5082,7 @@ fn commit_attach_canonical_output_artifact(
             error: Some(format!("failed to reconcile artifact transactions: {err}")),
         });
     }
+    let retention_started = std::time::Instant::now();
     let usage = enforce_retention_locked_blocking(
         directory,
         &path,
@@ -5014,6 +5091,7 @@ fn commit_attach_canonical_output_artifact(
         0,
     )
     .map(|usage| usage.unwrap_or_else(|| retention_usage_locked_blocking(directory)));
+    record_slow_artifact_commit_phase(&root, "retention", retention_started);
     let usage = match usage {
         _ if !retention_shared_lock_held(&root) => Err("lost the canonical artifact retention lock"),
         other => other,
@@ -10120,12 +10198,18 @@ fn prepare_retention_mode_blocking(root: &Path, force_reconciliation: bool) -> O
     if mode != RetentionModeKind::Dirty {
         return Some(mode);
     }
+    if defer_inline_retention_rebuild(&root) {
+        return Some(RetentionModeKind::Indexed);
+    }
     // A permit holder rebuilds without the shared lock, then recovers the
     // interrupted transactions the scan listed once the lock is back.
+    let rebuild_started = std::time::Instant::now();
     let mut transactions = Vec::new();
-    let Some(reconciled) = without_shared_retention_lock(&root, || {
+    let reconciled = without_shared_retention_lock(&root, || {
         reconcile_retention_root_listing_transactions_blocking(&root, &mut transactions)
-    }) else {
+    });
+    record_slow_artifact_commit_phase(&root, "inline_index_rebuild", rebuild_started);
+    let Some(reconciled) = reconciled else {
         // The scan may already have published locally. Retire that view before
         // this permit holder can use it for eviction or admission.
         let mut registry = lock_retention_registry();
@@ -10136,6 +10220,103 @@ fn prepare_retention_mode_blocking(root: &Path, force_reconciliation: bool) -> O
         recover_listed_logical_artifact_transactions_blocking(&root, &transactions);
     }
     Some(reconciled)
+}
+
+/// Hands the full-root rescan that this commit would run inline to the
+/// background refresh, and reports whether the commit can use the index now.
+///
+/// An inline rescan lists every thread directory under this process's
+/// admission. On a root with a million files that held one commit, and every
+/// other artifact write in the process, for over a minute in a fresh process
+/// and about a second each time a root at its count limit asked for a
+/// near-limit rescan. A tool result waits for its artifact, so the model
+/// waited too.
+///
+/// A root with no usable index starts from an empty one that the refresh fills
+/// one directory at a time; a usable index is kept and refreshed. Until the
+/// refresh finishes the index undercounts evictable artifacts, exactly as it
+/// already does for another process's writes: quota enforcement evicts less
+/// than it should, never the wrong artifact, and catches up afterwards. It does
+/// not decide whether an artifact exists or can be read.
+///
+/// Returns false, leaving the rebuild inline, without a runtime, for a
+/// scan-only root, and once deferred rebuilds have repeatedly failed to finish.
+fn defer_inline_retention_rebuild(root: &Path) -> bool {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return false;
+    }
+    {
+        let mut registry = lock_retention_registry();
+        if !registry.roots.contains_key(root)
+            && insert_dirty_root(&mut registry, root.to_path_buf()).is_none()
+        {
+            return false;
+        }
+        registry.access_clock = registry.access_clock.saturating_add(1);
+        let access = registry.access_clock;
+        let Some(state) = registry.roots.get_mut(root) else {
+            return false;
+        };
+        state.last_access = access;
+        match &mut state.mode {
+            RetentionRootMode::Indexed(index) => {
+                // A rescan is already under way, or one ran recently enough.
+                if index.background_reconciliation_pending
+                    || state.last_deferred_reconciliation.is_some_and(|scheduled| {
+                        scheduled.elapsed() < DEFERRED_RETENTION_RECONCILIATION_INTERVAL
+                    })
+                {
+                    return true;
+                }
+                index.background_reconciliation_pending = true;
+            }
+            RetentionRootMode::Dirty => {
+                if state.unfinished_deferred_rebuilds >= MAX_UNFINISHED_DEFERRED_REBUILDS {
+                    state.unfinished_deferred_rebuilds = 0;
+                    return false;
+                }
+                let Some(generation) = next_index_generation() else {
+                    return false;
+                };
+                state.generation = generation;
+                state.mode = RetentionRootMode::Indexed(RetentionIndex {
+                    background_reconciliation_pending: true,
+                    ..Default::default()
+                });
+                state.unfinished_deferred_rebuilds += 1;
+            }
+            RetentionRootMode::Reconciling { .. } | RetentionRootMode::ScanOnly { .. } => {
+                return false;
+            }
+        }
+        // This rescan also picks up other processes' writes.
+        let now = std::time::Instant::now();
+        state.last_deferred_reconciliation = Some(now);
+        state.last_external_reconciliation = Some(now);
+    }
+    if schedule_background_retention_reconciliation(root) {
+        tracing::info!(target: "codex_retention_pressure",
+            root = %root.display(),
+            "artifact retention rescan deferred to the background; the commit continues"
+        );
+        return true;
+    }
+    // Nothing will fill or refresh the index; do not leave it marked pending.
+    let mut registry = lock_retention_registry();
+    transition_current_root_to_dirty(&mut registry, root);
+    false
+}
+
+fn record_slow_artifact_commit_phase(root: &Path, phase: &'static str, started: std::time::Instant) {
+    let elapsed = started.elapsed();
+    if elapsed >= SLOW_ARTIFACT_COMMIT_PHASE {
+        tracing::warn!(target: "codex_retention_pressure",
+            root = %root.display(),
+            phase,
+            elapsed_ms = %elapsed.as_millis(),
+            "a canonical artifact commit phase was slow; tool results wait for their artifact"
+        );
+    }
 }
 
 /// Periodic reconciliation only corrects drift in an index that deltas keep
@@ -10176,6 +10357,8 @@ async fn refresh_indexed_retention_root(root: PathBuf) {
     else {
         return;
     };
+    let refresh_started = std::time::Instant::now();
+    let directory_count = directories.len();
     let mut transactions = Vec::new();
     for directory in directories {
         let Ok(admission) = Arc::clone(&semaphore).acquire_owned().await else {
@@ -10204,6 +10387,13 @@ async fn refresh_indexed_retention_root(root: PathBuf) {
         finish_retention_refresh_blocking(&finish_root, generation);
     })
     .await;
+    // The cost a commit would have paid inline before rescans were deferred.
+    tracing::info!(target: "codex_retention_pressure",
+        root = %root.display(),
+        directories = directory_count,
+        elapsed_ms = %refresh_started.elapsed().as_millis(),
+        "background artifact retention rescan finished"
+    );
     if transactions.is_empty() {
         return;
     }
@@ -10250,6 +10440,7 @@ fn begin_retention_refresh_blocking(root: &Path) -> Option<(u64, usize, BTreeSet
     }
     if listed.is_err() {
         // Like a failed rebuild, an unreadable root leaves no usable index.
+        state.unfinished_deferred_rebuilds = MAX_UNFINISHED_DEFERRED_REBUILDS;
         transition_current_root_to_dirty(&mut registry, root);
         return None;
     }
@@ -10296,7 +10487,9 @@ fn refresh_retention_directory_step_blocking(
     {
         return Some(listing.transactions);
     }
-    // Like a failed or oversized rebuild, this leaves no usable index.
+    // Like a failed or oversized rebuild, this leaves no usable index. Only
+    // the inline scan can classify the root as scan-only, so it runs next.
+    state.unfinished_deferred_rebuilds = MAX_UNFINISHED_DEFERRED_REBUILDS;
     transition_current_root_to_dirty(&mut registry, root);
     None
 }
@@ -10316,6 +10509,7 @@ fn finish_retention_refresh_blocking(root: &Path, generation: u64) {
     index.near_limit_reconciled = index.is_near_limit();
     index.near_limit_pending = false;
     index.background_reconciliation_pending = false;
+    state.unfinished_deferred_rebuilds = 0;
 }
 
 /// Replaces one thread directory's records with its listing. A record that a
@@ -10491,6 +10685,7 @@ fn enforce_indexed_thread_retention_blocking(
     keep_path: &Path,
     reserved_bytes: u64,
     reserved_artifacts: usize,
+    budget: &mut EvictionBudget,
 ) -> bool {
     let directory = normalized_retention_path(directory);
     let keep_path = normalized_retention_path(keep_path);
@@ -10541,9 +10736,15 @@ fn enforce_indexed_thread_retention_blocking(
         let Some((path, reason, token)) = candidate else {
             return true;
         };
+        if budget.spent() {
+            budget.thread_backlog = true;
+            return true;
+        }
+        budget.attempted += 1;
         cursor = Some(path.clone());
         match remove_inactive_output_path_blocking(path.clone(), reason) {
             InactiveRemovalOutcome::RemovedOrAbsent => {
+                budget.removed += 1;
                 publish_known_remove(&token, &path, true);
             }
             InactiveRemovalOutcome::Active => {}
@@ -10561,6 +10762,7 @@ fn enforce_indexed_global_retention_blocking(
     keep_path: &Path,
     reserved_bytes: u64,
     reserved_artifacts: usize,
+    budget: &mut EvictionBudget,
 ) -> bool {
     let keep_path = normalized_retention_path(keep_path);
     let mut cursor: Option<(SystemTime, PathBuf)> = None;
@@ -10605,10 +10807,16 @@ fn enforce_indexed_global_retention_blocking(
         let Some((key, reason, token)) = candidate else {
             return true;
         };
+        if budget.spent() {
+            budget.global_backlog = true;
+            return true;
+        }
+        budget.attempted += 1;
         let path = key.1.clone();
         cursor = Some(key);
         match remove_inactive_output_path_blocking(path.clone(), reason) {
             InactiveRemovalOutcome::RemovedOrAbsent => {
+                budget.removed += 1;
                 publish_known_remove(&token, &path, true);
             }
             InactiveRemovalOutcome::Active => {}
@@ -10619,6 +10827,112 @@ fn enforce_indexed_global_retention_blocking(
             }
         }
     }
+}
+
+/// Thread directories whose root's backlog is being drained, by root. A root
+/// has at most one drain task in this process; later passes add to its set.
+static RETENTION_DRAINS: StdMutex<BTreeMap<PathBuf, BTreeSet<PathBuf>>> =
+    StdMutex::new(BTreeMap::new());
+
+fn lock_retention_drains() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, BTreeSet<PathBuf>>> {
+    RETENTION_DRAINS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Hands the eviction that a bounded pass left over to a background drain.
+/// Returns false without a runtime, where the caller keeps evicting itself.
+fn schedule_retention_drain(root: &Path, directory: &Path) -> bool {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return false;
+    };
+    let directory = normalized_retention_path(directory);
+    let mut drains = lock_retention_drains();
+    if let Some(pending) = drains.get_mut(root) {
+        pending.insert(directory);
+        return true;
+    }
+    drains.insert(root.to_path_buf(), BTreeSet::from([directory]));
+    drop(drains);
+    runtime.spawn(drain_retention_backlog(root.to_path_buf()));
+    true
+}
+
+fn next_retention_drain_directory(root: &Path) -> Option<PathBuf> {
+    let mut drains = lock_retention_drains();
+    let directory = drains.get_mut(root)?.pop_first();
+    if directory.is_none() {
+        drains.remove(root);
+    }
+    directory
+}
+
+/// Releases the root for a later drain if the task ends before its work does.
+struct RetentionDrainGuard {
+    root: PathBuf,
+    finished: bool,
+}
+
+impl Drop for RetentionDrainGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            lock_retention_drains().remove(&self.root);
+        }
+    }
+}
+
+/// Evicts what bounded passes left over, one batch per hold of the shared lock.
+/// Each batch takes this process's admission and the shared lock like any
+/// commit, then rests, so a commit in this or another process waits for at most
+/// one batch, never for the whole backlog. Eviction rechecks protection and
+/// writer locks for every artifact exactly as an inline pass does.
+async fn drain_retention_backlog(root: PathBuf) {
+    let mut guard = RetentionDrainGuard { root: root.clone(), finished: false };
+    let started = std::time::Instant::now();
+    let (mut batches, mut evicted) = (0_usize, 0_usize);
+    loop {
+        tokio::time::sleep(RETENTION_EVICTION_DRAIN_REST).await;
+        let Some(directory) = next_retention_drain_directory(&root) else {
+            guard.finished = true;
+            break;
+        };
+        let Some(permit) = retention_sweep_permit(&root).await else {
+            break;
+        };
+        let batch_directory = directory.clone();
+        let Ok(Ok(budget)) = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut budget = EvictionBudget::new();
+            enforce_retention_pass_blocking(
+                &batch_directory,
+                &batch_directory.join(".drain"),
+                0,
+                0,
+                &mut budget,
+            )
+            .map(|_| budget)
+        })
+        .await
+        else {
+            break;
+        };
+        batches += 1;
+        evicted += budget.removed;
+        // A batch that evicted nothing met only active artifacts; a later pass retries.
+        if budget.backlog()
+            && budget.removed > 0
+            && let Some(pending) = lock_retention_drains().get_mut(&root)
+        {
+            pending.insert(directory);
+        }
+    }
+    tracing::info!(target: "codex_retention_pressure",
+        root = %root.display(),
+        batches,
+        evicted,
+        elapsed_ms = %started.elapsed().as_millis(),
+        "background artifact retention drain finished"
+    );
 }
 
 async fn enforce_retention(directory: &Path, keep_path: &Path) {
@@ -11169,11 +11483,69 @@ fn publish_observed_path_blocking(token: &RetentionIndexToken, path: &Path) {
     }
 }
 
+/// Evicts for one bounded hold of the shared lock. A root far over its limits is
+/// not brought under them here: a commit needs room for its own artifact, not a
+/// root that is fully within its limits, and tool results wait for the commit.
+/// The remainder is evicted by a background drain, oldest first, one batch per
+/// lock hold, so quotas are still enforced, just not in the commit's time. While
+/// that backlog stands, the commit is not charged for it: it is the oldest
+/// artifacts that go, never the one being committed.
 fn enforce_retention_locked_blocking(
     directory: &Path,
     keep_path: &Path,
     reserved_bytes: u64,
     reserved_artifacts: usize,
+) -> Result<Option<RetentionUsage>, &'static str> {
+    let started = std::time::Instant::now();
+    let root = tool_output_root_for_directory(directory);
+    let mut budget = EvictionBudget::new();
+    let mut usage = enforce_retention_pass_blocking(
+        directory, keep_path, reserved_bytes, reserved_artifacts, &mut budget,
+    )?;
+    let mut removed = budget.removed;
+    let mut draining = false;
+    while budget.backlog() {
+        if schedule_retention_drain(&root, directory) {
+            draining = true;
+            break;
+        }
+        // Without a runtime nothing can drain: keep evicting here, as before.
+        if budget.removed == 0 {
+            break;
+        }
+        budget = EvictionBudget::new();
+        usage = enforce_retention_pass_blocking(
+            directory, keep_path, reserved_bytes, reserved_artifacts, &mut budget,
+        )?;
+        removed += budget.removed;
+    }
+    if !draining {
+        return Ok(usage);
+    }
+    tracing::info!(target: "codex_retention_pressure",
+        root = %root.display(),
+        evicted = removed,
+        elapsed_ms = %started.elapsed().as_millis(),
+        thread_backlog = budget.thread_backlog,
+        global_backlog = budget.global_backlog,
+        "artifact retention is over its limits; this pass evicted one batch and the rest drains in the background"
+    );
+    let mut usage = usage.unwrap_or_else(|| retention_usage_locked_blocking(directory));
+    if budget.thread_backlog {
+        usage.thread_bytes = 0;
+    }
+    if budget.global_backlog {
+        usage.global_bytes = 0;
+    }
+    Ok(Some(usage))
+}
+
+fn enforce_retention_pass_blocking(
+    directory: &Path,
+    keep_path: &Path,
+    reserved_bytes: u64,
+    reserved_artifacts: usize,
+    budget: &mut EvictionBudget,
 ) -> Result<Option<RetentionUsage>, &'static str> {
     let root = tool_output_root_for_directory(directory);
     let shared_lock_held = retention_shared_lock_held(&root);
@@ -11204,6 +11576,7 @@ fn enforce_retention_locked_blocking(
                 keep_path,
                 reserved_bytes,
                 reserved_artifacts,
+                budget,
             ) {
                 return Ok(None);
             }
@@ -11212,6 +11585,7 @@ fn enforce_retention_locked_blocking(
                 keep_path,
                 reserved_bytes,
                 reserved_artifacts,
+                budget,
             );
         }
         RetentionModeKind::ScanOnly | RetentionModeKind::Disabled => {
@@ -11221,6 +11595,7 @@ fn enforce_retention_locked_blocking(
                 keep_path,
                 reserved_bytes,
                 reserved_artifacts,
+                budget,
             ));
         }
         RetentionModeKind::Dirty | RetentionModeKind::Reconciling => {}
@@ -11234,12 +11609,14 @@ fn run_scan_only_retention_blocking(
     keep_path: &Path,
     reserved_bytes: u64,
     reserved_artifacts: usize,
+    budget: &mut EvictionBudget,
 ) -> Option<RetentionUsage> {
     let thread_scan = enforce_retention_scan_locked_blocking(
         directory,
         keep_path,
         reserved_bytes,
         reserved_artifacts,
+        budget,
     );
     if !thread_scan {
         return None;
@@ -11250,6 +11627,7 @@ fn run_scan_only_retention_blocking(
         &normalized_retention_path(keep_path),
         reserved_bytes,
         reserved_artifacts,
+        budget,
     )
 }
 
@@ -11258,6 +11636,7 @@ fn enforce_retention_scan_locked_blocking(
     keep_path: &Path,
     reserved_bytes: u64,
     reserved_artifacts: usize,
+    budget: &mut EvictionBudget,
 ) -> bool {
     let Ok(family_sizes) = logical_artifact_sizes_in_directory(directory) else {
         return false;
@@ -11296,6 +11675,7 @@ fn enforce_retention_scan_locked_blocking(
         }
     }
     paths.sort_unstable_by(|(left, ..), (right, ..)| left.cmp(right));
+    budget.listed();
 
     let mut remove_count = paths
         .iter()
@@ -11312,6 +11692,11 @@ fn enforce_retention_scan_locked_blocking(
         if path == keep_path || protected {
             continue;
         }
+        if budget.spent() {
+            budget.thread_backlog = true;
+            break;
+        }
+        budget.attempted += 1;
         let reason = pressure::EvictionReason {
             scope: "thread",
             artifact_count_limit: remove_count > 0,
@@ -11319,6 +11704,7 @@ fn enforce_retention_scan_locked_blocking(
         };
         match remove_inactive_output_path_blocking(path, reason) {
             InactiveRemovalOutcome::RemovedOrAbsent => {
+                budget.removed += 1;
                 remove_count = remove_count.saturating_sub(1);
                 total_bytes = total_bytes.saturating_sub(bytes);
             }
@@ -11339,6 +11725,7 @@ fn enforce_global_retention_scan_locked_blocking(
     keep_path: &Path,
     reserved_bytes: u64,
     reserved_artifacts: usize,
+    budget: &mut EvictionBudget,
 ) -> Option<RetentionUsage> {
     let Ok(thread_directories) = retention_thread_directories_blocking(tool_output_root) else {
         return None;
@@ -11394,6 +11781,7 @@ fn enforce_global_retention_scan_locked_blocking(
             .cmp(right_time)
             .then_with(|| left_path.cmp(right_path))
     });
+    budget.listed();
     let mut remove_count = paths
         .iter()
         .filter(|(_, _, _, protected)| !protected)
@@ -11407,6 +11795,11 @@ fn enforce_global_retention_scan_locked_blocking(
             break;
         }
         if !protected && path != keep_path {
+            if budget.spent() {
+                budget.global_backlog = true;
+                break;
+            }
+            budget.attempted += 1;
             let reason = pressure::EvictionReason {
                 scope: "global",
                 artifact_count_limit: remove_count > 0,
@@ -11415,6 +11808,7 @@ fn enforce_global_retention_scan_locked_blocking(
             let same_thread = path.parent() == Some(directory);
             match remove_inactive_output_path_blocking(path, reason) {
                 InactiveRemovalOutcome::RemovedOrAbsent => {
+                    budget.removed += 1;
                     remove_count = remove_count.saturating_sub(1);
                     usage.global_bytes = usage.global_bytes.saturating_sub(bytes);
                     if same_thread {

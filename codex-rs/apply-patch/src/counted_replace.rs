@@ -12,6 +12,73 @@ use sha2::Sha256;
 
 pub(crate) const PREFIX: &str = "codex-replace ";
 const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+// Locating a rejected search string is diagnostic work on an already failed
+// patch. Bound it so a refusal never costs more than the match it replaces.
+const MAX_DETAIL_SOURCE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_DETAIL_NEEDLE_BYTES: usize = 256 * 1024;
+const DETAIL_EXCERPT_BYTES: usize = 160;
+const DETAIL_SITES: usize = 8;
+
+fn excerpt(text: &str) -> &str {
+    &text[..text.floor_char_boundary(DETAIL_EXCERPT_BYTES.min(text.len()))]
+}
+
+/// Name the rejected search string and where it stops matching, so the
+/// correction is one chunk instead of a fresh read of the whole file.
+/// Diagnostic only: it never selects or widens a match.
+fn count_mismatch_detail(source: &str, needle: &str, observed: usize) -> String {
+    let head = excerpt(needle);
+    if source.len() > MAX_DETAIL_SOURCE_BYTES || needle.len() > MAX_DETAIL_NEEDLE_BYTES {
+        return format!(". Search string starts {head:?}");
+    }
+    if observed != 0 {
+        let mut line = 1usize;
+        let mut cursor = 0usize;
+        let mut lines = Vec::new();
+        for (start, _) in source.match_indices(needle).take(DETAIL_SITES) {
+            line += source[cursor..start].matches('\n').count();
+            cursor = start;
+            lines.push(line.to_string());
+        }
+        return format!(
+            ". Search string starts {head:?}; occurrences begin at source lines {}{}",
+            lines.join(", "),
+            if observed > lines.len() { ", ..." } else { "" }
+        );
+    }
+    // Whether a prefix occurs is monotone in its length: bisect on boundaries.
+    let boundaries = needle
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain([needle.len()])
+        .collect::<Vec<_>>();
+    let (mut low, mut high) = (0usize, boundaries.len() - 1);
+    while low < high {
+        let middle = (low + high).div_ceil(2);
+        if source.contains(&needle[..boundaries[middle]]) {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    let matched = boundaries[low];
+    let Some(start) = (matched != 0).then(|| source.find(&needle[..matched])).flatten() else {
+        return format!(". Search string starts {head:?}; not even its first character occurs in the source");
+    };
+    let end = start + matched;
+    let line = source[..end].matches('\n').count() + 1;
+    let line_endings = if source.contains("\r\n") && !needle.contains("\r\n") && needle.contains('\n') {
+        " The source uses CRLF line endings; the search string uses LF."
+    } else {
+        ""
+    };
+    format!(
+        ". Search string starts {head:?}; its first {matched} of {} bytes match the source up to line {line}, where the patch expects {:?} but the source continues {:?}.{line_endings}",
+        needle.len(),
+        excerpt(&needle[matched..]),
+        excerpt(&source[end..]),
+    )
+}
 
 /// Derive an exact byte-preserving candidate; publication stays with the patch
 /// owner, including whole-patch preflight, conditional writes and rollback.
@@ -80,8 +147,9 @@ pub(crate) fn edit(
         let observed = source.matches(needle.as_str()).count();
         if observed != expected {
             return Err(ApplyPatchError::ComputeReplacements(format!(
-                "codex-replace count mismatch for {}: expected {expected} exact non-overlapping occurrences, found {observed}",
-                path.inferred_native_path_string()
+                "codex-replace count mismatch for {}: expected {expected} exact non-overlapping occurrences, found {observed}{}",
+                path.inferred_native_path_string(),
+                count_mismatch_detail(source, &needle, observed)
             )));
         }
         if observed != 0 {
